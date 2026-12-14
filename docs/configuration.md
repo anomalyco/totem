@@ -1,18 +1,18 @@
 # Configuration reference
 
-The hub reads one file, `totem.toml`, when it starts. This page covers the hub's own sections.
+The hub reads one file, `wrath.toml`, when it starts. This page covers the hub's own sections.
 Device integrations are in the [integrations reference](integrations.md).
 
-- `totemd check` validates the file, and every other file the hub reads (see
+- `wrathd check` validates the file, and every other file the hub reads (see
   [Files you may edit by hand](#files-you-may-edit-by-hand)), and lists what will start. Run it
   after every edit.
 - The hub never writes to this file. Restart the hub to apply a change.
-- An empty file is valid: every setting takes its default. `totemd check` and the start screen
+- An empty file is valid: every setting takes its default. `wrathd check` and the start screen
   then say that the defaults are in use and where the data lives, so a file emptied by accident
   is noticed before the hub starts a new, empty home in another folder.
 - Integrations you add from the app are saved separately, one file each, in
-  `<data_dir>/integrations/`. If `totem.toml` also has a section for the same integration,
-  `totem.toml` wins and the app shows that integration as set in the hub's config file. The one
+  `<data_dir>/integrations/`. If `wrath.toml` also has a section for the same integration,
+  `wrath.toml` wins and the app shows that integration as set in the hub's config file. The one
   exception is helpers: switches added from the app are used beside a `[helpers]` section (see
   [Helpers](integrations.md#helpers)).
 - A setting the hub does not know is an error, and `check` lists the settings that are allowed.
@@ -21,41 +21,41 @@ Device integrations are in the [integrations reference](integrations.md).
   `enabled = false` never needs its variables.
 - Every example here is loaded by the hub's own configuration loader in an automated test.
 - Everything the hub writes goes in its data folder, `data_dir`, unless you name another place.
-  A relative path in the file is read from the folder `totem.toml` is in, never from the folder
+  A relative path in the file is read from the folder `wrath.toml` is in, never from the folder
   you start the hub in, so starting the hub from anywhere opens the same home.
 
 For where the file lives, see [First run and signing in](first-run.md#where-the-hub-looks-for-its-configuration).
 
 ### Upgrading from a version that kept data in the starting folder
 
-Earlier versions kept `state.db` and the vault in `totem-data/` inside the folder the hub was
+Earlier versions kept `state.db` and the vault in `wrath-data/` inside the folder the hub was
 started from when the file did not name them. The first time this version starts (or runs
-`totemd token`, `vault` or `access`) it finds them there, moves them into the data folder and
+`wrathd token`, `vault` or `access`) it finds them there, moves them into the data folder and
 says so. It never replaces a file already in the data folder: if both exist it uses the one in
-the data folder and tells you where the older copy is. `totemd check` shows both places before
+the data folder and tells you where the older copy is. `wrathd check` shows both places before
 anything moves.
 
 ## Files you may edit by hand
 
-Besides `totem.toml`, the hub keeps a few plain TOML files in its data folder that you may open
+Besides `wrath.toml`, the hub keeps a few plain TOML files in its data folder that you may open
 and change:
 
 | File | What it holds | The hub writes it when |
 | --- | --- | --- |
-| `<data_dir>/integrations/<id>.toml` | One integration added from the app or with `totem integrations` | you add, change or remove that integration |
+| `<data_dir>/integrations/<id>.toml` | One integration added from the app or with `wrath integrations` | you add, change or remove that integration |
 | `<data_dir>/config/rooms.toml` | Your rooms, which room each device is in, the names you gave devices | you add, rename or remove a room, or move or rename a device |
 | `<data_dir>/config/home.toml` | The home's name, time zone and units | a tool or assistant changes them through the API |
 | `<data_dir>/config/flows/<id>.toml` | One routine written through the API | that routine is saved or removed through the API |
 
-Routines and scenes you make in the app or with `totem routines` and `totem scenes` are kept in
-the hub's database, not in these files: change them in the app or with the `totem` command.
+Routines and scenes you make in the app or with `wrath routines` and `wrath scenes` are kept in
+the hub's database, not in these files: change them in the app or with the `wrath` command.
 `home.toml` and the `flows/` folder exist only once something has written them.
 
 **When the hub reads them.** All of them when it starts, and the files win: an edit made while
 the hub is stopped is used, and a routine file you add is loaded. While the hub runs it reads
 `home.toml`, `rooms.toml` and the routine files again each time it needs them, so an edit there
-is used at once. An edit to an integration's file is used at the next start: `totem status` says
-which ones changed since the hub read them, so run `totemd check`, then restart the hub.
+is used at once. An edit to an integration's file is used at the next start: `wrath status` says
+which ones changed since the hub read them, so run `wrathd check`, then restart the hub.
 
 **When the hub cannot use an edit.** It never replaces your file with an empty or default one,
 leaves the file exactly as you wrote it, and one bad file never takes the others down:
@@ -63,11 +63,11 @@ leaves the file exactly as you wrote it, and one bad file never takes the others
 - a routine file or an integration's file the hub cannot use turns off only that routine or
   integration;
 - a `rooms.toml` it cannot use leaves the hub running with no rooms loaded: every device shows
-  in No room, `totem status` and `totem rooms` say why, and a change to rooms is refused rather
+  in No room, `wrath status` and `wrath rooms` say why, and a change to rooms is refused rather
   than written over the file;
 - a `home.toml` it cannot use leaves the home's settings unloaded.
 
-`totemd check` names each such file, the line where the file gives one and the problem in one
+`wrathd check` names each such file, the line where the file gives one and the problem in one
 sentence, and exits with status 2. A file that is a folder or that the hub may not read is
 reported the same way, never skipped.
 
@@ -75,13 +75,13 @@ reported the same way, never skipped.
 whose contents are not what it last read or wrote, or that it could not read, it keeps your
 version beside it as `<name>.kept-<date and time>`, for example
 `rooms.toml.kept-2026-12-05-103000` (the time is UTC). The answer to the command that made the
-change, the hub's log and `totem status` say so, and `totemd check` lists every kept copy until
+change, the hub's log and `wrath status` say so, and `wrathd check` lists every kept copy until
 you delete it. A kept copy is never read as settings. A file in the way that is a folder or a
 link is never written over: the change is refused and says why.
 
 **A file from a newer hub.** A file whose top-level `version` setting is above 1 was written by a
-newer Totem. This hub refuses it with a sentence saying so; it never loads it half understood,
-and never writes over it without keeping your copy first. The same goes for `totem.toml`.
+newer Wrath. This hub refuses it with a sentence saying so; it never loads it half understood,
+and never writes over it without keeping your copy first. The same goes for `wrath.toml`.
 
 ## Hub
 
@@ -91,34 +91,34 @@ and never writes over it without keeping your copy first. The same goes for `tot
 [daemon]
 bus_id = "home"
 bind_addr = "0.0.0.0:8787"
-data_dir = "/var/lib/totem"
+data_dir = "/var/lib/wrath"
 log_level = "info"
 log_format = "json"
-ui_dir = "/opt/totem/ui"
-allowed_hosts = ["totem.home.arpa"]
+ui_dir = "/opt/wrath/ui"
+allowed_hosts = ["wrath.home.arpa"]
 time_zone = "Europe/Amsterdam"
 ```
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `bus_id` | `"totem"` | The hub's name. Linked hubs use it to tell each other apart. |
+| `bus_id` | `"wrath"` | The hub's name. Linked hubs use it to tell each other apart. |
 | `bind_addr` | `"127.0.0.1:8787"` | Where the app connects. `127.0.0.1` is this computer only; `0.0.0.0` is every network this computer is on. |
-| `data_dir` | `"totem-data"` next to `totem.toml` | The data folder, such as `/var/lib/totem`. A relative folder is read from the folder `totem.toml` is in. |
+| `data_dir` | `"wrath-data"` next to `wrath.toml` | The data folder, such as `/var/lib/wrath`. A relative folder is read from the folder `wrath.toml` is in. |
 | `state_db` | `<data_dir>/state.db` | The file with your devices, rooms, routines and access. Leave it out so it stays in `data_dir`; backups need it there. |
 | `root_token_file` | `<data_dir>/access-token` | Where the access token is kept. Created on first start. |
 | `root_token` | none | Use an access token from the environment instead, as `"${VARIABLE}"`. |
 | `log_level` | `"info"` | `"error"`, `"warn"`, `"info"`, `"debug"` or `"trace"`. |
 | `log_format` | `"human"` | `"human"` or `"json"` (one JSON object per line). |
-| `ui_dir` | found next to `totemd` | The web app's folder. |
+| `ui_dir` | found next to `wrathd` | The web app's folder. |
 | `allowed_hosts` | `[]` | Names you open the hub by, besides `localhost` and addresses such as `192.168.1.20`. Add `":443"` or another port to allow a name on that port only. The hub refuses a request for any other name, so a web page cannot reach it by pointing its own name at your hub. See [Security](security.md#which-names-the-hub-answers-to). |
 | `safety_profile` | `"standard"` | `"side_by_side_readonly"` lets only integrations that read start, and keeps Home Assistant read only. |
 | `keep_camera_events` | `false` | Keep camera detections and doorbell rings in history. Off, they reach routines and the app as they happen and are never stored. See [Security](security.md#camera-detections-and-doorbell-rings). |
-| `time_zone` | this computer's | The home's time zone, by its name in the time zone database, such as `"Europe/Amsterdam"` or `"America/New_York"`. "At 7 AM" and weekdays in routines, the days in Activity and in `totem`, and the energy integration's days are all read in it, with daylight saving. The zones are built into the hub, so it needs no network for them. `totem status` shows the zone in use. A name the hub does not know stops `totemd check` and the hub with that reason. See [Routines and scenes](routines-and-scenes.md#when-routines-run). |
+| `time_zone` | this computer's | The home's time zone, by its name in the time zone database, such as `"Europe/Amsterdam"` or `"America/New_York"`. "At 7 AM" and weekdays in routines, the days in Activity and in `wrath`, and the energy integration's days are all read in it, with daylight saving. The zones are built into the hub, so it needs no network for them. `wrath status` shows the zone in use. A name the hub does not know stops `wrathd check` and the hub with that reason. See [Routines and scenes](routines-and-scenes.md#when-routines-run). |
 
 ## Vault
 
 `[vault]`. An encrypted file for the passwords and keys your integrations use. Save values with
-`totemd vault seal-secret` and list them with `totemd vault list`; values are never shown.
+`wrathd vault seal-secret` and list them with `wrathd vault list`; values are never shown.
 
 By default the vault is locked with a key file, `<data_dir>/vault.key`, created on first start.
 You can use a passphrase from the environment instead. Choose before the first start: a vault
@@ -127,8 +127,8 @@ locked with the key file cannot be opened with a passphrase later.
 ```toml
 [vault]
 enabled = true
-path = "/var/lib/totem/vault.bin"
-passphrase = "${TOTEM_VAULT_PASSPHRASE}"
+path = "/var/lib/wrath/vault.bin"
+passphrase = "${WRATH_VAULT_PASSPHRASE}"
 ```
 
 | Setting | Default | What it does |
@@ -224,19 +224,19 @@ For sidecar mode and general Matter settings, see [Matter](integrations.md#matte
 [matter]
 enabled = true
 mode = "native"
-paa_trust_dir = "/var/lib/totem/matter/paa"
-cd_trust_dir = "/var/lib/totem/matter/cd"
+paa_trust_dir = "/var/lib/wrath/matter/paa"
+cd_trust_dir = "/var/lib/wrath/matter/cd"
 ```
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `paa_trust_dir` | none | Folder of Matter Product Attestation Authority (PAA) root certificates (`.der` and `.pem`) verified when commissioning devices in `"native"` mode. Commissioning a new device needs one; already-commissioned devices keep working without it. Relative paths resolve from `totem.toml`'s folder, and `totemd check` verifies that every certificate loads cleanly. |
-| `cd_trust_dir` | none | Optional folder of Matter Certification Declaration (CD) signing certificates (`.der` and `.pem`) for `"native"` mode. Relative paths resolve from `totem.toml`'s folder. |
+| `paa_trust_dir` | none | Folder of Matter Product Attestation Authority (PAA) root certificates (`.der` and `.pem`) verified when commissioning devices in `"native"` mode. Commissioning a new device needs one; already-commissioned devices keep working without it. Relative paths resolve from `wrath.toml`'s folder, and `wrathd check` verifies that every certificate loads cleanly. |
+| `cd_trust_dir` | none | Optional folder of Matter Certification Declaration (CD) signing certificates (`.der` and `.pem`) for `"native"` mode. Relative paths resolve from `wrath.toml`'s folder. |
 
 For Matter over Thread, the hub must accept the border router's IPv6 route information
 options (RFC 4191). On Linux without NetworkManager, set `accept_ra=1` and
 `accept_ra_rt_info_max_plen=64` under `net.ipv6.conf.<interface>` on the interface
-that receives the router advertisements. If `totem matter list` shows
+that receives the router advertisements. If `wrath matter list` shows
 `Offline (no route)`, check the route to the displayed address. The native controller
 looks up offline nodes on the local network every 30 seconds and saves a new address
 only after authenticating the node.
@@ -278,20 +278,20 @@ enabled = true
 ## Backups
 
 `[backup]`. Lets apps and routines make and check encrypted backups through the API. You do not
-need it for `totemd backup`, which works on its own; see [Backup and restore](backup-and-restore.md).
+need it for `wrathd backup`, which works on its own; see [Backup and restore](backup-and-restore.md).
 It needs the state file and the vault in the data folder, where they are when you leave
 `state_db` and `[vault] path` out.
 
 ```toml
 [daemon]
-data_dir = "/var/lib/totem"
+data_dir = "/var/lib/wrath"
 
 [vault]
 enabled = true
 
 [backup]
 enabled = true
-passphrase = "${TOTEM_BACKUP_PASSPHRASE}"
+passphrase = "${WRATH_BACKUP_PASSPHRASE}"
 retention_keep = 7
 ```
 
@@ -320,7 +320,7 @@ enabled = true
 
 ## Linked hubs
 
-`[federation]`. Links two Totem hubs, for example one in your house and one in a cabin, so one
+`[federation]`. Links two Wrath hubs, for example one in your house and one in a cabin, so one
 shows the other's devices. One hub listens (`[federation.hub]`), the other connects to it
 (`[federation.edge]`). Both are off by default. You set them up in this file, because linking
 needs an access token from the other hub; they are not in the app's list.
@@ -338,14 +338,14 @@ mount_prefix = "/cabin"
 remote_prefix = "/home"
 ```
 
-On the other hub, with an access token from the main hub (`totemd access mint`) in
-`TOTEM_LINK_TOKEN`:
+On the other hub, with an access token from the main hub (`wrathd access mint`) in
+`WRATH_LINK_TOKEN`:
 
 ```toml
 [federation.edge]
 enabled = true
 hub_url = "wss://192.168.1.40:8790/federation"
-bearer_token = "${TOTEM_LINK_TOKEN}"
+bearer_token = "${WRATH_LINK_TOKEN}"
 local_prefix = "/home"
 remote_prefix = "/main"
 ```

@@ -1,11 +1,11 @@
-# Build context for the Totem image (see Dockerfile). The build needs Cargo.toml, Cargo.lock,
-# rust-toolchain.toml, crates/, examples/ (a workspace member), apps/totem-ui/ and
+# Build context for the Wrath image (see Dockerfile). The build needs Cargo.toml, Cargo.lock,
+# rust-toolchain.toml, crates/, examples/ (a workspace member), apps/wrath-ui/ and
 # deploy/docker/. Everything else is left out so local state never ends up in a layer.
 
 # Build output.
 target/
 **/target/
-apps/totem-ui/dist/
+apps/wrath-ui/dist/
 
 # Version control and CI metadata.
 .git/
@@ -15,8 +15,8 @@ apps/totem-ui/dist/
 .env
 *.env
 *.env.*
-totem.toml
-totem-data/
+wrath.toml
+wrath-data/
 *.db
 *.db-*
 *.sqlite
@@ -24,7 +24,7 @@ totem-data/
 *.pem
 *.key
 *.p12
-*.totembak
+*.wrathbak
 
 # Not needed to build or run the hub.
 docs/

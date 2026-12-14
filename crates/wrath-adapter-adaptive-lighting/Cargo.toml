@@ -1,0 +1,27 @@
+[package]
+name = "wrath-adapter-adaptive-lighting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wrath integration that shifts your lights' brightness and warmth through the day."
+
+[features]
+default = ["host"]
+host = ["dep:parking_lot", "dep:tokio", "dep:tracing"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+parking_lot = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+parking_lot.workspace = true
+tokio.workspace = true
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+
+[lints]
+workspace = true

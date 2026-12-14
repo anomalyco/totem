@@ -14,10 +14,10 @@ git config user.email "test@example.invalid"
 # Fixture commits only: the throwaway repository has no signing key.
 git config commit.gpgsign false
 
-mkdir -p crates/totem-core/src docs/decisions
-echo "kernel" >crates/totem-core/src/kernel.rs
-echo "grant" >crates/totem-core/src/grant.rs
-echo "bus" >crates/totem-core/src/bus.rs
+mkdir -p crates/wrath-core/src docs/decisions
+echo "kernel" >crates/wrath-core/src/kernel.rs
+echo "grant" >crates/wrath-core/src/grant.rs
+echo "bus" >crates/wrath-core/src/bus.rs
 git add -A && git commit -q -m "start"
 
 failures=0
@@ -34,12 +34,12 @@ expect() {
 
 start=$(git rev-parse HEAD)
 
-echo "bus 2" >crates/totem-core/src/bus.rs
+echo "bus 2" >crates/wrath-core/src/bus.rs
 git commit -qam "bus only"
 expect pass "a change outside kernel.rs and grant.rs needs no record" "$start" HEAD
 
 base=$(git rev-parse HEAD)
-echo "kernel 2" >crates/totem-core/src/kernel.rs
+echo "kernel 2" >crates/wrath-core/src/kernel.rs
 git commit -qam "kernel change"
 expect fail "a kernel change with no record fails" "$base" HEAD
 
@@ -48,17 +48,17 @@ git add -A && git commit -q -m "record"
 expect pass "a kernel change with a record in the same range passes" "$base" HEAD
 
 base=$(git rev-parse HEAD)
-echo "grant 2" >crates/totem-core/src/grant.rs
+echo "grant 2" >crates/wrath-core/src/grant.rs
 git commit -qam "grant rename" -m "Decision-Record: none (renames a local variable)"
 expect pass "a grant change with a waiver trailer passes" "$base" HEAD
 
 base=$(git rev-parse HEAD)
-echo "grant 3" >crates/totem-core/src/grant.rs
+echo "grant 3" >crates/wrath-core/src/grant.rs
 git commit -qam "grant change" -m "Decision-Record: none ()"
 expect fail "a waiver with no reason fails" "$base" HEAD
 
 git checkout -q -b feature "$base"
-echo "grant 4" >crates/totem-core/src/grant.rs
+echo "grant 4" >crates/wrath-core/src/grant.rs
 git commit -qam "grant on a branch"
 git update-ref refs/remotes/origin/dev dev
 expect fail "a new branch (zero base) is checked from where it left origin/dev" 0000000000000000000000000000000000000000 HEAD

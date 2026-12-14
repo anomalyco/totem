@@ -1,0 +1,28 @@
+[package]
+name = "wrath-adapter-presence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Works out who is home for Wrath from phone locations and other presence readings."
+
+[dependencies]
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk" }
+axum.workspace = true
+chrono.workspace = true
+hmac.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+wrath-core = { path = "../wrath-core" }
+reqwest = { workspace = true, features = ["json"] }
+
+[lints]
+workspace = true

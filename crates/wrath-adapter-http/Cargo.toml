@@ -1,0 +1,30 @@
+[package]
+name = "wrath-adapter-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wrath integration for web requests: reads JSON addresses and receives signed webhooks."
+
+[dependencies]
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+async-trait = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+hmac = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true, features = ["json"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = "2"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+wrath-core = { path = "../wrath-core" }
+
+[lints]
+workspace = true

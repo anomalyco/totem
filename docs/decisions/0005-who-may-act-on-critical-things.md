@@ -2,7 +2,7 @@
 
 Status: proposed, needs both founders
 
-Records a change to `crates/totem-core/src/kernel.rs` and `crates/totem-core/src/grant.rs`
+Records a change to `crates/wrath-core/src/kernel.rs` and `crates/wrath-core/src/grant.rs`
 (`CriticalRule`, `GrantTable::set_critical_rule`).
 
 ## Problem

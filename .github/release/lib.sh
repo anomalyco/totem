@@ -18,7 +18,7 @@ die() {
 }
 
 dry_run() {
-  [ "${TOTEM_DRY_RUN:-false}" = true ]
+  [ "${WRATH_DRY_RUN:-false}" = true ]
 }
 
 sha256() {

@@ -1,0 +1,23 @@
+[package]
+name = "wrath-adapter-powercalc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Estimates the power use of Wrath devices that cannot measure it."
+
+[dependencies]
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+
+[dev-dependencies]
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+
+[lints]
+workspace = true

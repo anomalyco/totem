@@ -2,8 +2,8 @@
 
 Status: proposed, needs both founders
 
-Records the grant and delivery rules in `crates/totem-core/src/kernel.rs` and
-`crates/totem-core/src/grant.rs`, and their use by `household.rs`, `safety.rs` and the bus.
+Records the grant and delivery rules in `crates/wrath-core/src/kernel.rs` and
+`crates/wrath-core/src/grant.rs`, and their use by `household.rs`, `safety.rs` and the bus.
 
 ## Problem
 

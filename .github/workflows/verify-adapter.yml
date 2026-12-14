@@ -1,4 +1,4 @@
-# Zero-human-review trust gate for Totem plugins and adapters.
+# Zero-human-review trust gate for Wrath plugins and adapters.
 #
 # Gate order and why each gate exists (a failure is always attributable to one named step):
 #
@@ -10,7 +10,7 @@
 #  6. CLI crate tests                   -> the operator-facing trust commands must stay correct.
 #  7. Clippy with -D warnings           -> no warning may be merged into the trust path.
 #  8. Build the trust tools             -> the gates below run the real binaries, not library calls.
-#  9. Verify example and new plugins    -> proves every shipped plugin and scaffold passes `totem plugins test`.
+#  9. Verify example and new plugins    -> proves every shipped plugin and scaffold passes `wrath plugins test`.
 # 10. Ephemeral CI signing keys         -> role-separated package/revocation keys, never committed.
 # 11. No key material in the workspace  -> a leaked signing key would forge every future release.
 # 12. Commit SHA shape assertion        -> provenance is only meaningful with a full lowercase SHA.
@@ -37,14 +37,14 @@ name: verify-adapter
 on:
   pull_request:
     paths:
-      - 'crates/totem-registry/**'
-      - 'crates/totem-cli/**'
-      - 'crates/totem-core/**'
-      - 'crates/totem-client/**'
-      - 'crates/totem-protocol/**'
-      - 'crates/totem-server/**'
-      - 'crates/totem-plugin-host/**'
-      - 'crates/totem-adapter-sdk/**'
+      - 'crates/wrath-registry/**'
+      - 'crates/wrath-cli/**'
+      - 'crates/wrath-core/**'
+      - 'crates/wrath-client/**'
+      - 'crates/wrath-protocol/**'
+      - 'crates/wrath-server/**'
+      - 'crates/wrath-plugin-host/**'
+      - 'crates/wrath-adapter-sdk/**'
       - 'examples/plugins/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -54,14 +54,14 @@ on:
       - dev
       - 'ci/**'
     paths:
-      - 'crates/totem-registry/**'
-      - 'crates/totem-cli/**'
-      - 'crates/totem-core/**'
-      - 'crates/totem-client/**'
-      - 'crates/totem-protocol/**'
-      - 'crates/totem-server/**'
-      - 'crates/totem-plugin-host/**'
-      - 'crates/totem-adapter-sdk/**'
+      - 'crates/wrath-registry/**'
+      - 'crates/wrath-cli/**'
+      - 'crates/wrath-core/**'
+      - 'crates/wrath-client/**'
+      - 'crates/wrath-protocol/**'
+      - 'crates/wrath-server/**'
+      - 'crates/wrath-plugin-host/**'
+      - 'crates/wrath-adapter-sdk/**'
       - 'examples/plugins/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -90,8 +90,8 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      TOTEM_BIN: ${{ github.workspace }}/target/release/totem
-      REGISTRY_BIN: ${{ github.workspace }}/target/release/totem-registry
+      WRATH_BIN: ${{ github.workspace }}/target/release/wrath
+      REGISTRY_BIN: ${{ github.workspace }}/target/release/wrath-registry
       STAGE_DIR: ci-artifacts
       # The runner temp paths (KEY_DIR, OUT_DIR and everything derived from them) are NOT set
       # here: the `runner` context is not available in `jobs.<job_id>.env`, so a job-level
@@ -106,18 +106,18 @@ jobs:
           # All key material and every generated document lives in the runner temp dir,
           # outside the checkout, so it can never be committed or picked up by `git status`.
           {
-            echo "KEY_DIR=$RUNNER_TEMP/totem-ci-keys"
-            echo "OUT_DIR=$RUNNER_TEMP/totem-ci-out"
-            echo "PKG_KEY=$RUNNER_TEMP/totem-ci-keys/package-signer.key.json"
-            echo "PKG_PUB=$RUNNER_TEMP/totem-ci-keys/package-signer.pub.json"
-            echo "REV_KEY=$RUNNER_TEMP/totem-ci-keys/revocation-signer.key.json"
-            echo "REV_PUB=$RUNNER_TEMP/totem-ci-keys/revocation-signer.pub.json"
-            echo "TRUSTED_KEYS=$RUNNER_TEMP/totem-ci-out/trusted-keys.json"
-            echo "REVOCATION_LIST=$RUNNER_TEMP/totem-ci-out/revocations.signed.json"
-            echo "ARTIFACT_PATH=$RUNNER_TEMP/totem-ci-out/plugin-bundle.tar"
-            echo "SIGNED_MANIFEST=$RUNNER_TEMP/totem-ci-out/package.signed.json"
-            echo "VERIFY_REPORT=$RUNNER_TEMP/totem-ci-out/verify-report.json"
-            echo "CLI_VERIFY_REPORT=$RUNNER_TEMP/totem-ci-out/cli-verify-report.json"
+            echo "KEY_DIR=$RUNNER_TEMP/wrath-ci-keys"
+            echo "OUT_DIR=$RUNNER_TEMP/wrath-ci-out"
+            echo "PKG_KEY=$RUNNER_TEMP/wrath-ci-keys/package-signer.key.json"
+            echo "PKG_PUB=$RUNNER_TEMP/wrath-ci-keys/package-signer.pub.json"
+            echo "REV_KEY=$RUNNER_TEMP/wrath-ci-keys/revocation-signer.key.json"
+            echo "REV_PUB=$RUNNER_TEMP/wrath-ci-keys/revocation-signer.pub.json"
+            echo "TRUSTED_KEYS=$RUNNER_TEMP/wrath-ci-out/trusted-keys.json"
+            echo "REVOCATION_LIST=$RUNNER_TEMP/wrath-ci-out/revocations.signed.json"
+            echo "ARTIFACT_PATH=$RUNNER_TEMP/wrath-ci-out/plugin-bundle.tar"
+            echo "SIGNED_MANIFEST=$RUNNER_TEMP/wrath-ci-out/package.signed.json"
+            echo "VERIFY_REPORT=$RUNNER_TEMP/wrath-ci-out/verify-report.json"
+            echo "CLI_VERIFY_REPORT=$RUNNER_TEMP/wrath-ci-out/cli-verify-report.json"
           } >> "$GITHUB_ENV"
 
       - name: Checkout with full history
@@ -152,19 +152,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p totem-plugin-host
+          cargo test --locked -p wrath-plugin-host
 
       - name: Run the registry crate tests
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p totem-registry
+          cargo test --locked -p wrath-registry
 
       - name: Run the CLI crate tests
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p totem-cli
+          cargo test --locked -p wrath-cli
 
       - name: Lint the trust crates with clippy
         shell: bash
@@ -172,14 +172,14 @@ jobs:
           set -euo pipefail
           # Scoped to the crates that implement the plugin host and trust path, so an unrelated
           # crate cannot mask or block the gate.
-          cargo clippy --locked -p totem-plugin-host -p totem-registry -p totem-cli --all-targets -- -D warnings
+          cargo clippy --locked -p wrath-plugin-host -p wrath-registry -p wrath-cli --all-targets -- -D warnings
 
       - name: Build the trust tools
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release -p totem-registry -p totem-cli
-          test -x "$TOTEM_BIN"
+          cargo build --locked --release -p wrath-registry -p wrath-cli
+          test -x "$WRATH_BIN"
           test -x "$REGISTRY_BIN"
 
       - name: Verify every example plugin and fresh scaffold
@@ -191,7 +191,7 @@ jobs:
           for dir in examples/plugins/*/; do
             test -d "$dir" || continue
             echo "testing example plugin: $dir"
-            "$TOTEM_BIN" plugins test "$dir"
+            "$WRATH_BIN" plugins test "$dir"
             count=$((count + 1))
           done
           if [ "$count" -eq 0 ]; then
@@ -199,8 +199,8 @@ jobs:
             exit 1
           fi
           for kind in lan-http udp cloud-http; do
-            "$TOTEM_BIN" dev adapter new "ci-${kind}" --kind "$kind" --out "$OUT_DIR/scaffolds"
-            "$TOTEM_BIN" plugins test "$OUT_DIR/scaffolds/ci-${kind}"
+            "$WRATH_BIN" dev adapter new "ci-${kind}" --kind "$kind" --out "$OUT_DIR/scaffolds"
+            "$WRATH_BIN" plugins test "$OUT_DIR/scaffolds/ci-${kind}"
           done
           echo "PASS: verified $count example plugins and 3 scaffolded plugin kinds"
 
@@ -212,7 +212,7 @@ jobs:
 
           # Role separation: the package signer may only sign adapter packages, and only at
           # the two lowest trust tiers; the revocation signer may only sign revocation lists.
-          "$TOTEM_BIN" dev adapter keygen \
+          "$WRATH_BIN" dev adapter keygen \
             --key-id ci-package-signer \
             --description 'ephemeral CI package signer (never leaves the runner)' \
             --out-private "$PKG_KEY" \
@@ -221,7 +221,7 @@ jobs:
             --trust-tier local-unverified \
             --trust-tier sandboxed-community
 
-          "$TOTEM_BIN" dev adapter keygen \
+          "$WRATH_BIN" dev adapter keygen \
             --key-id ci-revocation-signer \
             --description 'ephemeral CI revocation signer (never leaves the runner)' \
             --out-private "$REV_KEY" \
@@ -303,7 +303,7 @@ jobs:
           while IFS= read -r tracked; do
             [ -n "$tracked" ] || continue
             case "$tracked" in
-              crates/totem-registry/*|crates/totem-cli/*) continue ;;
+              crates/wrath-registry/*|crates/wrath-cli/*) continue ;;
             esac
             [ -f "$tracked" ] || continue
             if grep -Iq -e "$needle" -- "$tracked"; then
@@ -312,7 +312,7 @@ jobs:
           done < <(git ls-files)
 
           if [ -n "$content_hits" ]; then
-            echo "::error::tracked files outside crates/totem-registry and crates/totem-cli contain $needle:"
+            echo "::error::tracked files outside crates/wrath-registry and crates/wrath-cli contain $needle:"
             printf '%s' "$content_hits"
             exit 1
           fi
@@ -439,7 +439,7 @@ jobs:
                entries: []
              }' > "$OUT_DIR/revocations.json"
 
-          "$TOTEM_BIN" dev adapter sign \
+          "$WRATH_BIN" dev adapter sign \
             --key "$REV_KEY" \
             --input "$OUT_DIR/revocations.json" \
             --kind revocation-list \
@@ -454,7 +454,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$TOTEM_BIN" dev adapter sign \
+          "$WRATH_BIN" dev adapter sign \
             --key "$PKG_KEY" \
             --input "$OUT_DIR/package.provenance.json" \
             --kind package \
@@ -495,13 +495,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$TOTEM_BIN" --json dev adapter verify "$SIGNED_MANIFEST" "$ARTIFACT_PATH" \
+          "$WRATH_BIN" --json dev adapter verify "$SIGNED_MANIFEST" "$ARTIFACT_PATH" \
             --trusted-keys "$TRUSTED_KEYS" \
             --revocations "$REVOCATION_LIST" \
             > "$CLI_VERIFY_REPORT"
           test -s "$CLI_VERIFY_REPORT"
           {
-            echo '### totem dev adapter verify (--json)'
+            echo '### wrath dev adapter verify (--json)'
             echo '```json'
             sed 's/```/~~~/g' "$CLI_VERIFY_REPORT"
             echo '```'
@@ -512,7 +512,7 @@ jobs:
         run: |
           set -euo pipefail
           cat > "$OUT_DIR/triangle.jq" <<'JQ'
-          # Belt-and-braces Exfiltration Triangle gate, on top of `totem-registry verify`.
+          # Belt-and-braces Exfiltration Triangle gate, on top of `wrath-registry verify`.
           # A secret declared in mode direct_local_only must never coexist with an egress
           # rule that permits internet egress. Anything this gate cannot prove strictly
           # local is treated as internet egress (fail closed).
@@ -643,7 +643,7 @@ jobs:
             --fail-on-escalation > "$OUT_DIR/registry-diff.txt" 2>&1 || registry_status=$?
 
           cli_status=0
-          "$TOTEM_BIN" dev adapter diff "$prev" "$SIGNED_MANIFEST" \
+          "$WRATH_BIN" dev adapter diff "$prev" "$SIGNED_MANIFEST" \
             --fail-on-escalation > "$OUT_DIR/cli-diff.txt" 2>&1 || cli_status=$?
 
           cat "$OUT_DIR/cli-diff.txt"
@@ -681,7 +681,7 @@ jobs:
       - name: Upload the signed manifest, bundle and verify report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: totem-adapter-package
+          name: wrath-adapter-package
           path: ci-artifacts/
           if-no-files-found: error
           retention-days: 7

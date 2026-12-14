@@ -17,7 +17,7 @@ outside your home, see [Remote access](remote-access.md).
 
 To use the app from other devices in your home, set `bind_addr = "0.0.0.0:8787"`. Everyone on
 your network can then reach the sign-in page, but nothing works without an access token. The
-hub speaks plain HTTP, so do this only on a network you trust. `totemd check` and the message
+hub speaks plain HTTP, so do this only on a network you trust. `wrathd check` and the message
 the hub prints when it starts both say so whenever `bind_addr` is not `127.0.0.1`.
 
 ## Which names the hub answers to
@@ -30,14 +30,14 @@ hub refuses any request for a name it does not know. It answers to:
 - `localhost` and names ending in `.localhost`, which browsers keep on your own computer;
 - an address written as numbers, such as `127.0.0.1` or `192.168.1.20` (nobody can point an
   address at your hub);
-- the names you list in `allowed_hosts` under `[daemon]`, such as `totem.home.arpa`.
+- the names you list in `allowed_hosts` under `[daemon]`, such as `wrath.home.arpa`.
 
 If you open the hub by a name, for example one your router gives it or one in front of a
 reverse proxy, add that name:
 
 ```toml
 [daemon]
-allowed_hosts = ["totem.home.arpa"]
+allowed_hosts = ["wrath.home.arpa"]
 ```
 
 A refused request gets a short answer that names the name and says where to add it.
@@ -71,7 +71,7 @@ The access token is the key to your home: whoever has it can do anything the app
 creates it on first start in `<data_dir>/access-token`, readable only by the hub's user, and keeps
 it across restarts.
 
-- `totemd token` prints it and a sign-in link. Treat the link like the token. The token is
+- `wrathd token` prints it and a sign-in link. Treat the link like the token. The token is
   after the `#` in the link, a part browsers never send to the hub or any other server, and the
   app removes it from the address bar as soon as it starts. The hub never accepts a token in
   the address itself (after a `?`), so it cannot end up in a log.
@@ -85,10 +85,10 @@ it across restarts.
 Give family members, guests and other apps their own token instead of yours:
 
 ```sh
-totemd access mint --id /principals/alex --role family --name "Alex"
+wrathd access mint --id /principals/alex --role family --name "Alex"
 ```
 
-The token is shown once. `totemd access list` shows who has access; `totemd access revoke --id
+The token is shown once. `wrathd access list` shows who has access; `wrathd access revoke --id
 /principals/alex` takes it away, including every token already handed out. To give the same id
 access again, mint it again: it gets a new token, and the old one stays refused.
 
@@ -144,17 +144,17 @@ What keeps an assistant that was tricked by something it read away from what mat
 ## Approvals
 
 When someone with the `family` role, or a routine that runs on its own trigger, asks to unlock a door, open the garage, move a
-cover, open a valve or change the alarm, the hub holds the request. `totem approvals` lists it,
+cover, open a valve or change the alarm, the hub holds the request. `wrath approvals` lists it,
 and the app shows it at the top of Home with who asked and why. Nothing happens until you, or
 someone with the `admin` role, choose **Allow** or **Deny**. The person who asked can never allow
 it themselves. Unanswered requests expire.
 
 Each request says who asked, which device, what would change (for example "Unlock") and, when a
-routine or scene asked, its name. `totem approvals` and the app show when it expires.
+routine or scene asked, its name. `wrath approvals` and the app show when it expires.
 
 - A change a routine or a scene asks for waits 5 minutes for an answer. When no one answers in
   time it expires and never happens: allowing it later does nothing, and the routine's last run
-  says no one allowed it in time. A family member's own change from the app or `totem` waits as
+  says no one allowed it in time. A family member's own change from the app or `wrath` waits as
   long as they chose to wait.
 - An allowed request happens once, exactly as it was shown. A request that expired, was denied
   or was already answered can never be allowed, and nothing a hub restart left behind can be
@@ -178,14 +178,14 @@ that moves one by itself. A door the hub finds later gets exactly the access a c
 has: you open it directly, a family member asks first.
 See [Apple Home](apple-home.md#garage-doors-locks-and-the-alarm-from-the-home-app).
 
-Your own actions, and an admin's, go straight to the device. In the app and with `totem`, your
-own actions on locks, garage doors and the alarm ask you to confirm before they are sent: `totem`
+Your own actions, and an admin's, go straight to the device. In the app and with `wrath`, your
+own actions on locks, garage doors and the alarm ask you to confirm before they are sent: `wrath`
 asks at the terminal, and a script that sends them adds `--yes` (without it, nothing is sent). A
 change to a lock, garage door, cover, valve or the alarm is always sent, also when the hub shows
 it as done already: what the hub shows can be a moment old while the device is still moving, and
 the device has the last word.
 
-The home's activity, and `totem watch`, say who asked for each held change, who allowed or denied
+The home's activity, and `wrath watch`, say who asked for each held change, who allowed or denied
 it and when, or that no one answered in time.
 
 ## The vault
@@ -198,7 +198,7 @@ The vault is locked with a key. You choose how the hub gets it:
 - **The key file (default).** The hub creates `<data_dir>/vault.key` on first start, readable only
   by the hub's user. Nothing to remember. Anyone who copies the whole data folder has both the
   vault and its key.
-- **A passphrase.** Set `passphrase = "${TOTEM_VAULT_PASSPHRASE}"` under `[vault]` and provide it
+- **A passphrase.** Set `passphrase = "${WRATH_VAULT_PASSPHRASE}"` under `[vault]` and provide it
   in the hub's environment. The key then never sits next to the vault on disk. Stronger, but the
   hub cannot start without it. Choose this before the first start.
 
@@ -233,7 +233,7 @@ for one integration is given only to that integration.
 
 ## The service install
 
-The systemd unit runs the hub as its own `totem` user, with a read-only system, no access to home
+The systemd unit runs the hub as its own `wrath` user, with a read-only system, no access to home
 folders or devices, and no extra privileges. The Docker image also runs the hub as an ordinary
 user. See [Install as a service](install-systemd.md#the-service-is-locked-down).
 

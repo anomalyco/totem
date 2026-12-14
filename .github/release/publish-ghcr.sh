@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # publish-ghcr.sh <in-dir>: verifies the per-arch OCI tarballs produced by the
 # unprivileged build-docker jobs, combines them into a multi-arch OCI image
-# index using a SHA-256-pinned crane binary, and pushes to ghcr.io/anomalyco/totem
+# index using a SHA-256-pinned crane binary, and pushes to ghcr.io/anomalyco/wrath
 # (or prints the dry-run plan on check runs).
 #
 # Outputs image and digest to $GITHUB_OUTPUT when published so the caller can
@@ -11,9 +11,9 @@
 [ $# -eq 1 ] || die "Usage: $0 <in-dir>"
 in=$(posix "$1")
 
-image=${TOTEM_GHCR_IMAGE:-ghcr.io/anomalyco/totem}
-version=${TOTEM_VERSION:?Set TOTEM_VERSION}
-channel=${TOTEM_CHANNEL:?Set TOTEM_CHANNEL}
+image=${WRATH_GHCR_IMAGE:-ghcr.io/anomalyco/wrath}
+version=${WRATH_VERSION:?Set WRATH_VERSION}
+channel=${WRATH_CHANNEL:?Set WRATH_CHANNEL}
 sha=${SHA:?Set SHA}
 short_sha=${sha:0:12}
 
@@ -22,8 +22,8 @@ crane_version="v0.22.1"
 crane_url="https://github.com/google/go-containerregistry/releases/download/${crane_version}/go-containerregistry_Linux_x86_64.tar.gz"
 crane_sha256="0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0"
 
-amd64_tar="$in/build-oci-linux-amd64/totem-oci-linux-amd64.tar"
-arm64_tar="$in/build-oci-linux-arm64/totem-oci-linux-arm64.tar"
+amd64_tar="$in/build-oci-linux-amd64/wrath-oci-linux-amd64.tar"
+arm64_tar="$in/build-oci-linux-arm64/wrath-oci-linux-arm64.tar"
 [ -s "$amd64_tar" ] || die "Missing $amd64_tar"
 [ -s "$arm64_tar" ] || die "Missing $arm64_tar"
 

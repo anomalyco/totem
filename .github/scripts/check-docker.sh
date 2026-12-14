@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Proves a running Totem container works, the way a person would use it:
+# Proves a running Wrath container works, the way a person would use it:
 #   - the image's own health check reports healthy
 #   - GET /v1/health answers with status ok
 #   - GET / serves the web app, and its wasm is served with the right type
-#   - `totemd token` inside the container prints a token the hub accepts
+#   - `wrathd token` inside the container prints a token the hub accepts
 #
 # Usage: check-docker.sh <container-name>. The container must publish 127.0.0.1:8787.
 set -euo pipefail
@@ -31,16 +31,16 @@ jq -e '.status == "ok"' <<<"$health" >/dev/null
 
 page=$(curl -fsS -D "$RUNNER_TEMP/index.headers" "$base/")
 grep -qi '^content-type: text/html' "$RUNNER_TEMP/index.headers"
-grep -q '<title>Totem</title>' <<<"$page"
+grep -q '<title>Wrath</title>' <<<"$page"
 grep -q 'app.js' <<<"$page"
 echo "GET / serves the web app"
 wasm_type=$(curl -fsS -o /dev/null -w '%{content_type}' "$base/app_bg.wasm")
 [[ $wasm_type == application/wasm* ]] || { echo "::error::app_bg.wasm served as $wasm_type"; exit 1; }
 echo "GET /app_bg.wasm: $wasm_type"
 
-out=$(docker exec "$name" totemd token)
+out=$(docker exec "$name" wrathd token)
 token=$(awk '/^Access token/ { print $3 }' <<<"$out")
-[[ -n $token ]] || { echo "::error::totemd token printed no token: $out"; exit 1; }
+[[ -n $token ]] || { echo "::error::wrathd token printed no token: $out"; exit 1; }
 echo "${out//"$token"/<token>}"
 grep -qF "#token=$token" <<<"$out" || { echo "::error::no sign-in link with the token"; exit 1; }
 
@@ -48,4 +48,4 @@ code=$(curl -sS -o /dev/null -w '%{http_code}' "$base/v1/integrations")
 [[ $code == 401 ]] || { echo "::error::GET /v1/integrations without a token answered $code, expected 401"; exit 1; }
 integrations=$(curl -fsS -H "Authorization: Bearer $token" "$base/v1/integrations")
 jq -e '.integrations | type == "array"' <<<"$integrations" >/dev/null
-echo "the access token from totemd token is accepted: $(jq -c '[.integrations[] | {id, state}]' <<<"$integrations")"
+echo "the access token from wrathd token is accepted: $(jq -c '[.integrations[] | {id, state}]' <<<"$integrations")"

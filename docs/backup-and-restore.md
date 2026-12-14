@@ -1,6 +1,6 @@
 # Backup and restore
 
-`totemd backup` writes one encrypted file with everything you need to rebuild your hub:
+`wrathd backup` writes one encrypted file with everything you need to rebuild your hub:
 
 - your configuration file,
 - the integrations you added from the app,
@@ -20,19 +20,19 @@ including you, so keep the passphrase somewhere safe outside the hub.
 ## Make a backup
 
 ```sh
-mkdir -p ~/totem-backups
-totemd backup create --passphrase-stdin --output ~/totem-backups/home-2026-12-03.totembak
+mkdir -p ~/wrath-backups
+wrathd backup create --passphrase-stdin --output ~/wrath-backups/home-2026-12-03.wrathbak
 ```
 
 Type the passphrase (at least 12 characters), press Enter, then Ctrl+D.
 
 ```text
-Backup saved to ~/totem-backups/home-2026-12-03.totembak
+Backup saved to ~/wrath-backups/home-2026-12-03.wrathbak
   Contains: configuration, rooms, devices, 3 routines, vault, 2 key files
 ```
 
 You can make a backup while the hub runs. To use a passphrase from the environment instead,
-set `TOTEM_BACKUP_PASSPHRASE` and leave out `--passphrase-stdin`.
+set `WRATH_BACKUP_PASSPHRASE` and leave out `--passphrase-stdin`.
 
 A backup never writes over a file that is already there: give each backup its own name, as
 above. To replace an older backup on purpose, add `--replace`; the new backup is written in full
@@ -44,24 +44,24 @@ that disk failing.
 With the service install, run the commands as the hub's user:
 
 ```sh
-sudo -u totem totemd backup create --config /etc/totem/totem.toml --passphrase-stdin --output /var/lib/totem/backups/home.totembak
+sudo -u wrath wrathd backup create --config /etc/wrath/wrath.toml --passphrase-stdin --output /var/lib/wrath/backups/home.wrathbak
 ```
 
 With Docker:
 
 ```sh
-docker compose exec -T totem totemd backup create --passphrase-stdin --output /var/lib/totem/backups/home.totembak
-docker compose cp totem:/var/lib/totem/backups/home.totembak .
+docker compose exec -T wrath wrathd backup create --passphrase-stdin --output /var/lib/wrath/backups/home.wrathbak
+docker compose cp wrath:/var/lib/wrath/backups/home.wrathbak .
 ```
 
 ## List and check backups
 
 ```sh
-totemd backup list --dir ~/totem-backups
-totemd backup verify --passphrase-stdin --archive ~/totem-backups/home-2026-12-03.totembak
+wrathd backup list --dir ~/wrath-backups
+wrathd backup verify --passphrase-stdin --archive ~/wrath-backups/home-2026-12-03.wrathbak
 ```
 
-`list` shows files ending in `.totembak`, newest first. `verify` opens the backup with the
+`list` shows files ending in `.wrathbak`, newest first. `verify` opens the backup with the
 passphrase and checks that nothing is damaged, without changing anything.
 
 ## Restore
@@ -74,10 +74,10 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
 2. Unpack the backup into a new folder:
 
    ```sh
-   totemd backup restore --passphrase-stdin --archive ~/totem-backups/home-2026-12-03.totembak --target-dir ~/totem-restore
+   wrathd backup restore --passphrase-stdin --archive ~/wrath-backups/home-2026-12-03.wrathbak --target-dir ~/wrath-restore
    ```
 
-   The folder then holds `totem.toml`, `state.db`, `vault.bin`, `rooms.toml` with your rooms
+   The folder then holds `wrath.toml`, `state.db`, `vault.bin`, `rooms.toml` with your rooms
    and device names, the Apple Home pairing if there was one, and `keys/` with `vault.key`,
    `access-token`, one `integration-<name>.toml` for each integration you added from the app,
    and `helpers.json` if you use switches, numbers, counters or timers that live in the hub.
@@ -93,24 +93,24 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
 
    A restore that is stopped part way (killed, or the machine lost power) can leave its
    half-built folder beside the target, named `.<target>.restoring.<numbers>`. The next restore
-   into the same folder removes those, and `totemd check` lists any it finds beside the hub's
+   into the same folder removes those, and `wrathd check` lists any it finds beside the hub's
    data folder with how much they hold.
 
-3. The restored folder is not a hub's data folder yet: its `totem.toml` still names the data
+3. The restored folder is not a hub's data folder yet: its `wrath.toml` still names the data
    folder of the hub the backup was made on, and `restore` ends by saying so. Move your current
    data folder aside and put the restored files in a fresh one. With the default locations:
 
    ```sh
-   mv ~/.local/share/totem ~/.local/share/totem.before-restore
-   mkdir -m 700 ~/.local/share/totem ~/.local/share/totem/integrations ~/.local/share/totem/config
-   [ -e ~/totem-restore/rooms.toml ] && cp ~/totem-restore/rooms.toml ~/.local/share/totem/config/
-   cp ~/totem-restore/state.db ~/totem-restore/vault.bin ~/totem-restore/keys/vault.key ~/totem-restore/keys/access-token ~/.local/share/totem/
-   for f in ~/totem-restore/keys/integration-*.toml; do [ -e "$f" ] && cp "$f" ~/.local/share/totem/integrations/"${f#*/keys/integration-}"; done
-   for f in ~/totem-restore/keys/helpers.json ~/totem-restore/keys/homekit-controller-pairings.json; do [ -e "$f" ] && cp "$f" ~/.local/share/totem/; done
-   [ -e ~/totem-restore/keys/config-home.toml ] && cp ~/totem-restore/keys/config-home.toml ~/.local/share/totem/config/home.toml
-   mkdir -m 700 ~/.local/share/totem/config/flows
-   for f in ~/totem-restore/keys/config-flow-*.toml; do [ -e "$f" ] && cp "$f" ~/.local/share/totem/config/flows/"${f#*/keys/config-flow-}"; done
-   cp ~/totem-restore/totem.toml ~/.config/totem/totem.toml
+   mv ~/.local/share/wrath ~/.local/share/wrath.before-restore
+   mkdir -m 700 ~/.local/share/wrath ~/.local/share/wrath/integrations ~/.local/share/wrath/config
+   [ -e ~/wrath-restore/rooms.toml ] && cp ~/wrath-restore/rooms.toml ~/.local/share/wrath/config/
+   cp ~/wrath-restore/state.db ~/wrath-restore/vault.bin ~/wrath-restore/keys/vault.key ~/wrath-restore/keys/access-token ~/.local/share/wrath/
+   for f in ~/wrath-restore/keys/integration-*.toml; do [ -e "$f" ] && cp "$f" ~/.local/share/wrath/integrations/"${f#*/keys/integration-}"; done
+   for f in ~/wrath-restore/keys/helpers.json ~/wrath-restore/keys/homekit-controller-pairings.json; do [ -e "$f" ] && cp "$f" ~/.local/share/wrath/; done
+   [ -e ~/wrath-restore/keys/config-home.toml ] && cp ~/wrath-restore/keys/config-home.toml ~/.local/share/wrath/config/home.toml
+   mkdir -m 700 ~/.local/share/wrath/config/flows
+   for f in ~/wrath-restore/keys/config-flow-*.toml; do [ -e "$f" ] && cp "$f" ~/.local/share/wrath/config/flows/"${f#*/keys/config-flow-}"; done
+   cp ~/wrath-restore/wrath.toml ~/.config/wrath/wrath.toml
    ```
 
    The loop puts each integration you added from the app back in the data folder's
@@ -119,14 +119,14 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
    `config/` folder, or in the folder set in `[config] root`.
 
    If there is a `homekit-pairings.json`, copy it into the data folder too. On a different
-   computer, check that `data_dir` and the other file names in the restored `totem.toml` match
+   computer, check that `data_dir` and the other file names in the restored `wrath.toml` match
    the new machine.
 
-4. Run `totemd check`, then start the hub. Your devices, integrations, routines and sign-in are
+4. Run `wrathd check`, then start the hub. Your devices, integrations, routines and sign-in are
    back. The
    access token is the same as before, so the app stays signed in.
 
-When everything works, delete `~/.local/share/totem.before-restore` and `~/totem-restore`.
+When everything works, delete `~/.local/share/wrath.before-restore` and `~/wrath-restore`.
 
 ## Backups from the app or a routine
 

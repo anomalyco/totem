@@ -9,7 +9,7 @@ use crate::SimulatedHomeConfig;
 
 /// Usage text printed for `--help`.
 pub const USAGE: &str = "\
-simulated-home: local simulated Totem house with a live HomeKit bridge
+simulated-home: local simulated Wrath house with a live HomeKit bridge
 
 USAGE:
     cargo run -p simulated-home -- [OPTIONS]
@@ -28,7 +28,7 @@ OPTIONS:
     -h, --help             print this help
 
 ENVIRONMENT (used when the matching flag is absent):
-    TOTEM_SIM_TOKEN, TOTEM_SIM_SETUP_CODE, TOTEM_SIM_SETUP_ID
+    WRATH_SIM_TOKEN, WRATH_SIM_SETUP_CODE, WRATH_SIM_SETUP_ID
 ";
 
 /// Parsed command line.
@@ -69,17 +69,17 @@ where
     let mut help = false;
 
     // Environment fallbacks first so an explicit flag always wins.
-    if let Ok(token) = std::env::var("TOTEM_SIM_TOKEN") {
+    if let Ok(token) = std::env::var("WRATH_SIM_TOKEN") {
         if !token.trim().is_empty() {
             config.token = Some(token.trim().to_string());
         }
     }
-    if let Ok(code) = std::env::var("TOTEM_SIM_SETUP_CODE") {
+    if let Ok(code) = std::env::var("WRATH_SIM_SETUP_CODE") {
         if !code.trim().is_empty() {
             config.setup_code = Some(code.trim().to_string());
         }
     }
-    if let Ok(id) = std::env::var("TOTEM_SIM_SETUP_ID") {
+    if let Ok(id) = std::env::var("WRATH_SIM_SETUP_ID") {
         if !id.trim().is_empty() {
             config.setup_id = Some(id.trim().to_string());
         }

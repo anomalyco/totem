@@ -1,0 +1,36 @@
+[package]
+name = "wrath-adapter-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Step-by-step pairing for Wrath integrations, with passwords saved straight to the vault."
+
+[package.metadata.wrath]
+stacks-on = ["wrath-adapter-discovery", "wrath-adapter-homekit-controller", "wrath-adapter-hue", "wrath-adapter-lutron"]
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize = { version = "1", features = ["derive"] }
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk" }
+wrath-adapter-discovery = { path = "../wrath-adapter-discovery" }
+wrath-adapter-vault = { path = "../wrath-adapter-vault" }
+wrath-adapter-hue = { path = "../wrath-adapter-hue" }
+wrath-adapter-lutron = { path = "../wrath-adapter-lutron" }
+wrath-adapter-homekit-controller = { path = "../wrath-adapter-homekit-controller" }
+
+[dev-dependencies]
+wrath-core = { path = "../wrath-core" }
+axum.workspace = true
+
+[lints]
+workspace = true

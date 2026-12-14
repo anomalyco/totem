@@ -1,0 +1,38 @@
+[package]
+name = "wrath-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lets an AI assistant see and control your Wrath home over the Model Context Protocol, with your approval for sensitive changes."
+
+[[bin]]
+name = "wrath-mcp"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+wrath-adapter-flow = { path = "../wrath-adapter-flow" }
+wrath-client = { path = "../wrath-client" }
+wrath-core = { path = "../wrath-core" }
+wrath-daemon = { path = "../wrath-daemon" }
+wrath-protocol = { path = "../wrath-protocol" }
+wrath-routines = { path = "../wrath-routines" }
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+wrath-client = { path = "../wrath-client", features = ["in-process"] }
+wrath-mcp-sim = { path = "../wrath-mcp-sim" }
+async-trait.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+wrath-adapter-state = { path = "../wrath-adapter-state" }
+wrath-server = { path = "../wrath-server" }
+
+[lints]
+workspace = true

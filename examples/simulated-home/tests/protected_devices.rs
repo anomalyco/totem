@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use simulated_home::{start_simulated_home, RunningSimulatedHome, SimulatedHomeConfig};
-use totem_core::{
+use wrath_core::{
     DeliveryClass, Event, EventKind, GrantApprovalPayload, GrantAskPayload, GrantTarget, Origin,
     Path, PathGlob, PrincipalId, Route, RouteFilter, SchemaName, SchemaPattern, Subscription,
     SubscriberClass,

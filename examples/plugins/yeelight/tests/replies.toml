@@ -1,4 +1,4 @@
-# What the Yeelight codec must make of real TCP JSON-RPC lines. `totem plugins test` replays these.
+# What the Yeelight codec must make of real TCP JSON-RPC lines. `wrath plugins test` replays these.
 
 [[identify]]
 reply = '{"id":1,"result":["on","80","4000","16711680","1","Desk lamp"]}'

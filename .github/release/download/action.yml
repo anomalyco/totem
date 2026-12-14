@@ -17,4 +17,4 @@ runs:
     - shell: bash
       run: bash "${GITHUB_ACTION_PATH//\\//}/../verify-artifacts.sh" "$RUNNER_TEMP/in"
       env:
-        TOTEM_DIGESTS: ${{ inputs.digests }}
+        WRATH_DIGESTS: ${{ inputs.digests }}

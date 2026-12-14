@@ -51,33 +51,33 @@ it in the file, then restart the hub.
 
 ## Add one from the command line
 
-`totem integrations` does on the hub's computer what **Settings > Integrations** does in the
+`wrath integrations` does on the hub's computer what **Settings > Integrations** does in the
 app. See [The command line](cli.md#integrations) for every option.
 
 | In the app | On the command line |
 | --- | --- |
-| **Found on your network** | `totem integrations found` |
-| **Add an integration**, then search | `totem integrations available <words>` |
-| Fill in the form, then **Add** | `totem integrations add <integration> --set <key>=<value>` |
+| **Found on your network** | `wrath integrations found` |
+| **Add an integration**, then search | `wrath integrations available <words>` |
+| Fill in the form, then **Add** | `wrath integrations add <integration> --set <key>=<value>` |
 | **Add another device** | Number the devices: `--set devices.2.host=192.168.1.22` |
 | Type a password | `--secret-env <key>=<variable>`, `--secret-stdin <key>`, or leave it out to be asked |
-| Press the bridge's button, then **Continue** | Press it, then press Enter, or run `totem integrations continue <id>` |
-| **Change settings** | `totem integrations change <integration> --set <key>=<value>` |
-| **Turn off**, **Turn on** | `totem integrations off <integration>`, `totem integrations on <integration>` |
-| **Remove** | `totem integrations remove <integration>` |
+| Press the bridge's button, then **Continue** | Press it, then press Enter, or run `wrath integrations continue <id>` |
+| **Change settings** | `wrath integrations change <integration> --set <key>=<value>` |
+| **Turn off**, **Turn on** | `wrath integrations off <integration>`, `wrath integrations on <integration>` |
+| **Remove** | `wrath integrations remove <integration>` |
 
 For example, with a Shelly relay at `192.168.1.21` and another at `192.168.1.22`:
 
 ```sh
-totem integrations available shelly
-totem integrations add shelly --set devices.1.name=Kitchen --set devices.1.host=192.168.1.21 --set devices.2.name=Porch --set devices.2.host=192.168.1.22
-totem integrations
+wrath integrations available shelly
+wrath integrations add shelly --set devices.1.name=Kitchen --set devices.1.host=192.168.1.21 --set devices.2.name=Porch --set devices.2.host=192.168.1.22
+wrath integrations
 ```
 
 For a Philips Hue bridge, the hub tells you when to press its link button:
 
 ```sh
-totem integrations add hue --set host=192.168.1.11
+wrath integrations add hue --set host=192.168.1.11
 ```
 
 ```text
@@ -93,10 +93,10 @@ starts and never changes it.
 ### 1. Find your configuration file
 
 ```sh
-totemd check
+wrathd check
 ```
 
-The first line names the file, for example `Configuration OK: ~/.config/totem/totem.toml`.
+The first line names the file, for example `Configuration OK: ~/.config/wrath/wrath.toml`.
 
 ### 2. Pick the integration
 
@@ -133,22 +133,22 @@ there. You have two ways to provide them.
 on top of the bridge, then within 30 seconds run
 
 ```sh
-curl -k -X POST https://192.168.1.11/api -d '{"devicetype":"totem#hub"}'
+curl -k -X POST https://192.168.1.11/api -d '{"devicetype":"wrath#hub"}'
 ```
 
 The bridge answers with `"username":"..."`. That value is the key. Save it in the vault under the
 name `hue-key`:
 
 ```sh
-totemd vault seal-secret --adapter /adapters/hue --name hue-key --kind api-key --allowed-host 192.168.1.11
+wrathd vault seal-secret --adapter /adapters/hue --name hue-key --kind api-key --allowed-host 192.168.1.11
 ```
 
 Paste the key, press Enter, then Ctrl+D. The configuration refers to it as
-`secret://hue-key`. `totemd vault list` shows what is saved, never the values.
+`secret://hue-key`. `wrathd vault list` shows what is saved, never the values.
 
 **In an environment variable.** Write `${NAME}` in the file, for example
-`password = "${TOTEM_MQTT_PASSWORD}"`, and set that variable where the hub runs. For the
-service install, put `TOTEM_MQTT_PASSWORD=...` in `/etc/totem/totem.env`. A turned-off section
+`password = "${WRATH_MQTT_PASSWORD}"`, and set that variable where the hub runs. For the
+service install, put `WRATH_MQTT_PASSWORD=...` in `/etc/wrath/wrath.env`. A turned-off section
 (`enabled = false`) never needs its variables.
 
 The integrations reference says which form each setting accepts.
@@ -156,11 +156,11 @@ The integrations reference says which form each setting accepts.
 ### 5. Check, then restart
 
 ```sh
-totemd check
+wrathd check
 ```
 
 ```text
-Configuration OK: ~/.config/totem/totem.toml
+Configuration OK: ~/.config/wrath/wrath.toml
   ...
 Integrations that will start (2):
   Device discovery
@@ -168,25 +168,25 @@ Integrations that will start (2):
 ```
 
 If a saved key is missing from the vault, `check` says which integration will not start and
-gives the exact `totemd vault seal-secret` command that saves it where the hub reads it. If
+gives the exact `wrathd vault seal-secret` command that saves it where the hub reads it. If
 something in the file is wrong, `check` names the section, the setting and the fix, and exits
 with code 2:
 
 ```text
-Problem in totem.toml
+Problem in wrath.toml
   [sun] has a setting named latitud that the hub does not know
   Fix: check the spelling; settings allowed here are enabled, latitude, longitude, clock_glob, emit_on_start
 ```
 
-Restart the hub: stop it with Ctrl+C and run `totemd` again, or
-`sudo systemctl restart totem` for the service, or `docker compose restart totem` for Docker.
+Restart the hub: stop it with Ctrl+C and run `wrathd` again, or
+`sudo systemctl restart wrath` for the service, or `docker compose restart wrath` for Docker.
 
 ## See your devices
 
 The devices appear on the app's Home screen, and in the terminal:
 
 ```sh
-totem devices
+wrath devices
 ```
 
 If an integration cannot reach its device, the hub keeps running. **Settings > Integrations**

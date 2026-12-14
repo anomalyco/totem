@@ -2,7 +2,7 @@
 
 Status: proposed, needs both founders
 
-Records the change to `crates/totem-core/src/kernel.rs` and `crates/totem-core/src/path.rs`
+Records the change to `crates/wrath-core/src/kernel.rs` and `crates/wrath-core/src/path.rs`
 (2026-12-05) that makes a Thing's identity survive its owner stopping and starting, and a hub
 restart.
 
@@ -87,9 +87,9 @@ passwords, and it never changes while the device stays in the list. The name is 
 as typed beside the settings (the app's saved file keeps it under `[device_names]`) and may
 change freely: a renamed device is the same Thing at the same path, so its id, its place in
 routines and scenes, its room and its history stay. The settings give each listed device's
-`id`, and the app and `totem integrations change` send it back with the device.
+`id`, and the app and `wrath integrations change` send it back with the device.
 
 What stays: a device taken off the list and a different one added is a new device, even in
 the same change, and an item sent without an id is a new device unless its name is the name
 of a listed device (the rule above for a device added back under its old name). No change to
-`crates/totem-core` was needed: a path that does not change keeps its identity already.
+`crates/wrath-core` was needed: a path that does not change keeps its identity already.

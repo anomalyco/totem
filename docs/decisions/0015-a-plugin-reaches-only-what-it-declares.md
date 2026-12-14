@@ -2,12 +2,12 @@
 
 Status: proposed, needs both founders
 
-Records a change to `crates/totem-core/src/grant.rs` (three new `SandboxCapability` kinds,
+Records a change to `crates/wrath-core/src/grant.rs` (three new `SandboxCapability` kinds,
 `UdpLan`, `Timer` and `Kv`, their bounds, their intersection for a child, and a wider
-Exfiltration Triangle), `crates/totem-core/src/error.rs`
+Exfiltration Triangle), `crates/wrath-core/src/error.rs`
 (`ManifestError::LocalNetworkAndInternetEgress`, `ManifestError::InvalidDeviceProfile`), the new
-`crates/totem-core/src/device_profile.rs`, the egress broker in
-`crates/totem-adapter-vault/src/egress.rs`, and the new `crates/totem-plugin-host` crate (its
+`crates/wrath-core/src/device_profile.rs`, the egress broker in
+`crates/wrath-adapter-vault/src/egress.rs`, and the new `crates/wrath-plugin-host` crate (its
 standard trait catalog is `src/traits.rs`).
 
 ## Problem
@@ -52,7 +52,7 @@ interrupted.
   requests and whether a request moves something physical, a profile checked against a catalog
   it is handed, and the two traits the host publishes for every Thing (`availability`,
   `name`). The core names no kind of device (its rules gate holds), so the 24 standard traits
-  live with the plugin host, in `crates/totem-plugin-host/src/traits.rs`. `button` is left out
+  live with the plugin host, in `crates/wrath-plugin-host/src/traits.rs`. `button` is left out
   until a moment can be reported. Whether a lock or a cover is Critical stays in the hub's own
   table, so a plugin cannot make a lock ordinary.
 - **The broker does the plugin's auth on the hub.** Digest (SHA-256, MD5 for older devices),
@@ -60,7 +60,7 @@ interrupted.
   values; an optional secret left unset removes its header or query pair. A secret crosses the
   network unencrypted only when the manifest says `cleartext = true`, and the setup screen says
   so.
-- **One engine runs every plugin** (`totem-plugin-host`). It owns discovery, polling (identical
+- **One engine runs every plugin** (`wrath-plugin-host`). It owns discovery, polling (identical
   requests in one tick sent once), retries with backoff, confirm-after-write, late-reply
   fencing, `availability@1`, deduplication and the private store, and serves a request ahead of
   any poll in flight. Its UDP broker takes addresses only (no DNS), drops stale datagrams before
@@ -69,10 +69,10 @@ interrupted.
 ## What it costs
 
 - The engine is trusted code on the hub, and every plugin depends on it behaving. It is covered
-  by `crates/totem-plugin-host/tests/` against fakes of five real integrations.
+  by `crates/wrath-plugin-host/tests/` against fakes of five real integrations.
 - A plugin can only do what a manifest can say. A protocol that needs something the engine does
   not offer (push, TCP, OAuth) waits for the engine to learn it.
-- The earlier server-side WASM plugin crates (`totem-wasm-host`, `totem-wasm-guest-sdk` and
+- The earlier server-side WASM plugin crates (`wrath-wasm-host`, `wrath-wasm-guest-sdk` and
   `wit/`) were removed once codecs moved to PsychoScript.
 - New capability kinds mean every exhaustive `match` on `SandboxCapability` needs an arm; the one
-  in `totem-media-proxy` now ignores kinds it does not use.
+  in `wrath-media-proxy` now ignores kinds it does not use.

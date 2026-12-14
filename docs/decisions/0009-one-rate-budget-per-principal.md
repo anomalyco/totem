@@ -2,7 +2,7 @@
 
 Status: proposed, needs both founders
 
-Records a change to `crates/totem-core/src/kernel.rs` (`KernelRateLimiter`,
+Records a change to `crates/wrath-core/src/kernel.rs` (`KernelRateLimiter`,
 `KernelGrantState::evaluate_with_limits`).
 
 ## Problem

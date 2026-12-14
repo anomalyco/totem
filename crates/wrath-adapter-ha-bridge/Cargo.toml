@@ -1,0 +1,31 @@
+[package]
+name = "wrath-adapter-ha-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wrath integration that brings in the devices of a Home Assistant server."
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+# `rustls` (with the workspace's `ring` provider) and `webpki-roots` build the `wss://` client
+# configuration explicitly, so the bridge never depends on a process-global crypto provider.
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+tracing.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+wrath-core = { path = "../wrath-core" }
+
+[lints]
+workspace = true

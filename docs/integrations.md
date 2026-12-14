@@ -1,23 +1,23 @@
 # Integrations reference
 
-Every built-in integration, with what it connects, how to add it, and a working `totem.toml`
+Every built-in integration, with what it connects, how to add it, and a working `wrath.toml`
 example. Addresses like `192.168.1.11` are placeholders for your own network.
 
 Most integrations can be added from **Settings > Integrations** in the app or with
-`totem integrations add <id>` (run `totem integrations available <id>` to list fields): 38 are
+`wrath integrations add <id>` (run `wrath integrations available <id>` to list fields): 38 are
 added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 13
-need settings better kept in `totem.toml`, such as rules, people, or a cloud sign-in. Any
-integration can also be configured in `totem.toml` (see
+need settings better kept in `wrath.toml`, such as rules, people, or a cloud sign-in. Any
+integration can also be configured in `wrath.toml` (see
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file)).
 
-Editing an integration (**Change settings** or `totem integrations change <id>`) updates only
+Editing an integration (**Change settings** or `wrath integrations change <id>`) updates only
 the fields you pass; renaming a device or changing its IP keeps its room, routines, scenes,
 history, and saved credentials.
 
 ## All integrations
 
 Every integration the hub can add, by the category the app lists it under. **Form** and
-**Button press** integrations are added from the app or with `totem integrations add`; **Config
+**Button press** integrations are added from the app or with `wrath integrations add`; **Config
 file** ones in the configuration file. **Real equipment** means it has run in a real home;
 **Simulated devices** means it has been tested only against devices simulated from the maker's
 published protocol. If one misbehaves with your hardware, please report it. An automated test
@@ -94,10 +94,10 @@ Save a password or key in the vault after you write its `"secret://<secret name>
 section, with:
 
 ```sh
-totemd vault seal-secret --name <secret name> --kind password --allowed-host <device address>
+wrathd vault seal-secret --name <secret name> --kind password --allowed-host <device address>
 ```
 
-The command finds the integration that uses that name in `totem.toml` and saves the value
+The command finds the integration that uses that name in `wrath.toml` and saves the value
 where the hub reads it. Each section below shows the full command for its example. A saved
 value belongs to one reader, written `--adapter /adapters/<reader>`:
 
@@ -107,8 +107,8 @@ value belongs to one reader, written `--adapter /adapters/<reader>`:
 - any other integration reads it as itself: `/adapters/<its name setting>`, or the section name
   (with `-` for `_`, like `/adapters/ha-bridge`) when it has none.
 
-`totemd vault seal-secret` refuses an `--adapter` the hub would never read that name as, and
-`totemd check` lists every saved value the hub would not find, with the command that saves it.
+`wrathd vault seal-secret` refuses an `--adapter` the hub would never read that name as, and
+`wrathd check` lists every saved value the hub would not find, with the command that saves it.
 Use `--kind api-key` or `--kind bearer-token` when the maker calls it that. The command reads
 the value from what you type, or from an environment variable with `--value-env VAR`.
 
@@ -149,12 +149,12 @@ on and off, brightness and color temperature. Changes made in the Hue app show u
 enabled = true
 base_url = "https://192.168.1.11"
 application_key = "secret://hue-key"
-pinned_ca_pem_path = "/etc/totem/hue-bridge.pem"
+pinned_ca_pem_path = "/etc/wrath/hue-bridge.pem"
 allowed_cidrs = ["192.168.1.11/32"]
 ```
 
 ```sh
-totemd vault seal-secret --adapter /adapters/hue --name hue-key --kind api-key --allowed-host 192.168.1.11
+wrathd vault seal-secret --adapter /adapters/hue --name hue-key --kind api-key --allowed-host 192.168.1.11
 ```
 
 | Setting | Default | What it does |
@@ -201,9 +201,9 @@ To use certificate files you already have instead of pairing, save each one in t
 under the name the settings use (the hub reads them as `/adapters/lutron`):
 
 ```sh
-totemd vault seal-secret --adapter /adapters/lutron --name lutron-ca --kind password --allowed-host 192.168.1.12 < ca.pem
-totemd vault seal-secret --adapter /adapters/lutron --name lutron-client-cert --kind password --allowed-host 192.168.1.12 < client.pem
-totemd vault seal-secret --adapter /adapters/lutron --name lutron-client-key --kind password --allowed-host 192.168.1.12 < client-key.pem
+wrathd vault seal-secret --adapter /adapters/lutron --name lutron-ca --kind password --allowed-host 192.168.1.12 < ca.pem
+wrathd vault seal-secret --adapter /adapters/lutron --name lutron-client-cert --kind password --allowed-host 192.168.1.12 < client.pem
+wrathd vault seal-secret --adapter /adapters/lutron --name lutron-client-key --kind password --allowed-host 192.168.1.12 < client-key.pem
 ```
 
 | Setting | Default | What it does |
@@ -505,7 +505,7 @@ Save the device key as the device: the hub reads each Meross key as `/adapters/<
 name>`, here `/adapters/garage`:
 
 ```sh
-totemd vault seal-secret --adapter /adapters/garage --name meross_garage_key --kind password --allowed-host 192.168.1.102
+wrathd vault seal-secret --adapter /adapters/garage --name meross_garage_key --kind password --allowed-host 192.168.1.102
 ```
 
 | Setting | Default | What it does |
@@ -553,7 +553,7 @@ Save the local key as the device: the hub reads each Tuya key as `/adapters/<the
 here `/adapters/fan`:
 
 ```sh
-totemd vault seal-secret --adapter /adapters/fan --name tuya_fan_key --kind password --allowed-host 192.168.1.95
+wrathd vault seal-secret --adapter /adapters/fan --name tuya_fan_key --kind password --allowed-host 192.168.1.95
 ```
 
 | Setting | Default | What it does |
@@ -604,7 +604,7 @@ path = "/hue/rooms/living-room/floor-lamp"
 ### Home Assistant
 
 `[ha_bridge]`. Connects to a Home Assistant server on your home network and brings its devices
-into Totem. Run in a real home.
+into Wrath. Run in a real home.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Home Assistant**.
 It asks for the Home Assistant address, its port if it is not 8123, and the access token. Leave
@@ -614,26 +614,26 @@ It asks for the Home Assistant address, its port if it is not 8123, and the acce
 under your profile, Security, Long-lived access tokens.
 
 **Devices that appear:** Home Assistant's lights, switches, covers, climate devices, sensors and
-more, in the rooms you set up there. By default Totem only reads: it never sends a command to
+more, in the rooms you set up there. By default Wrath only reads: it never sends a command to
 Home Assistant.
 
 ```toml
 [ha_bridge]
 enabled = true
 ws_url = "ws://192.168.1.10:8123/api/websocket"
-token = "${TOTEM_HOME_ASSISTANT_TOKEN}"
+token = "${WRATH_HOME_ASSISTANT_TOKEN}"
 allowed_cidrs = ["192.168.1.10/32"]
 read_only = true
 ```
 
-Set `TOTEM_HOME_ASSISTANT_TOKEN` where the hub runs, or save the token in the vault with
+Set `WRATH_HOME_ASSISTANT_TOKEN` where the hub runs, or save the token in the vault with
 `--adapter /adapters/ha-bridge` and write `token = "secret://<name>"`.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `ws_url` | none | The server's address, ending in `/api/websocket`. |
 | `token` | none | The access token: `"${VARIABLE}"` or `"secret://<name>"`. |
-| `read_only` | `true` | `false` lets Totem control Home Assistant's devices too. |
+| `read_only` | `true` | `false` lets Wrath control Home Assistant's devices too. |
 
 ### MQTT
 
@@ -647,15 +647,15 @@ file below is the alternative.
 **You need:** the MQTT server's address, and a user name and password if it requires them.
 
 **Devices that appear:** by default, the hub looks for announcements under `homeassistant/`,
-including when you add MQTT in the app. If your devices announce under `totem/`, set
-`discovery_prefix = "totem"` in the configuration file.
+including when you add MQTT in the app. If your devices announce under `wrath/`, set
+`discovery_prefix = "wrath"` in the configuration file.
 
 ```toml
 [mqtt]
 enabled = true
 host = "192.168.1.20"
-username = "totem"
-password = "${TOTEM_MQTT_PASSWORD}"
+username = "wrath"
+password = "${WRATH_MQTT_PASSWORD}"
 discovery_prefix = "homeassistant"
 allowed_cidrs = ["192.168.1.20/32"]
 ```
@@ -667,12 +667,12 @@ allowed_cidrs = ["192.168.1.20/32"]
 | `username` | none | User name, if needed. |
 | `password` | none | Password: `"${VARIABLE}"` or `"secret://<name>"` saved for `/adapters/mqtt`. A password needs a `username`. |
 | `discovery_prefix` | `"homeassistant"` | The topic prefix devices announce themselves under. |
-| `client_id` | `"totem-daemon"` | The name the hub uses on the MQTT server. |
+| `client_id` | `"wrath-daemon"` | The name the hub uses on the MQTT server. |
 | `tls` | `false` | Set to `true` to connect to the MQTT server over TLS (usually port `8883`). |
 | `ca_pem_path` | none | Path to a PEM CA certificate file to trust when `tls = true`. When omitted, the system trust store is used. |
 | `skip_z2m_bridge_devices` | `true` when `[zigbee]` is enabled, otherwise `false` | Skip devices announced by Zigbee2MQTT over MQTT discovery so they are not mounted twice when `[zigbee]` is also enabled. |
 
-If the MQTT server cannot be reached, Settings and `totem integrations` show MQTT as
+If the MQTT server cannot be reached, Settings and `wrath integrations` show MQTT as
 **Retrying** with the reason, such as `Could not connect: that address cannot be reached from
 this network`, and the hub keeps trying on its own, less often over time.
 
@@ -786,7 +786,7 @@ its sensor path (for example, `/esphome/sensor/meter`) to a role in `[[energy.bi
 [esphome]
 enabled = true
 host = "192.168.1.41"
-encryption_key = "${TOTEM_ESPHOME_KEY}"
+encryption_key = "${WRATH_ESPHOME_KEY}"
 allowed_cidrs = ["192.168.1.41/32"]
 ```
 
@@ -800,7 +800,7 @@ allowed_cidrs = ["192.168.1.41/32"]
 ### HomeKit accessories
 
 `[homekit_controller]`. Pairs the hub with a HomeKit accessory on your network, so you control
-it from Totem. The accessory must not be paired with the Home app at the same time.
+it from Wrath. The accessory must not be paired with the Home app at the same time.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **HomeKit
 accessories**. It asks for the accessory's address, port and setup code. The configuration file
@@ -814,10 +814,10 @@ below is the alternative.
 [homekit_controller]
 enabled = true
 target = "192.168.1.31:51827"
-setup_code = "${TOTEM_ACCESSORY_CODE}"
+setup_code = "${WRATH_ACCESSORY_CODE}"
 ```
 
-Set `TOTEM_ACCESSORY_CODE` to the code, like `482-19-637`. It is used for the first pairing
+Set `WRATH_ACCESSORY_CODE` to the code, like `482-19-637`. It is used for the first pairing
 only. To add more accessories, use `[[homekit_controllers]]` entries with the same settings.
 
 | Setting | Default | What it does |
@@ -831,7 +831,7 @@ configuration updates (`c#`) and local address moves.
 
 ### Apple Home
 
-`[homekit]`. The reverse of HomeKit accessories: makes your Totem devices appear in Apple's Home
+`[homekit]`. The reverse of HomeKit accessories: makes your Wrath devices appear in Apple's Home
 app. See [Apple Home](apple-home.md) for the whole setup.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Apple Home**. It
@@ -840,9 +840,9 @@ configuration file below is the alternative.
 
 **You need:** an iPhone, iPad or Mac on the same network.
 
-**Devices that appear:** in Apple Home, every Totem device the bridge knows how to show. Set
+**Devices that appear:** in Apple Home, every Wrath device the bridge knows how to show. Set
 `scope` to offer fewer. Unlocking a door, moving a garage door or changing the alarm from Apple
-Home waits for your approval in the Totem app; see [Apple Home](apple-home.md).
+Home waits for your approval in the Wrath app; see [Apple Home](apple-home.md).
 
 When `[vault]` is enabled, bridge keys and paired controllers are sealed in the vault and any
 existing `homekit-pairings.json` file is moved into the vault automatically.
@@ -851,7 +851,7 @@ existing `homekit-pairings.json` file is moved into the vault automatically.
 [homekit]
 enabled = true
 bind_addr = "0.0.0.0:51826"
-bridge_name = "Totem"
+bridge_name = "Wrath"
 ```
 
 ### Ecobee
@@ -862,7 +862,7 @@ Ecobee cloud or a developer key.
 
 If you already have an [Ecobee API key](https://www.ecobee.com/home/developer/api/), you can
 use the [Ecobee plugin](../examples/plugins/ecobee/) instead. With the hub's vault enabled,
-run `totem plugins install examples/plugins/ecobee` from the repository, then add **Ecobee**
+run `wrath plugins install examples/plugins/ecobee` from the repository, then add **Ecobee**
 in **Settings > Integrations**. Enter your API key and the refresh token issued when you
 authorized your application. The vault renews the sign-in.
 
@@ -873,7 +873,7 @@ until the next scheduled change. Remote SmartSensors report temperature and occu
 
 The [CAME Connect plugin](../examples/plugins/came-connect/) lists gates from your
 [CAME Connect account](https://www.cameconnect.net/). Enable the hub's vault, then run
-`totem plugins install examples/plugins/came-connect` from the repository. Add **CAME Connect**
+`wrath plugins install examples/plugins/came-connect` from the repository. Add **CAME Connect**
 in **Settings > Integrations** and enter your client ID, client secret, username and password.
 The vault handles sign-in and renewal.
 
@@ -906,7 +906,7 @@ reports a press of its button, motion and its battery level. The plugin reads Ri
 way Ring's own app does. Ring publishes no interface for this, so it can stop working whenever
 Ring changes its service, and it has so far been tested only against a simulated service.
 
-Enable the hub's vault, then run `totem plugins install examples/plugins/ring` from the
+Enable the hub's vault, then run `wrath plugins install examples/plugins/ring` from the
 repository. Add **Ring** in **Settings > Integrations** and enter a refresh token for your
 account and the hardware ID it was created with. The hub does not sign in to Ring for you:
 Ring asks for a verification code when you sign in, so the token comes from a tool that
@@ -947,7 +947,7 @@ initial_doors = ["main"]
 Save the Genie sign-in for `/adapters/aladdin`, with the token address your Genie account uses:
 
 ```sh
-totemd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth --token-url <token address> --allowed-host api.example.com
+wrathd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth --token-url <token address> --allowed-host api.example.com
 ```
 
 | Setting | Default | What it does |
@@ -969,7 +969,7 @@ Management service. This is a cloud integration.
 account, which the app can't do.
 
 **You need:** a Google Device Access project, its project ID,
-and a Google sign-in for it saved in the vault with `totemd vault seal-oauth`.
+and a Google sign-in for it saved in the vault with `wrathd vault seal-oauth`.
 
 **Devices that appear:** thermostats with temperature and humidity, and motion, person and
 doorbell alerts from cameras and doorbells.
@@ -982,7 +982,7 @@ secret_handle = "secret://nest-oauth"
 ```
 
 ```sh
-totemd vault seal-oauth --adapter /adapters/nest --name nest-oauth --token-url https://oauth2.googleapis.com/token --client-id <client id> --client-secret-env NEST_CLIENT_SECRET --allowed-host smartdevicemanagement.googleapis.com --allowed-host oauth2.googleapis.com
+wrathd vault seal-oauth --adapter /adapters/nest --name nest-oauth --token-url https://oauth2.googleapis.com/token --client-id <client id> --client-secret-env NEST_CLIENT_SECRET --allowed-host smartdevicemanagement.googleapis.com --allowed-host oauth2.googleapis.com
 ```
 
 | Setting | Default | What it does |
@@ -1068,7 +1068,7 @@ allowed_cidrs = ["192.168.1.97/32"]
 Save the Enphase access token as the device, `/adapters/roof` here:
 
 ```sh
-totemd vault seal-secret --adapter /adapters/roof --name envoy_token --kind password --allowed-host 192.168.1.97
+wrathd vault seal-secret --adapter /adapters/roof --name envoy_token --kind password --allowed-host 192.168.1.97
 ```
 
 | Setting | Default | What it does |
@@ -1100,13 +1100,13 @@ topic = "meter/telegram"
 ```
 
 The reader must publish one complete raw telegram per message, from `/` through `!` and the
-four checksum digits. Totem skips status messages and fragments and checks the CRC before
+four checksum digits. Wrath skips status messages and fragments and checks the CRC before
 using any reading. The meter uses the broker's port, sign-in and TLS settings with its own
 client ID. Its resolved address must be local and allowed by both sets of CIDRs. For TLS,
-the certificate must cover that IP address because Totem connects to the checked IP.
+the certificate must cover that IP address because Wrath connects to the checked IP.
 
 For both connections, import and export use the billing totals `1-0:1.8.0` and `1-0:2.8.0`
-in kWh. If one is missing, Totem adds tariffs 1 and 2 for that direction when both are present.
+in kWh. If one is missing, Wrath adds tariffs 1 and 2 for that direction when both are present.
 
 ### EV chargers
 
@@ -1291,7 +1291,7 @@ entry_secs = 30
 ```
 
 ```sh
-totemd vault seal-secret --adapter /adapters/alarm --name alarm-pin-sam --kind password --allowed-host 127.0.0.1
+wrathd vault seal-secret --adapter /adapters/alarm --name alarm-pin-sam --kind password --allowed-host 127.0.0.1
 ```
 
 | Setting | Default | What it does |
@@ -1311,7 +1311,7 @@ alerts and pan and tilt. One entry per camera, as many as you have.
 asks for each camera's name, address, port, user name and password. Select **Add another
 device** for each one after the first. The configuration file below is the alternative.
 
-**You need:** each camera's ONVIF address, and the media proxy (`totem-media-proxy`, built from
+**You need:** each camera's ONVIF address, and the media proxy (`wrath-media-proxy`, built from
 this repository) running on the same machine as the hub to carry the video.
 
 **Devices that appear:** each camera with its picture, motion and detections, and pan and tilt
@@ -1415,7 +1415,7 @@ person = "sam"
 ```
 
 ```sh
-totemd vault seal-secret --adapter /adapters/unifi --name unifi_key --kind api-key --allowed-host 192.168.1.1
+wrathd vault seal-secret --adapter /adapters/unifi --name unifi_key --kind api-key --allowed-host 192.168.1.1
 ```
 
 | Setting | Default | What it does |
@@ -1575,8 +1575,8 @@ and `tls_secret_handle` for an older TV that does not encrypt the connection.
 **Pair it once.** Ask the TV to show its code, then answer with the four digits on its screen:
 
 ```sh
-totem dev request --path /tv/tvs/den --schema tv.request@1 --payload '{"action":"pair"}'
-totem dev request --path /tv/tvs/den --schema tv.request@1 --payload '{"action":"pair","code":"1234"}'
+wrath dev request --path /tv/tvs/den --schema tv.request@1 --payload '{"action":"pair"}'
+wrath dev request --path /tv/tvs/den --schema tv.request@1 --payload '{"action":"pair","code":"1234"}'
 ```
 
 A wrong code is refused and nothing is kept; ask for a new code and try again. Until the TV is
@@ -1584,7 +1584,7 @@ paired the hub tells you nothing about its state.
 
 **TVs that need an encrypted connection.** Many models only accept TLS, and newer ones also ask
 the remote control for a client certificate. The hub connects only to the certificate you saved
-for the TV, and Totem does not ship a client certificate: if your model asks for one, you need
+for the TV, and Wrath does not ship a client certificate: if your model asks for one, you need
 your own. Save the TV's certificate once:
 
 ```sh
@@ -1604,7 +1604,7 @@ save that document in the vault:
 ```
 
 ```sh
-totemd vault seal-secret --adapter /adapters/tv --name tv-den-tls \
+wrathd vault seal-secret --adapter /adapters/tv --name tv-den-tls \
   --kind api-key --allowed-host 192.168.1.94
 ```
 
@@ -1665,7 +1665,7 @@ radius_m = 150.0
 | `people` | none | Short names for the people to track. |
 | `zones` | none | Places with a `name`, `lat`, `lon` and `radius_m`. |
 | `webhook_bind` | none | Where the hub listens for phone reports, like `"0.0.0.0:8799"`. |
-| `webhook_secrets` | none | One `"${VARIABLE}"` secret per person, like `sam = "${TOTEM_SAM_SECRET}"`. Needed with `webhook_bind`. |
+| `webhook_secrets` | none | One `"${VARIABLE}"` secret per person, like `sam = "${WRATH_SAM_SECRET}"`. Needed with `webhook_bind`. |
 
 ### Room presence
 
@@ -1749,7 +1749,7 @@ allowed_cidrs = ["192.168.1.99/32"]
 Save the controller's password as the controller, `/adapters/garden` here:
 
 ```sh
-totemd vault seal-secret --adapter /adapters/garden --name opensprinkler_password --kind password --allowed-host 192.168.1.99
+wrathd vault seal-secret --adapter /adapters/garden --name opensprinkler_password --kind password --allowed-host 192.168.1.99
 ```
 
 | Setting | Default | What it does |
@@ -1813,7 +1813,7 @@ allowed_cidrs = ["192.168.1.103/32"]
 Save the printer's access code as the printer, `/adapters/workshop-printer` here:
 
 ```sh
-totemd vault seal-secret --adapter /adapters/workshop-printer --name bambu_access_code --kind password --allowed-host 192.168.1.103
+wrathd vault seal-secret --adapter /adapters/workshop-printer --name bambu_access_code --kind password --allowed-host 192.168.1.103
 ```
 
 | Setting | Default | What it does |
@@ -1881,17 +1881,17 @@ or average other readings.
 integration**, then **Helpers**, or from the command line:
 
 ```sh
-totem integrations add helpers --set switches.1.name="Guest mode" --set switches.2.name="Porch light"
+wrath integrations add helpers --set switches.1.name="Guest mode" --set switches.2.name="Porch light"
 ```
 
 Each switch is kept at `/helpers/<name>`, like `/helpers/guest-mode`. Numbers, choice lists,
 counters, timers, groups and meters go in the configuration file, as below. Switches added with
 the form stay when you then write a `[helpers]` section: the hub uses them beside it, and a
 group may name them as members (both have to be turned on: a `[helpers]` section with
-`enabled = false` runs nothing). From then on the app and the `totem` command no longer change
+`enabled = false` runs nothing). From then on the app and the `wrath` command no longer change
 them. To change one, write it in the configuration file, which wins for a switch at the same
 path. To remove one, delete it from `<data_dir>/integrations/helpers.toml` (or delete that
-file), then restart the hub. `totemd check` says how many there are and names the file.
+file), then restart the hub. `wrathd check` says how many there are and names the file.
 
 **You need:** nothing.
 
@@ -2077,7 +2077,7 @@ enabled = false
 [[voice.satellites]]
 path = "/voice/satellites/kitchen"
 room = "kitchen"
-wake_word = "totem"
+wake_word = "wrath"
 
 [voice.stt]
 endpoint = "http://127.0.0.1:9000/v1/transcribe"

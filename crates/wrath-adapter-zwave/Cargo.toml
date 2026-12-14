@@ -1,0 +1,31 @@
+[package]
+name = "wrath-adapter-zwave"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wrath integration for Z-Wave devices through a Z-Wave JS server."
+
+[dependencies]
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk" }
+async-trait.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+# Pin the `ring` crypto provider explicitly instead of relying on the process default:
+# naming the provider keeps `wss://` deterministic in every workspace.
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+wrath-core = { path = "../wrath-core" }
+
+[lints]
+workspace = true

@@ -5,7 +5,7 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 installer="$repo/install"
-work=$(mktemp -d "${TMPDIR:-/tmp}/totem-test-install.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/wrath-test-install.XXXXXX")
 server_pid=""
 
 cleanup() {
@@ -58,18 +58,18 @@ target=$(detect_target)
 build_fixture_tarball() {
   local version="$1" out="$2"
   local stage="$work/stage-$version"
-  local prefix="totem-${version}-${target}"
+  local prefix="wrath-${version}-${target}"
   rm -rf "$stage"
-  mkdir -p "$stage/$prefix/bin" "$stage/$prefix/share/totem/ui" "$stage/$prefix/deploy/macos"
-  for bin in totemd totem totem-mcp; do
+  mkdir -p "$stage/$prefix/bin" "$stage/$prefix/share/wrath/ui" "$stage/$prefix/deploy/macos"
+  for bin in wrathd wrath wrath-mcp; do
     cat > "$stage/$prefix/bin/$bin" <<BIN
 #!/usr/bin/env bash
 echo "$bin $version"
 BIN
     chmod 0755 "$stage/$prefix/bin/$bin"
   done
-  cat > "$stage/$prefix/share/totem/ui/index.html" <<HTML
-<!doctype html><title>Totem $version</title>
+  cat > "$stage/$prefix/share/wrath/ui/index.html" <<HTML
+<!doctype html><title>Wrath $version</title>
 HTML
   printf '#!/usr/bin/env bash\necho start-at-login\n' > "$stage/$prefix/deploy/macos/start-at-login.sh"
   chmod 0755 "$stage/$prefix/deploy/macos/start-at-login.sh"
@@ -77,83 +77,83 @@ HTML
   COPYFILE_DISABLE=1 tar -czf "$out" -C "$stage" "$prefix"
 }
 
-# Build a realistic Totem.zip containing Totem.app.
+# Build a realistic Wrath.zip containing Wrath.app.
 build_fixture_app_zip() {
   local version="$1" out="$2"
   local stage="$work/app-stage-$version"
   rm -rf "$stage"
-  mkdir -p "$stage/Totem.app/Contents/MacOS"
-  cat > "$stage/Totem.app/Contents/Info.plist" <<PLIST
+  mkdir -p "$stage/Wrath.app/Contents/MacOS"
+  cat > "$stage/Wrath.app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>$version</string></dict></plist>
 PLIST
-  printf '#!/usr/bin/env bash\necho "totem-ui %s"\n' "$version" > "$stage/Totem.app/Contents/MacOS/Totem"
-  chmod 0755 "$stage/Totem.app/Contents/MacOS/Totem"
+  printf '#!/usr/bin/env bash\necho "wrath-ui %s"\n' "$version" > "$stage/Wrath.app/Contents/MacOS/Wrath"
+  chmod 0755 "$stage/Wrath.app/Contents/MacOS/Wrath"
   if command -v ditto >/dev/null 2>&1; then
-    ditto -c -k --keepParent "$stage/Totem.app" "$out"
+    ditto -c -k --keepParent "$stage/Wrath.app" "$out"
   else
-    (cd "$stage" && zip -qr "$out" Totem.app)
+    (cd "$stage" && zip -qr "$out" Wrath.app)
   fi
 }
 
 # 1. --help
 help_out=$(bash "$installer" --help)
-grep -q "Totem installer" <<< "$help_out" || fail "--help missing title"
+grep -q "Wrath installer" <<< "$help_out" || fail "--help missing title"
 grep -q -- "--channel" <<< "$help_out" || fail "--help missing --channel"
 grep -q -- "--archive" <<< "$help_out" || fail "--help missing --archive"
 grep -q -- "--app" <<< "$help_out" || fail "--help missing --app"
 grep -q -- "--no-modify-path" <<< "$help_out" || fail "--help missing --no-modify-path"
 pass "1. --help prints expected usage"
 
-# 2. Local --archive install into isolated HOME + TOTEM_INSTALL_DIR with --no-modify-path
-tar_v1="$work/totem-0.1.0-v1-${target}.tar.gz"
+# 2. Local --archive install into isolated HOME + WRATH_INSTALL_DIR with --no-modify-path
+tar_v1="$work/wrath-0.1.0-v1-${target}.tar.gz"
 build_fixture_tarball "0.1.0-local" "$tar_v1"
 
 home_local="$work/home-local"
 mkdir -p "$home_local"
 env -i PATH="$PATH" HOME="$home_local" SHELL=/bin/zsh \
-  TOTEM_INSTALL_DIR="$home_local/custom-totem" \
+  WRATH_INSTALL_DIR="$home_local/custom-wrath" \
   bash -s -- --archive "$tar_v1" --no-modify-path < "$installer" >/dev/null
 
-for bin in totemd totem totem-mcp; do
-  [ -x "$home_local/custom-totem/bin/$bin" ] || fail "missing executable $bin from --archive"
+for bin in wrathd wrath wrath-mcp; do
+  [ -x "$home_local/custom-wrath/bin/$bin" ] || fail "missing executable $bin from --archive"
 done
-[ "$("$home_local/custom-totem/bin/totemd")" = "totemd 0.1.0-local" ] || fail "unexpected totemd output"
-[ -f "$home_local/custom-totem/share/totem/ui/index.html" ] || fail "missing web UI from --archive"
-[ -f "$home_local/custom-totem/deploy/macos/start-at-login.sh" ] || fail "missing deploy files from --archive"
+[ "$("$home_local/custom-wrath/bin/wrathd")" = "wrathd 0.1.0-local" ] || fail "unexpected wrathd output"
+[ -f "$home_local/custom-wrath/share/wrath/ui/index.html" ] || fail "missing web UI from --archive"
+[ -f "$home_local/custom-wrath/deploy/macos/start-at-login.sh" ] || fail "missing deploy files from --archive"
 [ ! -e "$home_local/.zshrc" ] || fail "--no-modify-path should not create .zshrc"
 pass "2. local --archive install (piped via stdin) with --no-modify-path"
 
 # Set up local mock HTTP server for tests 3-8.
 www="$work/www"
 mkdir -p \
-  "$www/release/totem/hub" \
-  "$www/release/totem/desktop" \
-  "$www/release/totem/files/good" \
-  "$www/release/totem/files/app" \
+  "$www/release/wrath/hub" \
+  "$www/release/wrath/desktop" \
+  "$www/release/wrath/files/good" \
+  "$www/release/wrath/files/app" \
   "$www/gh/v0.2.0"
 
-tar_good="$www/release/totem/files/good/totem-${target}.tar.gz"
+tar_good="$www/release/wrath/files/good/wrath-${target}.tar.gz"
 build_fixture_tarball "0.0.0-dev-42" "$tar_good"
 good_sha=$(sha256_of "$tar_good")
 good_size=$(size_of "$tar_good")
 
-tar_v2="$www/gh/v0.2.0/totem-0.2.0-${target}.tar.gz"
+tar_v2="$www/gh/v0.2.0/wrath-0.2.0-${target}.tar.gz"
 build_fixture_tarball "0.2.0" "$tar_v2"
 v2_sha=$(sha256_of "$tar_v2")
-printf '%s  %s\n' "$v2_sha" "totem-0.2.0-${target}.tar.gz" > "$www/gh/v0.2.0/SHA256SUMS"
+printf '%s  %s\n' "$v2_sha" "wrath-0.2.0-${target}.tar.gz" > "$www/gh/v0.2.0/SHA256SUMS"
 
-app_zip="$www/release/totem/files/app/Totem.zip"
+app_zip="$www/release/wrath/files/app/Wrath.zip"
 build_fixture_app_zip "0.0.0-dev-42" "$app_zip"
 app_sha=$(sha256_of "$app_zip")
 app_size=$(size_of "$app_zip")
 
 write_hub_manifest() {
   local channel="$1" version="$2" sha="$3" size="$4" revoked="$5"
-  cat > "$www/release/totem/hub/${channel}.json" <<JSON
+  cat > "$www/release/wrath/hub/${channel}.json" <<JSON
 {
   "schema": 1,
-  "app": "totem",
+  "app": "wrath",
   "artifact": "hub",
   "channel": "$channel",
   "sequence": 1,
@@ -162,7 +162,7 @@ write_hub_manifest() {
     "rollout_percent": 100,
     "targets": {
       "$target": {
-        "url": "/release/totem/files/good/totem-${target}.tar.gz",
+        "url": "/release/wrath/files/good/wrath-${target}.tar.gz",
         "size": $size,
         "sha256": "$sha"
       }
@@ -173,10 +173,10 @@ write_hub_manifest() {
 JSON
 }
 
-cat > "$www/release/totem/desktop/dev.json" <<JSON
+cat > "$www/release/wrath/desktop/dev.json" <<JSON
 {
   "schema": 1,
-  "app": "totem",
+  "app": "wrath",
   "artifact": "desktop",
   "channel": "dev",
   "sequence": 1,
@@ -185,7 +185,7 @@ cat > "$www/release/totem/desktop/dev.json" <<JSON
     "rollout_percent": 100,
     "targets": {
       "macos-arm64": {
-        "url": "/release/totem/files/app/Totem.zip",
+        "url": "/release/wrath/files/app/Wrath.zip",
         "size": $app_size,
         "sha256": "$app_sha"
       }
@@ -223,42 +223,42 @@ service_url="http://127.0.0.1:${port}/release"
 home_http="$work/home-http"
 mkdir -p "$home_http"
 env -i PATH="$PATH" HOME="$home_http" SHELL=/bin/zsh \
-  TOTEM_RELEASE_SERVICE="$service_url" \
+  WRATH_RELEASE_SERVICE="$service_url" \
   bash "$installer" >/dev/null
 
-for bin in totemd totem totem-mcp; do
-  [ -x "$home_http/.totem/bin/$bin" ] || fail "missing $bin after HTTP install"
+for bin in wrathd wrath wrath-mcp; do
+  [ -x "$home_http/.wrath/bin/$bin" ] || fail "missing $bin after HTTP install"
 done
-[ "$("$home_http/.totem/bin/totemd")" = "totemd 0.0.0-dev-42" ] || fail "wrong installed version"
-[ -f "$home_http/.totem/share/totem/ui/index.html" ] || fail "missing UI index.html after HTTP install"
+[ "$("$home_http/.wrath/bin/wrathd")" = "wrathd 0.0.0-dev-42" ] || fail "wrong installed version"
+[ -f "$home_http/.wrath/share/wrath/ui/index.html" ] || fail "missing UI index.html after HTTP install"
 
-expected_line="export PATH=\"$home_http/.totem/bin:\$PATH\""
+expected_line="export PATH=\"$home_http/.wrath/bin:\$PATH\""
 [ -f "$home_http/.zshrc" ] || fail ".zshrc was not created"
 [ "$(grep -Fxc "$expected_line" "$home_http/.zshrc")" -eq 1 ] || fail "PATH line missing from .zshrc"
 
 # Run a second time to verify idempotency.
 env -i PATH="$PATH" HOME="$home_http" SHELL=/bin/zsh \
-  TOTEM_RELEASE_SERVICE="$service_url" \
+  WRATH_RELEASE_SERVICE="$service_url" \
   bash "$installer" >/dev/null
 [ "$(grep -Fxc "$expected_line" "$home_http/.zshrc")" -eq 1 ] || fail "PATH line was duplicated on second run"
-[ "$(grep -Fxc "# totem" "$home_http/.zshrc")" -eq 1 ] || fail "# totem comment was duplicated on second run"
+[ "$(grep -Fxc "# wrath" "$home_http/.zshrc")" -eq 1 ] || fail "# wrath comment was duplicated on second run"
 pass "3. mock HTTP dev.json install + idempotent .zshrc update"
 
 # 4. Bad SHA-256 fails closed and preserves existing install
-printf 'sentinel\n' > "$home_http/.totem/existing-marker"
+printf 'sentinel\n' > "$home_http/.wrath/existing-marker"
 bad_sha="0000000000000000000000000000000000000000000000000000000000000000"
 write_hub_manifest "dev" "0.0.0-dev-99" "$bad_sha" "$good_size" "[]"
 
 set +e
 err_sha=$(env -i PATH="$PATH" HOME="$home_http" SHELL=/bin/zsh \
-  TOTEM_RELEASE_SERVICE="$service_url" \
+  WRATH_RELEASE_SERVICE="$service_url" \
   bash "$installer" --no-modify-path 2>&1)
 rc_sha=$?
 set -e
 [ "$rc_sha" -ne 0 ] || fail "bad SHA-256 unexpectedly succeeded"
 grep -qi "checksum mismatch" <<< "$err_sha" || fail "bad SHA-256 error lacked message: $err_sha"
-[ -f "$home_http/.totem/existing-marker" ] || fail "existing install was modified after bad SHA-256"
-[ "$("$home_http/.totem/bin/totemd")" = "totemd 0.0.0-dev-42" ] || fail "existing binary changed after bad SHA-256"
+[ -f "$home_http/.wrath/existing-marker" ] || fail "existing install was modified after bad SHA-256"
+[ "$("$home_http/.wrath/bin/wrathd")" = "wrathd 0.0.0-dev-42" ] || fail "existing binary changed after bad SHA-256"
 pass "4. bad SHA-256 fails closed and leaves existing install untouched"
 
 # 5. Bad byte size fails closed and preserves existing install
@@ -267,13 +267,13 @@ write_hub_manifest "dev" "0.0.0-dev-99" "$good_sha" "$bad_size" "[]"
 
 set +e
 err_size=$(env -i PATH="$PATH" HOME="$home_http" SHELL=/bin/zsh \
-  TOTEM_RELEASE_SERVICE="$service_url" \
+  WRATH_RELEASE_SERVICE="$service_url" \
   bash "$installer" --no-modify-path 2>&1)
 rc_size=$?
 set -e
 [ "$rc_size" -ne 0 ] || fail "bad size unexpectedly succeeded"
 grep -qi "size mismatch" <<< "$err_size" || fail "bad size error lacked message: $err_size"
-[ -f "$home_http/.totem/existing-marker" ] || fail "existing install was modified after bad size"
+[ -f "$home_http/.wrath/existing-marker" ] || fail "existing install was modified after bad size"
 pass "5. bad byte size fails closed and leaves existing install untouched"
 
 # 6. Revoked version fails closed and preserves existing install
@@ -281,13 +281,13 @@ write_hub_manifest "dev" "0.0.0-dev-99" "$good_sha" "$good_size" '["0.0.0-dev-99
 
 set +e
 err_rev=$(env -i PATH="$PATH" HOME="$home_http" SHELL=/bin/zsh \
-  TOTEM_RELEASE_SERVICE="$service_url" \
+  WRATH_RELEASE_SERVICE="$service_url" \
   bash "$installer" --no-modify-path 2>&1)
 rc_rev=$?
 set -e
 [ "$rc_rev" -ne 0 ] || fail "revoked version unexpectedly succeeded"
 grep -qi "revoked" <<< "$err_rev" || fail "revoked version error lacked message: $err_rev"
-[ -f "$home_http/.totem/existing-marker" ] || fail "existing install was modified after revoked version"
+[ -f "$home_http/.wrath/existing-marker" ] || fail "existing install was modified after revoked version"
 pass "6. revoked version fails closed and leaves existing install untouched"
 
 # Restore valid manifest for remaining tests.
@@ -297,26 +297,26 @@ write_hub_manifest "dev" "0.0.0-dev-42" "$good_sha" "$good_size" "[]"
 home_ver="$work/home-ver"
 mkdir -p "$home_ver"
 env -i PATH="$PATH" HOME="$home_ver" SHELL=/bin/bash \
-  TOTEM_GITHUB_RELEASES_BASE="http://127.0.0.1:${port}/gh" \
+  WRATH_GITHUB_RELEASES_BASE="http://127.0.0.1:${port}/gh" \
   bash "$installer" --version 0.2.0 --no-modify-path >/dev/null
-[ "$("$home_ver/.totem/bin/totemd")" = "totemd 0.2.0" ] || fail "--version 0.2.0 did not install expected binary"
+[ "$("$home_ver/.wrath/bin/wrathd")" = "wrathd 0.2.0" ] || fail "--version 0.2.0 did not install expected binary"
 pass "7. --version verifies tarball against SHA256SUMS"
 
 # 8. --app mock test on macos-arm64 (or confirm clear error on other targets)
 if [ "$target" = "macos-arm64" ]; then
   app_dest="$work/Applications"
   env -i PATH="$PATH" HOME="$home_ver" SHELL=/bin/zsh \
-    TOTEM_RELEASE_SERVICE="$service_url" \
-    TOTEM_INSTALL_DIR="$work/totem-with-app" \
-    TOTEM_APP_DIR="$app_dest" \
+    WRATH_RELEASE_SERVICE="$service_url" \
+    WRATH_INSTALL_DIR="$work/wrath-with-app" \
+    WRATH_APP_DIR="$app_dest" \
     bash "$installer" --app --no-modify-path >/dev/null
-  [ -x "$app_dest/Totem.app/Contents/MacOS/Totem" ] || fail "--app did not install Totem.app"
-  [ "$("$app_dest/Totem.app/Contents/MacOS/Totem")" = "totem-ui 0.0.0-dev-42" ] || fail "wrong Totem.app binary"
-  pass "8. --app installs Totem.app into TOTEM_APP_DIR on macos-arm64"
+  [ -x "$app_dest/Wrath.app/Contents/MacOS/Wrath" ] || fail "--app did not install Wrath.app"
+  [ "$("$app_dest/Wrath.app/Contents/MacOS/Wrath")" = "wrath-ui 0.0.0-dev-42" ] || fail "wrong Wrath.app binary"
+  pass "8. --app installs Wrath.app into WRATH_APP_DIR on macos-arm64"
 else
   set +e
   err_app=$(env -i PATH="$PATH" HOME="$home_ver" SHELL=/bin/sh \
-    TOTEM_RELEASE_SERVICE="$service_url" \
+    WRATH_RELEASE_SERVICE="$service_url" \
     bash "$installer" --app --no-modify-path 2>&1)
   rc_app=$?
   set -e
@@ -325,16 +325,16 @@ else
   pass "8. --app reports clear platform check on $target"
 fi
 
-# 9. Live dry-check against https://anoma.ly/release/totem/hub/dev.json
+# 9. Live dry-check against https://anoma.ly/release/wrath/hub/dev.json
 live_dir="$work/live-dry-run"
 live_out=$(env -i PATH="$PATH" HOME="$live_dir" \
-  TOTEM_INSTALL_DIR="$live_dir/.totem" \
+  WRATH_INSTALL_DIR="$live_dir/.wrath" \
   bash "$installer" --dry-run --no-modify-path)
 grep -q "artifact=hub channel=dev" <<< "$live_out" || fail "live dry-run missing hub/dev metadata: $live_out"
 live_url=$(printf '%s\n' "$live_out" | sed -n 's/.* url=\([^ ]*\).*/\1/p')
-[[ "$live_url" == https://anoma.ly/release/totem/files/* ]] || fail "unexpected live URL: $live_url"
-[ ! -e "$live_dir/.totem" ] || fail "--dry-run must not create TOTEM_INSTALL_DIR"
+[[ "$live_url" == https://anoma.ly/release/wrath/files/* ]] || fail "unexpected live URL: $live_url"
+[ ! -e "$live_dir/.wrath" ] || fail "--dry-run must not create WRATH_INSTALL_DIR"
 curl -fsSI "$live_url" >/dev/null || fail "HEAD check failed for resolved live URL: $live_url"
-pass "9. live https://anoma.ly/release/totem/hub/dev.json parses and resolves cleanly ($live_url)"
+pass "9. live https://anoma.ly/release/wrath/hub/dev.json parses and resolves cleanly ($live_url)"
 
 printf 'All installer tests passed.\n'

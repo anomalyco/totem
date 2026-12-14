@@ -1,4 +1,4 @@
-# What the WiZ codec must make of real datagrams. `totem plugins test` replays these.
+# What the WiZ codec must make of real datagrams. `wrath plugins test` replays these.
 
 [[identify]]
 reply = '{"method":"getSystemConfig","env":"pro","result":{"mac":"a8bb5006033d","moduleName":"ESP01_SHRGB_03","fwVersion":"1.25.0"}}'

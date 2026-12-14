@@ -2,11 +2,11 @@
 
 Status: proposed, needs both founders
 
-Records a change to `crates/totem-core/src/kernel.rs` (`caller_to_act_for`, `deputy_permits`,
+Records a change to `crates/wrath-core/src/kernel.rs` (`caller_to_act_for`, `deputy_permits`,
 `CausalityRecord::asked`, `KernelInput::RequestForCaller`, `KernelInput::AllowActingForCallers`),
-`crates/totem-core/src/grant.rs` (`GrantTable::allow_acting_for_callers`),
-`crates/totem-core/src/bus.rs` (`EventBus::request_for_caller`) and
-`crates/totem-core/src/adapter.rs` (`AdapterContext::request_for_caller`).
+`crates/wrath-core/src/grant.rs` (`GrantTable::allow_acting_for_callers`),
+`crates/wrath-core/src/bus.rs` (`EventBus::request_for_caller`) and
+`crates/wrath-core/src/adapter.rs` (`AdapterContext::request_for_caller`).
 
 ## Problem
 

@@ -1,0 +1,30 @@
+[package]
+name = "wrath-adapter-lutron"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wrath integration for Lutron Caseta Smart Bridges."
+
+[dependencies]
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk" }
+async-trait.workspace = true
+parking_lot.workspace = true
+rcgen = "0.13"
+rustls-pemfile = "2"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+wrath-core = { path = "../wrath-core" }
+# `x509-parser` lets the mock LAP server parse the Adapter's real CSR during pairing tests.
+rcgen = { version = "0.13", features = ["x509-parser"] }
+rustls.workspace = true
+rustls-pki-types = "1"
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

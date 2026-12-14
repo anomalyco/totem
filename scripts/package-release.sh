@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Packages a self-contained Totem release archive from built binaries and the
+# Packages a self-contained Wrath release archive from built binaries and the
 # static web UI bundle. Only allow-listed files are included (stray binaries
-# such as totem-server are excluded).
+# such as wrath-server are excluded).
 #
 # Usage:
 #   scripts/package-release.sh <version> <target> <bin-dir> <ui-dir> <out-dir>
@@ -29,14 +29,14 @@ case "$target" in
 esac
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-prefix="totem-${version}-${target}"
-staging=$(mktemp -d "${TMPDIR:-/tmp}/totem-pkg.XXXXXX")
+prefix="wrath-${version}-${target}"
+staging=$(mktemp -d "${TMPDIR:-/tmp}/wrath-pkg.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
 
 pkg="$staging/$prefix"
-mkdir -p "$pkg/bin" "$pkg/share/totem/ui"
+mkdir -p "$pkg/bin" "$pkg/share/wrath/ui"
 
-for bin in totemd totem totem-mcp; do
+for bin in wrathd wrath wrath-mcp; do
   src="$bin_dir/$bin"
   [ -x "$src" ] || { echo "package-release.sh: missing executable $src" >&2; exit 1; }
   cp "$src" "$pkg/bin/$bin"
@@ -53,7 +53,7 @@ fonts=("$ui_dir"/Inter-*.ttf)
 for entry in "$ui_dir"/*; do
   name=$(basename "$entry")
   [ "$name" = SHA256SUMS ] && continue
-  cp -R "$entry" "$pkg/share/totem/ui/$name"
+  cp -R "$entry" "$pkg/share/wrath/ui/$name"
 done
 
 case "$target" in
@@ -62,8 +62,8 @@ case "$target" in
     cp "$repo/deploy/install.sh" "$pkg/deploy/install.sh"
     cp "$repo/deploy/uninstall.sh" "$pkg/deploy/uninstall.sh"
     chmod 0755 "$pkg/deploy/install.sh" "$pkg/deploy/uninstall.sh"
-    cp "$repo/deploy/systemd/totem.service" "$pkg/deploy/systemd/totem.service"
-    cp "$repo/deploy/systemd/totem.toml" "$pkg/deploy/systemd/totem.toml"
+    cp "$repo/deploy/systemd/wrath.service" "$pkg/deploy/systemd/wrath.service"
+    cp "$repo/deploy/systemd/wrath.toml" "$pkg/deploy/systemd/wrath.toml"
     ;;
   macos-*)
     mkdir -p "$pkg/deploy/macos"
@@ -80,8 +80,8 @@ archive="$out_dir/${prefix}.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$archive" -C "$staging" "$prefix"
 
 listing=$(tar -tzf "$archive")
-if grep -Eq '(^|/)totem-server$' <<< "$listing"; then
-  echo "package-release.sh: unexpected totem-server binary in archive" >&2
+if grep -Eq '(^|/)wrath-server$' <<< "$listing"; then
+  echo "package-release.sh: unexpected wrath-server binary in archive" >&2
   exit 1
 fi
 if grep -Eq '(^|/)SHA256SUMS$' <<< "$listing"; then

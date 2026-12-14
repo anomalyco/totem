@@ -1,0 +1,29 @@
+[package]
+name = "wrath-mcp-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Deterministic in-memory household for MCP contract tests"
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+chrono.workspace = true
+rand_chacha = "0.9"
+rand_core = "0.9"
+serde.workspace = true
+serde_json.workspace = true
+wrath-adapter-flow = { path = "../wrath-adapter-flow" }
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk" }
+wrath-client = { path = "../wrath-client", features = ["in-process"] }
+wrath-core = { path = "../wrath-core" }
+wrath-protocol = { path = "../wrath-protocol" }
+wrath-server = { path = "../wrath-server" }
+uuid.workspace = true
+
+[lints]
+workspace = true

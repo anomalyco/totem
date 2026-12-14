@@ -1,6 +1,6 @@
 # Rooms and device names
 
-Put each device in the room it is in, and give a device the name you call it. The app, `totem`,
+Put each device in the room it is in, and give a device the name you call it. The app, `wrath`,
 routines and assistants all use the same rooms and names.
 
 ## Where a device is
@@ -31,10 +31,10 @@ it as one of your rooms.
 ## Make, rename and remove rooms
 
 ```sh
-totem rooms
-totem rooms add Dining room
-totem rooms rename dining room --to Kitchen
-totem rooms remove kitchen
+wrath rooms
+wrath rooms add Dining room
+wrath rooms rename dining room --to Kitchen
+wrath rooms remove kitchen
 ```
 
 ```text
@@ -48,11 +48,11 @@ Your rooms are listed in the order you made them, then the rooms integrations kn
 A room name is 1 to 40 characters and different from every other room's name, whatever the
 letter case. Renaming a room keeps everything in it.
 
-Removing a room puts its devices in No room. When the room has devices, `totem` asks first;
+Removing a room puts its devices in No room. When the room has devices, `wrath` asks first;
 `--yes` skips the question:
 
 ```text
-Kitchen has 1 device in it; removing the room puts it in no room. To remove it, run: totem rooms remove "Kitchen" --yes
+Kitchen has 1 device in it; removing the room puts it in no room. To remove it, run: wrath rooms remove "Kitchen" --yes
 ```
 
 A device you take out of a room stays in No room, even when its integration knows a room for
@@ -61,10 +61,10 @@ it, until you move it again.
 ## Move and rename a device
 
 ```sh
-totem devices move guest mode --to Office
-totem devices move guest mode --no-room
-totem devices rename guest mode --to Visitors
-totem devices rename visitors --own-name
+wrath devices move guest mode --to Office
+wrath devices move guest mode --no-room
+wrath devices rename guest mode --to Visitors
+wrath devices rename visitors --own-name
 ```
 
 ```text
@@ -79,8 +79,8 @@ After a move or a rename, name the device by its new room and name: `Office/Visi
 a device back the name its integration gave it.
 
 ```sh
-totem devices --room office
-totem devices --room "No room"
+wrath devices --room office
+wrath devices --room "No room"
 ```
 
 ## Rooms in routines

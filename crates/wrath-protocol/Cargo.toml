@@ -1,0 +1,18 @@
+[package]
+name = "wrath-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The Wrath hub's HTTP API types and its OpenAPI description."
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wrath-core = { path = "../wrath-core" }
+utoipa.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

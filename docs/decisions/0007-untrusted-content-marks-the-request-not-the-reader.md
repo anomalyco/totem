@@ -2,10 +2,10 @@
 
 Status: proposed, needs both founders
 
-Records a change to `crates/totem-core/src/kernel.rs` (`enforce_causality_and_provenance`,
+Records a change to `crates/wrath-core/src/kernel.rs` (`enforce_causality_and_provenance`,
 `principal_base_provenance`, the fan-out, retained replay and response decisions,
-`KernelState`) and `crates/totem-core/src/bus.rs`, and the matching change in
-`crates/totem-mcp/src/server.rs`.
+`KernelState`) and `crates/wrath-core/src/bus.rs`, and the matching change in
+`crates/wrath-mcp/src/server.rs`.
 
 ## Problem
 

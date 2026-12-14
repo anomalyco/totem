@@ -2,11 +2,11 @@
 
 Status: proposed, needs both founders
 
-Records a change to `crates/totem-core/src/kernel.rs` (`KernelGrantState` keeps a set of
+Records a change to `crates/wrath-core/src/kernel.rs` (`KernelGrantState` keeps a set of
 protected kinds, and a request on one of them meets the rules for Critical Things),
-`crates/totem-core/src/grant.rs` (`GrantTable::set_protected_kinds`,
+`crates/wrath-core/src/grant.rs` (`GrantTable::set_protected_kinds`,
 `GrantTable::is_protected_kind`), `AdapterContext::is_protected_schema`, and the hub's list,
-`totem_adapter_sdk::schemas::PROTECTED_DEVICE_KINDS`. Commit `9d20ce7`.
+`wrath_adapter_sdk::schemas::PROTECTED_DEVICE_KINDS`. Commit `9d20ce7`.
 
 ## Problem
 
@@ -55,8 +55,8 @@ from and how that integration spelled its schema.
 
 - A new kind of protected device needs its first word added to `PROTECTED_DEVICE_KINDS`, or it is
   decided by its safety class alone, as before. The list is in one place and tested by
-  `crates/totem-core/tests/protected_devices.rs` and
-  `crates/totem-daemon/tests/household_access_e2e.rs`.
+  `crates/wrath-core/tests/protected_devices.rs` and
+  `crates/wrath-daemon/tests/household_access_e2e.rs`.
 - A family member's change to a blind now waits for the owner, from every integration. That is
   what `docs/security.md` says, and the point of the change.
 - A future everyday schema that happens to start with a protected word (a `door` kind that is

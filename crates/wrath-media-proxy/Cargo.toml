@@ -1,0 +1,32 @@
+[package]
+name = "wrath-media-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Carries camera video for a Wrath hub with short-lived access links."
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk" }
+wrath-core = { path = "../wrath-core" }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio-stream.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

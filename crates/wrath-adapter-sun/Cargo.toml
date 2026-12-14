@@ -1,0 +1,29 @@
+[package]
+name = "wrath-adapter-sun"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sunrise, sunset and the sun's position for a Wrath home, worked out offline."
+
+[features]
+default = ["host"]
+host = ["wrath-adapter-sdk/interpreter"]
+
+[dependencies]
+chrono.workspace = true
+chrono-tz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true
+wrath-adapter-aladdin = { path = "../wrath-adapter-aladdin" }
+wrath-adapter-clock = { path = "../wrath-adapter-clock" }
+wrath-adapter-flow = { path = "../wrath-adapter-flow" }
+wrath-adapter-vault = { path = "../wrath-adapter-vault" }
+
+[lints]
+workspace = true

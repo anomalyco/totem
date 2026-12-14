@@ -1,0 +1,596 @@
+//! Public client-side DTO shapes matching Wrath's `/v1/*` HTTP and SSE OpenAPI 3.1 contract.
+//!
+//! The core has no UI and every app is a client of its one API, so this client never depends on
+//! `wrath-core`; it communicates strictly over Wrath's public `/v1/*` HTTP + SSE wire shapes.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub use wrath_routines::payload::{
+    NO_DATA, compact_json, human_fallback_value, summarize_payload, title_case_word,
+};
+pub use wrath_routines::thing::{ThingId, ThingRecord};
+
+/// Path of the Flow Engine Adapter's management Thing.
+pub const FLOW_MANAGEMENT_PATH: &str = "/adapters/flow";
+
+/// Request schema listing the declarative flows installed on the hub.
+pub const FLOW_LIST_REQUEST_SCHEMA: &str = "flow.list.request@1";
+/// Response schema carrying the installed flow specifications as JSON documents.
+pub const FLOW_LIST_RESPONSE_SCHEMA: &str = "flow.list.response@1";
+/// Request schema adding or replacing one declarative flow.
+pub const FLOW_UPSERT_REQUEST_SCHEMA: &str = "flow.upsert.request@1";
+/// Response schema confirming a flow upsert.
+pub const FLOW_UPSERT_RESPONSE_SCHEMA: &str = "flow.upsert.response@1";
+/// Request schema removing one installed flow by id.
+pub const FLOW_REMOVE_REQUEST_SCHEMA: &str = "flow.remove.request@1";
+/// Response schema confirming a flow removal.
+pub const FLOW_REMOVE_RESPONSE_SCHEMA: &str = "flow.remove.response@1";
+/// Request schema replaying recent events through a flow without emitting anything.
+pub const FLOW_SIMULATE_REQUEST_SCHEMA: &str = "flow.simulate.request@1";
+/// Response schema carrying the dry-run actions, traces and suppressions.
+pub const FLOW_SIMULATE_RESPONSE_SCHEMA: &str = "flow.simulate.response@1";
+/// Request schema listing captured scenes.
+pub const SCENE_LIST_REQUEST_SCHEMA: &str = "scene.list.request@1";
+/// Response schema carrying the captured scenes.
+pub const SCENE_LIST_RESPONSE_SCHEMA: &str = "scene.list.response@1";
+/// Request schema capturing current thing states into a named scene.
+pub const SCENE_CAPTURE_REQUEST_SCHEMA: &str = "scene.capture.request@1";
+/// Response schema confirming a scene capture.
+pub const SCENE_CAPTURE_RESPONSE_SCHEMA: &str = "scene.capture.response@1";
+/// Request schema re-applying a captured scene.
+pub const SCENE_ACTIVATE_REQUEST_SCHEMA: &str = "scene.activate.request@1";
+/// Response schema reporting how many scene entries were confirmed, rejected or unresolved.
+pub const SCENE_ACTIVATE_RESPONSE_SCHEMA: &str = "scene.activate.response@1";
+/// Request schema removing one captured scene by id.
+pub const SCENE_REMOVE_REQUEST_SCHEMA: &str = "scene.remove.request@1";
+/// Response schema confirming a scene removal.
+pub const SCENE_REMOVE_RESPONSE_SCHEMA: &str = "scene.remove.response@1";
+
+/// Maximum number of recent events replayed into a dry-run simulation.
+pub const MAX_DRY_RUN_EVENTS: usize = 32;
+
+/// Returns `true` when `(path, schema)` is Flow/Scene management traffic on the adapter's own
+/// management Thing, which must never surface as thing state or in the Timeline.
+pub fn is_management_traffic(path: &str, schema: &str) -> bool {
+    let on_management_thing = path == FLOW_MANAGEMENT_PATH || path.starts_with("/adapters/flow/");
+    // `scene.run@1` is no answer to this app: it is the hub's record of what a scene did, and
+    // belongs in Activity.
+    on_management_thing
+        && schema != "scene.run@1"
+        && (schema.starts_with("flow.") || schema.starts_with("scene."))
+}
+
+/// Plain-English label for a versioned schema name (`thermostat@1` -> `"Thermostat"`,
+/// `grant.ask@1` -> `"Approval request"`): no version number, and the words a person uses
+/// rather than the hub's internal ones.
+pub fn human_schema_label(schema: &str) -> String {
+    let base = schema.split('@').next().unwrap_or_default();
+    let words: Vec<&str> = base
+        .split(['.', '_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| match part {
+            "grant" => "approval",
+            "ask" => "request",
+            "adapter" => "integration",
+            "thing" => "device",
+            "bus" => "hub",
+            other => other,
+        })
+        .collect();
+    let Some((first, rest)) = words.split_first() else {
+        return "Update".to_owned();
+    };
+    std::iter::once(title_case_word(first))
+        .chain(rest.iter().map(|word| word.to_ascii_lowercase()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Response returned by `GET /v1/paths`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathsResponse {
+    pub paths: Vec<ThingRecord>,
+}
+
+/// Safety classification of a versioned Schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyClass {
+    #[default]
+    Standard,
+    Critical,
+}
+
+/// Schema descriptor returned by `GET /v1/schemas`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaDescriptor {
+    pub name: String,
+    #[serde(default)]
+    pub retained: bool,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default)]
+    pub safety: SafetyClass,
+    #[serde(default)]
+    pub json_schema: Value,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Response returned by `GET /v1/schemas`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemasResponse {
+    pub schemas: Vec<SchemaDescriptor>,
+}
+
+/// Response returned by `GET /v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub bus_id: String,
+    pub adapters_running: usize,
+}
+
+/// Origin actor classification carried in [`Provenance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Human,
+    #[default]
+    Adapter,
+    ExternalUntrusted,
+    LlmDerived,
+}
+
+impl Origin {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Human => "Person",
+            Self::Adapter => "Integration",
+            Self::ExternalUntrusted => "Outside message",
+            Self::LlmDerived => "Assistant",
+        }
+    }
+}
+
+/// Monotonically inherited provenance metadata on every Event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct Provenance {
+    pub origin: Origin,
+    #[serde(default)]
+    pub tainted_by_external: bool,
+    #[serde(default)]
+    pub llm_derived: bool,
+}
+
+impl Provenance {
+    pub fn is_tainted_llm(self) -> bool {
+        self.llm_derived && self.tainted_by_external
+    }
+
+    pub fn summary(self) -> &'static str {
+        if self.is_tainted_llm() {
+            "Assistant, from an outside message"
+        } else if self.tainted_by_external {
+            "From an outside message"
+        } else if self.llm_derived {
+            "Assistant"
+        } else {
+            self.origin.short_label()
+        }
+    }
+}
+
+/// Causality envelope linking an Event to its causal chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Causality {
+    pub trace_id: String,
+    #[serde(default)]
+    pub caused_by: Option<String>,
+    pub hop_count: u8,
+    #[serde(default)]
+    pub visited_buses: Vec<String>,
+}
+
+/// Event kind discriminator matching `wrath-core`'s tagged JSON wire shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventKind {
+    Fact,
+    Request {
+        correlation_id: String,
+        deadline_ms: u64,
+    },
+    Response {
+        correlation_id: String,
+    },
+    Rejection {
+        correlation_id: String,
+        reason: Value,
+    },
+}
+
+impl EventKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Fact => "Fact",
+            Self::Request { .. } => "Request",
+            Self::Response { .. } => "Response",
+            Self::Rejection { .. } => "Rejection",
+        }
+    }
+
+    pub fn correlation_id(&self) -> Option<&str> {
+        match self {
+            Self::Fact => None,
+            Self::Request { correlation_id, .. }
+            | Self::Response { correlation_id }
+            | Self::Rejection { correlation_id, .. } => Some(correlation_id.as_str()),
+        }
+    }
+}
+
+/// Wire representation of a Wrath Event delivered over `/v1/events` or `/v1/requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub id: String,
+    pub thing_id: ThingId,
+    pub path: String,
+    pub schema: String,
+    pub timestamp: String,
+    pub payload: Value,
+    pub kind: EventKind,
+    pub causality: Causality,
+    pub provenance: Provenance,
+    pub emitter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+/// SSE data frame emitted under `event: wrath`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventFrame {
+    pub id: String,
+    pub event: Event,
+}
+
+/// SSE lifecycle control frame emitted under `event: control`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StreamControl {
+    Connected {
+        principal: String,
+        grant_epoch: u64,
+    },
+    Heartbeat {
+        timestamp: String,
+    },
+    Revoked {
+        reason: String,
+    },
+    Lagged {
+        dropped: u64,
+    },
+}
+
+/// Request body for `POST /v1/requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitRequestBody {
+    pub path: String,
+    pub schema: String,
+    pub payload: Value,
+    pub deadline_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caused_by: Option<String>,
+}
+
+/// Response body for `POST /v1/requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestResponse {
+    pub correlation_id: String,
+    pub outcome: Event,
+}
+
+/// Payload carried by `grant.ask@1` events when a request suspends for human approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantAskPayload {
+    pub approval_id: String,
+    pub correlation_id: String,
+    pub payload_hash: String,
+    pub expires_at: String,
+    pub principal: String,
+    pub thing_id: ThingId,
+    pub path: String,
+    pub schema: String,
+    pub request_event_id: String,
+    pub reason: String,
+}
+
+/// Payload carried by `grant.approved@1` and `grant.denied@1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantApprovalPayload {
+    pub approval_id: String,
+    pub correlation_id: String,
+    pub payload_hash: String,
+    pub expires_at: String,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Request body for `POST /v1/approvals/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalDecisionRequest {
+    pub correlation_id: String,
+    pub payload_hash: String,
+    pub expires_at: String,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Response body for `POST /v1/approvals/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalDecisionResponse {
+    pub approval_id: String,
+    pub event_id: String,
+    pub approved: bool,
+}
+
+/// Grant effect matching `GET /v1/grants`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantEffect {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl GrantEffect {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Allow => "Allow",
+            Self::Ask => "Ask",
+            Self::Deny => "Deny",
+        }
+    }
+}
+
+/// Grant target selector returned by `GET /v1/grants`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum GrantTarget {
+    Thing(ThingId),
+    ExactPath(String),
+    PathGlob(String),
+}
+
+impl GrantTarget {
+    pub fn display(&self) -> String {
+        match self {
+            Self::Thing(tid) => format!("thing:{}#{}", short_id(&tid.id), tid.generation),
+            Self::ExactPath(p) | Self::PathGlob(p) => p.clone(),
+        }
+    }
+}
+
+/// Schema pattern returned by `GET /v1/grants`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum SchemaPattern {
+    Any,
+    Family(String),
+    Exact(String),
+}
+
+impl SchemaPattern {
+    pub fn display(&self) -> &str {
+        match self {
+            Self::Any => "*",
+            Self::Family(f) => f.as_str(),
+            Self::Exact(e) => e.as_str(),
+        }
+    }
+}
+
+/// Grant record returned by `GET /v1/grants`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub id: String,
+    pub principal: String,
+    pub action: String,
+    pub target: GrantTarget,
+    pub schema: SchemaPattern,
+    pub effect: GrantEffect,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub issued_by: String,
+}
+
+/// Response returned by `GET /v1/grants`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantsResponse {
+    pub principal: String,
+    pub grant_epoch: u64,
+    pub grants: Vec<Grant>,
+}
+
+/// Uniform API error envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorResponse {
+    pub code: String,
+    pub message: String,
+}
+
+/// Validates that an `approval_id` contains only safe ASCII hex/hyphen characters before URL interpolation.
+pub fn is_safe_path_segment(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Returns a distinct, char-boundary-safe short display form for UUIDv7 identifiers.
+///
+/// UUIDv7 shares its leading 8 hex characters within a ~65 s window, so we keep the
+/// leading 4 and trailing 6 characters (`0196…0090c1`) to preserve identity at a glance.
+pub fn short_id(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() <= 12 {
+        return id.to_owned();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 6..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Formats a SHA-256 hex digest safely across char boundaries (`7f9c2a1b…8e408d31`).
+pub fn short_digest(hex: &str) -> String {
+    let chars: Vec<char> = hex.chars().collect();
+    if chars.len() <= 20 {
+        return hex.to_owned();
+    }
+    let head: String = chars[..10].iter().collect();
+    let tail: String = chars[chars.len() - 8..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Extracts `HH:MM:SS` (UTC) from an RFC 3339 timestamp string safely across char boundaries.
+pub fn short_timestamp(ts: &str) -> String {
+    if let Some((_, time_part)) = ts.split_once('T') {
+        let hms: String = time_part.chars().take(8).collect();
+        if !hms.is_empty() {
+            return hms;
+        }
+    }
+    ts.chars().take(16).collect()
+}
+
+/// Normalizes an RFC 3339 timestamp into a strictly comparable `(YYYY-MM-DDTHH:MM:SS, nanos)`
+/// key so variable fractional precision (`...13Z` vs `...13.5Z` vs `...13.500000Z`) never
+/// mis-sorts events lexicographically.
+pub fn timestamp_sort_key(ts: &str) -> (&str, u32) {
+    let trimmed = ts.trim_end_matches(['Z', 'z']);
+    let without_tz = if let Some(idx) = trimmed.rfind(['+', '-']) {
+        if idx > 10 { &trimmed[..idx] } else { trimmed }
+    } else {
+        trimmed
+    };
+    match without_tz.split_once('.') {
+        Some((base, frac)) => {
+            let mut nanos: u32 = 0;
+            let mut mult: u32 = 100_000_000;
+            for b in frac.bytes().take(9) {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                nanos += u32::from(b - b'0') * mult;
+                mult /= 10;
+            }
+            (base, nanos)
+        }
+        None => (without_tz, 0),
+    }
+}
+
+fn format_12h(minutes: i64, seconds: Option<u32>) -> String {
+    let local = minutes.rem_euclid(1_440);
+    let (hour, min) = (local / 60, local % 60);
+    let suffix = if hour >= 12 { "PM" } else { "AM" };
+    let hour = (hour + 11) % 12 + 1;
+    match seconds {
+        Some(sec) => format!("{hour}:{min:02}:{sec:02} {suffix}"),
+        None => format!("{hour}:{min:02} {suffix}"),
+    }
+}
+
+/// The home's time at the event. Without a home zone, apply the device offset only
+/// to UTC timestamps, leaving other local times as written.
+pub fn human_time_12h(ts: &str, zone: Option<&crate::activity::HomeZone>, offset: i32, seconds: bool) -> String {
+    if let Some(zone) = zone {
+        let Some(minute) = crate::activity::utc_minutes(ts) else {
+            return short_timestamp(ts);
+        };
+        let sec = if seconds {
+            let Some(sec) = ts.get(17..19).and_then(|s| s.parse().ok()) else {
+                return short_timestamp(ts);
+            };
+            Some(sec)
+        } else {
+            None
+        };
+        return format_12h(minute + i64::from(zone.offset_at_minute(minute)), sec);
+    }
+    let hms = short_timestamp(ts);
+    let mut parts = hms.split(':');
+    let mut number = || parts.next()?.parse::<i64>().ok();
+    let (Some(hour), Some(min)) = (number(), number()) else {
+        return hms;
+    };
+    let sec = seconds.then(|| parts.next().and_then(|s| s.get(..2).unwrap_or(s).parse().ok()).unwrap_or(0));
+    let utc = ts.ends_with(['Z', 'z']) || ts.ends_with("+00:00");
+    format_12h(hour * 60 + min + if utc { i64::from(offset) } else { 0 }, sec)
+}
+
+/// 12-hour local time of a Unix millisecond instant (e.g. `"2:54 PM"`).
+pub fn human_time_12h_from_ms(ms: u64, offset_min: i32) -> String {
+    format_12h((ms / 60_000) as i64 + i64::from(offset_min), None)
+}
+
+/// Pretty-prints JSON and wraps unbroken string runs (like 64-char SHA-256 hashes)
+/// at `max_cols` so rendered text never overflows a fixed-width inspector card.
+pub fn format_wrapped_json(value: &Value, max_cols: usize) -> String {
+    let raw = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    let limit = max_cols.max(16);
+    let mut out = String::with_capacity(raw.len() + 32);
+    for (line_idx, line) in raw.lines().enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let chars: Vec<char> = line.chars().collect();
+        if chars.len() <= limit {
+            out.push_str(line);
+            continue;
+        }
+        let indent_len = chars.iter().take_while(|c| **c == ' ').count();
+        let cont_indent: String = " ".repeat((indent_len + 2).min(12));
+        let mut pos = 0;
+        let mut first_chunk = true;
+        while pos < chars.len() {
+            let chunk_limit = if first_chunk {
+                limit
+            } else {
+                limit.saturating_sub(cont_indent.len()).max(12)
+            };
+            let end = (pos + chunk_limit).min(chars.len());
+            if !first_chunk {
+                out.push('\n');
+                out.push_str(&cont_indent);
+            }
+            for &ch in &chars[pos..end] {
+                out.push(ch);
+            }
+            pos = end;
+            first_chunk = false;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::human_schema_label;
+
+    #[test]
+    fn a_message_type_reads_as_words_without_its_version_or_internal_names() {
+        // Seen in Activity > Technical details as "grant.ask@1 (Grant Ask 1)".
+        assert_eq!(human_schema_label("grant.ask@1"), "Approval request");
+        assert_eq!(human_schema_label("thermostat@1"), "Thermostat");
+        assert_eq!(human_schema_label("switch.request@1"), "Switch request");
+        assert_eq!(human_schema_label("adapter.health@1"), "Integration health");
+        assert_eq!(human_schema_label("@2"), "Update");
+    }
+}

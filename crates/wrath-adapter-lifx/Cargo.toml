@@ -1,0 +1,23 @@
+[package]
+name = "wrath-adapter-lifx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wrath integration for LIFX lights over their local network protocol."
+
+[dependencies]
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk" }
+tracing.workspace = true
+
+[dev-dependencies]
+wrath-core = { path = "../wrath-core" }
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A change to the core's kernel or grant model needs a decision record.
 #
-# Fails when crates/totem-core/src/kernel.rs or crates/totem-core/src/grant.rs changed in the
+# Fails when crates/wrath-core/src/kernel.rs or crates/wrath-core/src/grant.rs changed in the
 # range and no file under docs/decisions/ changed in the same range, unless a commit in the
 # range carries the trailer "Decision-Record: none (<reason>)" with a reason.
 #
@@ -14,7 +14,7 @@ set -euo pipefail
 base=${1-}
 head=${2:?usage: check-decision-record.sh <base> <head>}
 
-guarded=(crates/totem-core/src/kernel.rs crates/totem-core/src/grant.rs)
+guarded=(crates/wrath-core/src/kernel.rs crates/wrath-core/src/grant.rs)
 
 if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
     base=$(git merge-base origin/dev "$head" 2>/dev/null || git rev-list --max-parents=0 "$head" | tail -n 1)

@@ -1302,7 +1302,7 @@
         "type": "object"
       },
       "EventFrame": {
-        "description": "SSE data frame emitted under `event: totem` for each delivered Event.",
+        "description": "SSE data frame emitted under `event: wrath` for each delivered Event.",
         "properties": {
           "event": {
             "$ref": "#/components/schemas/Event"
@@ -2005,7 +2005,7 @@
         "type": "object"
       },
       "HubInfoResponse": {
-        "description": "Response returned by `GET /v1/hub` (no authentication).\n\nLets a client confirm it is talking to a Totem hub, and which one, before it has a token.",
+        "description": "Response returned by `GET /v1/hub` (no authentication).\n\nLets a client confirm it is talking to a Wrath hub, and which one, before it has a token.",
         "properties": {
           "api": {
             "description": "API generation (`v1`).",
@@ -2016,7 +2016,7 @@
             "type": "string"
           },
           "name": {
-            "description": "Always `Totem`.",
+            "description": "Always `Wrath`.",
             "type": "string"
           },
           "version": {
@@ -2368,11 +2368,11 @@
         "type": "object"
       },
       "Path": {
-        "description": "Validated absolute path in the Totem tree, e.g. `/zones/alpha/unit-1`.",
+        "description": "Validated absolute path in the Wrath tree, e.g. `/zones/alpha/unit-1`.",
         "type": "string"
       },
       "PathGlob": {
-        "description": "Glob pattern over Totem paths supporting exact segments, `*` (single segment),\nand trailing `/**` (recursive subtree).",
+        "description": "Glob pattern over Wrath paths supporting exact segments, `*` (single segment),\nand trailing `/**` (recursive subtree).",
         "type": "string"
       },
       "PathsResponse": {
@@ -2644,7 +2644,7 @@
       },
       "PrincipalId": {
         "$ref": "#/components/schemas/Path",
-        "description": "A principal in Totem, identified by a `Path` (e.g. `/principals/root`, `/adapters/http`)."
+        "description": "A principal in Wrath, identified by a `Path` (e.g. `/principals/root`, `/adapters/http`)."
       },
       "PrincipalKind": {
         "description": "Authoritative classification of a registered principal (C3, C4).\n\nThe bus derives event [`Origin`] strictly from the principal's registered\n`PrincipalKind` rather than trusting caller-supplied provenance.",
@@ -3752,19 +3752,19 @@
     },
     "securitySchemes": {
       "bearer_capability": {
-        "description": "Access token: the hub's own token (see `totemd token`), a member token (`totem_p_...`), or a short-lived capability token (`totem_cap_...`).",
+        "description": "Access token: the hub's own token (see `wrathd token`), a member token (`wrath_p_...`), or a short-lived capability token (`wrath_cap_...`).",
         "scheme": "bearer",
         "type": "http"
       }
     }
   },
   "info": {
-    "description": "Schema-first public client-server HTTP + SSE API for Totem. Generated directly from totem-core primitives.",
+    "description": "Schema-first public client-server HTTP + SSE API for Wrath. Generated directly from wrath-core primitives.",
     "license": {
       "identifier": "MIT OR Apache-2.0",
       "name": "MIT OR Apache-2.0"
     },
-    "title": "Totem API",
+    "title": "Wrath API",
     "version": "0.1.0"
   },
   "openapi": "3.1.0",
@@ -4776,7 +4776,7 @@
                 }
               }
             },
-            "description": "Server-Sent Events stream: `event: totem` frames are EventFrame, `event: control` frames are StreamControl"
+            "description": "Server-Sent Events stream: `event: wrath` frames are EventFrame, `event: control` frames are StreamControl"
           },
           "400": {
             "content": {
@@ -6282,7 +6282,7 @@
           {
             "description": "Refuse if the path now resolves to another device",
             "in": "header",
-            "name": "X-Totem-Expected-Device",
+            "name": "X-Wrath-Expected-Device",
             "required": false,
             "schema": {
               "format": "uuid",

@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Totem are listed here, newest first. Versions follow
+All notable changes to Wrath are listed here, newest first. Versions follow
 [Semantic Versioning](https://semver.org).
 
 ## 0.1.0 (not yet released)
@@ -9,9 +9,9 @@ The first version.
 
 ### The hub
 
-- `totemd` sets itself up on first start: configuration, data folder, access token and vault
+- `wrathd` sets itself up on first start: configuration, data folder, access token and vault
   key, with no environment variables. It listens on `127.0.0.1:8787` until you change it.
-- `totemd check`, `token`, `homekit`, `backup`, `vault` and `access` commands.
+- `wrathd check`, `token`, `homekit`, `backup`, `vault` and `access` commands.
 - An integration that fails is marked as not working, retried from 5 seconds up to every 5
   minutes, and never stops the hub. Activity history, routines and the clock no longer stop the
   hub either.
@@ -23,7 +23,7 @@ The first version.
 ### Rooms
 
 - Make, rename and remove rooms, move a device into a room or out of every room, and give a
-  device your own name or its own name back: from `totem` and the HTTP API
+  device your own name or its own name back: from `wrath` and the HTTP API
   (`POST /v1/rooms`, `PATCH` and `DELETE /v1/rooms/{id}`, `PUT /v1/devices/{id}/room`,
   `PATCH /v1/devices/{id}`). The hub's own token and `admin` and `family` members may change
   rooms; `guest` and `agent` tokens may not.
@@ -37,8 +37,8 @@ The first version.
   `home.layout@1` event at `/system/home/layout` when it starts and after every change.
 - `GET /v1/devices` gives each device `room_id`, `room_source` and `own_name`; `room` is `null`
   for a device in no room. `GET /v1/rooms` lists empty rooms too.
-- One rule decides a device's room and name everywhere: the hub, `totem`, routines ("Motion in
-  the office"), assistants, and the app through the shared `totem-routines` crate.
+- One rule decides a device's room and name everywhere: the hub, `wrath`, routines ("Motion in
+  the office"), assistants, and the app through the shared `wrath-routines` crate.
 
 ### Integrations
 
@@ -77,12 +77,12 @@ The first version.
   `{event, volume, muted}`; Frigate, Nest and UniFi Protect detections and rings stay in
   history; a utility meter on a power reading shows a total in `W` that is not energy.
 - Genie Aladdin Connect: the sign-in it reads by default is `secret://aladdin_oauth`, the name
-  `totemd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth` saves. The old
+  `wrathd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth` saves. The old
   default, `secret://vault/aladdin`, was a name the vault cannot hold, so the integration never
-  started. `totemd check` and the hub now name the setting to fix for a sign-in or key name the
+  started. `wrathd check` and the hub now name the setting to fix for a sign-in or key name the
   vault cannot hold, an `api_mode` other than `legacy_rest`, `genie_oauth2` or
   `genie_mobile`, `allowed_hosts` that leave out the service's host, and a
-  `confirm_timeout_secs` over 60. `totemd check` gives the `seal-oauth` command for a Genie
+  `confirm_timeout_secs` over 60. `wrathd check` gives the `seal-oauth` command for a Genie
   sign-in that is not saved, and an expired or missing sign-in says to sign in again.
 - Native Matter (`[matter] mode = "native"`) and native Zigbee (`[zigbee] mode = "native"`,
   connecting to a strictly local `stream_addr` serial-over-TCP EZSP bridge) modes backed by the
@@ -102,8 +102,8 @@ The first version.
 - Philips Hue keeps pinned HTTPS by default and adds an explicit `allow_insecure_http = true`
   opt-in for local `http://` bridges or emulators.
 - Helpers adds device proxies (`[[helpers.proxies]]`) with fallback targets and linear or invert
-  transforms, plus cycle detection in `totemd check`.
-- Sandboxed PsychoScript JavaScript plugins (`totem-plugin-host`) run inside the hub with
+  transforms, plus cycle detection in `wrathd check`.
+- Sandboxed PsychoScript JavaScript plugins (`wrath-plugin-host`) run inside the hub with
   manifest-checked capabilities and local verification commands.
 - Run in a real home on real equipment: Insteon, Philips Hue, Lutron Caseta, Home Assistant,
   weather, and sunrise and sunset. All other integrations (including Genie Aladdin Connect, native
@@ -118,9 +118,9 @@ The first version.
 - Actions on devices, including colors and white temperature, scenes, waits and notifications.
 - Run a routine now, with or without checking its conditions.
 - Rename a scene. Routines follow the scene by reference.
-- `totem routines add "<sentence>"` makes a routine from a sentence, read by the same reader as
-  the app, and `totem routines on`, `off` and `remove` change one. The reader is now the shared
-  `totem-routines` crate.
+- `wrath routines add "<sentence>"` makes a routine from a sentence, read by the same reader as
+  the app, and `wrath routines on`, `off` and `remove` change one. The reader is now the shared
+  `wrath-routines` crate.
 
 ### The app
 
@@ -129,37 +129,37 @@ The first version.
   on your network, and shows each integration's health in words.
 - Approvals reloaded from the hub say what they change and can be allowed.
 - The light or dark appearance is saved.
-- `apps/totem-ui/macos/bundle.sh` builds `Totem.app`.
+- `apps/wrath-ui/macos/bundle.sh` builds `Wrath.app`.
 
 ### The command line
 
-- `totem` everyday commands in the app's words: `status`, `devices`, `rooms`, `on`, `off`,
+- `wrath` everyday commands in the app's words: `status`, `devices`, `rooms`, `on`, `off`,
   `toggle`, `set`, `lock`, `unlock`, `open`, `close`, `arm`, `disarm`, `routines`, `scenes`,
-  `approvals`, `integrations`, `watch` and `completions`. The raw API moved under `totem dev`.
+  `approvals`, `integrations`, `watch` and `completions`. The raw API moved under `wrath dev`.
 - On the hub's own computer it needs no flags, and it defaults to port 8787.
 - `--json` for scripts, and documented exit codes.
-- `totem integrations` adds, changes, turns off and removes integrations, the way the app
+- `wrath integrations` adds, changes, turns off and removes integrations, the way the app
   does: `available`, `found`, `add`, `continue` and `cancel` for bridges that pair with a
   button, `settings`, `change`, `off`, `on`, `remove` and `apple-home`. Passwords come from an
   environment variable, standard input or a prompt, never from the command line.
-- `totem scenes save` saves how the devices are set now as a new scene.
-- `totem rooms add`, `rename` and `remove` (it asks before removing a room with devices;
-  `--yes` skips the question), and `totem devices move` (`--to <room>` or `--no-room`) and
-  `rename` (`--to <name>` or `--own-name`). `totem rooms` and `totem devices` show No room.
-- `totem-mcp` gives an assistant tools for devices, rooms, routines, scenes and approvals, with
+- `wrath scenes save` saves how the devices are set now as a new scene.
+- `wrath rooms add`, `rename` and `remove` (it asks before removing a room with devices;
+  `--yes` skips the question), and `wrath devices move` (`--to <room>` or `--no-room`) and
+  `rename` (`--to <name>` or `--own-name`). `wrath rooms` and `wrath devices` show No room.
+- `wrath-mcp` gives an assistant tools for devices, rooms, routines, scenes and approvals, with
   its own access token, the same approval rules, and live SEP-3415 push events and resource
   subscriptions.
 
 ### Documentation and packaging
 
-- A user guide in `docs/`, a starter configuration `totem.example.toml`, and a test that loads
+- A user guide in `docs/`, a starter configuration `wrath.example.toml`, and a test that loads
   every configuration example in the docs with the hub's own configuration loader.
 - The README is a set of steps to set up a home from the command line, with a short list of
   the most used integrations; `docs/integrations.md` opens with an index of all of them.
-  Tests check both lists against the hub's catalog, and parse every `totem` and `totemd`
+  Tests check both lists against the hub's catalog, and parse every `wrath` and `wrathd`
   command the docs show with the real command-line definitions.
 - A root `install` script for macOS and Linux (detecting architecture, verifying SHA-256
-  checksums, installing `~/.totem` atomically, and optionally installing signed `Totem.app` with
+  checksums, installing `~/.wrath` atomically, and optionally installing signed `Wrath.app` with
   `--app`), plus a Docker image, Compose file, and `deploy/install.sh` / `deploy/uninstall.sh` for
   a systemd service.
 - License files, a security policy and a continuous integration workflow.

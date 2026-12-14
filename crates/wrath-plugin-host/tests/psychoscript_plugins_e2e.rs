@@ -1,0 +1,1544 @@
+//! The plugins under `examples/plugins/`, each two files (`plugin.toml` and a plain
+//! JavaScript `codec.js`), run by the host engine against fake devices on loopback: real
+//! datagrams through the host's UDP broker, real HTTP through the vault's egress broker, and a
+//! real bus whose hub decides what is Critical. No plugin here has a line of Rust.
+
+mod hub;
+mod support;
+
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use support::{kasa_decrypt, kasa_encrypt, FakeNuki, FakeShelly, FakeWiz};
+use tokio::net::{TcpListener, UdpSocket};
+use wrath_adapter_vault::egress::{digest_response, parse_digest_challenge, EgressOptions};
+use wrath_adapter_vault::{EgressBroker, SecretEntry, SecretKind, SecretValue, VaultStore};
+use wrath_core::{EgressRule, PrincipalId, SandboxCapability};
+use wrath_plugin_host::codec::{CodecContext, CodecRequest, CodecRunner, Command, Device};
+use wrath_plugin_host::engine::{PluginAdapter, Target};
+use wrath_plugin_host::kv::MemoryKv;
+use wrath_plugin_host::manifest::Derived;
+use wrath_plugin_host::package::{load_plugin, LoadedPlugin};
+use wrath_plugin_host::replies::{lint, replay, Replies};
+use wrath_plugin_host::transport::{HostTransport, Reply, Transport, TransportError, Wire};
+use wrath_plugin_host::udp::{UdpLanBroker, UdpLanPolicy};
+
+const WAIT: Duration = Duration::from_secs(5);
+const LOOPBACK: &[&str] = &["127.0.0.0/8", "192.168.0.0/16"];
+
+fn example(id: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/plugins")
+        .join(id)
+}
+
+/// An example plugin copied to a scratch folder with `edit` applied to its manifest (a fake
+/// device's port), loaded to reach loopback.
+fn load_with(id: &str, edit: &[(&str, &str)]) -> LoadedPlugin {
+    let dir = std::env::temp_dir().join(format!(
+        "wrath-plugin-e2e-{id}-{}-{}",
+        std::process::id(),
+        COPIES.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut manifest = std::fs::read_to_string(example(id).join("plugin.toml")).unwrap();
+    for (from, to) in edit {
+        assert!(manifest.contains(from), "{id}'s plugin.toml has {from}");
+        manifest = manifest.replace(from, to);
+    }
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    std::fs::copy(example(id).join("codec.js"), dir.join("codec.js")).unwrap();
+    let loaded = load_plugin(&dir, Some(LOOPBACK)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    loaded
+}
+
+static COPIES: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn every_example_is_two_small_files_that_replay_their_recorded_replies() {
+    for id in [
+        "wiz",
+        "shelly",
+        "govee-cloud",
+        "kasa",
+        "nuki",
+        "ecobee",
+        "came-connect",
+        "ring",
+    ] {
+        let loaded = load_plugin(&example(id), None).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let codec_lines = loaded.files.codec_text.lines().count();
+        let manifest_lines = loaded.files.manifest_text.lines().count();
+        let (max_codec, max_manifest) = match id {
+            "ecobee" => (75, 40),
+            "came-connect" => (65, 55),
+            "ring" => (65, 40),
+            _ => (65, 32),
+        };
+        assert!(
+            (30..=max_codec).contains(&codec_lines),
+            "{id}: codec.js has {codec_lines} lines"
+        );
+        assert!(
+            (18..=max_manifest).contains(&manifest_lines),
+            "{id}: plugin.toml has {manifest_lines} lines"
+        );
+        let text = std::fs::read_to_string(example(id).join("tests/replies.toml")).unwrap();
+        let replies = Replies::parse(&text).unwrap();
+        let problems = lint(&loaded.derived, &loaded.codec, &replies);
+        assert!(problems.is_empty(), "{id}: {problems:#?}");
+        let report = replay(&loaded.derived, &loaded.codec, &replies);
+        assert!(report.ok(), "{id}: {:#?}", report.failures);
+        assert!(report.passed >= 5, "{id}: only {} cases", report.passed);
+    }
+    let kasa = std::fs::read_to_string(example("kasa").join("codec.js")).unwrap();
+    assert!(
+        kasa.lines().count() <= 60,
+        "Kasa's codec.js, XOR included, fits in 60 lines"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Determinism
+// ---------------------------------------------------------------------------------------------
+
+fn sample_device(profile: &str, id: &str, data: Value) -> Device {
+    Device {
+        id: id.into(),
+        slug: id.to_ascii_lowercase(),
+        profile: profile.into(),
+        host: None,
+        name: id.into(),
+        data,
+    }
+}
+
+fn outputs(loaded: &LoadedPlugin, clock: &psychoscript::TestClock, seed: u64) -> Vec<CodecRequest> {
+    loaded.codec.set_test_clock(Some(clock.clone()));
+    let ctx = CodecContext {
+        now_ms: 0,
+        random_seed: seed,
+    };
+    let dev = sample_device("color", "AB:CD", json!({ "sku": "H6008" }));
+    let mut out = vec![loaded.codec.poll_request(&dev, &ctx).unwrap()];
+    for (trait_name, payload) in [
+        ("switch", json!({ "on": true })),
+        ("brightness", json!({ "level": 0.42 })),
+        ("color", json!({ "hue": 33.0, "saturation": 0.5 })),
+    ] {
+        let cmd = Command {
+            current: None,
+            trait_name: trait_name.into(),
+            payload,
+        };
+        out.push(loaded.codec.encode_command(&dev, &cmd, &ctx).unwrap());
+    }
+    out
+}
+
+#[test]
+fn the_same_clock_and_seed_give_byte_identical_requests() {
+    let clock = psychoscript::TestClock::new(1_700_000_000_000);
+    let first = outputs(&load_with("govee-cloud", &[]), &clock, 7);
+    let second = outputs(&load_with("govee-cloud", &[]), &clock, 7);
+    assert_eq!(
+        first, second,
+        "two codecs, one clock and one seed: the same bytes"
+    );
+    let other = outputs(&load_with("govee-cloud", &[]), &clock, 8);
+    assert_ne!(first, other, "the seed is the only chance a codec has");
+
+    // A codec that reads the time sees the host's clock, and only it.
+    let derived = load_with("nuki", &[]).derived;
+    let codec = wrath_plugin_host::PsychoScriptCodec::compile(
+        r#"
+function identify(reply) { return []; }
+function poll(dev) { return { path: "/t", query: { now: Date.now(), r: Math.floor(Math.random() * 1e9) } }; }
+function decodeState(dev, reply) { return null; }
+function encodeCommand(dev, cmd) { return null; }
+"#,
+        &derived,
+    )
+    .unwrap();
+    let dev = sample_device("lock", "x", Value::Null);
+    let ask = |seed| {
+        codec.poll_request(
+            &dev,
+            &CodecContext {
+                now_ms: 5,
+                random_seed: seed,
+            },
+        )
+    };
+    assert_eq!(ask(1), ask(1));
+    let Some(CodecRequest::Http(call)) = ask(1) else {
+        panic!("an HTTP poll")
+    };
+    assert_eq!(
+        call.query[0],
+        ("now".to_string(), "5".to_string()),
+        "Date reads the host's time"
+    );
+    let test_clock = psychoscript::TestClock::new(1_000);
+    codec.set_test_clock(Some(test_clock.clone()));
+    let Some(CodecRequest::Http(before)) = ask(1) else {
+        panic!()
+    };
+    test_clock.adjust(250);
+    let Some(CodecRequest::Http(after)) = ask(1) else {
+        panic!()
+    };
+    assert_eq!(before.query[0].1, "1000");
+    assert_eq!(
+        after.query[0].1, "1250",
+        "a test clock moves only when the test moves it"
+    );
+    assert_eq!(
+        before.query[1], after.query[1],
+        "the same seed, the same random number"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// UDP: WiZ and Kasa
+// ---------------------------------------------------------------------------------------------
+
+async fn serve_udp(answer: impl FnMut(&[u8]) -> Vec<Vec<u8>> + Send + 'static) -> u16 {
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let port = socket.local_addr().unwrap().port();
+    let answer = Arc::new(Mutex::new(answer));
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            let replies = (answer.lock())(&buf[..n]);
+            for (i, reply) in replies.into_iter().enumerate() {
+                if i == 0 {
+                    let _ = socket.send_to(&reply, from).await;
+                } else {
+                    // A late duplicate, after the hub already has its answer.
+                    let socket = Arc::clone(&socket);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let _ = socket.send_to(&reply, from).await;
+                    });
+                }
+            }
+        }
+    });
+    port
+}
+
+async fn udp_broker(derived: &Derived) -> Arc<UdpLanBroker> {
+    let policy = UdpLanPolicy::from_capabilities(&derived.capabilities).unwrap();
+    Arc::new(
+        UdpLanBroker::bind_on(policy, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap()
+            .with_broadcast_address(Ipv4Addr::LOCALHOST)
+            .unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wiz_is_found_read_and_changed_and_a_late_reply_is_drained() {
+    let bulb = Arc::new(Mutex::new(FakeWiz::new("a8bb50000001", "ESP01_SHRGB_03")));
+    let device = Arc::clone(&bulb);
+    let port = serve_udp(move |datagram| {
+        let mut bulb = device.lock();
+        let reply = bulb.answer(datagram).into_iter().collect::<Vec<_>>();
+        // Every setPilot is acknowledged twice: the second arrives late.
+        if datagram.windows(8).any(|w| w == b"setPilot") {
+            reply.iter().cloned().chain(reply.iter().cloned()).collect()
+        } else {
+            reply
+        }
+    })
+    .await;
+    let loaded = load_with("wiz", &[("port = 38899", &format!("port = {port}"))]);
+    let broker = udp_broker(&loaded.derived).await;
+    let (adapter, ticks) = PluginAdapter::new(
+        loaded.derived.clone(),
+        "0.1.0",
+        loaded.codec.clone(),
+        Arc::new(HostTransport::udp(Arc::clone(&broker))),
+        Arc::new(MemoryKv::new()),
+        Vec::new(),
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_discovery_wait(Duration::from_millis(200))
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+
+    ticks.tick().await; // discovery by broadcast
+    let name = harness
+        .next_fact_matching("/wiz/**", hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(name.path.as_str(), "/wiz/a8bb50000001");
+    ticks.tick().await; // poll
+    let off = harness
+        .next_fact_matching("/wiz/a8bb50000001", hub::schema("switch@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(off.payload, json!({ "on": false }));
+
+    let path = "/wiz/a8bb50000001";
+    let on = harness
+        .request(path, hub::schema("switch@1"), json!({ "on": true }))
+        .await
+        .unwrap();
+    assert_eq!(
+        on.payload,
+        json!({ "on": true }),
+        "the bulb's own read-back"
+    );
+    let dim = harness
+        .request(path, hub::schema("brightness@1"), json!({ "level": 0.01 }))
+        .await
+        .unwrap();
+    assert_eq!(
+        dim.payload,
+        json!({ "level": 0.1 }),
+        "WiZ floors at 10%, and the answer says so"
+    );
+    let warm = harness
+        .request(path, hub::schema("color_temp@1"), json!({ "kelvin": 2700 }))
+        .await
+        .unwrap();
+    assert_eq!(warm.payload, json!({ "kelvin": 2700 }));
+    let green = harness
+        .request(
+            path,
+            hub::schema("color@1"),
+            json!({ "hue": 120.0, "saturation": 1.0 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(green.payload, json!({ "hue": 120, "saturation": 1 }));
+    assert_eq!(bulb.lock().rgb, Some([0, 255, 0]));
+
+    // The late duplicate of the last setPilot lands on the hub's socket; the next poll drops it
+    // before sending, and reads the bulb's real state.
+    let drained = broker.drained();
+    broker.queued().await.unwrap();
+    ticks.tick().await;
+    assert!(
+        broker.drained() > drained,
+        "the late reply was drained, not taken as an answer"
+    );
+    let after = harness
+        .request(path, hub::schema("switch@1"), json!({ "on": false }))
+        .await
+        .unwrap();
+    assert_eq!(after.payload, json!({ "on": false }));
+}
+
+/// A Kasa plug or power strip on loopback, speaking the XOR protocol.
+#[derive(Clone)]
+struct FakeKasaDevice {
+    sysinfo: Value,
+    relay: Arc<Mutex<Vec<u8>>>,
+}
+
+impl FakeKasaDevice {
+    fn answer(&self, datagram: &[u8]) -> Vec<Vec<u8>> {
+        let Ok(request) = serde_json::from_slice::<Value>(&kasa_decrypt(datagram)) else {
+            return Vec::new();
+        };
+        let mut relay = self.relay.lock();
+        if let Some(state) = request
+            .pointer("/system/set_relay_state/state")
+            .and_then(Value::as_u64)
+        {
+            let child = request
+                .pointer("/context/child_ids/0")
+                .and_then(Value::as_str);
+            let index = match (child, self.sysinfo.get("children")) {
+                (Some(id), Some(Value::Array(children))) => children
+                    .iter()
+                    .position(|c| c["id"] == json!(id))
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            relay[index] = state as u8;
+            return vec![kasa_encrypt(
+                br#"{"system":{"set_relay_state":{"err_code":0}}}"#,
+            )];
+        }
+        let mut info = self.sysinfo.clone();
+        match info.get_mut("children") {
+            Some(Value::Array(children)) => {
+                for (child, state) in children.iter_mut().zip(relay.iter()) {
+                    child["state"] = json!(state);
+                }
+            }
+            _ => info["relay_state"] = json!(relay[0]),
+        }
+        let watts = if relay[0] == 1 { 12_500 } else { 0 };
+        let out = json!({ "system": { "get_sysinfo": info }, "emeter": { "get_realtime": { "power_mw": watts, "total_wh": 1_500 } } });
+        vec![kasa_encrypt(out.to_string().as_bytes())]
+    }
+}
+
+async fn kasa_hub(
+    device: FakeKasaDevice,
+) -> (
+    wrath_adapter_sdk::testing::TestHarness,
+    wrath_plugin_host::TickHandle,
+) {
+    let port = serve_udp(move |d| device.answer(d)).await;
+    let loaded = load_with("kasa", &[("port = 9999", &format!("port = {port}"))]);
+    let broker = udp_broker(&loaded.derived).await;
+    let (adapter, ticks) = PluginAdapter::new(
+        loaded.derived.clone(),
+        "0.1.0",
+        loaded.codec.clone(),
+        Arc::new(HostTransport::udp(broker)),
+        Arc::new(MemoryKv::new()),
+        Vec::new(),
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_discovery_wait(Duration::from_millis(200))
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    (harness, ticks)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kasa_answers_its_xor_probe_and_switches_a_plug_and_one_outlet_of_a_strip() {
+    // A metered plug.
+    let relay = Arc::new(Mutex::new(vec![1]));
+    let plug = FakeKasaDevice {
+        sysinfo: json!({ "deviceId": "8006ABCD", "alias": "Kettle", "feature": "TIM:ENE" }),
+        relay: Arc::clone(&relay),
+    };
+    let (harness, ticks) = kasa_hub(plug).await;
+    ticks.tick().await;
+    let name = harness
+        .next_fact_matching("/kasa/**", hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(
+        (name.path.as_str(), &name.payload),
+        ("/kasa/d-8006abcd", &json!({ "name": "Kettle" }))
+    );
+    ticks.tick().await;
+    let power = harness
+        .next_fact_matching("/kasa/d-8006abcd", hub::schema("power@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(power.payload, json!({ "watts": 12.5 }));
+    let off = harness
+        .request(
+            "/kasa/d-8006abcd",
+            hub::schema("switch@1"),
+            json!({ "on": false }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(off.payload, json!({ "on": false }));
+    assert_eq!(*relay.lock(), vec![0]);
+
+    // A power strip: each outlet is its own Thing, switched by its child id.
+    let outlets = Arc::new(Mutex::new(vec![1, 0]));
+    let strip = FakeKasaDevice {
+        sysinfo: json!({ "deviceId": "8006STRIP", "alias": "Desk", "children": [
+            { "id": "8006STRIP00", "alias": "Lamp" }, { "id": "8006STRIP01", "alias": "Fan" } ] }),
+        relay: Arc::clone(&outlets),
+    };
+    let (harness, ticks) = kasa_hub(strip).await;
+    ticks.tick().await;
+    ticks.tick().await;
+    let fan = harness
+        .next_fact_matching("/kasa/d-8006strip01", hub::schema("switch@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(fan.payload, json!({ "on": false }));
+    let on = harness
+        .request(
+            "/kasa/d-8006strip01",
+            hub::schema("switch@1"),
+            json!({ "on": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(on.payload, json!({ "on": true }));
+    assert_eq!(*outlets.lock(), vec![1, 1], "only the Fan outlet changed");
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP: Shelly, Nuki and Govee
+// ---------------------------------------------------------------------------------------------
+
+const PASSWORD: &str = "shelly-password";
+const TOKEN: &str = "nuki-bridge-token";
+const API_KEY: &str = "govee-api-key-from-the-vault";
+const CHALLENGE: &str =
+    "Digest qop=\"auth\", realm=\"shellyplus2pm-a8032ab1\", nonce=\"6521a9f0\", algorithm=SHA-256";
+
+async fn listen(router: Router) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    port
+}
+
+fn vault_broker(plugin: &str, secret: &str, value: &str) -> Arc<EgressBroker> {
+    let store = Arc::new(VaultStore::in_memory());
+    store
+        .put(SecretEntry::new(
+            PrincipalId::new(format!("/adapters/{plugin}")).unwrap(),
+            secret,
+            vec!["127.0.0.1".to_string()],
+            SecretKind::StaticToken,
+            SecretValue::from_utf8(value),
+            None,
+        ))
+        .unwrap();
+    Arc::new(EgressBroker::new(store))
+}
+
+#[derive(Clone)]
+struct Shelly {
+    fake: Arc<Mutex<FakeShelly>>,
+    statuses: Arc<AtomicUsize>,
+    unauthorised: Arc<AtomicUsize>,
+}
+
+fn digest_ok(headers: &HeaderMap) -> bool {
+    let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let params: HashMap<String, String> = auth
+        .trim_start_matches("Digest ")
+        .split(", ")
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.trim_matches('"').to_string()))
+        .collect();
+    let challenge = parse_digest_challenge(CHALLENGE).unwrap();
+    let expected = digest_response(
+        &challenge,
+        "GET",
+        &params["uri"],
+        &params["username"],
+        PASSWORD,
+        &params["nc"],
+        &params["cnonce"],
+    );
+    params["username"] == "admin" && expected.as_deref() == Some(params["response"].as_str())
+}
+
+async fn shelly_rpc(
+    State(server): State<Shelly>,
+    AxumPath(method): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !digest_ok(&headers) {
+        server.unauthorised.fetch_add(1, Ordering::SeqCst);
+        return (
+            StatusCode::UNAUTHORIZED,
+            [("www-authenticate", CHALLENGE)],
+            "",
+        )
+            .into_response();
+    }
+    if method == "Shelly.GetStatus" {
+        server.statuses.fetch_add(1, Ordering::SeqCst);
+    }
+    Json(server.fake.lock().rpc(&method, &query)).into_response()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shelly_answers_digest_on_the_hub_reads_once_per_tick_and_its_shutter_waits_for_a_person() {
+    let server = Shelly {
+        fake: Arc::new(Mutex::new(FakeShelly::new("a8032ab1"))),
+        statuses: Arc::default(),
+        unauthorised: Arc::default(),
+    };
+    let port = listen(
+        Router::new()
+            .route("/rpc/{method}", get(shelly_rpc))
+            .with_state(server.clone()),
+    )
+    .await;
+    let loaded = load_with(
+        "shelly",
+        &[("[http]\nauth", &format!("[http]\nport = {port}\nauth"))],
+    );
+    let transport = Arc::new(HostTransport::http(
+        vault_broker("shelly", "password", PASSWORD),
+        loaded.derived.adapter_manifest("0.1.0"),
+        loaded.derived.egress_options(),
+    ));
+    let (adapter, ticks) = PluginAdapter::new(
+        loaded.derived.clone(),
+        "0.1.0",
+        loaded.codec.clone(),
+        transport,
+        Arc::new(MemoryKv::new()),
+        vec![Target::new("Hall", "127.0.0.1")],
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+
+    ticks.tick().await; // discovery
+    assert_eq!(server.statuses.load(Ordering::SeqCst), 1);
+    assert!(
+        server.unauthorised.load(Ordering::SeqCst) >= 1,
+        "the first try carries no password"
+    );
+    let before = server.statuses.load(Ordering::SeqCst);
+    ticks.tick().await; // one poll for three channels
+    assert_eq!(
+        server.statuses.load(Ordering::SeqCst) - before,
+        1,
+        "one Shelly.GetStatus per tick"
+    );
+    let power = harness
+        .next_fact_matching("/shelly/a8032ab1-switch0", hub::schema("power@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(power.payload, json!({ "watts": 0 }));
+    let on = harness
+        .request(
+            "/shelly/a8032ab1-switch1",
+            hub::schema("switch@1"),
+            json!({ "on": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(on.payload, json!({ "on": true }));
+    assert_eq!(server.fake.lock().outputs, [false, true]);
+
+    // cover@1 is Critical in the hub's table, not by anything the plugin says.
+    let sam = hub::family_member(&harness, "/shelly");
+    let pending = harness
+        .assert_ask_required(
+            &sam,
+            "/shelly/a8032ab1-cover0",
+            hub::schema("cover@1"),
+            json!({ "position": 1.0 }),
+        )
+        .await;
+    assert_eq!(
+        server.fake.lock().cover_state,
+        "closed",
+        "nothing moves before the approval"
+    );
+    let opening = pending.approve().await.unwrap();
+    assert_eq!(
+        opening.payload,
+        json!({ "state": "opening", "position": 0 })
+    );
+}
+
+#[derive(Clone)]
+struct Bridge {
+    fake: Arc<Mutex<FakeNuki>>,
+    lists: Arc<AtomicUsize>,
+    tokens: Arc<Mutex<Vec<String>>>,
+}
+
+fn token_ok(bridge: &Bridge, query: &HashMap<String, String>) -> bool {
+    bridge
+        .tokens
+        .lock()
+        .push(query.get("token").cloned().unwrap_or_default());
+    query.get("token").map(String::as_str) == Some(TOKEN)
+}
+
+async fn nuki_list(
+    State(bridge): State<Bridge>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !token_ok(&bridge, &query) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    bridge.lists.fetch_add(1, Ordering::SeqCst);
+    Json(bridge.fake.lock().list()).into_response()
+}
+
+async fn nuki_action(
+    State(bridge): State<Bridge>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !token_ok(&bridge, &query) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let id = query["nukiId"].parse().unwrap();
+    let action = query["action"].parse().unwrap();
+    Json(bridge.fake.lock().lock_action(id, action)).into_response()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nuki_gets_its_token_from_the_vault_on_a_non_80_port_and_a_lock_waits_for_a_person() {
+    let bridge = Bridge {
+        fake: Arc::new(Mutex::new(FakeNuki {
+            locks: vec![(11, "Front".into(), 3, 80), (12, "Back".into(), 1, 55)],
+            jammed: false,
+        })),
+        lists: Arc::default(),
+        tokens: Arc::default(),
+    };
+    let router = Router::new()
+        .route("/list", get(nuki_list))
+        .route("/lockAction", get(nuki_action))
+        .with_state(bridge.clone());
+    let port = listen(router).await;
+    assert_ne!(port, 80);
+    let loaded = load_with("nuki", &[("port = 8080", &format!("port = {port}"))]);
+    assert!(
+        loaded.derived.http.cleartext,
+        "the token crosses the LAN as the device demands"
+    );
+    assert_eq!(
+        loaded.derived.http.query.get("token").map(String::as_str),
+        Some("secret://token")
+    );
+    let transport = Arc::new(HostTransport::http(
+        vault_broker("nuki", "token", TOKEN),
+        loaded.derived.adapter_manifest("0.1.0"),
+        loaded.derived.egress_options(),
+    ));
+    let (adapter, ticks) = PluginAdapter::new(
+        loaded.derived.clone(),
+        "0.1.0",
+        loaded.codec.clone(),
+        transport,
+        Arc::new(MemoryKv::new()),
+        vec![Target::new("Bridge", "127.0.0.1")],
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+
+    ticks.tick().await;
+    let name = harness
+        .next_fact_matching("/nuki/nuki-11", hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(name.payload, json!({ "name": "Front" }));
+    let lists = bridge.lists.load(Ordering::SeqCst);
+    ticks.tick().await;
+    assert_eq!(
+        bridge.lists.load(Ordering::SeqCst) - lists,
+        1,
+        "/list once for two locks"
+    );
+    let battery = harness
+        .next_fact_matching("/nuki/nuki-12", hub::schema("battery@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(battery.payload, json!({ "level": 55 }));
+
+    let sam = hub::family_member(&harness, "/nuki");
+    let pending = harness
+        .assert_ask_required(
+            &sam,
+            "/nuki/nuki-11",
+            hub::schema("lock@1"),
+            json!({ "locked": true }),
+        )
+        .await;
+    assert_eq!(
+        bridge.fake.lock().locks[0].2,
+        3,
+        "still unlocked before the approval"
+    );
+    let locked = pending.approve().await.unwrap();
+    assert_eq!(locked.payload, json!({ "locked": true, "state": "locked" }));
+    assert_eq!(bridge.fake.lock().locks[0].2, 1);
+    let tokens = bridge.tokens.lock().clone();
+    assert!(
+        !tokens.is_empty() && tokens.iter().all(|t| t == TOKEN),
+        "every call carried the vault's token"
+    );
+}
+
+/// The Govee cloud, faked on loopback. The real broker injects the header from the vault; only
+/// the last hop is moved: `https://openapi.api.govee.com` is sent to the fake instead, because
+/// the broker never lets a cloud host resolve to this machine.
+struct ToFakeCloud {
+    broker: Arc<EgressBroker>,
+    manifest: wrath_core::AdapterManifest,
+    options: EgressOptions,
+    port: u16,
+    seen: Arc<Mutex<Vec<Wire>>>,
+}
+
+#[async_trait]
+impl Transport for ToFakeCloud {
+    async fn exchange(&self, wire: &Wire, timeout: Duration) -> Result<Reply, TransportError> {
+        self.seen.lock().push(wire.clone());
+        let Wire::Http {
+            method,
+            url,
+            headers,
+            body,
+        } = wire
+        else {
+            return Err(TransportError::Denied("not HTTP".into()));
+        };
+        let url = url.replace(
+            "https://openapi.api.govee.com",
+            &format!("http://127.0.0.1:{}", self.port),
+        );
+        let request = wrath_adapter_vault::EgressRequest {
+            method: method.clone(),
+            url,
+            headers: headers.clone(),
+            body: body.clone(),
+            timeout_ms: Some(timeout.as_millis() as u64),
+        };
+        self.broker
+            .execute_with(&self.manifest, request, &self.options)
+            .await
+            .map(|r| Reply::Http {
+                status: r.status,
+                body: r.body,
+            })
+            .map_err(|e| TransportError::Unreachable(e.to_string()))
+    }
+
+    async fn broadcast(
+        &self,
+        _: u16,
+        _: &[u8],
+        _: Duration,
+    ) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
+        Err(TransportError::Denied(
+            "a cloud plugin does not broadcast".into(),
+        ))
+    }
+}
+
+#[derive(Clone, Default)]
+struct Cloud {
+    keys: Arc<Mutex<Vec<String>>>,
+    on: Arc<Mutex<bool>>,
+    controls: Arc<Mutex<Vec<Value>>>,
+}
+
+fn key_of(cloud: &Cloud, headers: &HeaderMap) -> bool {
+    let key = headers
+        .get("govee-api-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    cloud.keys.lock().push(key.clone());
+    key == API_KEY
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn govee_gets_its_api_key_header_from_the_vault_and_answers_from_the_command() {
+    let cloud = Cloud::default();
+    let router = Router::new()
+        .route(
+            "/router/api/v1/user/devices",
+            get(|State(cloud): State<Cloud>, headers: HeaderMap| async move {
+                if !key_of(&cloud, &headers) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                Json(json!({ "code": 200, "data": [{ "sku": "H5080", "device": "11:22:33:44", "deviceName": "Kettle plug",
+                    "capabilities": [{ "instance": "powerSwitch" }] }] })).into_response()
+            }),
+        )
+        .route(
+            "/router/api/v1/device/state",
+            post(|State(cloud): State<Cloud>, headers: HeaderMap| async move {
+                if !key_of(&cloud, &headers) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                let on = u8::from(*cloud.on.lock());
+                Json(json!({ "payload": { "capabilities": [{ "instance": "online", "state": { "value": true } },
+                    { "instance": "powerSwitch", "state": { "value": on } }] } })).into_response()
+            }),
+        )
+        .route(
+            "/router/api/v1/device/control",
+            post(|State(cloud): State<Cloud>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                if !key_of(&cloud, &headers) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                *cloud.on.lock() = body.pointer("/payload/capability/value") == Some(&json!(1));
+                cloud.controls.lock().push(body);
+                Json(json!({ "code": 200 })).into_response()
+            }),
+        )
+        .with_state(cloud.clone());
+    let port = listen(router).await;
+    let loaded = load_with("govee-cloud", &[]);
+    let mut manifest = loaded.derived.adapter_manifest("0.1.0");
+    for cap in &mut manifest.sandbox {
+        if matches!(cap, SandboxCapability::Egress(_)) {
+            *cap = SandboxCapability::Egress(EgressRule::LocalOnly {
+                cidrs: vec!["127.0.0.0/8".into()],
+            });
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let transport = Arc::new(ToFakeCloud {
+        broker: vault_broker("govee-cloud", "api_key", API_KEY),
+        manifest,
+        options: EgressOptions::plugin(None, true),
+        port,
+        seen: Arc::clone(&seen),
+    });
+    let (adapter, ticks) = PluginAdapter::new(
+        loaded.derived.clone(),
+        "0.1.0",
+        loaded.codec.clone(),
+        transport,
+        Arc::new(MemoryKv::new()),
+        Vec::new(),
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+
+    ticks.tick().await; // discovery through the cloud
+    let name = harness
+        .next_fact_matching("/govee-cloud/**", hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(name.payload, json!({ "name": "Kettle plug" }));
+    let path = name.path.as_str().to_string();
+    ticks.tick().await; // poll
+    let off = harness
+        .next_fact_matching(&path, hub::schema("switch@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(off.payload, json!({ "on": false }));
+    let on = harness
+        .request(&path, hub::schema("switch@1"), json!({ "on": true }))
+        .await
+        .unwrap();
+    assert_eq!(
+        on.payload,
+        json!({ "on": true }),
+        "confirm = false: answered from the command"
+    );
+    assert!(*cloud.on.lock());
+    let control = cloud.controls.lock()[0].clone();
+    assert_eq!(
+        control["payload"]["capability"]["instance"],
+        json!("powerSwitch")
+    );
+    assert!(control["requestId"].as_str().unwrap().starts_with("wrath-"));
+
+    let keys = cloud.keys.lock().clone();
+    assert!(
+        keys.len() >= 3 && keys.iter().all(|k| k == API_KEY),
+        "every call carried the vault's key: {keys:?}"
+    );
+    for wire in seen.lock().iter() {
+        let Wire::Http { headers, .. } = wire else {
+            panic!()
+        };
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "Govee-API-Key" && v == "secret://api_key"),
+            "the engine and the codec only ever held the name of the key: {headers:?}"
+        );
+    }
+}
+
+#[path = "support/oauth.rs"]
+mod oauth;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oauth_plugins_receive_only_redacted_api_replies_and_confirm_their_commands() {
+    use wrath_adapter_vault::{OAuthCredential, PkceBootstrap};
+    use wrath_plugin_host::manifest::OAUTH_ACCESS;
+
+    let (origin, cloud) = oauth::start().await;
+    for (id, base, path, schema) in [
+        ("ecobee", oauth::ECOBEE, "/ecobee/d-101", "thermostat@1"),
+        ("came-connect", oauth::CAME, "/came-connect/d-42", "cover@1"),
+    ] {
+        let loaded = load_with(id, &[(base, &origin)]);
+        let derived = &loaded.derived;
+        let plan = derived.http.oauth.as_ref().unwrap();
+        let gate = plan.bootstrap.is_some();
+        let broker = Arc::new(EgressBroker::with_http_oauth(Arc::new(
+            VaultStore::in_memory(),
+        )));
+        broker
+            .oauth()
+            .store_credential(
+                derived.principal(),
+                OAUTH_ACCESS,
+                OAuthCredential {
+                    token_url: plan.token_url.clone(),
+                    token_auth: plan.token_auth,
+                    client_id: if gate { "app" } else { "test-key" }.into(),
+                    client_secret: gate.then(|| SecretValue::from_utf8("private")),
+                    pkce_bootstrap: plan.bootstrap.as_ref().map(|p| PkceBootstrap {
+                        auth_code_url: p.auth_code_url.clone(),
+                        redirect_uri: p.redirect_uri.clone(),
+                        username: "tester".into(),
+                        password: SecretValue::from_utf8("test-password"),
+                    }),
+                    refresh_token: (!gate).then(|| SecretValue::from_utf8("test-initial")),
+                    access_token: SecretValue::new(Vec::new()),
+                    allowed_hosts: vec!["127.0.0.1".into()],
+                    expires_at: None,
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
+        let transport = HostTransport::http(
+            broker,
+            derived.adapter_manifest("0.1.0"),
+            derived.egress_options(),
+        );
+        let (adapter, ticks) = PluginAdapter::new(
+            derived.clone(),
+            "0.1.0",
+            loaded.codec,
+            Arc::new(transport),
+            Arc::new(MemoryKv::new()),
+            vec![],
+        )
+        .unwrap()
+        .with_clock(hub::clock())
+        .with_manual_ticks();
+        let harness = hub::hub();
+        harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+        ticks.tick().await;
+        let name = harness
+            .next_fact_matching(path, hub::schema("name@1"), WAIT)
+            .await
+            .unwrap();
+        assert_eq!(name.payload["name"], "[REDACTED]");
+        ticks.tick().await;
+        let fact = harness
+            .next_fact_matching(path, hub::schema(schema), WAIT)
+            .await
+            .unwrap();
+        if gate {
+            assert_eq!(fact.payload["state"], "closed");
+            let member = hub::family_member(&harness, "/came-connect");
+            // The numbers are the gate's own: this one opens on 3, which no plugin assumed.
+            for (action, state, number) in [
+                ("open", "opening", 3),
+                ("stop", "stopped", 129),
+                ("close", "closing", 5),
+            ] {
+                let answer = harness
+                    .assert_ask_required(
+                        &member,
+                        path,
+                        hub::schema(schema),
+                        json!({"action":action}),
+                    )
+                    .await
+                    .approve()
+                    .await
+                    .unwrap();
+                assert_eq!(answer.payload["state"], state, "{answer:?}");
+                assert_eq!(cloud.gate_command.load(Ordering::SeqCst), number);
+            }
+        } else {
+            assert_eq!(fact.payload["current_celsius"], 21.2);
+            let answer = harness
+                .request(path, hub::schema(schema), json!({"target_celsius":21.5}))
+                .await
+                .unwrap();
+            assert_eq!(answer.payload["target_celsius"], 21.5);
+        }
+    }
+    assert_eq!(cloud.codes.load(Ordering::SeqCst), 1);
+    assert_eq!(cloud.refreshes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_arrives_while_the_grant_rotates_does_not_lose_the_new_grant() {
+    use wrath_adapter_vault::OAuthCredential;
+    use wrath_plugin_host::manifest::OAUTH_ACCESS;
+
+    let (origin, cloud) = oauth::start().await;
+    let loaded = load_with("ecobee", &[(oauth::ECOBEE, &origin)]);
+    let derived = &loaded.derived;
+    let plan = derived.http.oauth.as_ref().unwrap();
+    let broker = Arc::new(EgressBroker::with_http_oauth(Arc::new(
+        VaultStore::in_memory(),
+    )));
+    broker
+        .oauth()
+        .store_credential(
+            derived.principal(),
+            OAUTH_ACCESS,
+            OAuthCredential {
+                token_url: plan.token_url.clone(),
+                token_auth: plan.token_auth,
+                client_id: "test-key".into(),
+                client_secret: None,
+                pkce_bootstrap: None,
+                refresh_token: Some(SecretValue::from_utf8("test-initial")),
+                access_token: SecretValue::new(Vec::new()),
+                allowed_hosts: vec!["127.0.0.1".into()],
+                expires_at: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
+    let transport = HostTransport::http(
+        broker.clone(),
+        derived.adapter_manifest("0.1.0"),
+        derived.egress_options(),
+    );
+    let (adapter, ticks) = PluginAdapter::new(
+        derived.clone(),
+        "0.1.0",
+        loaded.codec,
+        Arc::new(transport),
+        Arc::new(MemoryKv::new()),
+        vec![],
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    let path = "/ecobee/d-101";
+    ticks.tick().await;
+    harness
+        .next_fact_matching(path, hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+
+    // The next poll rotates the grant: the service retires the old one at once and keeps
+    // its answer back, so the new grant exists only in a reply that has not arrived.
+    cloud.rotate_slowly.store(true, Ordering::SeqCst);
+    let poll = ticks.start();
+    cloud.held.notified().await;
+    // A request is served at once, which drops that poll. Only then does the service answer.
+    let (answer, ()) = tokio::join!(
+        harness.request(
+            path,
+            hub::schema("thermostat@1"),
+            json!({"target_celsius":21.5})
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cloud.release.notify_one();
+        }
+    );
+    assert_eq!(answer.unwrap().payload["target_celsius"], 21.5);
+    poll.await.unwrap();
+    assert_eq!(
+        cloud.retired_offered.load(Ordering::SeqCst),
+        0,
+        "the retired grant was offered again"
+    );
+    let sealed = broker
+        .oauth()
+        .load_persisted_bundle(&derived.principal(), OAUTH_ACCESS)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sealed.refresh_token.as_ref().unwrap().as_str().unwrap(),
+        "test-final",
+        "the rotated grant is sealed for the next refresh and the next start"
+    );
+}
+
+/// The Ring plugin on a hub of its own, signed in to the loopback service with the token Ring
+/// first issued, ticked by hand on a clock the test moves.
+struct RingHub {
+    harness: wrath_adapter_sdk::testing::TestHarness,
+    ticks: wrath_plugin_host::engine::TickHandle,
+    clock: Arc<wrath_plugin_host::engine::ManualClock>,
+    store: Arc<VaultStore>,
+    principal: PrincipalId,
+}
+
+async fn ring_hub(origin: &str) -> RingHub {
+    use wrath_adapter_vault::OAuthCredential;
+    use wrath_plugin_host::manifest::OAUTH_ACCESS;
+
+    let loaded = load_with(
+        "ring",
+        &[(oauth::RING_API, origin), (oauth::RING_OAUTH, origin)],
+    );
+    let derived = &loaded.derived;
+    let plan = derived.http.oauth.as_ref().unwrap();
+    assert!(plan.bootstrap.is_none(), "Ring signs in with a refresh token only");
+    let store = Arc::new(VaultStore::in_memory());
+    store
+        .put(SecretEntry::new(
+            derived.principal(),
+            "hardware_id",
+            vec!["127.0.0.1".to_string()],
+            SecretKind::StaticToken,
+            SecretValue::from_utf8("test-hardware"),
+            None,
+        ))
+        .unwrap();
+    let broker = Arc::new(EgressBroker::with_http_oauth(Arc::clone(&store)));
+    broker
+        .oauth()
+        .store_credential(
+            derived.principal(),
+            OAUTH_ACCESS,
+            OAuthCredential {
+                token_url: plan.token_url.clone(),
+                token_auth: plan.token_auth,
+                client_id: "ring_official_android".into(),
+                client_secret: None,
+                pkce_bootstrap: None,
+                refresh_token: Some(SecretValue::from_utf8("ring-initial")),
+                access_token: SecretValue::new(Vec::new()),
+                allowed_hosts: vec!["127.0.0.1".into()],
+                expires_at: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
+    let transport = HostTransport::http(
+        broker,
+        derived.adapter_manifest("0.1.0"),
+        derived.egress_options(),
+    );
+    let clock = hub::clock();
+    let (adapter, ticks) = PluginAdapter::new(
+        derived.clone(),
+        "0.1.0",
+        loaded.codec,
+        Arc::new(transport),
+        Arc::new(MemoryKv::new()),
+        vec![],
+    )
+    .unwrap()
+    .with_clock(clock.clone())
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    RingHub {
+        harness,
+        ticks,
+        clock,
+        store,
+        principal: derived.principal(),
+    }
+}
+
+/// Ring, read from its cloud: the refresh token is replaced at first use and the newest one is
+/// used next, the access token never reaches the codec, and every press is published once:
+/// a press that stays in the history for several reads, and each of two that fall between
+/// two reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ring_publishes_each_press_once_and_keeps_its_rotated_token() {
+    use wrath_plugin_host::manifest::OAUTH_ACCESS;
+
+    let (origin, cloud) = oauth::start().await;
+    let RingHub {
+        harness,
+        ticks,
+        store,
+        principal,
+        ..
+    } = ring_hub(&origin).await;
+    let path = "/ring/d-7001";
+
+    ticks.tick().await;
+    let name = harness
+        .next_fact_matching(path, hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(name.payload["name"], "[REDACTED]");
+
+    // Nobody has pressed it: the doorbell reports its battery and no motion, and no press.
+    ticks.tick().await;
+    let battery = harness
+        .next_fact_matching(path, hub::schema("battery@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(battery.payload["level"], 87);
+    let motion = harness
+        .next_fact_matching(path, hub::schema("motion@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(motion.payload["detected"], false);
+
+    // One press, read three times: one press is published, without the name the codec gave it.
+    cloud.ring_presses.store(1, Ordering::SeqCst);
+    let brief = Duration::from_millis(300);
+    ticks.tick().await;
+    let press = harness
+        .next_fact_matching(path, hub::schema("button@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(press.payload, json!({"action":"press"}));
+    for _ in 0..2 {
+        let reads = cloud.ring_reads.load(Ordering::SeqCst);
+        ticks.tick().await;
+        assert!(
+            harness
+                .next_fact_matching(path, hub::schema("button@1"), brief)
+                .await
+                .is_err(),
+            "a press already published was published again"
+        );
+        assert!(cloud.ring_reads.load(Ordering::SeqCst) > reads, "the history was not read");
+    }
+
+    // Two more presses before the next read: the history now holds three, newest first. Both
+    // new ones are published, not only the newest, and the first is not published again.
+    cloud.ring_presses.store(3, Ordering::SeqCst);
+    ticks.tick().await;
+    for nth in ["first", "second"] {
+        let press = harness
+            .next_fact_matching(path, hub::schema("button@1"), WAIT)
+            .await
+            .unwrap_or_else(|_| panic!("the {nth} of two presses in one read was lost"));
+        assert_eq!(press.payload, json!({"action":"press"}));
+    }
+    assert!(
+        harness
+            .next_fact_matching(path, hub::schema("button@1"), brief)
+            .await
+            .is_err(),
+        "two new presses were published as three"
+    );
+    // The same three stay in every reply that follows, and none is published again.
+    for _ in 0..3 {
+        let reads = cloud.ring_reads.load(Ordering::SeqCst);
+        ticks.tick().await;
+        assert!(
+            harness
+                .next_fact_matching(path, hub::schema("button@1"), brief)
+                .await
+                .is_err(),
+            "a press already published was published again"
+        );
+        assert!(cloud.ring_reads.load(Ordering::SeqCst) > reads, "the history was not read");
+    }
+
+    // A press after those is a new event again.
+    cloud.ring_presses.store(4, Ordering::SeqCst);
+    ticks.tick().await;
+    let press = harness
+        .next_fact_matching(path, hub::schema("button@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(press.payload, json!({"action":"press"}));
+
+    // The replaced refresh token was the one offered next, and what the vault holds is the
+    // newest access token, under the one handle a plugin may name.
+    assert_eq!(cloud.ring_refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store
+            .get(&principal, OAUTH_ACCESS)
+            .unwrap()
+            .unwrap()
+            .value
+            .as_str()
+            .unwrap(),
+        "ring-fresh"
+    );
+}
+
+/// A CAME gate is run by the numbers its own board listed when it was found, and they are
+/// remembered across restarts. The board is set up again while the hub is off, so that one
+/// number both opens and closes. The hub must not go on sending what it remembers: once the
+/// board has been asked, the gate is run by nothing until its list can be trusted again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gate_whose_board_was_set_up_again_is_not_run_by_the_numbers_it_had() {
+    use wrath_adapter_vault::{OAuthCredential, PkceBootstrap};
+    use wrath_plugin_host::manifest::OAUTH_ACCESS;
+
+    let (origin, cloud) = oauth::start().await;
+    let loaded = load_with("came-connect", &[(oauth::CAME, &origin)]);
+    let derived = &loaded.derived;
+    let plan = derived.http.oauth.as_ref().unwrap();
+    let bootstrap = plan.bootstrap.as_ref().unwrap();
+    let broker = Arc::new(EgressBroker::with_http_oauth(Arc::new(
+        VaultStore::in_memory(),
+    )));
+    broker
+        .oauth()
+        .store_credential(
+            derived.principal(),
+            OAUTH_ACCESS,
+            OAuthCredential {
+                token_url: plan.token_url.clone(),
+                token_auth: plan.token_auth,
+                client_id: "app".into(),
+                client_secret: Some(SecretValue::from_utf8("private")),
+                pkce_bootstrap: Some(PkceBootstrap {
+                    auth_code_url: bootstrap.auth_code_url.clone(),
+                    redirect_uri: bootstrap.redirect_uri.clone(),
+                    username: "tester".into(),
+                    password: SecretValue::from_utf8("test-password"),
+                }),
+                refresh_token: None,
+                access_token: SecretValue::new(Vec::new()),
+                allowed_hosts: vec!["127.0.0.1".into()],
+                expires_at: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
+    // One run of the hub: the plugin started on whatever it remembers in `kv`.
+    let kv = MemoryKv::new();
+    let start = || async {
+        let transport = HostTransport::http(
+            broker.clone(),
+            derived.adapter_manifest("0.1.0"),
+            derived.egress_options(),
+        );
+        let (adapter, ticks) = PluginAdapter::new(
+            derived.clone(),
+            "0.1.0",
+            loaded.codec.clone(),
+            Arc::new(transport),
+            Arc::new(kv.clone()),
+            vec![],
+        )
+        .unwrap()
+        .with_clock(hub::clock())
+        .with_manual_ticks();
+        let harness = hub::hub();
+        harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+        (harness, ticks)
+    };
+    // A family member asks the gate to do `action` and the owner agrees: the state it
+    // answers with, or the code it is refused with.
+    async fn run(
+        harness: &wrath_adapter_sdk::testing::TestHarness,
+        action: &str,
+    ) -> Result<Value, Value> {
+        let sam = PrincipalId::new("/principals/sam").unwrap();
+        let known = harness.bus().grants().list_for_principal(&sam);
+        let member = if known.is_empty() {
+            hub::family_member(harness, "/came-connect")
+        } else {
+            sam
+        };
+        let answer = harness
+            .assert_ask_required(
+                &member,
+                "/came-connect/d-42",
+                hub::schema("cover@1"),
+                json!({"action":action}),
+            )
+            .await
+            .approve()
+            .await
+            .unwrap();
+        if answer.schema == hub::schema("cover@1") {
+            Ok(answer.payload["state"].clone())
+        } else {
+            Err(answer.payload["code"].clone())
+        }
+    }
+    let sent = || cloud.gate_command.load(Ordering::SeqCst);
+
+    // Found and added: it opens on 3, as its board lists.
+    let (harness, ticks) = start().await;
+    ticks.tick().await;
+    ticks.tick().await;
+    assert_eq!(run(&harness, "open").await, Ok(json!("opening")));
+    assert_eq!(sent(), 3);
+    harness.shutdown();
+
+    // The board is set up again while the hub is off. Started again, the hub reads the gate,
+    // then looks again and asks the board for its commands.
+    cloud.board.store(oauth::BOARD_SHARES_A_NUMBER, Ordering::SeqCst);
+    let (harness, ticks) = start().await;
+    ticks.tick().await;
+    ticks.tick().await;
+    for action in ["open", "close", "stop"] {
+        let refused = run(&harness, action).await;
+        assert_eq!(refused, Err(json!("unsupported_capability")), "{action}");
+    }
+    assert_eq!(sent(), 3, "a number the gate had before was sent to its board");
+    harness.shutdown();
+
+    // Nor does another restart bring those numbers back, before the board is asked anything.
+    let (harness, ticks) = start().await;
+    harness
+        .next_fact_matching("/came-connect/d-42", hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+    let refused = run(&harness, "close").await;
+    assert_eq!(refused, Err(json!("unsupported_capability")));
+    assert_eq!(sent(), 3);
+
+    // Set up once more with a number for each: the gate is run by the new list.
+    cloud.board.store(oauth::BOARD_OPENS_ON_4, Ordering::SeqCst);
+    ticks.tick().await;
+    ticks.tick().await;
+    assert_eq!(run(&harness, "open").await, Ok(json!("opening")));
+    assert_eq!(sent(), 4);
+}
+
+/// Whether a doorbell is online comes with the device list, read every 15 minutes; its presses
+/// come with its history, read every 20 seconds. A doorbell that was offline when the list was
+/// read, and is pressed once it is back, is heard at the next read of its history: the press is
+/// not held back, and the doorbell is not called down, until the list is read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ring_doorbell_that_came_back_is_heard_before_the_device_list_is_read_again() {
+    let (origin, cloud) = oauth::start().await;
+    cloud.ring_offline.store(true, Ordering::SeqCst);
+    let RingHub {
+        harness,
+        ticks,
+        clock,
+        ..
+    } = ring_hub(&origin).await;
+    let path = "/ring/d-7001";
+    let next = |name: &'static str| harness.next_fact_matching(path, hub::schema(name), WAIT);
+
+    ticks.tick().await;
+    next("name@1").await.unwrap();
+    ticks.tick().await;
+    assert_eq!(next("availability@1").await.unwrap().payload["status"], "down");
+
+    // Half a minute after the list said "offline" it is back and has been pressed. The list
+    // itself is not read again for a quarter of an hour.
+    clock.advance(30_000);
+    cloud.ring_pressed_at.store(40, Ordering::SeqCst);
+    cloud.ring_presses.store(1, Ordering::SeqCst);
+    ticks.tick().await;
+    assert_eq!(
+        next("availability@1").await.unwrap().payload["status"],
+        "up",
+        "a doorbell that recorded a press was still called down"
+    );
+    let press = next("button@1")
+        .await
+        .expect("a press was held back by what the device list said earlier");
+    assert_eq!(press.payload, json!({"action":"press"}));
+    assert_eq!(next("motion@1").await.unwrap().payload["detected"], false);
+}

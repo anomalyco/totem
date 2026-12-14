@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # verify-artifacts.sh <dir>: verifies every downloaded artifact in <dir>/<name>.
 # Its SHA256SUMS must match the digest reported by the job that built it
-# (TOTEM_DIGESTS="name=digest ..."), every listed file must match its hash,
+# (WRATH_DIGESTS="name=digest ..."), every listed file must match its hash,
 # and no unlisted files may exist.
 . "$(dirname "$0")/lib.sh"
 
@@ -13,7 +13,7 @@ root=$(posix "$1")
 if [ -f "$root/SHA256SUMS" ]; then
   lone=$(sha256 "$root/SHA256SUMS" | cut -c1-64)
   name=""
-  for pair in ${TOTEM_DIGESTS:-}; do
+  for pair in ${WRATH_DIGESTS:-}; do
     if [ "${pair#*=}" = "$lone" ]; then
       name=${pair%%=*}
     fi
@@ -29,7 +29,7 @@ found=0
 for dir in "$root"/*/; do
   name=$(basename "$dir")
   digest=""
-  for pair in ${TOTEM_DIGESTS:-}; do
+  for pair in ${WRATH_DIGESTS:-}; do
     if [ "${pair%%=*}" = "$name" ]; then
       digest=${pair#*=}
     fi

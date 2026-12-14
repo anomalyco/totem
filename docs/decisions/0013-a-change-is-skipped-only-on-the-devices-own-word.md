@@ -2,13 +2,13 @@
 
 Status: proposed, needs both founders
 
-Records a change to `crates/totem-core/src/bus.rs` (the request path and the emit path keep a
-ledger of changes per Thing), a new `crates/totem-core/src/settled.rs`, and
+Records a change to `crates/wrath-core/src/bus.rs` (the request path and the emit path keep a
+ledger of changes per Thing), a new `crates/wrath-core/src/settled.rs`, and
 `AdapterContext::change_settled`. `kernel.rs` and `grant.rs` do not change.
 
 ## Problem
 
-`totem lock` right after `totem unlock` answered "already locked" and sent nothing, while the
+`wrath lock` right after `wrath unlock` answered "already locked" and sent nothing, while the
 door was unlocked. The same happened with `close` right after `open` on a garage door. The
 command line, and the routines engine before it asked for approval, compared the change with the
 state the hub holds. That state is the device's last report, and a lock or garage door reports
@@ -25,7 +25,7 @@ the device has answered the change.
 
 ## Chosen
 
-- A command from `totem` (and the app) to a lock, garage door, cover, valve or the alarm is
+- A command from `wrath` (and the app) to a lock, garage door, cover, valve or the alarm is
   always sent. The hub's state is never a reason not to send it; the device has the last word.
 - The bus keeps, per Thing, the changes delivered to it that no report of the Thing has shown
   since. A report shows a change when every field the change sets is in it with the same value.

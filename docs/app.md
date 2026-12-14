@@ -1,18 +1,18 @@
 # The app
 
-Totem has one app that runs in two places:
+Wrath has one app that runs in two places:
 
 - **In a web browser**, served by the hub at `http://127.0.0.1:8787` (or the hub's address on
   your network). Works on a computer, phone or tablet.
-- **On macOS**, as `Totem.app` in its own window. See [The macOS app](#the-macos-app) below.
+- **On macOS**, as `Wrath.app` in its own window. See [The macOS app](#the-macos-app) below.
 
-Both look and behave the same. The button beside the Totem name switches between light and
+Both look and behave the same. The button beside the Wrath name switches between light and
 dark, and the app remembers your choice.
 
 ## Connecting
 
 The web app connects to the hub it was loaded from. The first time, open the link from
-`totemd token`; the browser then remembers the token.
+`wrathd token`; the browser then remembers the token.
 
 The macOS app opens on the Connect screen. Enter the hub's address (it suggests
 `http://127.0.0.1:8787`) and paste the access token. It saves both in your user settings
@@ -73,25 +73,25 @@ offers **Retry**.
 
 ## The macOS app
 
-On Apple Silicon Macs, install the signed and notarized `Totem.app` with the installer:
+On Apple Silicon Macs, install the signed and notarized `Wrath.app` with the installer:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash -s -- --app
+curl -fsSL https://raw.githubusercontent.com/anomalyco/wrath/dev/install | bash -s -- --app
 ```
 
-The installer verifies the download's size and SHA-256 checksum and places `Totem.app` in
+The installer verifies the download's size and SHA-256 checksum and places `Wrath.app` in
 `/Applications` (falling back to `~/Applications` if `/Applications` is not writable; set
-`TOTEM_APP_DIR` to choose another folder).
+`WRATH_APP_DIR` to choose another folder).
 
-To build `Totem.app` from source on a Mac with the Xcode command line tools and Rust:
+To build `Wrath.app` from source on a Mac with the Xcode command line tools and Rust:
 
 ```sh
-apps/totem-ui/macos/bundle.sh
-open apps/totem-ui/target/macos/Totem.app
+apps/wrath-ui/macos/bundle.sh
+open apps/wrath-ui/target/macos/Wrath.app
 ```
 
 The first build takes a few minutes. To put the app somewhere else, name a folder:
-`apps/totem-ui/macos/bundle.sh ~/Applications`. A local source build is signed only for the Mac
+`apps/wrath-ui/macos/bundle.sh ~/Applications`. A local source build is signed only for the Mac
 that built it and is not notarized.
 
 The app saves the hub's address and access token in your user settings folder, readable only by

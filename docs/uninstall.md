@@ -1,6 +1,6 @@
 # Uninstall
 
-Removing Totem does not touch your devices: lights, locks and sensors keep working with their own
+Removing Wrath does not touch your devices: lights, locks and sensors keep working with their own
 apps and switches.
 
 Make a backup first if you might come back ([Backup and restore](backup-and-restore.md)).
@@ -8,22 +8,22 @@ Make a backup first if you might come back ([Backup and restore](backup-and-rest
 ## Installer script
 
 Stop the hub (Ctrl+C). If it starts at login on a Mac, run
-`~/.totem/deploy/macos/start-at-login.sh --remove` instead. Then remove the self-contained
+`~/.wrath/deploy/macos/start-at-login.sh --remove` instead. Then remove the self-contained
 install directory:
 
 ```sh
-rm -rf ~/.totem
+rm -rf ~/.wrath
 ```
 
-If you also installed `Totem.app` with `--app`, remove `/Applications/Totem.app` (or
-`~/Applications/Totem.app`). You can also remove the `# totem` `PATH` entry from your shell
+If you also installed `Wrath.app` with `--app`, remove `/Applications/Wrath.app` (or
+`~/Applications/Wrath.app`). You can also remove the `# wrath` `PATH` entry from your shell
 config file (`~/.zshrc`, `~/.bashrc`, `~/.config/fish/config.fish`, or `~/.profile`).
 
-Your configuration (`~/.config/totem`) and data (`~/.local/share/totem`) stay until you delete
+Your configuration (`~/.config/wrath`) and data (`~/.local/share/wrath`) stay until you delete
 them:
 
 ```sh
-rm -rf ~/.config/totem ~/.local/share/totem
+rm -rf ~/.config/wrath ~/.local/share/wrath
 ```
 
 This deletes your devices, routines, vault and access token permanently.
@@ -31,10 +31,10 @@ This deletes your devices, routines, vault and access token permanently.
 ## Installed from source
 
 ```sh
-cargo uninstall totem-daemon
-cargo uninstall totem-cli
-cargo uninstall totem-mcp
-rm -rf "${CARGO_HOME:-$HOME/.cargo}/share/totem"
+cargo uninstall wrath-daemon
+cargo uninstall wrath-cli
+cargo uninstall wrath-mcp
+rm -rf "${CARGO_HOME:-$HOME/.cargo}/share/wrath"
 ```
 
 ## Service install
@@ -43,8 +43,8 @@ rm -rf "${CARGO_HOME:-$HOME/.cargo}/share/totem"
 sudo deploy/uninstall.sh
 ```
 
-It stops and removes the service, the programs and the web app, and keeps `/etc/totem` and
-`/var/lib/totem`. To delete those and the `totem` user as well:
+It stops and removes the service, the programs and the web app, and keeps `/etc/wrath` and
+`/var/lib/wrath`. To delete those and the `wrath` user as well:
 
 ```sh
 sudo deploy/uninstall.sh --purge
@@ -54,13 +54,13 @@ sudo deploy/uninstall.sh --purge
 
 ```sh
 docker compose down
-docker image rm ghcr.io/anomalyco/totem
+docker image rm ghcr.io/anomalyco/wrath
 ```
 
-Your data stays in the `totem-data` volume. To delete it:
+Your data stays in the `wrath-data` volume. To delete it:
 
 ```sh
-docker volume rm totem_totem-data
+docker volume rm wrath_wrath-data
 ```
 
 Compose names the volume after the project folder; `docker volume ls` shows the exact name.

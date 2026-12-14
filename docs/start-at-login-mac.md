@@ -2,34 +2,34 @@
 
 `deploy/macos/start-at-login.sh` makes your Mac start the hub when you log in, and start it
 again if it stops by mistake. It runs the hub as you, with the same configuration and data as
-when you run `totemd` yourself, and needs no `sudo`.
+when you run `wrathd` yourself, and needs no `sudo`.
 
 ## Set it up
 
-Install `totemd` first ([Install](install.md)). If a hub is running in a terminal,
+Install `wrathd` first ([Install](install.md)). If a hub is running in a terminal,
 stop it, then run the script from the top of the repository:
 
 ```sh
-pkill -x totemd
+pkill -x wrathd
 deploy/macos/start-at-login.sh
-totem status
+wrath status
 ```
 
 You should see `The hub starts now and at every login`, then `Status        Running`.
 
-The script writes `~/Library/LaunchAgents/com.github.anomalyco.totem.plist`, a launchd agent, and
-loads it. The hub's messages go to `~/Library/Logs/totem/totemd.log`. The hub keeps its
-configuration in `~/.config/totem` and its data in `~/.local/share/totem`, as before.
+The script writes `~/Library/LaunchAgents/ai.opencode.wrath.plist`, a launchd agent, and
+loads it. The hub's messages go to `~/Library/Logs/wrath/wrathd.log`. The hub keeps its
+configuration in `~/.config/wrath` and its data in `~/.local/share/wrath`, as before.
 
 The script refuses while another hub is running, so two hubs never compete for the same port.
 
 ## Day to day
 
-- Status: `totem status`
-- Messages: `tail -f ~/Library/Logs/totem/totemd.log`
-- After you edit the configuration, or reinstall `totemd`: run `deploy/macos/start-at-login.sh`
+- Status: `wrath status`
+- Messages: `tail -f ~/Library/Logs/wrath/wrathd.log`
+- After you edit the configuration, or reinstall `wrathd`: run `deploy/macos/start-at-login.sh`
   again. It stops the hub and starts it with the new settings.
-- `pkill -x totemd` stops the hub until you next log in: launchd starts it again only when it
+- `pkill -x wrathd` stops the hub until you next log in: launchd starts it again only when it
   stops by mistake, not when it is asked to stop.
 
 The hub runs while you are logged in, and stops when you log out. To keep it running with nobody

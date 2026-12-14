@@ -1,0 +1,35 @@
+[package]
+name = "wrath-adapter-homekit-controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wrath integration that pairs with HomeKit accessories and controls them."
+
+[package.metadata.wrath]
+stacks-on = ["wrath-adapter-homekit"]
+
+[dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+parking_lot.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util = "0.7"
+wrath-adapter-homekit = { path = "../wrath-adapter-homekit" }
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk" }
+wrath-adapter-vault = { path = "../wrath-adapter-vault" }
+tracing.workspace = true
+uuid.workspace = true
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+chrono.workspace = true
+wrath-core = { path = "../wrath-core" }
+
+[lints]
+workspace = true

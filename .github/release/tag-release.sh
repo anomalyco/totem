@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# tag-release.sh: pushes the lightweight tag TOTEM_RELEASE_TAG at the released
+# tag-release.sh: pushes the lightweight tag WRATH_RELEASE_TAG at the released
 # commit SHA (the checked-out HEAD) using GH_TOKEN via a temporary GIT_ASKPASS
 # helper (so checkout can keep persist-credentials: false). Runs last after
 # publishing succeeds; tags trigger nothing. On check runs
-# (TOTEM_RELEASE_TAG_TEST=1), pushes and deletes a throwaway v0.0.0-test-<run>
+# (WRATH_RELEASE_TAG_TEST=1), pushes and deletes a throwaway v0.0.0-test-<run>
 # tag to verify tagging works.
 . "$(dirname "$0")/lib.sh"
 
-tag=${TOTEM_RELEASE_TAG:?Set TOTEM_RELEASE_TAG}
+tag=${WRATH_RELEASE_TAG:?Set WRATH_RELEASE_TAG}
 sha=${SHA:?Set SHA}
 : "${GH_TOKEN:?Set GH_TOKEN}"
 
@@ -45,7 +45,7 @@ else
   echo "Tagged $sha as $tag."
 fi
 
-if [ "${TOTEM_RELEASE_TAG_TEST:-}" = 1 ]; then
+if [ "${WRATH_RELEASE_TAG_TEST:-}" = 1 ]; then
   git_cmd push -q origin ":refs/tags/$tag"
   [ -z "$(git_cmd ls-remote origin "refs/tags/$tag")" ] ||
     die "Could not delete throwaway test tag $tag."

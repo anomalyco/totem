@@ -1,15 +1,15 @@
 //! What a person sees and can answer when a routine asks to change a protected device, read
-//! over the API the app and `totem approvals` use.
+//! over the API the app and `wrath approvals` use.
 //!
 //! A routine's approval once carried no change ("no payload"), so it could not be allowed from
-//! `totem approvals`, and it expired after the routine's five-second step time. Asking again
+//! `wrath approvals`, and it expired after the routine's five-second step time. Asking again
 //! raised a second approval, and a lock that was already locked was still asked about.
 
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use simulated_home::{start_simulated_home, RunningSimulatedHome, SimulatedHomeConfig};
-use totem_core::{Event, EventKind, Origin, Path, PrincipalId, SchemaName};
+use wrath_core::{Event, EventKind, Origin, Path, PrincipalId, SchemaName};
 
 const LOCK: &str = "/simulated/rooms/living-room/front-door-lock";
 const PATIO_LIGHT: &str = "/simulated/rooms/patio/patio-light";
@@ -177,14 +177,14 @@ async fn asking_again_while_it_waits_and_a_change_that_changes_nothing_raise_no_
     save_routine(&home, &[json!({ "locked": true }), json!({ "locked": false })]).await;
     patio_light_on(&home).await;
     listed(&home, 1).await;
-    let runs = home.bus.subscribe(totem_core::Route::observer(
+    let runs = home.bus.subscribe(wrath_core::Route::observer(
         PrincipalId::root(),
-        totem_core::SubscriberClass::Standard,
-        totem_core::RouteFilter::new(
-            totem_core::GrantTarget::ExactPath(Path::new("/adapters/flow").unwrap()),
-            totem_core::SchemaPattern::Exact(SchemaName::parse("routine.run@1").unwrap()),
+        wrath_core::SubscriberClass::Standard,
+        wrath_core::RouteFilter::new(
+            wrath_core::GrantTarget::ExactPath(Path::new("/adapters/flow").unwrap()),
+            wrath_core::SchemaPattern::Exact(SchemaName::parse("routine.run@1").unwrap()),
         ),
-        totem_core::DeliveryClass::Latest { capacity: 16 },
+        wrath_core::DeliveryClass::Latest { capacity: 16 },
     ));
     patio_light_on(&home).await;
     // The second run says its change is the one already waiting, not that it was refused.

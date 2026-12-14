@@ -1,11 +1,11 @@
-# Totem user guide
+# Wrath user guide
 
 One topic per page. Start at the top if this is your first time.
 
 ## Get started
 
 - [Install](install.md): install the hub, CLI, MCP server, and web app on macOS or Linux.
-- [Install with Docker](install-docker.md): run the hub in a container (`ghcr.io/anomalyco/totem`).
+- [Install with Docker](install-docker.md): run the hub in a container (`ghcr.io/anomalyco/wrath`).
 - [Install as a service](install-systemd.md): run the hub at boot on a Linux machine.
 - [Start the hub at login](start-at-login-mac.md): run the hub whenever you are logged in to a Mac.
 - [First run and signing in](first-run.md): what the hub creates, and how you sign in.
@@ -20,14 +20,14 @@ One topic per page. Start at the top if this is your first time.
 - [Rooms and device names](rooms.md): put devices in rooms and give them your own names.
 - [Apple Home](apple-home.md): show your devices in the Home app on iPhone, iPad and Mac.
 - [Routines and scenes](routines-and-scenes.md): let your home act on its own.
-- [The command line](cli.md): control your home from a terminal with `totem`.
+- [The command line](cli.md): control your home from a terminal with `wrath`.
 
 ## Keep it running
 
 - [Configuration reference](configuration.md): every hub setting.
 - [Backup and restore](backup-and-restore.md)
 - [Upgrading](upgrading.md)
-- [Troubleshooting](troubleshooting.md): logs, `totemd check` and common problems.
+- [Troubleshooting](troubleshooting.md): logs, `wrathd check` and common problems.
 - [Uninstall](uninstall.md)
 
 ## Security and access

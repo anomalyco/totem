@@ -3106,13 +3106,13 @@ dependencies = [
  "reqwest",
  "serde_json",
  "tokio",
- "totem-adapter-flow",
- "totem-adapter-homekit",
- "totem-adapter-homekit-controller",
- "totem-adapter-sdk",
- "totem-core",
- "totem-server",
  "tracing",
+ "wrath-adapter-flow",
+ "wrath-adapter-homekit",
+ "wrath-adapter-homekit-controller",
+ "wrath-adapter-sdk",
+ "wrath-core",
+ "wrath-server",
 ]
 
 [[package]]
@@ -3540,1578 +3540,6 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
-
-[[package]]
-name = "totem-adapter-adaptive-lighting"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-aladdin"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "chrono",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
-]
-
-[[package]]
-name = "totem-adapter-alarm"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "parking_lot",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-appletv"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-media",
- "totem-adapter-sdk",
- "totem-adapter-vault",
-]
-
-[[package]]
-name = "totem-adapter-backup"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "base64 0.22.1",
- "chacha20poly1305 0.10.1",
- "chrono",
- "parking_lot",
- "rand_core 0.6.4",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "totem-adapter-bambu"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-ble"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "parking_lot",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-camera",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-calendar"
-version = "0.1.0"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
-]
-
-[[package]]
-name = "totem-adapter-camera"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "bytes",
- "chrono",
- "futures-util",
- "parking_lot",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "totem-adapter-sdk",
- "totem-core",
- "totem-media-proxy",
- "tower",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-cast"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-media",
- "totem-adapter-sdk",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-clock"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-config"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "parking_lot",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "toml",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-diagnostics"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "parking_lot",
- "regex",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-discovery"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "parking_lot",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "socket2",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-energy"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "totem-adapter-flow",
- "totem-adapter-sdk",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-esphome"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "chacha20poly1305 0.10.1",
- "getrandom 0.4.3",
- "hkdf 0.12.4",
- "parking_lot",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "totem-adapter-ev"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "parking_lot",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-federation"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "chrono",
- "futures-util",
- "parking_lot",
- "rustls",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "uuid",
- "webpki-roots 1.0.12",
-]
-
-[[package]]
-name = "totem-adapter-flow"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "chrono-tz",
- "futures-util",
- "iana-time-zone",
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-clock",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "utoipa",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-frigate"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "parking_lot",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-camera",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "totem-core",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-govee"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-ha-bridge"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "futures-util",
- "parking_lot",
- "rustls",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "uuid",
- "webpki-roots 1.0.12",
-]
-
-[[package]]
-name = "totem-adapter-health"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "parking_lot",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-helpers"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-homekit"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chacha20poly1305 0.10.1",
- "chrono",
- "ed25519-dalek",
- "hkdf 0.12.4",
- "mdns-sd",
- "num-bigint 0.4.8",
- "parking_lot",
- "qrcode",
- "rand_core 0.6.4",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "totem-core",
- "tracing",
- "uuid",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "totem-adapter-homekit-controller"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "ed25519-dalek",
- "parking_lot",
- "rand_core 0.6.4",
- "serde",
- "serde_json",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "totem-adapter-homekit",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "totem-core",
- "tracing",
- "uuid",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "totem-adapter-http"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "chrono",
- "hmac 0.12.1",
- "parking_lot",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-hue"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "futures-util",
- "parking_lot",
- "rcgen",
- "reqwest",
- "ring",
- "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "totem-adapter-hvac"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "parking_lot",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-insteon"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "tokio-serial",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-irrigation"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-lifx"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-lutron"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "parking_lot",
- "rcgen",
- "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-matter"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures-util",
- "getrandom 0.4.3",
- "if-addrs",
- "parking_lot",
- "rand_core 0.10.1",
- "rustls",
- "serde",
- "serde_json",
- "socket-pktinfo",
- "socket2",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "totem-adapter-discovery",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "totem-core",
- "totem-matter",
- "tracing",
- "url",
- "uuid",
- "webpki-roots 1.0.12",
-]
-
-[[package]]
-name = "totem-adapter-media"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
-]
-
-[[package]]
-name = "totem-adapter-meross"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-mqtt"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "parking_lot",
- "rumqttc",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-nest"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "parking_lot",
- "serde_json",
- "tokio",
- "totem-adapter-camera",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "totem-adapter-notify"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "chrono",
- "hmac 0.12.1",
- "parking_lot",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "tracing",
- "url",
- "zeroize",
-]
-
-[[package]]
-name = "totem-adapter-powercalc"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "parking_lot",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-presence"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "hmac 0.12.1",
- "parking_lot",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-recorder"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "parking_lot",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-flow",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-room-presence"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-ble",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-scheduler"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-sdk"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "chrono",
- "futures-util",
- "parking_lot",
- "rcgen",
- "reqwest",
- "ring",
- "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "totem-adapter-vault",
- "totem-core",
- "totem-protocol",
- "tracing",
- "url",
- "uuid",
- "webpki-roots 1.0.12",
-]
-
-[[package]]
-name = "totem-adapter-setup"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "chrono",
- "parking_lot",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-discovery",
- "totem-adapter-homekit-controller",
- "totem-adapter-hue",
- "totem-adapter-lutron",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "totem-core",
- "tracing",
- "url",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "totem-adapter-shelly"
-version = "0.1.0"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
-]
-
-[[package]]
-name = "totem-adapter-solar"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-sonoff"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "getrandom 0.4.3",
- "parking_lot",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-sonos"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-media",
- "totem-adapter-sdk",
-]
-
-[[package]]
-name = "totem-adapter-state"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "getrandom 0.4.3",
- "parking_lot",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tokio",
- "totem-adapter-flow",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-sun"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "chrono-tz",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-aladdin",
- "totem-adapter-clock",
- "totem-adapter-flow",
- "totem-adapter-sdk",
- "totem-adapter-vault",
-]
-
-[[package]]
-name = "totem-adapter-tplink"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "getrandom 0.4.3",
- "parking_lot",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-tuya"
-version = "0.1.0"
-dependencies = [
- "getrandom 0.4.3",
- "hmac 0.12.1",
- "parking_lot",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-tv"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "futures-util",
- "md-5",
- "rcgen",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "totem-adapter-media",
- "totem-adapter-sdk",
- "totem-adapter-vault",
-]
-
-[[package]]
-name = "totem-adapter-unifi"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "futures-util",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "totem-adapter-camera",
- "totem-adapter-presence",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "totem-core",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-ups"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-sdk",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-vacuum"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "parking_lot",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "totem-adapter-vault"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "chacha20poly1305 0.10.1",
- "chrono",
- "hmac 0.12.1",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ipnet",
- "md-5",
- "parking_lot",
- "rand_core 0.6.4",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "totem-core",
- "url",
- "uuid",
- "webpki-roots 1.0.12",
- "zeroize",
-]
-
-[[package]]
-name = "totem-adapter-voice"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "chrono",
- "futures-util",
- "parking_lot",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "totem-adapter-recorder",
- "totem-adapter-sdk",
- "totem-core",
- "tower",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "totem-adapter-weather"
-version = "0.1.0"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
-]
-
-[[package]]
-name = "totem-adapter-wiz"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-wled"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures-util",
- "parking_lot",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
- "totem-adapter-sdk",
- "tracing",
- "url",
- "webpki-roots 1.0.12",
-]
-
-[[package]]
-name = "totem-adapter-zigbee"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "totem-zigbee",
- "tracing",
-]
-
-[[package]]
-name = "totem-adapter-zwave"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures-util",
- "parking_lot",
- "rustls",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "totem-adapter-sdk",
- "totem-core",
- "tracing",
- "url",
- "uuid",
- "webpki-roots 1.0.12",
-]
-
-[[package]]
-name = "totem-alloc-counter"
-version = "0.1.0"
-
-[[package]]
-name = "totem-cli"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "chrono",
- "clap",
- "clap_complete",
- "parking_lot",
- "qrcode",
- "rand_core 0.10.1",
- "semver",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "totem-adapter-flow",
- "totem-adapter-hue",
- "totem-adapter-matter",
- "totem-adapter-setup",
- "totem-adapter-state",
- "totem-adapter-vault",
- "totem-client",
- "totem-core",
- "totem-daemon",
- "totem-matter",
- "totem-protocol",
- "totem-registry",
- "totem-routines",
- "totem-server",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "totem-client"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bytes",
- "futures-util",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "totem-protocol",
- "unicode-normalization",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "totem-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "getrandom 0.4.3",
- "hmac 0.12.1",
- "parking_lot",
- "regex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "totem-alloc-counter",
- "tracing",
- "utoipa",
- "uuid",
-]
-
-[[package]]
-name = "totem-daemon"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "chacha20poly1305 0.10.1",
- "chrono",
- "chrono-tz",
- "clap",
- "getrandom 0.4.3",
- "rcgen",
- "regex",
- "reqwest",
- "rumqttc",
- "rusqlite",
- "rustls",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "simulated-home",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "toml",
- "totem-adapter-adaptive-lighting",
- "totem-adapter-aladdin",
- "totem-adapter-alarm",
- "totem-adapter-appletv",
- "totem-adapter-backup",
- "totem-adapter-bambu",
- "totem-adapter-ble",
- "totem-adapter-calendar",
- "totem-adapter-camera",
- "totem-adapter-cast",
- "totem-adapter-clock",
- "totem-adapter-config",
- "totem-adapter-diagnostics",
- "totem-adapter-discovery",
- "totem-adapter-energy",
- "totem-adapter-esphome",
- "totem-adapter-ev",
- "totem-adapter-federation",
- "totem-adapter-flow",
- "totem-adapter-frigate",
- "totem-adapter-govee",
- "totem-adapter-ha-bridge",
- "totem-adapter-health",
- "totem-adapter-helpers",
- "totem-adapter-homekit",
- "totem-adapter-homekit-controller",
- "totem-adapter-http",
- "totem-adapter-hue",
- "totem-adapter-hvac",
- "totem-adapter-insteon",
- "totem-adapter-irrigation",
- "totem-adapter-lifx",
- "totem-adapter-lutron",
- "totem-adapter-matter",
- "totem-adapter-media",
- "totem-adapter-meross",
- "totem-adapter-mqtt",
- "totem-adapter-nest",
- "totem-adapter-notify",
- "totem-adapter-powercalc",
- "totem-adapter-presence",
- "totem-adapter-recorder",
- "totem-adapter-room-presence",
- "totem-adapter-scheduler",
- "totem-adapter-sdk",
- "totem-adapter-setup",
- "totem-adapter-shelly",
- "totem-adapter-solar",
- "totem-adapter-sonoff",
- "totem-adapter-sonos",
- "totem-adapter-state",
- "totem-adapter-sun",
- "totem-adapter-tplink",
- "totem-adapter-tuya",
- "totem-adapter-tv",
- "totem-adapter-unifi",
- "totem-adapter-ups",
- "totem-adapter-vacuum",
- "totem-adapter-vault",
- "totem-adapter-voice",
- "totem-adapter-weather",
- "totem-adapter-wiz",
- "totem-adapter-wled",
- "totem-adapter-zigbee",
- "totem-adapter-zwave",
- "totem-core",
- "totem-matter",
- "totem-plugin-host",
- "totem-protocol",
- "totem-routines",
- "totem-server",
- "tower",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "totem-matter"
-version = "0.1.0"
-dependencies = [
- "aes",
- "ccm",
- "cms",
- "der 0.8.3",
- "ecdsa",
- "hkdf 0.13.0",
- "hmac 0.13.0",
- "p256",
- "pbkdf2",
- "rand_core 0.10.1",
- "sha2 0.11.3",
- "thiserror 2.0.21",
- "x509-cert",
- "zeroize",
-]
-
-[[package]]
-name = "totem-mcp"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "clap",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "totem-adapter-flow",
- "totem-adapter-state",
- "totem-client",
- "totem-core",
- "totem-daemon",
- "totem-mcp-sim",
- "totem-protocol",
- "totem-routines",
- "totem-server",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "totem-mcp-sim"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "rand_chacha",
- "rand_core 0.9.5",
- "serde",
- "serde_json",
- "totem-adapter-flow",
- "totem-adapter-sdk",
- "totem-client",
- "totem-core",
- "totem-protocol",
- "totem-server",
- "uuid",
-]
-
-[[package]]
-name = "totem-media-proxy"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "bytes",
- "chrono",
- "futures-util",
- "parking_lot",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "totem-adapter-sdk",
- "totem-core",
- "tower",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "totem-plugin-host"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_parser",
- "oxc_span",
- "parking_lot",
- "psychoscript",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "toml",
- "totem-adapter-sdk",
- "totem-adapter-vault",
- "totem-core",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "totem-protocol"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "totem-core",
- "utoipa",
- "uuid",
-]
-
-[[package]]
-name = "totem-registry"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "clap",
- "ed25519-dalek",
- "hex",
- "rand_core 0.6.4",
- "semver",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "totem-core",
- "uuid",
- "wasmparser",
-]
-
-[[package]]
-name = "totem-relay"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "ed25519-dalek",
- "futures-util",
- "getrandom 0.4.3",
- "hkdf 0.12.4",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "snow",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "totem-core",
- "totem-protocol",
- "totem-server",
- "tracing",
- "uuid",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "totem-routines"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "unicode-normalization",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "totem-server"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "chrono",
- "flate2",
- "futures-util",
- "getrandom 0.4.3",
- "hyper",
- "hyper-util",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tokio",
- "tokio-stream",
- "totem-adapter-sdk",
- "totem-core",
- "totem-protocol",
- "totem-routines",
- "tower",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "totem-zigbee"
-version = "0.1.0"
-dependencies = [
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "tower"
@@ -5744,6 +4172,1578 @@ dependencies = [
  "group",
  "hybrid-array",
  "primefield",
+]
+
+[[package]]
+name = "wrath-adapter-adaptive-lighting"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+]
+
+[[package]]
+name = "wrath-adapter-aladdin"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-alarm"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-appletv"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wrath-adapter-media",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-backup"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "base64 0.22.1",
+ "chacha20poly1305 0.10.1",
+ "chrono",
+ "parking_lot",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wrath-adapter-sdk",
+ "wrath-core",
+ "zeroize",
+]
+
+[[package]]
+name = "wrath-adapter-bambu"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-ble"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wrath-adapter-camera",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-calendar"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-camera"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
+ "wrath-adapter-sdk",
+ "wrath-core",
+ "wrath-media-proxy",
+]
+
+[[package]]
+name = "wrath-adapter-cast"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-media",
+ "wrath-adapter-sdk",
+]
+
+[[package]]
+name = "wrath-adapter-clock"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-config"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "parking_lot",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-discovery"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-energy"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "wrath-adapter-flow",
+ "wrath-adapter-sdk",
+]
+
+[[package]]
+name = "wrath-adapter-esphome"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chacha20poly1305 0.10.1",
+ "getrandom 0.4.3",
+ "hkdf 0.12.4",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-core",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "wrath-adapter-ev"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-federation"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "uuid",
+ "webpki-roots 1.0.12",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-flow"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "futures-util",
+ "iana-time-zone",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "utoipa",
+ "uuid",
+ "wrath-adapter-clock",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-frigate"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wrath-adapter-camera",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-govee"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-ha-bridge"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "uuid",
+ "webpki-roots 1.0.12",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-health"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-helpers"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-homekit"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chacha20poly1305 0.10.1",
+ "chrono",
+ "ed25519-dalek",
+ "hkdf 0.12.4",
+ "mdns-sd",
+ "num-bigint 0.4.8",
+ "parking_lot",
+ "qrcode",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+ "wrath-core",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "wrath-adapter-homekit-controller"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ed25519-dalek",
+ "parking_lot",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "wrath-adapter-homekit",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+ "wrath-core",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "wrath-adapter-http"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "hmac 0.12.1",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-hue"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "parking_lot",
+ "rcgen",
+ "reqwest",
+ "ring",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-hvac"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-insteon"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-serial",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-irrigation"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-lifx"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-lutron"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parking_lot",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "uuid",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-matter"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "getrandom 0.4.3",
+ "if-addrs",
+ "parking_lot",
+ "rand_core 0.10.1",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket-pktinfo",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
+ "wrath-adapter-discovery",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+ "wrath-core",
+ "wrath-matter",
+]
+
+[[package]]
+name = "wrath-adapter-media"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-meross"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-mqtt"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "parking_lot",
+ "rumqttc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-nest"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+ "wrath-adapter-camera",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-notify"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "hmac 0.12.1",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "wrath-adapter-sdk",
+ "zeroize",
+]
+
+[[package]]
+name = "wrath-adapter-powercalc"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+]
+
+[[package]]
+name = "wrath-adapter-presence"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "hmac 0.12.1",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-recorder"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "parking_lot",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wrath-adapter-flow",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-room-presence"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wrath-adapter-ble",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-scheduler"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+]
+
+[[package]]
+name = "wrath-adapter-sdk"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "rcgen",
+ "reqwest",
+ "ring",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
+ "wrath-adapter-vault",
+ "wrath-core",
+ "wrath-protocol",
+]
+
+[[package]]
+name = "wrath-adapter-setup"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "wrath-adapter-discovery",
+ "wrath-adapter-homekit-controller",
+ "wrath-adapter-hue",
+ "wrath-adapter-lutron",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+ "wrath-core",
+ "zeroize",
+]
+
+[[package]]
+name = "wrath-adapter-shelly"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-solar"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-sonoff"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "getrandom 0.4.3",
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-sonos"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wrath-adapter-media",
+ "wrath-adapter-sdk",
+]
+
+[[package]]
+name = "wrath-adapter-state"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "getrandom 0.4.3",
+ "parking_lot",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wrath-adapter-flow",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-sun"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wrath-adapter-aladdin",
+ "wrath-adapter-clock",
+ "wrath-adapter-flow",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-tplink"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "getrandom 0.4.3",
+ "parking_lot",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-tuya"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "hmac 0.12.1",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-tv"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "futures-util",
+ "md-5",
+ "rcgen",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "wrath-adapter-media",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-unifi"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "uuid",
+ "wrath-adapter-camera",
+ "wrath-adapter-presence",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-ups"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+]
+
+[[package]]
+name = "wrath-adapter-vacuum"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+ "wrath-adapter-sdk",
+]
+
+[[package]]
+name = "wrath-adapter-vault"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chacha20poly1305 0.10.1",
+ "chrono",
+ "hmac 0.12.1",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "md-5",
+ "parking_lot",
+ "rand_core 0.6.4",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
+ "wrath-core",
+ "zeroize",
+]
+
+[[package]]
+name = "wrath-adapter-voice"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
+ "wrath-adapter-recorder",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-weather"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+]
+
+[[package]]
+name = "wrath-adapter-wiz"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-adapter-wled"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "parking_lot",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+ "webpki-roots 1.0.12",
+ "wrath-adapter-sdk",
+]
+
+[[package]]
+name = "wrath-adapter-zigbee"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+ "wrath-zigbee",
+]
+
+[[package]]
+name = "wrath-adapter-zwave"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "parking_lot",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-alloc-counter"
+version = "0.1.0"
+
+[[package]]
+name = "wrath-cli"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "clap",
+ "clap_complete",
+ "parking_lot",
+ "qrcode",
+ "rand_core 0.10.1",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wrath-adapter-flow",
+ "wrath-adapter-hue",
+ "wrath-adapter-matter",
+ "wrath-adapter-setup",
+ "wrath-adapter-state",
+ "wrath-adapter-vault",
+ "wrath-client",
+ "wrath-core",
+ "wrath-daemon",
+ "wrath-matter",
+ "wrath-protocol",
+ "wrath-registry",
+ "wrath-routines",
+ "wrath-server",
+]
+
+[[package]]
+name = "wrath-client"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "unicode-normalization",
+ "url",
+ "uuid",
+ "wrath-protocol",
+]
+
+[[package]]
+name = "wrath-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "getrandom 0.4.3",
+ "hmac 0.12.1",
+ "parking_lot",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "utoipa",
+ "uuid",
+ "wrath-alloc-counter",
+]
+
+[[package]]
+name = "wrath-daemon"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chacha20poly1305 0.10.1",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "getrandom 0.4.3",
+ "rcgen",
+ "regex",
+ "reqwest",
+ "rumqttc",
+ "rusqlite",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "simulated-home",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "wrath-adapter-adaptive-lighting",
+ "wrath-adapter-aladdin",
+ "wrath-adapter-alarm",
+ "wrath-adapter-appletv",
+ "wrath-adapter-backup",
+ "wrath-adapter-bambu",
+ "wrath-adapter-ble",
+ "wrath-adapter-calendar",
+ "wrath-adapter-camera",
+ "wrath-adapter-cast",
+ "wrath-adapter-clock",
+ "wrath-adapter-config",
+ "wrath-adapter-diagnostics",
+ "wrath-adapter-discovery",
+ "wrath-adapter-energy",
+ "wrath-adapter-esphome",
+ "wrath-adapter-ev",
+ "wrath-adapter-federation",
+ "wrath-adapter-flow",
+ "wrath-adapter-frigate",
+ "wrath-adapter-govee",
+ "wrath-adapter-ha-bridge",
+ "wrath-adapter-health",
+ "wrath-adapter-helpers",
+ "wrath-adapter-homekit",
+ "wrath-adapter-homekit-controller",
+ "wrath-adapter-http",
+ "wrath-adapter-hue",
+ "wrath-adapter-hvac",
+ "wrath-adapter-insteon",
+ "wrath-adapter-irrigation",
+ "wrath-adapter-lifx",
+ "wrath-adapter-lutron",
+ "wrath-adapter-matter",
+ "wrath-adapter-media",
+ "wrath-adapter-meross",
+ "wrath-adapter-mqtt",
+ "wrath-adapter-nest",
+ "wrath-adapter-notify",
+ "wrath-adapter-powercalc",
+ "wrath-adapter-presence",
+ "wrath-adapter-recorder",
+ "wrath-adapter-room-presence",
+ "wrath-adapter-scheduler",
+ "wrath-adapter-sdk",
+ "wrath-adapter-setup",
+ "wrath-adapter-shelly",
+ "wrath-adapter-solar",
+ "wrath-adapter-sonoff",
+ "wrath-adapter-sonos",
+ "wrath-adapter-state",
+ "wrath-adapter-sun",
+ "wrath-adapter-tplink",
+ "wrath-adapter-tuya",
+ "wrath-adapter-tv",
+ "wrath-adapter-unifi",
+ "wrath-adapter-ups",
+ "wrath-adapter-vacuum",
+ "wrath-adapter-vault",
+ "wrath-adapter-voice",
+ "wrath-adapter-weather",
+ "wrath-adapter-wiz",
+ "wrath-adapter-wled",
+ "wrath-adapter-zigbee",
+ "wrath-adapter-zwave",
+ "wrath-core",
+ "wrath-matter",
+ "wrath-plugin-host",
+ "wrath-protocol",
+ "wrath-routines",
+ "wrath-server",
+ "zeroize",
+]
+
+[[package]]
+name = "wrath-matter"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "ccm",
+ "cms",
+ "der 0.8.3",
+ "ecdsa",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "p256",
+ "pbkdf2",
+ "rand_core 0.10.1",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "x509-cert",
+ "zeroize",
+]
+
+[[package]]
+name = "wrath-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+ "uuid",
+ "wrath-adapter-flow",
+ "wrath-adapter-state",
+ "wrath-client",
+ "wrath-core",
+ "wrath-daemon",
+ "wrath-mcp-sim",
+ "wrath-protocol",
+ "wrath-routines",
+ "wrath-server",
+]
+
+[[package]]
+name = "wrath-mcp-sim"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rand_chacha",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+ "uuid",
+ "wrath-adapter-flow",
+ "wrath-adapter-sdk",
+ "wrath-client",
+ "wrath-core",
+ "wrath-protocol",
+ "wrath-server",
+]
+
+[[package]]
+name = "wrath-media-proxy"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
+ "wrath-adapter-sdk",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-plugin-host"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
+ "parking_lot",
+ "psychoscript",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "url",
+ "wrath-adapter-sdk",
+ "wrath-adapter-vault",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-protocol"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "utoipa",
+ "uuid",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-registry"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "rand_core 0.6.4",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+ "wasmparser",
+ "wrath-core",
+]
+
+[[package]]
+name = "wrath-relay"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "ed25519-dalek",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hkdf 0.12.4",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "snow",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+ "uuid",
+ "wrath-core",
+ "wrath-protocol",
+ "wrath-server",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "wrath-routines"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "wrath-server"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wrath-adapter-sdk",
+ "wrath-core",
+ "wrath-protocol",
+ "wrath-routines",
+]
+
+[[package]]
+name = "wrath-zigbee"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -1,0 +1,126 @@
+[package]
+name = "wrath-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The Wrath home hub (wrathd): runs your integrations, routines and the app connection."
+
+[lib]
+name = "wrath_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wrathd"
+path = "src/main.rs"
+
+[dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chacha20poly1305 = "0.10"
+chrono.workspace = true
+chrono-tz.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+getrandom.workspace = true
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml = "1"
+tower = { version = "0.5", features = ["limit", "util"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["json"] }
+uuid.workspace = true
+zeroize = { version = "1", features = ["derive"] }
+wrath-core = { path = "../wrath-core" }
+wrath-protocol = { path = "../wrath-protocol" }
+wrath-server = { path = "../wrath-server" }
+wrath-routines = { path = "../wrath-routines" }
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk" }
+wrath-adapter-state = { path = "../wrath-adapter-state" }
+wrath-adapter-recorder = { path = "../wrath-adapter-recorder" }
+wrath-adapter-flow = { path = "../wrath-adapter-flow" }
+wrath-adapter-clock = { path = "../wrath-adapter-clock" }
+wrath-adapter-sun = { path = "../wrath-adapter-sun" }
+wrath-adapter-vault = { path = "../wrath-adapter-vault" }
+wrath-adapter-ha-bridge = { path = "../wrath-adapter-ha-bridge" }
+wrath-adapter-hue = { path = "../wrath-adapter-hue" }
+wrath-adapter-http = { path = "../wrath-adapter-http" }
+wrath-adapter-lutron = { path = "../wrath-adapter-lutron" }
+wrath-adapter-insteon = { path = "../wrath-adapter-insteon" }
+wrath-adapter-homekit = { path = "../wrath-adapter-homekit" }
+wrath-adapter-homekit-controller = { path = "../wrath-adapter-homekit-controller" }
+wrath-adapter-mqtt = { path = "../wrath-adapter-mqtt" }
+wrath-adapter-esphome = { path = "../wrath-adapter-esphome" }
+wrath-adapter-zwave = { path = "../wrath-adapter-zwave" }
+wrath-adapter-matter = { path = "../wrath-adapter-matter" }
+wrath-matter = { path = "../wrath-matter" }
+wrath-adapter-aladdin = { path = "../wrath-adapter-aladdin" }
+wrath-adapter-notify = { path = "../wrath-adapter-notify" }
+wrath-adapter-presence = { path = "../wrath-adapter-presence" }
+wrath-adapter-energy = { path = "../wrath-adapter-energy" }
+wrath-adapter-weather = { path = "../wrath-adapter-weather" }
+wrath-adapter-discovery = { path = "../wrath-adapter-discovery" }
+wrath-adapter-setup = { path = "../wrath-adapter-setup" }
+wrath-adapter-federation = { path = "../wrath-adapter-federation" }
+wrath-adapter-config = { path = "../wrath-adapter-config" }
+wrath-adapter-backup = { path = "../wrath-adapter-backup" }
+wrath-adapter-diagnostics = { path = "../wrath-adapter-diagnostics" }
+wrath-adapter-helpers = { path = "../wrath-adapter-helpers" }
+wrath-adapter-shelly = { path = "../wrath-adapter-shelly" }
+wrath-adapter-media = { path = "../wrath-adapter-media" }
+wrath-adapter-calendar = { path = "../wrath-adapter-calendar" }
+wrath-adapter-camera = { path = "../wrath-adapter-camera" }
+wrath-adapter-voice = { path = "../wrath-adapter-voice" }
+wrath-adapter-zigbee = { path = "../wrath-adapter-zigbee" }
+wrath-adapter-sonos = { path = "../wrath-adapter-sonos" }
+wrath-adapter-tplink = { path = "../wrath-adapter-tplink" }
+wrath-adapter-wled = { path = "../wrath-adapter-wled" }
+wrath-adapter-lifx = { path = "../wrath-adapter-lifx" }
+wrath-adapter-appletv = { path = "../wrath-adapter-appletv" }
+wrath-adapter-cast = { path = "../wrath-adapter-cast" }
+wrath-adapter-unifi = { path = "../wrath-adapter-unifi" }
+wrath-adapter-ble = { path = "../wrath-adapter-ble" }
+wrath-adapter-tv = { path = "../wrath-adapter-tv" }
+wrath-adapter-tuya = { path = "../wrath-adapter-tuya" }
+wrath-adapter-frigate = { path = "../wrath-adapter-frigate" }
+wrath-adapter-solar = { path = "../wrath-adapter-solar" }
+wrath-adapter-ev = { path = "../wrath-adapter-ev" }
+wrath-adapter-irrigation = { path = "../wrath-adapter-irrigation" }
+wrath-adapter-vacuum = { path = "../wrath-adapter-vacuum" }
+wrath-adapter-ups = { path = "../wrath-adapter-ups" }
+wrath-adapter-alarm = { path = "../wrath-adapter-alarm" }
+wrath-adapter-adaptive-lighting = { path = "../wrath-adapter-adaptive-lighting" }
+wrath-adapter-powercalc = { path = "../wrath-adapter-powercalc" }
+wrath-adapter-health = { path = "../wrath-adapter-health" }
+wrath-adapter-scheduler = { path = "../wrath-adapter-scheduler" }
+wrath-adapter-room-presence = { path = "../wrath-adapter-room-presence" }
+wrath-adapter-nest = { path = "../wrath-adapter-nest" }
+wrath-adapter-sonoff = { path = "../wrath-adapter-sonoff" }
+wrath-adapter-meross = { path = "../wrath-adapter-meross" }
+wrath-adapter-govee = { path = "../wrath-adapter-govee" }
+wrath-adapter-wiz = { path = "../wrath-adapter-wiz" }
+wrath-adapter-bambu = { path = "../wrath-adapter-bambu" }
+wrath-adapter-hvac = { path = "../wrath-adapter-hvac" }
+wrath-plugin-host = { path = "../wrath-plugin-host" }
+rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
+rustls.workspace = true
+rustls-pemfile = "2"
+url.workspace = true
+
+[dev-dependencies]
+rcgen = "0.13"
+tokio-rustls.workspace = true
+tempfile = "3"
+regex.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+simulated-home = { path = "../../examples/simulated-home" }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

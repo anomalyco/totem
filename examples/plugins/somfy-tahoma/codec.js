@@ -25,7 +25,7 @@ function poll(dev) {
   return "/enduser-mobile-web/1/enduserAPI/setup/devices";
 }
 
-// Somfy closure runs 0 (fully open) to 100 (fully closed); Totem position runs 0.0 to 1.0 open.
+// Somfy closure runs 0 (fully open) to 100 (fully closed); Wrath position runs 0.0 to 1.0 open.
 function decodeState(dev, reply) {
   const list = reply.json();
   if (!Array.isArray(list)) return null;
@@ -60,6 +60,6 @@ function encodeCommand(dev, cmd) {
   return {
     method: "POST",
     path: "/enduser-mobile-web/1/enduserAPI/exec/apply",
-    body: { label: "Totem", actions: [{ deviceURL: dev.data.deviceURL, commands: [command] }] },
+    body: { label: "Wrath", actions: [{ deviceURL: dev.data.deviceURL, commands: [command] }] },
   };
 }

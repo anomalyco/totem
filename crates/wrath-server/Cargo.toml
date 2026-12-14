@@ -1,0 +1,38 @@
+[package]
+name = "wrath-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The Wrath hub's HTTP API and web app server."
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+flate2 = "1"
+futures-util.workspace = true
+getrandom.workspace = true
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower.workspace = true
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+wrath-core = { path = "../wrath-core" }
+wrath-protocol = { path = "../wrath-protocol" }
+wrath-routines = { path = "../wrath-routines" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

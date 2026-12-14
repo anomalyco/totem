@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # publish-github-release.sh <dist> <attestation-dir>: creates or updates the
-# GitHub Release for TOTEM_RELEASE_TAG (after tag-release.sh has pushed it),
+# GitHub Release for WRATH_RELEASE_TAG (after tag-release.sh has pushed it),
 # verifies each release file's Sigstore attestation, uploads all hub tarballs,
-# signed macOS Totem.app artifacts (.dmg and .zip), SHA256SUMS, and the
+# signed macOS Wrath.app artifacts (.dmg and .zip), SHA256SUMS, and the
 # attestation bundle to a draft release, byte-compares every uploaded file
 # after download, and publishes the release.
 #
@@ -14,12 +14,12 @@
 dist=$(posix "$1")
 attest_dir=$(posix "$2")
 
-repo=${TOTEM_RELEASE_REPO:-${GITHUB_REPOSITORY:?Set GITHUB_REPOSITORY}}
-version=${TOTEM_VERSION:?Set TOTEM_VERSION}
-commit=${TOTEM_RELEASE_COMMIT:?Set TOTEM_RELEASE_COMMIT}
-tag=${TOTEM_RELEASE_TAG:?Set TOTEM_RELEASE_TAG}
-source_dir=${TOTEM_RELEASE_SOURCE:?Set TOTEM_RELEASE_SOURCE}
-prerelease=${TOTEM_PRERELEASE:?Set TOTEM_PRERELEASE}
+repo=${WRATH_RELEASE_REPO:-${GITHUB_REPOSITORY:?Set GITHUB_REPOSITORY}}
+version=${WRATH_VERSION:?Set WRATH_VERSION}
+commit=${WRATH_RELEASE_COMMIT:?Set WRATH_RELEASE_COMMIT}
+tag=${WRATH_RELEASE_TAG:?Set WRATH_RELEASE_TAG}
+source_dir=${WRATH_RELEASE_SOURCE:?Set WRATH_RELEASE_SOURCE}
+prerelease=${WRATH_PRERELEASE:?Set WRATH_PRERELEASE}
 : "${GH_TOKEN:?Set GH_TOKEN}"
 
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[1-9][0-9]*)?$ ]] ||
@@ -39,12 +39,12 @@ mirror="$work/mirror"
 mkdir -p "$stage" "$mirror"
 
 shopt -s nullglob
-tarballs=("$dist"/totem-"$version"-*.tar.gz)
+tarballs=("$dist"/wrath-"$version"-*.tar.gz)
 [ "${#tarballs[@]}" -eq 4 ] || die "Expected 4 tarballs in $dist, found ${#tarballs[@]}."
 
 desktop_files=(
-  "$dist/totem-${version}-macos-arm64.dmg"
-  "$dist/totem-${version}-macos-arm64.zip"
+  "$dist/wrath-${version}-macos-arm64.dmg"
+  "$dist/wrath-${version}-macos-arm64.zip"
 )
 for desktop in "${desktop_files[@]}"; do
   [ -s "$desktop" ] || die "Missing signed macOS desktop artifact: $(basename "$desktop")."
@@ -64,8 +64,8 @@ cp "$attest_dir/attestation.sigstore.json" "$stage/attestation.sigstore.json"
   echo
   echo '```sh'
   echo "sha256sum -c SHA256SUMS"
-  echo "gh attestation verify totem-${version}-linux-x64.tar.gz --repo $repo"
-  echo "gh attestation verify totem-${version}-macos-arm64.dmg --repo $repo"
+  echo "gh attestation verify wrath-${version}-linux-x64.tar.gz --repo $repo"
+  echo "gh attestation verify wrath-${version}-macos-arm64.dmg --repo $repo"
   echo '```'
 } > "$work/notes.md"
 
@@ -84,7 +84,7 @@ if ! gh release view "$tag" -R "$repo" --json name > /dev/null 2>&1; then
   gh release create "$tag" -R "$repo" \
     --draft \
     --verify-tag \
-    --title "Totem $version" \
+    --title "Wrath $version" \
     --notes-file "$work/notes.md"
 fi
 

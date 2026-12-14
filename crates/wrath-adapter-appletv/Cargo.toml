@@ -1,0 +1,35 @@
+[package]
+name = "wrath-adapter-appletv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wrath integration for Apple TV and AirPlay 2 devices on your home network."
+
+[package.metadata.wrath]
+stacks-on = ["wrath-adapter-media"]
+
+[features]
+default = ["host"]
+host = ["dep:async-trait", "dep:reqwest", "dep:tokio"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+wrath-adapter-media = { path = "../wrath-adapter-media", default-features = false }
+wrath-adapter-vault = { path = "../wrath-adapter-vault" }
+async-trait = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true
+# The `host` feature of the media adapter is enabled for tests only, so a test can assert this
+# crate's `media_player@1` descriptor is identical to the one the media adapter registers. The
+# core refuses a second registration of one schema name that disagrees with the first.
+wrath-adapter-media = { path = "../wrath-adapter-media", features = ["host"] }
+
+[lints]
+workspace = true

@@ -1,9 +1,9 @@
-//! `SimulatedHouseAdapter`: the simulated house as a real `totem_core::Adapter`.
+//! `SimulatedHouseAdapter`: the simulated house as a real `wrath_core::Adapter`.
 //!
 //! The adapter owns nothing but its simulation state: it publishes retained state
 //! Facts on a timer, answers every writable request schema with a correlated
 //! Response, and never touches another adapter's state. It compiles strictly against
-//! `totem-core`'s public `AdapterContext` API.
+//! `wrath-core`'s public `AdapterContext` API.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use serde_json::json;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use totem_core::{
+use wrath_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Event, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
     PrincipalKind, RouteFilter, SandboxCapability, SchemaName, SchemaPattern, SubscriberClass,
@@ -32,7 +32,7 @@ pub const PRINCIPAL: &str = "/adapters/simulated-home";
 /// Wraps any [`Adapter`] and reports, through a `watch` channel, the exact moment its
 /// `run()` future returns.
 ///
-/// `totem_core::Supervisor` signals shutdown on a `watch` channel and spawns the adapter's
+/// `wrath_core::Supervisor` signals shutdown on a `watch` channel and spawns the adapter's
 /// `run()` on its own task, but it never hands the `JoinHandle` back, so nothing outside the
 /// supervisor can tell whether an adapter has *actually* stopped. This wrapper closes that
 /// gap using only the public `Adapter` trait: [`RunningSimulatedHome::shutdown`] waits on
@@ -131,7 +131,7 @@ pub fn manifest() -> AdapterManifest {
     }
 }
 
-/// The simulated house published as a Totem `Adapter`.
+/// The simulated house published as a Wrath `Adapter`.
 pub struct SimulatedHouseAdapter {
     manifest: AdapterManifest,
     house: Arc<Mutex<SimulatedHouse>>,
@@ -279,7 +279,7 @@ impl Adapter for SimulatedHouseAdapter {
 async fn handle_requests(
     ctx: AdapterContext,
     house: Arc<Mutex<SimulatedHouse>>,
-    sub: totem_core::Subscription,
+    sub: wrath_core::Subscription,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {

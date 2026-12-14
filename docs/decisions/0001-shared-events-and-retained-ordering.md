@@ -9,7 +9,7 @@ deployment therefore paid roughly 1,000 heap allocations per emitted event, and 
 `retained` write guard was held across the whole fan-out, grant evaluation, route
 matching and every queue push, so a single emit serialized the entire bus.
 
-Measured on `crates/totem-core/tests/perf_report.rs` before this change (debug build):
+Measured on `crates/wrath-core/tests/perf_report.rs` before this change (debug build):
 
 | subscribers | allocations / event | bytes / event | events / sec |
 | --- | --- | --- | --- |

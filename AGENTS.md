@@ -2,7 +2,7 @@
 
 The mechanical rules are enforced by checks, so run them before you hand work back:
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`
-(for the app, the same two with `--manifest-path apps/totem-ui/Cargo.toml`).
+(for the app, the same two with `--manifest-path apps/wrath-ui/Cargo.toml`).
 
 What no check can catch:
 
@@ -11,14 +11,14 @@ What no check can catch:
 2. Clean room. Never copy code from another project, whatever its licence. Write it yourself
    and link what you learned from.
 3. One obvious place, no duplicate layers. Extend existing functions, shared crates
-   (`totem-protocol`, `totem-adapter-sdk`, `totem-routines`), and existing `tests/*_e2e.rs`
+   (`wrath-protocol`, `wrath-adapter-sdk`, `wrath-routines`), and existing `tests/*_e2e.rs`
    harnesses in place rather than adding parallel `*_with_*` wrappers, copy-pasted
    parsers/HTTP/mDNS stacks, or new Cargo integration-test binaries. Coordinate file
    ownership in the orchestrator instead of duplicating code across crate boundaries.
 4. Functional core, single-owner shell: zero locks or interior mutability (`Mutex`,
    `RwLock`, `RefCell`, `Cell`, `thread_local!`) in pure cores, protocol/codec/reducer
-   modules, or `apps/totem-ui`.
-5. Imperative shells (`totem-daemon`, `totem-server`, `totem-mcp`, `totem-adapter-*`)
+   modules, or `apps/wrath-ui`.
+5. Imperative shells (`wrath-daemon`, `wrath-server`, `wrath-mcp`, `wrath-adapter-*`)
    must use single-owner `tokio::select!` tasks for mutable state and
    `tokio::sync::watch<Arc<T>>` immutable snapshots for concurrent readers: never
    `Arc<Mutex<State>>` shared across tasks/handlers or guards held across `.await` /

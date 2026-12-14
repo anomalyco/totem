@@ -5,7 +5,7 @@
 //! never flake.
 
 use serde_json::{json, Value};
-use totem_core::{CoreError, EventBus, Path, PrincipalId, SchemaName, ThingId};
+use wrath_core::{CoreError, EventBus, Path, PrincipalId, SchemaName, ThingId};
 
 use crate::devices::{
     blueprint, BlindState, CoverState, CoverTarget, DeviceBlueprint, DeviceKind, DeviceState, Room,
@@ -55,7 +55,7 @@ impl XorShift64 {
 /// One mounted simulated device.
 #[derive(Debug, Clone)]
 pub struct SimDevice {
-    /// Absolute Totem path.
+    /// Absolute Wrath path.
     pub path: Path,
     /// Immutable identity assigned when the device was mounted.
     pub thing_id: Option<ThingId>,
@@ -1115,7 +1115,7 @@ mod tests {
     use crate::devices::Room;
 
     fn house() -> SimulatedHouse {
-        let bus = totem_core::EventBus::new("simulated-home-test");
+        let bus = wrath_core::EventBus::new("simulated-home-test");
         let mut house = SimulatedHouse::new(0x5EED);
         house
             .mount(&bus, &crate::adapter::principal())
@@ -1240,7 +1240,7 @@ mod tests {
 
     #[test]
     fn every_device_takes_requests_on_the_schema_it_reports() {
-        let bus = totem_core::EventBus::new("simulated-home-accepts");
+        let bus = wrath_core::EventBus::new("simulated-home-accepts");
         let mut house = SimulatedHouse::new(0x5EED);
         house.mount(&bus, &crate::adapter::principal()).expect("mounted");
         for device in house.devices() {
@@ -1267,7 +1267,7 @@ mod tests {
             .into_iter()
             .find(|schema| schema.name == schemas::security_system())
             .expect("registered");
-        assert_eq!(registered.safety, totem_core::SafetyClass::Critical);
+        assert_eq!(registered.safety, wrath_core::SafetyClass::Critical);
     }
 
     #[test]

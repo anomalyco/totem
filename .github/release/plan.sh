@@ -29,12 +29,12 @@ ui_version=$(awk '
   /^\[package\]/ { section = 1; next }
   /^\[/ { section = 0 }
   section && /^version = "/ { gsub(/^version = "|"$/, ""); print; exit }
-' apps/totem-ui/Cargo.toml)
+' apps/wrath-ui/Cargo.toml)
 
 [ -n "$root_version" ] || die "Could not read [workspace.package] version from Cargo.toml."
-[ -n "$ui_version" ] || die "Could not read [package] version from apps/totem-ui/Cargo.toml."
+[ -n "$ui_version" ] || die "Could not read [package] version from apps/wrath-ui/Cargo.toml."
 [ "$root_version" = "$ui_version" ] ||
-  die "Version mismatch: Cargo.toml has $root_version while apps/totem-ui/Cargo.toml has $ui_version."
+  die "Version mismatch: Cargo.toml has $root_version while apps/wrath-ui/Cargo.toml has $ui_version."
 
 semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$'
 [[ "$root_version" =~ $semver_re ]] ||
@@ -125,4 +125,4 @@ esac
   echo "notes-url=$notes_url"
 } >> "$GITHUB_OUTPUT"
 
-summary "Planning Totem $release_version (channel=$channel, release-channel=$release_channel, dry-run=$dry_run_flag) from $SHA."
+summary "Planning Wrath $release_version (channel=$channel, release-channel=$release_channel, dry-run=$dry_run_flag) from $SHA."

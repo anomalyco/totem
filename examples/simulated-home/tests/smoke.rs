@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use simulated_home::{start_simulated_home, Room, SimulatedHomeConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use totem_adapter_homekit::{ControllerIdentity, HapControllerClient};
+use wrath_adapter_homekit::{ControllerIdentity, HapControllerClient};
 
 /// Deadline for the whole boot (`start_simulated_home`).
 const BOOT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -211,7 +211,7 @@ async fn boots_pairs_and_serves_the_contract_over_homekit_and_http() {
         running.setup_id.as_str(),
         running.setup_uri.as_str(),
         running.device_id.as_str(),
-        "totem-ui",
+        "wrath-ui",
     ] {
         assert!(banner.contains(expected), "banner is missing '{expected}'");
     }

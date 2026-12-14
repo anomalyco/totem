@@ -1,0 +1,26 @@
+[package]
+name = "wrath-adapter-energy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Adds up energy use, production and cost from a Wrath home's meters."
+
+[package.metadata.wrath]
+stacks-on = ["wrath-adapter-flow"]
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
+wrath-adapter-flow = { path = "../wrath-adapter-flow" }
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk" }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

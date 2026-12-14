@@ -21,14 +21,14 @@ facts = { availability = { status = "down" }, switch = { on = false } }
 
 [[poll]]
 profile = "plug"
-sends = { method = "POST", path = "/router/api/v1/device/state", body = { requestId = "totem-981647092", payload = { sku = "H5080", device = "11:22:33:44:55:66:77:88" } } }
+sends = { method = "POST", path = "/router/api/v1/device/state", body = { requestId = "wrath-981647092", payload = { sku = "H5080", device = "11:22:33:44:55:66:77:88" } } }
 
 [[command]]
 profile = "color"
 request = { schema = "brightness@1", payload = { level = 0.004 } }
-sends = { method = "POST", path = "/router/api/v1/device/control", body = { requestId = "totem-981647092", payload = { sku = "H6008", device = "AB:CD:EF:01:02:03:04:05", capability = { type = "devices.capabilities.range", instance = "brightness", value = 1 } } } }
+sends = { method = "POST", path = "/router/api/v1/device/control", body = { requestId = "wrath-981647092", payload = { sku = "H6008", device = "AB:CD:EF:01:02:03:04:05", capability = { type = "devices.capabilities.range", instance = "brightness", value = 1 } } } }
 
 [[command]]
 profile = "color"
 request = { schema = "color@1", payload = { hue = 240.0, saturation = 1.0 } }
-sends = { method = "POST", path = "/router/api/v1/device/control", body = { requestId = "totem-981647092", payload = { sku = "H6008", device = "AB:CD:EF:01:02:03:04:05", capability = { type = "devices.capabilities.color_setting", instance = "colorRgb", value = 255 } } } }
+sends = { method = "POST", path = "/router/api/v1/device/control", body = { requestId = "wrath-981647092", payload = { sku = "H6008", device = "AB:CD:EF:01:02:03:04:05", capability = { type = "devices.capabilities.color_setting", instance = "colorRgb", value = 255 } } } }

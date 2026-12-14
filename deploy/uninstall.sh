@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Removes the Totem hub installed by deploy/install.sh.
+# Removes the Wrath hub installed by deploy/install.sh.
 #
-#   sudo deploy/uninstall.sh           # keeps /etc/totem and /var/lib/totem
-#   sudo deploy/uninstall.sh --purge   # also deletes them and the totem user
+#   sudo deploy/uninstall.sh           # keeps /etc/wrath and /var/lib/wrath
+#   sudo deploy/uninstall.sh --purge   # also deletes them and the wrath user
 #
 # Without --purge your configuration, devices, routines, vault and access token stay on disk,
 # so installing again picks up where you left off. --purge cannot be undone: make a backup
@@ -25,25 +25,25 @@ if [[ $(id -u) -ne 0 ]]; then
 fi
 
 if command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now totem.service 2>/dev/null || true
-    rm -f /etc/systemd/system/totem.service
+    systemctl disable --now wrath.service 2>/dev/null || true
+    rm -f /etc/systemd/system/wrath.service
     systemctl daemon-reload
-    echo "Stopped and removed the totem service"
+    echo "Stopped and removed the wrath service"
 fi
 
-rm -f /usr/local/bin/totemd /usr/local/bin/totem /usr/local/bin/totem-mcp
-rm -rf /usr/local/share/totem
+rm -f /usr/local/bin/wrathd /usr/local/bin/wrath /usr/local/bin/wrath-mcp
+rm -rf /usr/local/share/wrath
 echo "Removed the hub, the command-line tool and the web app"
 
 if $purge; then
-    rm -rf /etc/totem /var/lib/totem
-    if id -u totem >/dev/null 2>&1; then
-        userdel totem
+    rm -rf /etc/wrath /var/lib/wrath
+    if id -u wrath >/dev/null 2>&1; then
+        userdel wrath
     fi
-    if getent group totem >/dev/null; then
-        groupdel totem
+    if getent group wrath >/dev/null; then
+        groupdel wrath
     fi
-    echo "Deleted /etc/totem, /var/lib/totem and the totem user"
+    echo "Deleted /etc/wrath, /var/lib/wrath and the wrath user"
 else
-    echo "Kept /etc/totem and /var/lib/totem. Run with --purge to delete them."
+    echo "Kept /etc/wrath and /var/lib/wrath. Run with --purge to delete them."
 fi

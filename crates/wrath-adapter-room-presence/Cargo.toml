@@ -1,0 +1,26 @@
+[package]
+name = "wrath-adapter-room-presence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Works out which room a phone or tag is in for Wrath from Bluetooth signal strength."
+
+[dependencies]
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+tracing.workspace = true
+
+[dev-dependencies]
+wrath-core = { path = "../wrath-core" }
+tokio.workspace = true
+# Only used by the simulated end-to-end tests, to register the real `ble.advertisement@1`
+# descriptor this Adapter consumes. The production crate does not depend on the BLE Adapter.
+wrath-adapter-ble = { path = "../wrath-adapter-ble" }
+
+[lints]
+workspace = true

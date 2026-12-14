@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Installs Totem (totemd, totem, totem-mcp, web app, and deploy files) into ~/.totem
-# (override with TOTEM_INSTALL_DIR). Pass --app on Apple Silicon Macs for Totem.app.
+# Installs Wrath (wrathd, wrath, wrath-mcp, web app, and deploy files) into ~/.wrath
+# (override with WRATH_INSTALL_DIR). Pass --app on Apple Silicon Macs for Wrath.app.
 set -euo pipefail
 
 MUTED=''; RED=''; NC=''
 if [ -t 1 ]; then MUTED='\033[0;2m'; RED='\033[0;31m'; NC='\033[0m'; fi
 
-fail() { printf '%b\n' "${RED}totem install: $*${NC}" >&2; exit 1; }
+fail() { printf '%b\n' "${RED}wrath install: $*${NC}" >&2; exit 1; }
 info() { printf '%b\n' "$*"; }
 
 usage() {
   cat <<'USAGE'
-Totem installer
+Wrath installer
 
 Usage: install [options]
 
@@ -21,20 +21,20 @@ Options:
                             (`latest` aliases `stable`)
   -v, --version <version>   Install a specific GitHub Release version (for example 0.1.0)
       --archive <path>      Install from a local release tarball instead of downloading
-      --app                 Also install Totem.app on Apple Silicon macOS (macos-arm64)
+      --app                 Also install Wrath.app on Apple Silicon macOS (macos-arm64)
       --no-modify-path      Do not modify shell config files (.zshrc, .bashrc, etc.)
       --dry-run             Resolve and print download metadata without installing
 
 Environment:
-  TOTEM_INSTALL_DIR         Install directory (default: ~/.totem)
-  TOTEM_APP_DIR             Folder for Totem.app with --app (default: /Applications or ~/Applications)
-  TOTEM_CHANNEL             Default release channel when --channel is not passed (default: dev)
-  TOTEM_RELEASE_SERVICE     Release service base URL (default: https://anoma.ly/release)
+  WRATH_INSTALL_DIR         Install directory (default: ~/.wrath)
+  WRATH_APP_DIR             Folder for Wrath.app with --app (default: /Applications or ~/Applications)
+  WRATH_CHANNEL             Default release channel when --channel is not passed (default: dev)
+  WRATH_RELEASE_SERVICE     Release service base URL (default: https://anoma.ly/release)
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash
-  curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash -s -- --app
-  curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash -s -- --channel stable
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/wrath/dev/install | bash
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/wrath/dev/install | bash -s -- --app
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/wrath/dev/install | bash -s -- --channel stable
 USAGE
 }
 
@@ -51,7 +51,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-channel="${TOTEM_CHANNEL:-dev}"
+channel="${WRATH_CHANNEL:-dev}"
 requested_version=""
 archive_path=""
 install_app=false
@@ -88,8 +88,8 @@ if [ -n "$archive_path" ] && [ "$install_app" = true ]; then
   fail "--app cannot be combined with --archive"
 fi
 
-install_dir="${TOTEM_INSTALL_DIR:-$HOME/.totem}"
-[ -n "$install_dir" ] || fail "TOTEM_INSTALL_DIR must not be empty"
+install_dir="${WRATH_INSTALL_DIR:-$HOME/.wrath}"
+[ -n "$install_dir" ] || fail "WRATH_INSTALL_DIR must not be empty"
 while [ "$install_dir" != "/" ] && [ "${install_dir%/}" != "$install_dir" ]; do install_dir="${install_dir%/}"; done
 case "$install_dir" in /*) ;; *) install_dir="$PWD/$install_dir" ;; esac
 if [ "$install_dir" = "/" ] || [ "$install_dir" = "${HOME%/}" ]; then
@@ -151,14 +151,14 @@ fetch_release_artifact() {
   local service origin manifest_url manifest_file http_status compact
   local release_json version revoked targets target_json url expected_sha expected_size filename
 
-  service="${TOTEM_RELEASE_SERVICE:-https://anoma.ly/release}"
+  service="${WRATH_RELEASE_SERVICE:-https://anoma.ly/release}"
   service="${service%/}"
   origin=$(printf '%s' "$service" | sed -E 's#^(https?://[^/]+).*#\1#')
-  [[ "$origin" =~ ^https?://[^/]+$ ]] || fail "invalid TOTEM_RELEASE_SERVICE: $service"
+  [[ "$origin" =~ ^https?://[^/]+$ ]] || fail "invalid WRATH_RELEASE_SERVICE: $service"
 
-  manifest_url="${service}/totem/${artifact}/${channel}.json"
+  manifest_url="${service}/wrath/${artifact}/${channel}.json"
   manifest_file="$tmp_dir/${artifact}-manifest.json"
-  http_status=$(curl -sS -L -A "totem/${channel}/install" -o "$manifest_file" -w '%{http_code}' "$manifest_url" || true)
+  http_status=$(curl -sS -L -A "wrath/${channel}/install" -o "$manifest_file" -w '%{http_code}' "$manifest_url" || true)
   if [ "$http_status" = "404" ]; then
     if [ "$channel" != "dev" ]; then
       fail "no $channel release published yet ($manifest_url). Try --channel dev"
@@ -168,10 +168,10 @@ fetch_release_artifact() {
   [ "$http_status" = "200" ] || fail "failed to fetch $manifest_url (HTTP ${http_status:-error})"
 
   compact=$(tr -d ' \t\r\n' < "$manifest_file")
-  if [ "$(json_field app "$compact")" != "totem" ] ||
+  if [ "$(json_field app "$compact")" != "wrath" ] ||
      [ "$(json_field artifact "$compact")" != "$artifact" ] ||
      [ "$(json_field channel "$compact")" != "$channel" ]; then
-    fail "$manifest_url is not a valid totem $channel $artifact manifest"
+    fail "$manifest_url is not a valid wrath $channel $artifact manifest"
   fi
 
   release_json="${compact#*\"release\":}"
@@ -213,7 +213,7 @@ fetch_release_artifact() {
 
   filename="${url##*/}"
   info "${MUTED}Downloading${NC} $filename ${MUTED}($version, $channel)${NC}"
-  curl -fsSL -A "totem/${channel}/${version}/${artifact}" -o "$out_file" "$url" ||
+  curl -fsSL -A "wrath/${channel}/${version}/${artifact}" -o "$out_file" "$url" ||
     fail "failed to download $url"
   verify_size "$out_file" "$expected_size" "$filename"
   verify_sha256 "$out_file" "$expected_sha" "$filename"
@@ -255,32 +255,32 @@ install_hub_archive() {
   mkdir -p "$extract_dir"
   tar -xzf "$archive" -C "$extract_dir" || fail "failed to extract $archive"
 
-  if [ -f "$extract_dir/bin/totemd" ]; then
+  if [ -f "$extract_dir/bin/wrathd" ]; then
     src_root="$extract_dir"
   else
-    for candidate in "$extract_dir"/*/bin/totemd; do
+    for candidate in "$extract_dir"/*/bin/wrathd; do
       if [ -f "$candidate" ]; then
         src_root=$(dirname "$(dirname "$candidate")")
         count=$((count + 1))
       fi
     done
-    [ "$count" -eq 1 ] || fail "archive does not contain expected bin/totemd layout"
+    [ "$count" -eq 1 ] || fail "archive does not contain expected bin/wrathd layout"
   fi
 
-  for bin in totemd totem totem-mcp; do
+  for bin in wrathd wrath wrath-mcp; do
     [ -f "$src_root/bin/$bin" ] || fail "archive is missing bin/$bin"
   done
-  [ -f "$src_root/share/totem/ui/index.html" ] || fail "archive is missing share/totem/ui/index.html"
+  [ -f "$src_root/share/wrath/ui/index.html" ] || fail "archive is missing share/wrath/ui/index.html"
 
   parent_dir=$(dirname "$install_dir")
   mkdir -p "$parent_dir"
-  stage_dir=$(mktemp -d "$parent_dir/.totem-install.XXXXXX")
-  mkdir -p "$stage_dir/bin" "$stage_dir/share/totem"
-  for bin in totemd totem totem-mcp; do
+  stage_dir=$(mktemp -d "$parent_dir/.wrath-install.XXXXXX")
+  mkdir -p "$stage_dir/bin" "$stage_dir/share/wrath"
+  for bin in wrathd wrath wrath-mcp; do
     cp "$src_root/bin/$bin" "$stage_dir/bin/$bin"
     chmod 0755 "$stage_dir/bin/$bin"
   done
-  cp -R "$src_root/share/totem/ui" "$stage_dir/share/totem/ui"
+  cp -R "$src_root/share/wrath/ui" "$stage_dir/share/wrath/ui"
   if [ -d "$src_root/deploy" ]; then cp -R "$src_root/deploy" "$stage_dir/deploy"; fi
   for lic in LICENSE-APACHE LICENSE-MIT; do
     if [ -f "$src_root/$lic" ]; then cp "$src_root/$lic" "$stage_dir/$lic"; fi
@@ -295,24 +295,24 @@ install_desktop_zip() {
   mkdir -p "$extract_dir"
   if command -v ditto >/dev/null 2>&1; then ditto -x -k "$zip_file" "$extract_dir" || fail "failed to extract $zip_file"
   elif command -v unzip >/dev/null 2>&1; then unzip -q "$zip_file" -d "$extract_dir" || fail "failed to extract $zip_file"
-  else fail "ditto or unzip is required to install Totem.app"
+  else fail "ditto or unzip is required to install Wrath.app"
   fi
-  [ -d "$extract_dir/Totem.app" ] || fail "desktop archive does not contain Totem.app"
+  [ -d "$extract_dir/Wrath.app" ] || fail "desktop archive does not contain Wrath.app"
 
-  if [ -n "${TOTEM_APP_DIR:-}" ]; then app_dir="$TOTEM_APP_DIR"
+  if [ -n "${WRATH_APP_DIR:-}" ]; then app_dir="$WRATH_APP_DIR"
   elif [ -d "/Applications" ] && [ -w "/Applications" ]; then app_dir="/Applications"
   else app_dir="$HOME/Applications"
   fi
   mkdir -p "$app_dir"
 
-  app_stage=$(mktemp -d "$app_dir/.totem-app.XXXXXX")
-  if command -v ditto >/dev/null 2>&1; then ditto "$extract_dir/Totem.app" "$app_stage/Totem.app"
-  else cp -R "$extract_dir/Totem.app" "$app_stage/Totem.app"
+  app_stage=$(mktemp -d "$app_dir/.wrath-app.XXXXXX")
+  if command -v ditto >/dev/null 2>&1; then ditto "$extract_dir/Wrath.app" "$app_stage/Wrath.app"
+  else cp -R "$extract_dir/Wrath.app" "$app_stage/Wrath.app"
   fi
-  swap_dir "$app_stage/Totem.app" "$app_dir/Totem.app"
+  swap_dir "$app_stage/Wrath.app" "$app_dir/Wrath.app"
   rm -rf "$app_stage"
   app_stage=""
-  installed_app_path="$app_dir/Totem.app"
+  installed_app_path="$app_dir/Wrath.app"
 }
 
 configure_path() {
@@ -342,15 +342,15 @@ configure_path() {
 
   if grep -Fxq "$path_line" "$rc_file" 2>/dev/null; then return 0; fi
   if [ -w "$rc_file" ]; then
-    printf '\n# totem\n%s\n' "$path_line" >> "$rc_file"
+    printf '\n# wrath\n%s\n' "$path_line" >> "$rc_file"
     path_updated="$rc_file"
   else
-    info "Add Totem to your PATH manually: $path_line"
+    info "Add Wrath to your PATH manually: $path_line"
   fi
 }
 
 command -v tar >/dev/null 2>&1 || fail "'tar' is required but not installed"
-tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/totem-install.XXXXXX")
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/wrath-install.XXXXXX")
 resolved_version=""
 installed_app_path=""
 path_updated=""
@@ -367,19 +367,19 @@ else
     fail "--app is only available for macos-arm64 (detected $target)"
   fi
 
-  hub_archive="$tmp_dir/totem-hub.tar.gz"
-  app_zip="$tmp_dir/Totem.zip"
+  hub_archive="$tmp_dir/wrath-hub.tar.gz"
+  app_zip="$tmp_dir/Wrath.zip"
   if [ -n "$requested_version" ]; then
-    gh_base="${TOTEM_GITHUB_RELEASES_BASE:-https://github.com/anomalyco/totem/releases/download}"
+    gh_base="${WRATH_GITHUB_RELEASES_BASE:-https://github.com/anomalyco/wrath/releases/download}"
     gh_base="${gh_base%/}/v${requested_version}"
     sums_file="$tmp_dir/SHA256SUMS"
     curl -fsSL -o "$sums_file" "${gh_base}/SHA256SUMS" || fail "failed to fetch ${gh_base}/SHA256SUMS"
     fetch_github_asset "$gh_base" "$sums_file" "$hub_archive" \
-      "totem-${requested_version}-${target}.tar.gz" "totem-${target}.tar.gz"
+      "wrath-${requested_version}-${target}.tar.gz" "wrath-${target}.tar.gz"
     resolved_version="$requested_version"
     if [ "$install_app" = true ]; then
       fetch_github_asset "$gh_base" "$sums_file" "$app_zip" \
-        "totem-${requested_version}-macos-arm64.zip" "Totem.zip"
+        "wrath-${requested_version}-macos-arm64.zip" "Wrath.zip"
     fi
   else
     fetch_release_artifact "hub" "$target" "$hub_archive"
@@ -397,10 +397,10 @@ fi
 configure_path
 
 info ""
-info "Installed Totem ${resolved_version} to ${install_dir}"
+info "Installed Wrath ${resolved_version} to ${install_dir}"
 if [ -n "$installed_app_path" ]; then info "Installed desktop app to ${installed_app_path}"; fi
 if [ -n "$path_updated" ]; then
   info "${MUTED}Added ${install_dir}/bin to PATH in ${path_updated} (run 'exec \$SHELL' or open a new terminal)${NC}"
 fi
-info "${MUTED}Start the hub:${NC} totemd"
-info "${MUTED}Get a sign-in link:${NC} totemd token"
+info "${MUTED}Start the hub:${NC} wrathd"
+info "${MUTED}Get a sign-in link:${NC} wrathd token"

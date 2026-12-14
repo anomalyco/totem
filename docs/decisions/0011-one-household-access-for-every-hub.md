@@ -2,8 +2,8 @@
 
 Status: proposed, needs both founders
 
-Records a change to `crates/totem-core/src/grant.rs` (`GrantTable::reads_new_critical`, read
-only) and a new `crates/totem-core/src/household.rs`.
+Records a change to `crates/wrath-core/src/grant.rs` (`GrantTable::reads_new_critical`, read
+only) and a new `crates/wrath-core/src/household.rs`.
 
 ## Problem
 
@@ -25,18 +25,18 @@ the same routine on both), it looked as if the hub had unlocked a door on expiry
 
 ## Chosen
 
-`totem_core::household` holds the access every hub gives:
+`wrath_core::household` holds the access every hub gives:
 
 - `grant_owner_access`: the owner's grants and `CriticalRule::Owner`;
 - `grant_routines_engine_access`: the routines engine reads protected devices added after it
   started, asks first on every protected device (`AskFirst`) and acts for whoever asked it;
-- `answer_approvals_through`: the server that serves the app and `totem approvals` holds a
+- `answer_approvals_through`: the server that serves the app and `wrath approvals` holds a
   request for a person instead of refusing it.
 
 The routines engine's own view of who manages routines and who may activate scenes is
 `FlowEngineConfig::with_household`, read from the same grants. The hub and the demo hub call these
 and nothing else. `household_access` reads back what a hub gave, and
-`crates/totem-daemon/tests/demo_hub_access_e2e.rs` fails when the demo hub and the hub differ.
+`crates/wrath-daemon/tests/demo_hub_access_e2e.rs` fails when the demo hub and the hub differ.
 
 ## What it costs
 
@@ -44,4 +44,4 @@ and nothing else. `household_access` reads back what a hub gave, and
   choose. Any host built on the core gets the household promise by calling one function, and a
   host that wants something else has to say so in code.
 - The demo hub now asks for approval like the hub. Something that used to happen at once on the
-  demo (a routine unlocking the door) now waits for the owner in the app or `totem approvals`.
+  demo (a routine unlocking the door) now waits for the owner in the app or `wrath approvals`.

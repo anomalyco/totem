@@ -52,7 +52,7 @@ changes sent from pages on any other name. Behind a proxy that means:
 
 ## How the opt-in relay works
 
-The Totem source also contains a relay (`crates/totem-relay`) for reaching a hub from outside
+The Wrath source also contains a relay (`crates/wrath-relay`) for reaching a hub from outside
 without opening a port. The hub you install does not include it, so you cannot turn it on. This is
 how it works, so you know what it would and would not do:
 

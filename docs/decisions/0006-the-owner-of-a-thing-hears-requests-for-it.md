@@ -2,7 +2,7 @@
 
 Status: proposed, needs both founders
 
-Records a change to `crates/totem-core/src/kernel.rs` (`for_each_candidate`). Extends the
+Records a change to `crates/wrath-core/src/kernel.rs` (`for_each_candidate`). Extends the
 owner exemption of decision 0002 from what the owner reports to what it is asked.
 
 ## Problem

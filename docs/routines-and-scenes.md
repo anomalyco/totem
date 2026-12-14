@@ -19,14 +19,14 @@ You can also type what you want in plain words, such as "At sunset on weekdays, 
 patio lights", and select **Fill in**. The app fills in the steps for you to check before you
 save. It reads the sentence on your own device; no assistant is involved.
 
-From a terminal, `totem routines add` reads a sentence the same way and shows the steps. In a
+From a terminal, `wrath routines add` reads a sentence the same way and shows the steps. In a
 terminal you type at, it asks before it saves; anywhere else (a script, a pipe) it saves
-nothing until you run it again with `--yes`. `totem routines off`, `on`, `rename` and `remove`
+nothing until you run it again with `--yes`. `wrath routines off`, `on`, `rename` and `remove`
 change one later. See [The command line](cli.md#routines-and-scenes).
 
 ```sh
-totem routines add "At sunset on weekdays, turn on the patio lights"
-totem routines rename "Patio lights at sunset" --to "Evening patio"
+wrath routines add "At sunset on weekdays, turn on the patio lights"
+wrath routines rename "Patio lights at sunset" --to "Evening patio"
 ```
 
 A renamed routine is the same routine: what it does, whether it is on, and its history stay as
@@ -86,8 +86,8 @@ From a terminal, name the routine. Add `--check-conditions` to run it only if it
 are met:
 
 ```sh
-totem routines run weekday sunrise
-totem routines run weekday sunrise --check-conditions
+wrath routines run weekday sunrise
+wrath routines run weekday sunrise --check-conditions
 ```
 
 ```text
@@ -120,9 +120,9 @@ Open **Routines > Scenes**.
 From a terminal:
 
 ```sh
-totem scenes
-totem scenes activate "movie night"
-totem scenes rename "movie night" --to "Film night"
+wrath scenes
+wrath scenes activate "movie night"
+wrath scenes rename "movie night" --to "Film night"
 ```
 
 ## When routines run
@@ -130,8 +130,8 @@ totem scenes rename "movie night" --to "Film night"
 ### The home's time zone
 
 "At 7 AM", weekdays and **only between** are read in the home's time zone, and so are the days in
-Activity and in `totem`. It is the zone of the computer the hub runs on, unless you set
-`time_zone` under `[daemon]` (see [Configuration](configuration.md#hub)). `totem status` shows
+Activity and in `wrath`. It is the zone of the computer the hub runs on, unless you set
+`time_zone` under `[daemon]` (see [Configuration](configuration.md#hub)). `wrath status` shows
 it:
 
 ```text
@@ -145,7 +145,7 @@ starting, or 35 seconds have passed. Nothing a routine does is sent before then,
 never left asking for a device whose integration is still starting.
 
 A routine whose device is still not in the hub when it runs does not finish. It says so where
-you see routines (the **Last run** column of `totem routines`) and in Activity:
+you see routines (the **Last run** column of `wrath routines`) and in Activity:
 
 ```text
 Didn't finish at 7:00 AM: a device it changes is not in the hub (/helpers/porch), so that step was not done.
@@ -171,7 +171,7 @@ A scene with a device that does not answer sets the others and says which did no
 A routine that waits between its actions has its last run once its last action is done.
 Renaming it while it waits changes nothing about that run. Changing what it does, removing it,
 or stopping the hub while it waits stops the run there, so the actions after the wait are not
-done. `totem routines remove` says so, and a changed routine's last run says so, as does a
+done. `wrath routines remove` says so, and a changed routine's last run says so, as does a
 stopped one's as soon as the hub starts again:
 
 ```text
@@ -229,9 +229,9 @@ sunset that does not happen is recorded once that day as not running, with why:
 
 ### Where you see it
 
-- `totem routines` has a **Last run** column once a routine has been due since the hub started.
+- `wrath routines` has a **Last run** column once a routine has been due since the hub started.
 - Activity shows a routine that ran late, was missed, did not finish or will not run today, under
-  the routine's name. `totem watch` shows the same as a `Routine` line.
+  the routine's name. `wrath watch` shows the same as a `Routine` line.
 
 ## Limits in this version
 
@@ -281,12 +281,12 @@ Device names like `/hue/rooms/hallway/ceiling` are the hub's full names for devi
 with:
 
 ```sh
-totem --json devices
+wrath --json devices
 ```
 
 Each device's `path` field is the name to use.
 
-Run `totemd check` after editing, then restart the hub.
+Run `wrathd check` after editing, then restart the hub.
 
 ## Timetables and helpers
 

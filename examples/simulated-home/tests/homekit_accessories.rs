@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use simulated_home::{start_simulated_home, DeviceState, RunningSimulatedHome, SimulatedHomeConfig};
-use totem_adapter_homekit_controller::{
+use wrath_adapter_homekit_controller::{
     HomeKitControllerAdapter, HomeKitControllerConfig, InMemoryControllerStore,
 };
-use totem_adapter_sdk::TestHarness;
-use totem_core::{EventKind, SchemaName};
+use wrath_adapter_sdk::TestHarness;
+use wrath_core::{EventKind, SchemaName};
 
 /// Bounds every wait so a broken build fails instead of hanging; never asserted on.
 const WAIT: Duration = Duration::from_secs(20);
@@ -39,7 +39,7 @@ async fn hub(home: &RunningSimulatedHome) -> (TestHarness, HomeKitControllerAdap
     let config = HomeKitControllerConfig::new(home.homekit_addr)
         .with_setup_code(home.setup_code.clone())
         .with_accessory_label("demo");
-    let store = Arc::new(InMemoryControllerStore::new("totem-hub-test").expect("store"));
+    let store = Arc::new(InMemoryControllerStore::new("wrath-hub-test").expect("store"));
     let controller = HomeKitControllerAdapter::build(config, store).expect("controller");
     harness.mount_app(controller.app()).await.expect("mount");
     tokio::time::timeout(WAIT, controller.wait_synced())
@@ -66,7 +66,7 @@ fn held(harness: &TestHarness, path: &str, schema_name: &str) -> Value {
     let thing = harness
         .bus()
         .paths()
-        .resolve(&totem_core::Path::new(path).expect("path"))
+        .resolve(&wrath_core::Path::new(path).expect("path"))
         .unwrap_or_else(|| panic!("the hub has {path}"));
     harness
         .bus()

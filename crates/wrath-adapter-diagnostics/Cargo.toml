@@ -1,0 +1,24 @@
+[package]
+name = "wrath-adapter-diagnostics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Notices Wrath devices that stop reporting and builds support bundles with secrets removed."
+
+[dependencies]
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk" }
+chrono.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+wrath-core = { path = "../wrath-core" }
+
+[lints]
+workspace = true

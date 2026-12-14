@@ -2,11 +2,11 @@
 
 Status: proposed, needs both founders
 
-Records a change to `crates/totem-core/src/kernel.rs` (`WithheldHops`,
+Records a change to `crates/wrath-core/src/kernel.rs` (`WithheldHops`,
 `CausalityRecord::withheld`, `PendingAsk::withheld`, `CausalityOutcome`,
 `enforce_causality_and_provenance`, `fit_first_hand_hop_budget`, `evaluate_single`),
-`crates/totem-core/src/grant.rs` (`DenyReason::FollowsFromAssistant`) and
-`crates/totem-core/src/bus.rs` (the request path records what was held back).
+`crates/wrath-core/src/grant.rs` (`DenyReason::FollowsFromAssistant`) and
+`crates/wrath-core/src/bus.rs` (the request path records what was held back).
 
 ## Problem
 

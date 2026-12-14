@@ -3,7 +3,7 @@
 //! Every name here is deliberately generic (no personal, room or device names) so the
 //! example is safe to publish and to run on a developer machine.
 
-use totem_core::{Path, SchemaName};
+use wrath_core::{Path, SchemaName};
 
 use crate::schemas;
 
@@ -376,7 +376,7 @@ impl SecurityState {
 pub struct DeviceBlueprint {
     /// Room this device lives in, or `None` for the extra weather/energy Things.
     pub room: Option<Room>,
-    /// Absolute Totem path of the device.
+    /// Absolute Wrath path of the device.
     pub path: Path,
     /// Generic display name (never personal).
     pub display_name: &'static str,

@@ -15,7 +15,7 @@ function identify(reply) {
 function body(dev, capability) {
   const payload = { sku: dev.data.sku, device: dev.id };
   if (capability) payload.capability = capability;
-  return { requestId: `totem-${Math.floor(Math.random() * 1e9)}`, payload };
+  return { requestId: `wrath-${Math.floor(Math.random() * 1e9)}`, payload };
 }
 
 function poll(dev) {

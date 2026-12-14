@@ -2,7 +2,7 @@
 
 Status: proposed, needs both founders
 
-Records a change to `crates/totem-core/src/kernel.rs` and `crates/totem-core/src/bus.rs`
+Records a change to `crates/wrath-core/src/kernel.rs` and `crates/wrath-core/src/bus.rs`
 (`fit_first_hand_hop_budget`).
 
 ## Problem
@@ -17,7 +17,7 @@ The `agent` role's request grants carry `max_hops: 4`, meant as "an assistant's 
 ripple through a routine or two, never through a long chain". But nothing lowers an assistant's
 request: the hub's API and the assistant server build every request with the full default
 budget, because the sender of a first-hand request names no budget. Every agent request
-arrived with 16 left, failed `16 > 4`, and was refused. Agents and `totem-mcp` could control
+arrived with 16 left, failed `16 > 4`, and was refused. Agents and `wrath-mcp` could control
 nothing, and the 30-a-minute limit was never reached.
 
 ## Options

@@ -1,11 +1,11 @@
 //! CSPRNG generation of HAP setup material for the simulated bridge.
 //!
 //! The `X-HM://` payload encoding, the setup hash and the ASCII QR / setup card all live in
-//! `totem-adapter-homekit::setup_uri`; this module only generates fresh secrets from the OS
+//! `wrath-adapter-homekit::setup_uri`; this module only generates fresh secrets from the OS
 //! CSPRNG and hands them to that public API, so there is exactly one implementation of the
 //! payload format in the workspace.
 
-use totem_adapter_homekit::setup_uri::{
+use wrath_adapter_homekit::setup_uri::{
     format_setup_code, is_trivial_setup_code, parse_setup_code, validate_setup_id, SetupPayload,
     SetupUriError, HAP_SETUP_CATEGORY_BRIDGE, SETUP_PAYLOAD_FLAG_IP,
 };
@@ -124,7 +124,7 @@ pub fn bridge_payload(setup_code: &str, setup_id: &str) -> Result<SetupPayload, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use totem_adapter_homekit::validate_setup_code;
+    use wrath_adapter_homekit::validate_setup_code;
 
     #[test]
     fn generated_material_is_valid_and_never_weak() {

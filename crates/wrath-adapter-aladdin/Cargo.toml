@@ -1,0 +1,28 @@
+[package]
+name = "wrath-adapter-aladdin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wrath integration for Genie garage door openers through Aladdin Connect."
+
+[features]
+default = ["host"]
+host = ["wrath-adapter-sdk/interpreter", "dep:wrath-adapter-vault"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+wrath-adapter-vault = { path = "../wrath-adapter-vault", optional = true }
+
+[dev-dependencies]
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+tokio.workspace = true
+wrath-adapter-vault = { path = "../wrath-adapter-vault" }
+
+[lints]
+workspace = true

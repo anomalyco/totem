@@ -2,14 +2,14 @@
 
 Status: proposed, needs both founders
 
-Records a change to `crates/totem-core/src/kernel.rs` (`same_change_waiting`,
+Records a change to `crates/wrath-core/src/kernel.rs` (`same_change_waiting`,
 `ALREADY_WAITING_FOR_APPROVAL`, `KernelState::step_request`, `approval_audit_payload`) and
-`crates/totem-core/src/bus.rs` (the request path, `EventBus::pending_ask_payload`, the audit
+`crates/wrath-core/src/bus.rs` (the request path, `EventBus::pending_ask_payload`, the audit
 event of an answer).
 
 ## Problem
 
-A routine's or scene's request held for a person could not be allowed from `totem approvals`:
+A routine's or scene's request held for a person could not be allowed from `wrath approvals`:
 the approval announcement (`grant.ask@1`) carries a hash of the request, not the request, and the
 server only knew the payload of requests it had received itself over HTTP. A person could deny
 it, never allow it. A routine that ran twice while its first request waited raised a second

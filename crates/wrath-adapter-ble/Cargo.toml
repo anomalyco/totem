@@ -1,0 +1,29 @@
+[package]
+name = "wrath-adapter-ble"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wrath integration that reads Bluetooth thermometers and sensors from their broadcasts."
+
+[dependencies]
+async-trait.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+tracing.workspace = true
+
+[dev-dependencies]
+wrath-core = { path = "../wrath-core" }
+tokio.workspace = true
+# Only used by `tests/pure_codec.rs`, to prove this crate's `motion@1` descriptor is
+# byte-identical to the one the camera Adapter registers. The core refuses a second
+# registration of one schema name that disagrees with the first, so a drift here would break
+# a host that mounts both Adapters.
+wrath-adapter-camera = { path = "../wrath-adapter-camera" }
+
+[lints]
+workspace = true

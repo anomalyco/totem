@@ -1,15 +1,15 @@
-//! `simulated-home`: a fully local, deterministic simulated Totem house.
+//! `simulated-home`: a fully local, deterministic simulated Wrath house.
 //!
-//! One process boots a real `totem-core` [`EventBus`](totem_core::EventBus) and
-//! [`Supervisor`](totem_core::Supervisor) with three adapters:
+//! One process boots a real `wrath-core` [`EventBus`](wrath_core::EventBus) and
+//! [`Supervisor`](wrath_core::Supervisor) with three adapters:
 //!
 //! 1. [`SimulatedHouseAdapter`] — ~18 simulated devices across five generic rooms plus two
 //!    extra Things (weather, energy), emitting retained Facts on a timer and answering every
-//!    writable request schema in the agreed Totem <-> HAP contract.
-//! 2. `totem-adapter-homekit`'s `HomeKitBridgeAdapter` — a live HAP-IP bridge using the
+//!    writable request schema in the agreed Wrath <-> HAP contract.
+//! 2. `wrath-adapter-homekit`'s `HomeKitBridgeAdapter` — a live HAP-IP bridge using the
 //!    adapter's own contract projection registry, an in-memory pairing store and a
 //!    selectable mDNS advertiser.
-//! 3. `totem-server`'s `ServerAdapter` — the HTTP + SSE API on loopback with a bearer token.
+//! 3. `wrath-server`'s `ServerAdapter` — the HTTP + SSE API on loopback with a bearer token.
 //!
 //! Nothing here reaches the public internet, nothing is written to disk, and no personal
 //! data appears anywhere: the only room names are Living Room, Kitchen, Bedroom, Garage and
@@ -30,21 +30,21 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::json;
 use tokio::sync::watch;
-use totem_adapter_flow::{
+use wrath_adapter_flow::{
     EmitAction, FilterPredicate, FlowEngineAdapter, FlowEngineConfig, FlowSpec, TransformSpec,
     TriggerRoute,
 };
-use totem_adapter_homekit::setup_uri::SetupPayload;
-use totem_adapter_homekit::{
+use wrath_adapter_homekit::setup_uri::SetupPayload;
+use wrath_adapter_homekit::{
     Advertiser, HomeKitBridgeAdapter, HomeKitBridgeConfig, InMemoryAdvertiser,
     InMemoryPairingStore, MdnsSdAdvertiser, PairingStore, PairingStoreError,
 };
-use totem_core::{
+use wrath_core::{
     Adapter, BusAction, CoreError, DeliveryClass, EventBus, Grant, GrantEffect, GrantTarget,
     Path, PathGlob, PrincipalId, Route, RouteFilter, SchemaName, SchemaPattern, SubscriberClass,
     Supervisor,
 };
-use totem_server::{generate_csprng_root_token, provision_root_token, ServerAdapter};
+use wrath_server::{generate_csprng_root_token, provision_root_token, ServerAdapter};
 
 pub use adapter::{SimulatedHouseAdapter, StopReportingAdapter};
 pub use devices::{DeviceBlueprint, DeviceKind, DeviceState, Room};
@@ -52,7 +52,7 @@ pub use simulation::{Emission, RequestError, SimDevice, SimulatedHouse};
 
 /// Diagnostic label of the HomeKit bridge adapter, used to decide whether the bridge reached
 /// its own mDNS goodbye path during shutdown.
-const BRIDGE_LABEL: &str = "totem-adapter-homekit";
+const BRIDGE_LABEL: &str = "wrath-adapter-homekit";
 
 /// Total budget for every supervised adapter to return from `run()` after shutdown is signalled.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
@@ -73,7 +73,7 @@ pub const DEFAULT_HOMEKIT_PORT: u16 = 51826;
 pub const DEFAULT_TICK_MS: u64 = 1_000;
 
 /// Default bridge name shown in Apple Home and mDNS.
-pub const DEFAULT_BRIDGE_NAME: &str = "Totem Simulated Home";
+pub const DEFAULT_BRIDGE_NAME: &str = "Wrath Simulated Home";
 
 /// Default PRNG seed, so a run is reproducible.
 pub const DEFAULT_SEED: u64 = 0x5EED_1234;
@@ -125,7 +125,7 @@ impl Default for SimulatedHomeConfig {
 /// Errors raised while booting the simulated home.
 #[derive(Debug)]
 pub enum SimulatedHomeError {
-    /// A `totem-core` operation failed.
+    /// A `wrath-core` operation failed.
     Core(CoreError),
     /// Setup material could not be generated or was invalid.
     Setup(setup::SetupError),
@@ -228,7 +228,7 @@ impl RunningSimulatedHome {
     /// code, setup id, the `X-HM://` payload URI, the ASCII QR code and next steps.
     pub fn startup_banner(&self) -> String {
         let mut out = String::new();
-        out.push_str("Totem simulated home\n");
+        out.push_str("Wrath simulated home\n");
         out.push_str("=====================\n");
         out.push_str(&format!("HTTP/SSE API   : http://{}\n", self.http_addr));
         out.push_str(&format!("Bearer token    : {}\n", self.bearer_token));
@@ -271,7 +271,7 @@ impl RunningSimulatedHome {
         }
         out.push_str("\nWhat to do next\n");
         out.push_str(&format!(
-            "- totem-ui: point it at http://{} and use the bearer token above.\n",
+            "- wrath-ui: point it at http://{} and use the bearer token above.\n",
             self.http_addr
         ));
         out.push_str(&format!(
@@ -437,8 +437,8 @@ pub async fn start_simulated_home(
 
     // 1. The owner's access, the same function the hub calls, then every schema the house
     //    emits or accepts.
-    totem_core::household::grant_owner_access(bus.grants())?;
-    totem_adapter_sdk::schemas::install_home_safety(&bus);
+    wrath_core::household::grant_owner_access(bus.grants())?;
+    wrath_adapter_sdk::schemas::install_home_safety(&bus);
     for schema in schemas::all_schemas() {
         bus.register_schema_as(&PrincipalId::root(), schema)?;
     }
@@ -461,7 +461,7 @@ pub async fn start_simulated_home(
     };
     let setup_id = match config.setup_id.as_deref() {
         Some(raw) => {
-            totem_adapter_homekit::setup_uri::validate_setup_id(raw).map_err(|e| {
+            wrath_adapter_homekit::setup_uri::validate_setup_id(raw).map_err(|e| {
                 SimulatedHomeError::Setup(setup::SetupError::SetupId(e.to_string()))
             })?;
             raw.to_string()
@@ -494,8 +494,8 @@ pub async fn start_simulated_home(
 
     let bridge_config = HomeKitBridgeConfig {
         bridge_name: config.bridge_name.clone(),
-        host_name: "totem-simulated-home.local.".to_string(),
-        model: "Totem-Simulated-Home".to_string(),
+        host_name: "wrath-simulated-home.local.".to_string(),
+        model: "Wrath-Simulated-Home".to_string(),
         setup_id: Some(setup_id.clone()),
         scope: scope.clone(),
         ..HomeKitBridgeConfig::default()
@@ -534,11 +534,11 @@ pub async fn start_simulated_home(
         .with_scene_capture(GrantTarget::PathGlob(scope.clone()), vec![SchemaPattern::Any])
         .with_household(Arc::clone(bus.grants()));
     let flow_adapter = Arc::new(FlowEngineAdapter::new(flow_config)?);
-    totem_core::household::grant_routines_engine_access(
+    wrath_core::household::grant_routines_engine_access(
         bus.grants(),
         &flow_adapter.manifest().principal,
     );
-    totem_core::household::answer_approvals_through(bus.grants(), &server.manifest().principal);
+    wrath_core::household::answer_approvals_through(bus.grants(), &server.manifest().principal);
 
     // 6. Start all four adapters under the supervisor. Each one is wrapped in a
     //    `StopReportingAdapter` so shutdown can observe the moment its `run()` really returns
@@ -553,7 +553,7 @@ pub async fn start_simulated_home(
         ),
         ("flow", Arc::clone(&flow_adapter) as Arc<dyn Adapter>),
         (BRIDGE_LABEL, Arc::new(bridge) as Arc<dyn Adapter>),
-        ("totem-server", Arc::new(server) as Arc<dyn Adapter>),
+        ("wrath-server", Arc::new(server) as Arc<dyn Adapter>),
     ];
     for (label, adapter) in entries {
         let (wrapper, stopped) = StopReportingAdapter::new(adapter, label);
@@ -627,11 +627,11 @@ pub async fn start_simulated_home(
 }
 
 fn normalize_setup_code(raw: &str) -> Result<String, SimulatedHomeError> {
-    let numeric = totem_adapter_homekit::setup_uri::parse_setup_code(raw)
+    let numeric = wrath_adapter_homekit::setup_uri::parse_setup_code(raw)
         .map_err(|e| SimulatedHomeError::Setup(setup::SetupError::SetupCode(e.to_string())))?;
-    let dashed = totem_adapter_homekit::setup_uri::format_setup_code(numeric)
+    let dashed = wrath_adapter_homekit::setup_uri::format_setup_code(numeric)
         .map_err(|e| SimulatedHomeError::Setup(setup::SetupError::SetupCode(e.to_string())))?;
-    totem_adapter_homekit::validate_setup_code(&dashed)
+    wrath_adapter_homekit::validate_setup_code(&dashed)
         .map_err(|e| SimulatedHomeError::Setup(setup::SetupError::SetupCode(e.to_string())))?;
     Ok(dashed)
 }
@@ -639,7 +639,7 @@ fn normalize_setup_code(raw: &str) -> Result<String, SimulatedHomeError> {
 /// Pins `Allow` grants directly to the immutable `ThingId` of every Thing that speaks a
 /// `SafetyClass::Critical` schema.
 ///
-/// `totem-core` never silently auto-allows a newly mounted Thing on a Critical schema under a
+/// `wrath-core` never silently auto-allows a newly mounted Thing on a Critical schema under a
 /// path-glob grant; it downgrades to `Ask`. Pinning is the sanctioned way to say "this exact
 /// Thing, for these exact schemas, for these exact principals", and it never widens the
 /// path-glob grants the adapters already hold.

@@ -3,7 +3,7 @@
 
 use simulated_home::{start_simulated_home, SimulatedHomeConfig};
 use serde_json::json;
-use totem_core::{EventKind, Origin, Path, PrincipalId, SchemaName, Event};
+use wrath_core::{EventKind, Origin, Path, PrincipalId, SchemaName, Event};
 
 const THERMOSTAT: &str = "/simulated/rooms/living-room/thermostat";
 

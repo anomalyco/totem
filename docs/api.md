@@ -8,7 +8,7 @@ do the same. The full description is the OpenAPI file [openapi/v1.json](openapi/
 Send an access token with every request:
 
 ```sh
-TOKEN=$(totemd token | awk '/Access token/ {print $3}')
+TOKEN=$(wrathd token | awk '/Access token/ {print $3}')
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/v1/devices
 ```
 
@@ -16,7 +16,7 @@ Give a script or assistant its own token with the `agent` role rather than yours
 [Security in plain words](security.md#access-for-other-people-and-apps)):
 
 ```sh
-totemd access mint --id /principals/kitchen-assistant --role agent --name "Kitchen assistant"
+wrathd access mint --id /principals/kitchen-assistant --role agent --name "Kitchen assistant"
 ```
 
 Errors always come back the same way, with a plain sentence:
@@ -73,24 +73,24 @@ when the hub starts and after every change:
 ```
 
 It holds only what people set; rooms that integrations suggest are worked out by the rule in the
-`totem-routines` crate (`totem_routines::rooms`), or read from `GET /v1/devices`.
+`wrath-routines` crate (`wrath_routines::rooms`), or read from `GET /v1/devices`.
 
 ## The command-line tool
 
-`totem` talks to the same API, in the words the app uses. See [The command line](cli.md).
-`totem dev` reaches the raw API for your own tools; `totem dev --help` lists what it can do.
+`wrath` talks to the same API, in the words the app uses. See [The command line](cli.md).
+`wrath dev` reaches the raw API for your own tools; `wrath dev --help` lists what it can do.
 
 ## Assistants over MCP
 
-The repository includes `totem-mcp`, which lets an assistant that speaks the Model Context
+The repository includes `wrath-mcp`, which lets an assistant that speaks the Model Context
 Protocol see your devices, rooms, routines and scenes, control devices, and list what is waiting
 for your approval. Build it with:
 
 ```sh
-cargo install --locked --path crates/totem-mcp
+cargo install --locked --path crates/wrath-mcp
 ```
 
-It discovers the hub like `totem`. Set `TOTEM_AGENT_TOKEN` to a dedicated `agent` token
+It discovers the hub like `wrath`. Set `WRATH_AGENT_TOKEN` to a dedicated `agent` token
 (or pass `--token`). The server checks `/v1/grants` before serving stdio and at each
 handshake. It requires an Agent role, LLM agent identity, agent subscriber class and the
 hub's never-act rule for critical devices. Use a current hub. Missing classifications,
@@ -124,7 +124,7 @@ identity and grant epoch. A grant revocation ends access; reconnect with a new t
    `in_flight`. A small completed reply can be replayed for five minutes on this hub
    boot. Larger or interrupted replies require checking the device. Never assume that
    a missing answer means that a motor stopped. The HTTP bindings are `Idempotency-Key`
-   and `X-Totem-Expected-Device` on `POST /v1/requests`.
+   and `X-Wrath-Expected-Device` on `POST /v1/requests`.
 5. `list_scenes` accepts `room` and `include_members`. `activate_scene` takes `scene`,
    optional `dry_run` and `caused_by`. A preview asks the routines engine to plan the
    stored settings with the activator's permissions. A live result names settings left
@@ -185,10 +185,10 @@ do not start an override.
 
 ### Resources and transport
 
-`resources/list` offers `totem://home/status`, `totem://home/devices`,
-`totem://home/scenes`, `totem://home/routines`, `totem://home/approvals` and
-`totem://home/access`. `resources/templates/list` offers `totem://device/{id_or_path}`,
-`totem://room/{room}` and `totem://routine/{id}`. Use the room id or name and omit the
+`resources/list` offers `wrath://home/status`, `wrath://home/devices`,
+`wrath://home/scenes`, `wrath://home/routines`, `wrath://home/approvals` and
+`wrath://home/access`. `resources/templates/list` offers `wrath://device/{id_or_path}`,
+`wrath://room/{room}` and `wrath://routine/{id}`. Use the room id or name and omit the
 leading slash of a device path. Subscribe to a concrete URI with `resources/subscribe`.
 After `notifications/resources/updated`, read the URI again; `resources/unsubscribe`
 stops updates. A single scoped hub stream feeds the device index, approval matching and
@@ -209,7 +209,7 @@ cancellation and JSON-RPC batches remain available. Tool and resource catalogs a
 
 Two independent development flags require a literal loopback IP address. The client
 does not follow redirects or use ambient proxies. `--allow-privileged-dev` lets a
-loopback-only `totemd` accept a local Admin or Family credential and substitute a
+loopback-only `wrathd` accept a local Admin or Family credential and substitute a
 dedicated agent whose grants are limited by both the credential and the agent role.
 Revoking the credential ends the stream. `--enable-raw-bus`
 adds technical path, message, access and request tools and their technical resources,

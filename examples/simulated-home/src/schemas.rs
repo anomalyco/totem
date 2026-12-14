@@ -1,17 +1,17 @@
-//! Versioned Totem schema descriptors emitted and accepted by the simulated house.
+//! Versioned Wrath schema descriptors emitted and accepted by the simulated house.
 //!
-//! Every descriptor here follows the agreed Totem <-> HAP contract:
+//! Every descriptor here follows the agreed Wrath <-> HAP contract:
 //! state schemas are `retained` so a new subscriber (the HTTP/SSE API, the HomeKit
-//! bridge, `totem-ui`) immediately sees the last value, and request schemas are
+//! bridge, `wrath-ui`) immediately sees the last value, and request schemas are
 //! non-retained correlated commands.
 //!
 //! `lock@1`, `lock.request@1`, `cover@1` and `cover.request@1` are registered with
 //! [`SafetyClass::Critical`] because they actuate physical barriers; see
-//! `totem_core::grant` for why a newly mounted Thing on a `Critical` schema is never
+//! `wrath_core::grant` for why a newly mounted Thing on a `Critical` schema is never
 //! silently auto-allowed under a path-glob grant.
 
 use serde_json::{json, Value};
-use totem_core::{SafetyClass, Schema, SchemaName};
+use wrath_core::{SafetyClass, Schema, SchemaName};
 
 /// Parses a static schema name (`name@major`).
 pub fn name(raw: &str) -> SchemaName {
@@ -169,7 +169,7 @@ pub fn request_schema_names() -> Vec<SchemaName> {
 
 /// All command schema names handled by the simulated house: both the HomeKit bridge's
 /// `*.request@1` forms and the canonical state-named request forms (`switch@1`,
-/// `brightness@1`, etc.) sent by `totem-ui`, `totem-adapter-flow`, and `totem-cli`.
+/// `brightness@1`, etc.) sent by `wrath-ui`, `wrath-adapter-flow`, and `wrath-cli`.
 pub fn command_schema_names() -> Vec<SchemaName> {
     let mut out = request_schema_names();
     out.extend([
@@ -313,8 +313,8 @@ pub fn state_schemas() -> Vec<Schema> {
         // Covers, blinds and the alarm follow the shared definitions every integration uses:
         // one scale (0.0 fully closed to 1.0 fully open), the same requests, and the alarm is
         // protected like a lock.
-        totem_adapter_sdk::schemas::cover_schema(),
-        totem_adapter_sdk::schemas::blind_schema(),
+        wrath_adapter_sdk::schemas::cover_schema(),
+        wrath_adapter_sdk::schemas::blind_schema(),
         state(
             fan(),
             json!({
@@ -354,7 +354,7 @@ pub fn state_schemas() -> Vec<Schema> {
             json!({ "type": "object", "required": ["detected"], "properties": { "detected": { "type": "boolean" } } }),
             "Water leak detection",
         ),
-        totem_adapter_sdk::schemas::security_system_schema(),
+        wrath_adapter_sdk::schemas::security_system_schema(),
         state(
             battery(),
             json!({

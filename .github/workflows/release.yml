@@ -1,6 +1,6 @@
 name: Release
 
-# Builds, signs, verifies, attests, and publishes Totem from one exact commit
+# Builds, signs, verifies, attests, and publishes Wrath from one exact commit
 # on dev (docs/releasing.md). Building is separated from signing and publishing:
 #
 # - Build and verification jobs (build-web, build-linux-*, build-macos-*,
@@ -15,7 +15,7 @@ name: Release
 #   before use, and treat downloaded artifacts strictly as data.
 # - Apple Developer ID signing and notarization credentials live in AWS Secrets
 #   Manager (shared/APPLE_SIGNING_CERTIFICATE, shared/APPLE_NOTARY_KEY), read
-#   through GitHub OIDC (arn:aws:iam::604439173067:role/github/totem-release)
+#   through GitHub OIDC (arn:aws:iam::604439173067:role/github/wrath-release)
 #   by .github/release/with-secrets.sh in a single step with step-scoped AWS
 #   outputs (never in $GITHUB_ENV).
 #
@@ -30,7 +30,7 @@ name: Release
 # - beta   (manual dispatch from dev): requires MACOS_SIGNING=true; publishes
 #          <X.Y.Z-beta.N> to GHCR and https://anoma.ly/release (hub and desktop
 #          beta channels), then tags v<version> last and publishes a GitHub
-#          prerelease with hub tarballs and signed Totem.app (.dmg and .zip).
+#          prerelease with hub tarballs and signed Wrath.app (.dmg and .zip).
 # - stable (manual dispatch from dev): requires MACOS_SIGNING=true; publishes
 #          <X.Y.Z> to GHCR and https://anoma.ly/release (hub and desktop stable
 #          channels), then tags v<version> last and publishes the Latest GitHub
@@ -71,7 +71,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
   CARGO_NET_RETRY: '10'
-  TOTEM_TEAM_ID: 5NZ4Q7NXJ4
+  WRATH_TEAM_ID: 5NZ4Q7NXJ4
 
 jobs:
   plan:
@@ -98,7 +98,7 @@ jobs:
           sparse-checkout: |
             /.github/release/
             /Cargo.toml
-            /apps/totem-ui/Cargo.toml
+            /apps/wrath-ui/Cargo.toml
             /docs/releases/
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -135,32 +135,32 @@ jobs:
         with:
           cache-on-failure: true
           shared-key: release-web
-          workspaces: apps/totem-ui -> target/web
-      - name: Install wasm-bindgen matching apps/totem-ui/Cargo.lock
+          workspaces: apps/wrath-ui -> target/web
+      - name: Install wasm-bindgen matching apps/wrath-ui/Cargo.lock
         run: |
-          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3; exit }' apps/totem-ui/Cargo.lock)
+          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3; exit }' apps/wrath-ui/Cargo.lock)
           if [ "$(wasm-bindgen --version 2>/dev/null || true)" != "wasm-bindgen $version" ]; then
             cargo install wasm-bindgen-cli --version "$version" --locked --force
           fi
           wasm-bindgen --version
       - name: Build web bundle
-        run: apps/totem-ui/web/build.sh "$RUNNER_TEMP/totem-web"
+        run: apps/wrath-ui/web/build.sh "$RUNNER_TEMP/wrath-web"
       - name: Verify web bundle contents
         run: |
-          out="$RUNNER_TEMP/totem-web"
+          out="$RUNNER_TEMP/wrath-web"
           for f in index.html app.js app_bg.wasm icon.png; do
             test -s "$out/$f" || { echo "::error::missing $f in web bundle"; exit 1; }
           done
           shopt -s nullglob
           fonts=("$out"/Inter-*.ttf)
           [ "${#fonts[@]}" -gt 0 ] || { echo "::error::missing Inter-*.ttf fonts in web bundle"; exit 1; }
-          grep -q '<title>Totem</title>' "$out/index.html"
+          grep -q '<title>Wrath</title>' "$out/index.html"
           ls -la "$out"
       - id: upload
         uses: ./.github/release/upload
         with:
           name: build-web
-          path: ${{ runner.temp }}/totem-web
+          path: ${{ runner.temp }}/wrath-web
 
   build-linux-x64:
     name: Build linux-x64
@@ -172,7 +172,7 @@ jobs:
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
     env:
-      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -195,14 +195,14 @@ jobs:
           digests: build-web=${{ needs.build-web.outputs.digest }}
       - name: Build release binaries
         run: |
-          cargo build --release --locked -p totem-daemon -p totem-cli -p totem-mcp
-          strip target/release/totemd target/release/totem target/release/totem-mcp
-          target/release/totemd --version
-          target/release/totem --version
-          target/release/totem-mcp --version
+          cargo build --release --locked -p wrath-daemon -p wrath-cli -p wrath-mcp
+          strip target/release/wrathd target/release/wrath target/release/wrath-mcp
+          target/release/wrathd --version
+          target/release/wrath --version
+          target/release/wrath-mcp --version
       - name: Package release tarball
         run: |
-          scripts/package-release.sh "$TOTEM_VERSION" linux-x64 \
+          scripts/package-release.sh "$WRATH_VERSION" linux-x64 \
             target/release "$RUNNER_TEMP/in/build-web" "$RUNNER_TEMP/out"
       - id: upload
         uses: ./.github/release/upload
@@ -220,7 +220,7 @@ jobs:
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
     env:
-      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -241,14 +241,14 @@ jobs:
           digests: build-web=${{ needs.build-web.outputs.digest }}
       - name: Build release binaries
         run: |
-          cargo build --release --locked -p totem-daemon -p totem-cli -p totem-mcp
-          strip target/release/totemd target/release/totem target/release/totem-mcp
-          target/release/totemd --version
-          target/release/totem --version
-          target/release/totem-mcp --version
+          cargo build --release --locked -p wrath-daemon -p wrath-cli -p wrath-mcp
+          strip target/release/wrathd target/release/wrath target/release/wrath-mcp
+          target/release/wrathd --version
+          target/release/wrath --version
+          target/release/wrath-mcp --version
       - name: Package release tarball
         run: |
-          scripts/package-release.sh "$TOTEM_VERSION" linux-arm64 \
+          scripts/package-release.sh "$WRATH_VERSION" linux-arm64 \
             target/release "$RUNNER_TEMP/in/build-web" "$RUNNER_TEMP/out"
       - id: upload
         uses: ./.github/release/upload
@@ -266,7 +266,7 @@ jobs:
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
     env:
-      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -290,16 +290,16 @@ jobs:
       - name: Build release binaries
         run: |
           cargo build --release --locked --target aarch64-apple-darwin \
-            -p totem-daemon -p totem-cli -p totem-mcp
-          strip target/aarch64-apple-darwin/release/totemd \
-            target/aarch64-apple-darwin/release/totem \
-            target/aarch64-apple-darwin/release/totem-mcp
-          target/aarch64-apple-darwin/release/totemd --version
-          target/aarch64-apple-darwin/release/totem --version
-          target/aarch64-apple-darwin/release/totem-mcp --version
+            -p wrath-daemon -p wrath-cli -p wrath-mcp
+          strip target/aarch64-apple-darwin/release/wrathd \
+            target/aarch64-apple-darwin/release/wrath \
+            target/aarch64-apple-darwin/release/wrath-mcp
+          target/aarch64-apple-darwin/release/wrathd --version
+          target/aarch64-apple-darwin/release/wrath --version
+          target/aarch64-apple-darwin/release/wrath-mcp --version
       - name: Package release tarball
         run: |
-          scripts/package-release.sh "$TOTEM_VERSION" macos-arm64 \
+          scripts/package-release.sh "$WRATH_VERSION" macos-arm64 \
             target/aarch64-apple-darwin/release "$RUNNER_TEMP/in/build-web" "$RUNNER_TEMP/out"
       - id: upload
         uses: ./.github/release/upload
@@ -317,7 +317,7 @@ jobs:
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
     env:
-      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -341,18 +341,18 @@ jobs:
       - name: Build release binaries
         run: |
           cargo build --release --locked --target x86_64-apple-darwin \
-            -p totem-daemon -p totem-cli -p totem-mcp
-          strip target/x86_64-apple-darwin/release/totemd \
-            target/x86_64-apple-darwin/release/totem \
-            target/x86_64-apple-darwin/release/totem-mcp
-          for bin in totemd totem totem-mcp; do
+            -p wrath-daemon -p wrath-cli -p wrath-mcp
+          strip target/x86_64-apple-darwin/release/wrathd \
+            target/x86_64-apple-darwin/release/wrath \
+            target/x86_64-apple-darwin/release/wrath-mcp
+          for bin in wrathd wrath wrath-mcp; do
             file "target/x86_64-apple-darwin/release/$bin" | grep -q 'x86_64' || {
               echo "::error::$bin is not x86_64"; exit 1;
             }
           done
       - name: Package release tarball
         run: |
-          scripts/package-release.sh "$TOTEM_VERSION" macos-x64 \
+          scripts/package-release.sh "$WRATH_VERSION" macos-x64 \
             target/x86_64-apple-darwin/release "$RUNNER_TEMP/in/build-web" "$RUNNER_TEMP/out"
       - id: upload
         uses: ./.github/release/upload
@@ -360,10 +360,10 @@ jobs:
           name: build-macos-x64
           path: ${{ runner.temp }}/out
 
-  # Unsigned (ad-hoc signed) macOS desktop app bundle (Totem.app, arm64);
+  # Unsigned (ad-hoc signed) macOS desktop app bundle (Wrath.app, arm64);
   # sign-macos signs, notarizes, staples, and packages it into .dmg and .zip.
   build-macos-app:
-    name: Build macOS app (Totem.app)
+    name: Build macOS app (Wrath.app)
     needs: plan
     runs-on: macos-15
     timeout-minutes: 90
@@ -372,8 +372,8 @@ jobs:
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
     env:
-      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
-      TOTEM_CARGO_TARGET: aarch64-apple-darwin
+      WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
+      WRATH_CARGO_TARGET: aarch64-apple-darwin
       MACOSX_DEPLOYMENT_TARGET: '12.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -389,28 +389,28 @@ jobs:
         with:
           cache-on-failure: true
           shared-key: release-macos-app
-          workspaces: apps/totem-ui -> target
+          workspaces: apps/wrath-ui -> target
       - name: Verify entitlements match release boundary copy
         run: |
-          cmp -s apps/totem-ui/macos/totem.entitlements .github/release/totem.entitlements || {
-            echo "::error::apps/totem-ui/macos/totem.entitlements differs from .github/release/totem.entitlements"
+          cmp -s apps/wrath-ui/macos/wrath.entitlements .github/release/wrath.entitlements || {
+            echo "::error::apps/wrath-ui/macos/wrath.entitlements differs from .github/release/wrath.entitlements"
             exit 1
           }
-      - name: Build unsigned Totem.app
+      - name: Build unsigned Wrath.app
         run: |
-          apps/totem-ui/macos/bundle.sh "$RUNNER_TEMP/app"
-          app="$RUNNER_TEMP/app/Totem.app"
-          [ "$(lipo -archs "$app/Contents/MacOS/Totem")" = arm64 ] || {
-            echo "::error::Totem binary is not arm64"
+          apps/wrath-ui/macos/bundle.sh "$RUNNER_TEMP/app"
+          app="$RUNNER_TEMP/app/Wrath.app"
+          [ "$(lipo -archs "$app/Contents/MacOS/Wrath")" = arm64 ] || {
+            echo "::error::Wrath binary is not arm64"
             exit 1
           }
-          actual=$("$app/Contents/MacOS/Totem" --version)
-          [ "$actual" = "totem-ui $TOTEM_VERSION" ] || {
-            echo "::error::Totem --version printed '$actual', expected 'totem-ui $TOTEM_VERSION'"
+          actual=$("$app/Contents/MacOS/Wrath" --version)
+          [ "$actual" = "wrath-ui $WRATH_VERSION" ] || {
+            echo "::error::Wrath --version printed '$actual', expected 'wrath-ui $WRATH_VERSION'"
             exit 1
           }
           mkdir -p "$RUNNER_TEMP/macos-app"
-          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/macos-app/Totem.app.zip"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/macos-app/Wrath.app.zip"
       - id: upload
         uses: ./.github/release/upload
         with:
@@ -427,7 +427,7 @@ jobs:
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
     env:
-      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -443,10 +443,10 @@ jobs:
             --platform linux/amd64 \
             --provenance=false \
             --sbom=false \
-            --build-arg "VERSION=$TOTEM_VERSION" \
+            --build-arg "VERSION=$WRATH_VERSION" \
             --build-arg "REVISION=$GITHUB_SHA" \
             --cache-to "type=local,dest=$RUNNER_TEMP/buildx-cache,mode=max" \
-            --output "type=oci,dest=$RUNNER_TEMP/oci/totem-oci-linux-amd64.tar" \
+            --output "type=oci,dest=$RUNNER_TEMP/oci/wrath-oci-linux-amd64.tar" \
             .
       - name: Smoke-test container
         run: |
@@ -454,16 +454,16 @@ jobs:
             --platform linux/amd64 \
             --provenance=false \
             --sbom=false \
-            --build-arg "VERSION=$TOTEM_VERSION" \
+            --build-arg "VERSION=$WRATH_VERSION" \
             --build-arg "REVISION=$GITHUB_SHA" \
             --cache-from "type=local,src=$RUNNER_TEMP/buildx-cache" \
             --load \
-            -t totem:smoke-amd64 \
+            -t wrath:smoke-amd64 \
             .
-          docker run -d --name totem -p 127.0.0.1:8787:8787 totem:smoke-amd64
-          .github/scripts/check-docker.sh totem
-          docker exec totem totem-mcp --version
-          docker rm -f totem
+          docker run -d --name wrath -p 127.0.0.1:8787:8787 wrath:smoke-amd64
+          .github/scripts/check-docker.sh wrath
+          docker exec wrath wrath-mcp --version
+          docker rm -f wrath
       - id: upload
         uses: ./.github/release/upload
         with:
@@ -480,7 +480,7 @@ jobs:
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
     env:
-      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -494,10 +494,10 @@ jobs:
             --platform linux/arm64 \
             --provenance=false \
             --sbom=false \
-            --build-arg "VERSION=$TOTEM_VERSION" \
+            --build-arg "VERSION=$WRATH_VERSION" \
             --build-arg "REVISION=$GITHUB_SHA" \
             --cache-to "type=local,dest=$RUNNER_TEMP/buildx-cache,mode=max" \
-            --output "type=oci,dest=$RUNNER_TEMP/oci/totem-oci-linux-arm64.tar" \
+            --output "type=oci,dest=$RUNNER_TEMP/oci/wrath-oci-linux-arm64.tar" \
             .
       - name: Smoke-test container
         run: |
@@ -505,16 +505,16 @@ jobs:
             --platform linux/arm64 \
             --provenance=false \
             --sbom=false \
-            --build-arg "VERSION=$TOTEM_VERSION" \
+            --build-arg "VERSION=$WRATH_VERSION" \
             --build-arg "REVISION=$GITHUB_SHA" \
             --cache-from "type=local,src=$RUNNER_TEMP/buildx-cache" \
             --load \
-            -t totem:smoke-arm64 \
+            -t wrath:smoke-arm64 \
             .
-          docker run -d --name totem -p 127.0.0.1:8787:8787 totem:smoke-arm64
-          .github/scripts/check-docker.sh totem
-          docker exec totem totem-mcp --version
-          docker rm -f totem
+          docker run -d --name wrath -p 127.0.0.1:8787:8787 wrath:smoke-arm64
+          .github/scripts/check-docker.sh wrath
+          docker exec wrath wrath-mcp --version
+          docker rm -f wrath
       - id: upload
         uses: ./.github/release/upload
         with:
@@ -529,7 +529,7 @@ jobs:
     permissions:
       contents: read
     env:
-      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -541,7 +541,7 @@ jobs:
         with:
           pattern: build-linux-x64
           digests: build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
-      - name: Unpack and run totemd from release layout
+      - name: Unpack and run wrathd from release layout
         run: |
           work=$(mktemp -d)
           hub_pid=
@@ -551,21 +551,21 @@ jobs:
           }
           trap cleanup EXIT
 
-          tarball="$RUNNER_TEMP/in/build-linux-x64/totem-${TOTEM_VERSION}-linux-x64.tar.gz"
+          tarball="$RUNNER_TEMP/in/build-linux-x64/wrath-${WRATH_VERSION}-linux-x64.tar.gz"
           tar -xzf "$tarball" -C "$work"
-          root="$work/totem-${TOTEM_VERSION}-linux-x64"
+          root="$work/wrath-${WRATH_VERSION}-linux-x64"
 
-          [ ! -e "$root/bin/totem-server" ] || { echo "::error::stray totem-server binary in tarball"; exit 1; }
-          for f in bin/totemd bin/totem bin/totem-mcp share/totem/ui/index.html deploy/install.sh LICENSE-APACHE LICENSE-MIT; do
+          [ ! -e "$root/bin/wrath-server" ] || { echo "::error::stray wrath-server binary in tarball"; exit 1; }
+          for f in bin/wrathd bin/wrath bin/wrath-mcp share/wrath/ui/index.html deploy/install.sh LICENSE-APACHE LICENSE-MIT; do
             [ -e "$root/$f" ] || { echo "::error::missing $f in unpacked tarball"; exit 1; }
           done
 
-          "$root/bin/totemd" --version
-          "$root/bin/totem" --version
-          "$root/bin/totem-mcp" --version
+          "$root/bin/wrathd" --version
+          "$root/bin/wrath" --version
+          "$root/bin/wrath-mcp" --version
 
           mkdir -p "$work/data"
-          cat > "$work/totem.toml" <<TOML
+          cat > "$work/wrath.toml" <<TOML
           [daemon]
           bus_id = "home"
           bind_addr = "127.0.0.1:18787"
@@ -574,8 +574,8 @@ jobs:
           log_level = "info"
           TOML
 
-          "$root/bin/totemd" check --config "$work/totem.toml"
-          "$root/bin/totemd" run --config "$work/totem.toml" > "$work/hub.log" 2>&1 &
+          "$root/bin/wrathd" check --config "$work/wrath.toml"
+          "$root/bin/wrathd" run --config "$work/wrath.toml" > "$work/hub.log" 2>&1 &
           hub_pid=$!
 
           up=
@@ -589,17 +589,17 @@ jobs:
           done
           if [ -z "$up" ]; then
             cat "$work/hub.log"
-            echo "::error::totemd from unpacked tarball did not answer /v1/health"
+            echo "::error::wrathd from unpacked tarball did not answer /v1/health"
             exit 1
           fi
           jq -e '.status == "ok"' "$work/health.json" > /dev/null
           page=$(curl -fsS http://127.0.0.1:18787/)
-          grep -q '<title>Totem</title>' <<< "$page"
-          echo "Verified unpacked tarball serves /v1/health and ../share/totem/ui"
+          grep -q '<title>Wrath</title>' <<< "$page"
+          echo "Verified unpacked tarball serves /v1/health and ../share/wrath/ui"
 
   # ---- Isolated signing job: release environment; .github/release/ only ----
 
-  # Signs Totem.app inside-out with Developer ID + hardened runtime, notarizes
+  # Signs Wrath.app inside-out with Developer ID + hardened runtime, notarizes
   # and staples it, and packages signed .dmg and .zip. Gated by MACOS_SIGNING:
   # check runs pass cleanly before signing variables are set, while dev, beta,
   # and stable require MACOS_SIGNING=true, APPLE_NOTARY_KEY_ID, and
@@ -615,7 +615,7 @@ jobs:
       contents: read
       id-token: write
     env:
-      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
       CHANNEL: ${{ needs.plan.outputs.channel }}
     outputs:
       signed: ${{ steps.credentials.outputs.available }}
@@ -646,10 +646,10 @@ jobs:
             echo "available=false" >> "$GITHUB_OUTPUT"
             echo "Skipped macOS signing on check run: release environment lacks:$missing." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::error::Channel '$CHANNEL' requires signed macOS Totem.app, and the release environment lacks:$missing."
+            echo "::error::Channel '$CHANNEL' requires signed macOS Wrath.app, and the release environment lacks:$missing."
             exit 1
           fi
-      - name: Download unsigned Totem.app
+      - name: Download unsigned Wrath.app
         if: steps.credentials.outputs.available == 'true'
         uses: ./.github/release/download
         with:
@@ -662,8 +662,8 @@ jobs:
         if: steps.credentials.outputs.available == 'true'
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: arn:aws:iam::604439173067:role/github/totem-release
-          role-session-name: totem-${{ github.run_id }}
+          role-to-assume: arn:aws:iam::604439173067:role/github/wrath-release
+          role-session-name: wrath-${{ github.run_id }}
           role-duration-seconds: 900
           aws-region: us-east-1
           output-env-credentials: false
@@ -679,14 +679,14 @@ jobs:
             APPLE_SIGNING_CERTIFICATE=shared/APPLE_SIGNING_CERTIFICATE \
             APPLE_NOTARY_KEY=shared/APPLE_NOTARY_KEY \
             -- bash .github/release/macos-credentials.sh "$RUNNER_TEMP/credentials"
-      - name: Sign, notarize, and staple Totem.app and DMG
+      - name: Sign, notarize, and staple Wrath.app and DMG
         if: steps.credentials.outputs.available == 'true'
         env:
-          TOTEM_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
-          TOTEM_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+          WRATH_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          WRATH_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
         run: |
           bash .github/release/sign-macos.sh \
-            "$RUNNER_TEMP/in/build-desktop-macos-arm64/Totem.app.zip" \
+            "$RUNNER_TEMP/in/build-desktop-macos-arm64/Wrath.app.zip" \
             "$RUNNER_TEMP/out"
       - name: Remove credentials
         if: always() && steps.credentials.outputs.available == 'true'
@@ -711,7 +711,7 @@ jobs:
     permissions:
       contents: read
     env:
-      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
     steps:
       - *checkout-release
       - name: Download signed macOS artifacts
@@ -722,8 +722,8 @@ jobs:
       - name: Verify codesign, Gatekeeper, stapler, and version
         run: |
           dir="$RUNNER_TEMP/in/sign-macos"
-          dmg="$dir/totem-$TOTEM_VERSION-macos-arm64.dmg"
-          zip="$dir/totem-$TOTEM_VERSION-macos-arm64.zip"
+          dmg="$dir/wrath-$WRATH_VERSION-macos-arm64.dmg"
+          zip="$dir/wrath-$WRATH_VERSION-macos-arm64.zip"
 
           xcrun stapler validate "$dmg"
           spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
@@ -742,17 +742,17 @@ jobs:
             echo "::error::DMG is missing the /Applications symlink."
             exit 1
           }
-          diff -qr "$check/dmg/Totem.app" "$check/zip/Totem.app"
+          diff -qr "$check/dmg/Wrath.app" "$check/zip/Wrath.app"
 
-          app="$check/zip/Totem.app"
+          app="$check/zip/Wrath.app"
           codesign --verify --deep --strict --verbose=2 "$app"
           details=$(codesign --display --verbose=4 "$app" 2>&1)
-          grep -qx 'Identifier=dev.totem.ui' <<< "$details" || {
+          grep -qx 'Identifier=ai.opencode.wrath' <<< "$details" || {
             echo "::error::Wrong bundle identifier in signature."
             exit 1
           }
-          grep -qx "TeamIdentifier=$TOTEM_TEAM_ID" <<< "$details" || {
-            echo "::error::Not signed by team $TOTEM_TEAM_ID."
+          grep -qx "TeamIdentifier=$WRATH_TEAM_ID" <<< "$details" || {
+            echo "::error::Not signed by team $WRATH_TEAM_ID."
             exit 1
           }
           grep -q 'flags=.*(runtime)' <<< "$details" || {
@@ -767,7 +767,7 @@ jobs:
             echo "::error::Not signed with a Developer ID Application certificate."
             exit 1
           }
-          codesign --verify -R="anchor apple generic and certificate leaf[subject.OU] = \"$TOTEM_TEAM_ID\" and identifier \"dev.totem.ui\"" "$app"
+          codesign --verify -R="anchor apple generic and certificate leaf[subject.OU] = \"$WRATH_TEAM_ID\" and identifier \"ai.opencode.wrath\"" "$app"
 
           spctl --assess --type execute --verbose=4 "$app" 2>&1 | tee "$check/spctl.txt"
           grep -q 'source=Notarized Developer ID' "$check/spctl.txt" || {
@@ -777,22 +777,22 @@ jobs:
           xcrun stapler validate "$app"
 
           plist="$app/Contents/Info.plist"
-          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = dev.totem.ui ] || {
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = ai.opencode.wrath ] || {
             echo "::error::Info.plist has wrong CFBundleIdentifier."
             exit 1
           }
           bundled=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")
-          [ "$bundled" = "$TOTEM_VERSION" ] || {
-            echo "::error::Info.plist says $bundled, not $TOTEM_VERSION."
+          [ "$bundled" = "$WRATH_VERSION" ] || {
+            echo "::error::Info.plist says $bundled, not $WRATH_VERSION."
             exit 1
           }
-          [ "$(lipo -archs "$app/Contents/MacOS/Totem")" = arm64 ] || {
-            echo "::error::Signed Totem binary is not arm64."
+          [ "$(lipo -archs "$app/Contents/MacOS/Wrath")" = arm64 ] || {
+            echo "::error::Signed Wrath binary is not arm64."
             exit 1
           }
-          actual=$("$app/Contents/MacOS/Totem" --version)
-          [ "$actual" = "totem-ui $TOTEM_VERSION" ] || {
-            echo "::error::Signed Totem --version printed '$actual', expected 'totem-ui $TOTEM_VERSION'."
+          actual=$("$app/Contents/MacOS/Wrath" --version)
+          [ "$actual" = "wrath-ui $WRATH_VERSION" ] || {
+            echo "::error::Signed Wrath --version printed '$actual', expected 'wrath-ui $WRATH_VERSION'."
             exit 1
           }
 
@@ -906,9 +906,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_ACTOR: ${{ github.actor }}
           SHA: ${{ github.sha }}
-          TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
-          TOTEM_CHANNEL: ${{ needs.plan.outputs.channel }}
-          TOTEM_DRY_RUN: ${{ needs.plan.outputs.dry-run }}
+          WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
+          WRATH_CHANNEL: ${{ needs.plan.outputs.channel }}
+          WRATH_DRY_RUN: ${{ needs.plan.outputs.dry-run }}
       - name: Attest published multi-arch container image
         if: needs.plan.outputs.dry-run != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -956,17 +956,17 @@ jobs:
       - name: Assemble release artifacts
         run: bash .github/release/assemble.sh "$RUNNER_TEMP/in" "$RUNNER_TEMP/dist"
         env:
-          TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
-          TOTEM_MACOS_SIGNED: ${{ needs.sign-macos.outputs.signed == 'true' && 'true' || 'false' }}
+          WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
+          WRATH_MACOS_SIGNED: ${{ needs.sign-macos.outputs.signed == 'true' && 'true' || 'false' }}
       - name: Publish via OIDC
         run: bash .github/release/release-service.sh publish "$RUNNER_TEMP/dist" "$NOTES_URL"
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: ${{ needs.plan.outputs.service }}
-          TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
-          TOTEM_RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
-          TOTEM_MACOS_SIGNED: ${{ needs.sign-macos.outputs.signed == 'true' && 'true' || 'false' }}
-          TOTEM_DRY_RUN: ${{ needs.plan.outputs.dry-run }}
+          WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
+          WRATH_RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
+          WRATH_MACOS_SIGNED: ${{ needs.sign-macos.outputs.signed == 'true' && 'true' || 'false' }}
+          WRATH_DRY_RUN: ${{ needs.plan.outputs.dry-run }}
           NOTES_URL: ${{ needs.plan.outputs.notes-url }}
 
   github:
@@ -998,12 +998,12 @@ jobs:
       attestations: read
     env:
       SHA: ${{ github.sha }}
-      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
-      TOTEM_RELEASE_COMMIT: ${{ github.sha }}
-      TOTEM_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
-      TOTEM_RELEASE_SOURCE: ${{ github.workspace }}
-      TOTEM_PRERELEASE: ${{ needs.plan.outputs.prerelease }}
-      TOTEM_DRY_RUN: ${{ needs.plan.outputs.dry-run }}
+      WRATH_VERSION: ${{ needs.plan.outputs.release-version }}
+      WRATH_RELEASE_COMMIT: ${{ github.sha }}
+      WRATH_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      WRATH_RELEASE_SOURCE: ${{ github.workspace }}
+      WRATH_PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+      WRATH_DRY_RUN: ${{ needs.plan.outputs.dry-run }}
     steps:
       - name: Check out release scripts and notes
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1017,7 +1017,7 @@ jobs:
       - name: Tag release commit
         env:
           GH_TOKEN: ${{ github.token }}
-          TOTEM_RELEASE_TAG_TEST: ${{ needs.plan.outputs.channel == 'check' && '1' || '' }}
+          WRATH_RELEASE_TAG_TEST: ${{ needs.plan.outputs.channel == 'check' && '1' || '' }}
         run: bash .github/release/tag-release.sh
       - name: Download and verify release artifacts and attestation
         if: needs.plan.outputs.channel != 'check'
@@ -1034,7 +1034,7 @@ jobs:
       - name: Assemble release artifacts
         if: needs.plan.outputs.channel != 'check'
         env:
-          TOTEM_MACOS_SIGNED: 'true'
+          WRATH_MACOS_SIGNED: 'true'
         run: bash .github/release/assemble.sh "$RUNNER_TEMP/in" "$RUNNER_TEMP/dist"
       - name: Publish GitHub Release
         if: needs.plan.outputs.channel != 'check'

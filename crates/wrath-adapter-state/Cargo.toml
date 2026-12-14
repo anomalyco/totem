@@ -1,0 +1,33 @@
+[package]
+name = "wrath-adapter-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Stores a Wrath hub's devices, rooms, routines and access on disk."
+
+[package.metadata.wrath]
+stacks-on = ["wrath-adapter-flow"]
+
+[dependencies]
+wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+getrandom.workspace = true
+parking_lot.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+wrath-adapter-flow = { path = "../wrath-adapter-flow" }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+wrath-core = { path = "../wrath-core" }
+
+[lints]
+workspace = true

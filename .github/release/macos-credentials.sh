@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # macos-credentials.sh <dir>: imports the Developer ID certificate into a new
 # keychain in <dir> and writes the App Store Connect API key for notarytool
-# there. Prints nothing secret. Appends TOTEM_KEYCHAIN, TOTEM_SIGNING_IDENTITY,
-# and TOTEM_NOTARY_KEY to $GITHUB_ENV.
+# there. Prints nothing secret. Appends WRATH_KEYCHAIN, WRATH_SIGNING_IDENTITY,
+# and WRATH_NOTARY_KEY to $GITHUB_ENV.
 #
 # Environment: APPLE_SIGNING_CERTIFICATE (a base64 .p12 with no password),
-# APPLE_NOTARY_KEY (the .p8, as PEM or base64), TOTEM_TEAM_ID.
+# APPLE_NOTARY_KEY (the .p8, as PEM or base64), WRATH_TEAM_ID.
 . "$(dirname "$0")/lib.sh"
 
 [ $# -eq 1 ] || die "Usage: $0 <dir>"
 dir=$1
-: "${TOTEM_TEAM_ID:?Set TOTEM_TEAM_ID}"
+: "${WRATH_TEAM_ID:?Set WRATH_TEAM_ID}"
 : "${APPLE_SIGNING_CERTIFICATE:?Set APPLE_SIGNING_CERTIFICATE}"
 : "${APPLE_NOTARY_KEY:?Set APPLE_NOTARY_KEY}"
 
@@ -37,8 +37,8 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password
 # shellcheck disable=SC2046
 security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
 identity=$(security find-identity -v -p codesigning "$keychain" |
-  sed -n "s/.*\"\(Developer ID Application:.*($TOTEM_TEAM_ID)\)\"/\1/p" | head -1)
-[ -n "$identity" ] || die "APPLE_SIGNING_CERTIFICATE has no Developer ID Application identity for team $TOTEM_TEAM_ID."
+  sed -n "s/.*\"\(Developer ID Application:.*($WRATH_TEAM_ID)\)\"/\1/p" | head -1)
+[ -n "$identity" ] || die "APPLE_SIGNING_CERTIFICATE has no Developer ID Application identity for team $WRATH_TEAM_ID."
 echo "Signing as $identity."
 
 case "$APPLE_NOTARY_KEY" in
@@ -48,7 +48,7 @@ esac
 grep -q -- '-----BEGIN PRIVATE KEY-----' "$key" || die "APPLE_NOTARY_KEY is not an App Store Connect API key (.p8)."
 
 {
-  echo "TOTEM_KEYCHAIN=$keychain"
-  echo "TOTEM_SIGNING_IDENTITY=$identity"
-  echo "TOTEM_NOTARY_KEY=$key"
+  echo "WRATH_KEYCHAIN=$keychain"
+  echo "WRATH_SIGNING_IDENTITY=$identity"
+  echo "WRATH_NOTARY_KEY=$key"
 } >> "$GITHUB_ENV"

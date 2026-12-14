@@ -3,7 +3,7 @@
 Status: proposed, needs both founders
 
 Records the change in commits `150ee05` and `2fc6615` (2026-12-03) to
-`crates/totem-core/src/kernel.rs` and `crates/totem-core/src/grant.rs`.
+`crates/wrath-core/src/kernel.rs` and `crates/wrath-core/src/grant.rs`.
 
 ## Problem
 
@@ -65,4 +65,4 @@ Option 3:
 - Members and agents still cannot read a new Critical Thing under a broad grant: a delivery
   cannot wait for an approval, so they see it only once a grant pinned to that Thing exists.
 - The owner-report exemption rests on the registered owner being right; the owner-fact rule
-  (`crates/totem-core/tests/owner_fact_rule.rs`) is what keeps that true.
+  (`crates/wrath-core/tests/owner_fact_rule.rs`) is what keeps that true.
