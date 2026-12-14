@@ -1448,15 +1448,17 @@ host = "192.168.1.93"
 
 ### Smart TVs
 
-`[tv]`. Controls LG webOS, Samsung Tizen, Sony Bravia and Roku televisions on your home network,
-and turns them on with Wake-on-LAN.
+`[tv]`. Controls LG webOS, Samsung Tizen, Sony Bravia, Hisense Vidaa and Roku televisions on
+your home network, and turns them on with Wake-on-LAN.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Smart TVs**. It
-asks for each TV's name, address and brand, and the pre-shared key for Sony. Select **Add another
-device** for each one after the first. The configuration file below is the alternative.
+asks for each TV's name, address and brand, the pre-shared key for Sony, and the certificates of
+a Hisense TV that needs them. Select **Add another device** for each one after the first. The
+configuration file below is the alternative.
 
 **You need:** each TV's address and brand. LG and Samsung TVs ask you to accept the hub on the TV
-screen the first time; Sony needs a pre-shared key.
+screen the first time; Sony needs a pre-shared key. A Hisense TV running Vidaa is paired with a
+four-digit code it shows on its screen; [Hisense TVs](#hisense-tvs) below has the steps.
 
 **Devices that appear:** each TV as a media player with power, volume, input and playback, once
 it has answered. A TV that does not answer is not listed, and Smart TVs shows as not working.
@@ -1474,10 +1476,71 @@ host = "192.168.1.94"
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `dialect` | none | `"webos"`, `"tizen"`, `"bravia"` or `"roku"`. |
+| `dialect` | none | `"webos"`, `"tizen"`, `"bravia"`, `"roku"` or `"vidaa"`. |
 | `host` | none | The TV's address. |
 | `mac` | none | The TV's hardware address, to turn it on. |
-| `secret_handle` | none | The TV's pairing key from the vault. |
+| `secret_handle` | none | The TV's pairing key from the vault. For a Hisense TV, where the hub keeps its pairing. |
+| `secure` | `false` | Reach the TV over its encrypted port. A Hisense TV then needs `tls_secret_handle`. |
+| `tls_secret_handle` | none | Only for a Hisense TV: the vault secret with the TV's certificate and, if your model needs them, your client certificate and key. |
+
+#### Hisense TVs
+
+A Hisense TV running Vidaa is controlled over the small message server it runs on port 36669:
+power off, volume, inputs, apps and remote keys, and it reports its power state, volume and
+input. To turn it on, give it a `mac` so the hub can send a Wake-on-LAN packet. Support for
+these TVs has so far been tested only against a simulated TV.
+
+Add it to the televisions of the `[tv]` section, and list its address in `allowed_cidrs`:
+
+```toml
+[[tv.televisions]]
+id = "den"
+dialect = "vidaa"
+host = "192.168.1.94"
+secure = true
+secret_handle = "secret://tv-den-pairing"
+tls_secret_handle = "secret://tv-den-tls"
+```
+
+`secret_handle` names where the hub keeps what the TV issues when it is paired. You do not save
+anything there yourself, and a TV added from the app gets one automatically. Leave out `secure`
+and `tls_secret_handle` for an older TV that does not encrypt the connection.
+
+**Pair it once.** Ask the TV to show its code, then answer with the four digits on its screen:
+
+```sh
+totem dev request --path /tv/tvs/den --schema tv.request@1 --payload '{"action":"pair"}'
+totem dev request --path /tv/tvs/den --schema tv.request@1 --payload '{"action":"pair","code":"1234"}'
+```
+
+A wrong code is refused and nothing is kept; ask for a new code and try again. Until the TV is
+paired the hub tells you nothing about its state.
+
+**TVs that need an encrypted connection.** Many models only accept TLS, and newer ones also ask
+the remote control for a client certificate. The hub connects only to the certificate you saved
+for the TV, and Totem does not ship a client certificate: if your model asks for one, you need
+your own. Save the TV's certificate once:
+
+```sh
+openssl s_client -connect 192.168.1.94:36669 </dev/null 2>/dev/null \
+  | openssl x509 -outform PEM > hisense-tv.pem
+```
+
+Put it in a JSON document, with the client certificate and key if your model needs them, and
+save that document in the vault:
+
+```json
+{
+  "server_cert_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+  "client_cert_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+  "client_key_pem": "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
+}
+```
+
+```sh
+totemd vault seal-secret --adapter /adapters/tv --name tv-den-tls \
+  --kind api-key --allowed-host 192.168.1.94
+```
 
 ### Media players
 

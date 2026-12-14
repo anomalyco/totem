@@ -3868,13 +3868,17 @@ fn validate_tv_section(
             television.secret_handle.as_deref(),
             &format!("{field}.secret_handle"),
         )?;
+        require_flat_secret_handle(
+            television.tls_secret_handle.as_deref(),
+            &format!("{field}.tls_secret_handle"),
+        )?;
         if !section.enabled {
             continue;
         }
         let dialect = totem_adapter_tv::TvDialect::from_word(television.dialect.trim())
             .ok_or_else(|| {
                 ConfigError::Validation(format!(
-                    "{field}.dialect must be one of webos, tizen, bravia, roku"
+                    "{field}.dialect must be one of webos, tizen, bravia, roku, vidaa"
                 ))
             })?;
         totem_adapter_tv::validate_tv_id(television.id.trim()).map_err(|err| {
@@ -3906,6 +3910,21 @@ fn validate_tv_section(
             totem_adapter_tv::parse_mac(mac).map_err(|err| {
                 ConfigError::Validation(format!("{field}.mac is not a usable MAC address: {err}"))
             })?;
+        }
+        if dialect == totem_adapter_tv::TvDialect::Vidaa
+            && television.secure
+            && television.tls_secret_handle.is_none()
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field}.secure needs {field}.tls_secret_handle, the vault secret holding this television's certificate"
+            )));
+        }
+        if television.tls_secret_handle.is_some()
+            && (dialect != totem_adapter_tv::TvDialect::Vidaa || !television.secure)
+        {
+            return Err(ConfigError::Validation(format!(
+                "{field}.tls_secret_handle is only used by a secure vidaa television"
+            )));
         }
     }
     if !section.enabled {
@@ -7467,6 +7486,8 @@ pub struct TvTelevision {
     pub friendly_name: Option<String>,
     /// Optional opaque `secret://` handle holding this television's pairing credential.
     pub secret_handle: Option<String>,
+    /// Optional opaque `secret://` handle holding the TLS bundle a secure Vidaa television needs.
+    pub tls_secret_handle: Option<String>,
 }
 
 /// Smart TV Adapter settings: one Adapter for every declared television.
@@ -11444,6 +11465,34 @@ mod tests {
         assert!(!is_vault_handle("secret://adapters/hue"));
         assert!(!is_vault_handle("secret://a/b"));
         assert!(!is_vault_handle("${ENV}"));
+    }
+
+#[test]
+    fn a_secure_vidaa_television_needs_its_certificate_secret() {
+        let tv = |extra: &str| {
+            format!(
+                "[vault]\nenabled = true\n[tv]\nenabled = true\nallowed_cidrs = [\"192.168.1.94/32\"]\n\
+                 [[tv.televisions]]\nid = \"den\"\ndialect = \"vidaa\"\nhost = \"192.168.1.94\"\n{extra}"
+            )
+        };
+        DaemonConfig::from_toml_str_with_env(&tv(""), |_| None).expect("a plain vidaa television");
+        DaemonConfig::from_toml_str_with_env(
+            &tv("secure = true\ntls_secret_handle = \"secret://tv-den-tls\"\n"),
+            |_| None,
+        )
+        .expect("a secure vidaa television with its certificate");
+        let err = DaemonConfig::from_toml_str_with_env(&tv("secure = true\n"), |_| None)
+            .expect_err("a secure vidaa television without its certificate");
+        assert!(err.to_string().contains("tls_secret_handle"), "{err}");
+        let err = DaemonConfig::from_toml_str_with_env(
+            &tv("tls_secret_handle = \"secret://tv-den-tls\"\n"),
+            |_| None,
+        )
+        .expect_err("certificates for a television that is not reached encrypted");
+        assert!(err.to_string().contains("only used by a secure vidaa television"), "{err}");
+        let err = DaemonConfig::from_toml_str_with_env(&tv("pairing_code = \"1234\"\n"), |_| None)
+            .expect_err("a pairing code is asked for, never configured");
+        assert!(err.to_string().contains("pairing_code"), "{err}");
     }
 
     #[test]

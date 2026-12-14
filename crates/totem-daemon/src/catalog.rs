@@ -729,8 +729,14 @@ const TV_ITEMS: &[FieldSpec] = &[
     select(
         "brand",
         "Brand",
-        "LG and Samsung TVs ask you to accept the hub on the TV screen the first time.",
-        &[("webos", "LG"), ("tizen", "Samsung"), ("bravia", "Sony"), ("roku", "Roku")],
+        "LG and Samsung TVs ask you to accept the hub on the TV screen the first time. A Hisense TV shows a code to pair with.",
+        &[
+            ("webos", "LG"),
+            ("tizen", "Samsung"),
+            ("bravia", "Sony"),
+            ("roku", "Roku"),
+            ("vidaa", "Hisense / Vidaa"),
+        ],
     ),
     secret(
         "key",
@@ -738,6 +744,12 @@ const TV_ITEMS: &[FieldSpec] = &[
         "Only for Sony TVs: the key set on the TV under Network, IP control. Saved in the hub's vault.",
     )
     .only_when("brand", "bravia"),
+    secret(
+        "tls",
+        "Certificates",
+        "Only for a Hisense TV that needs an encrypted connection: the JSON document with the TV's certificate and, for newer models, your client certificate and key. Saved in the hub's vault.",
+    )
+    .only_when("brand", "vidaa"),
 ];
 
 const FRIGATE_ITEMS: &[FieldSpec] = &[
@@ -1181,7 +1193,7 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "cast" => ("cast", "media", "Google Cast speakers and screens."),
         "unifi" => ("unifi", "security", "UniFi network and camera status."),
         "ble" => ("ble", "sensors", "Bluetooth temperature and humidity sensors, heard through ESPHome Bluetooth proxies."),
-        "tv" => ("tv", "media", "Smart TVs from LG, Samsung, Sony and Roku."),
+        "tv" => ("tv", "media", "Smart TVs from LG, Samsung, Sony, Hisense and Roku."),
         "tuya" => ("tuya", "lights", "Tuya plugs, switches and lights on your network."),
         "frigate" => ("frigate", "security", "Motion and person alerts from Frigate."),
         "solar" => ("solar", "energy", "Solar inverters and smart meters."),
@@ -2397,8 +2409,21 @@ pub fn build_section(
                         toml::Value::String(device.get("brand")?.as_str()?.to_string()),
                     );
                     entry.insert("friendly_name".into(), toml::Value::String(name.to_string()));
-                    if let Some(key) = handle(&format!("devices.{name}.key")) {
+                    let vidaa = device.get("brand").and_then(Value::as_str) == Some("vidaa");
+                    // A Hisense TV is paired later, with the code on its screen; this names
+                    // where the hub keeps what the TV issues then.
+                    let key = handle(&format!("devices.{name}.key")).or_else(|| {
+                        vidaa
+                            .then(|| secret_target(id, &format!("devices.{name}.key")))
+                            .flatten()
+                            .map(|place| place.handle)
+                    });
+                    if let Some(key) = key {
                         entry.insert("secret_handle".into(), toml::Value::String(key));
+                    }
+                    if let Some(key) = handle(&format!("devices.{name}.tls")) {
+                        entry.insert("tls_secret_handle".into(), toml::Value::String(key));
+                        entry.insert("secure".into(), toml::Value::Boolean(true));
                     }
                 }
                 entries.push(toml::Value::Table(entry));
@@ -3046,6 +3071,7 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
                     "name": television.id, "host": television.host, "brand": television.dialect,
                 }));
                 secrets.push((format!("devices.{}.key", television.id), television.secret_handle.clone()));
+                secrets.push((format!("devices.{}.tls", television.id), television.tls_secret_handle.clone()));
             }
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
             section.enabled
@@ -3310,6 +3336,40 @@ mod tests {
 
     fn check(id: &str, raw: Value) -> Result<Validated, FieldError> {
         check_with(id, raw, &BTreeMap::new(), &BTreeSet::new())
+    }
+
+    /// A Hisense TV is paired after it is added, so its section already names where the hub
+    /// keeps what the TV issues then; a TV with certificates is reached encrypted.
+    #[test]
+    fn a_hisense_tv_names_where_its_pairing_is_kept() {
+        let checked = check(
+            "tv",
+            json!({"devices": [{"name": "Den", "host": "192.168.1.95", "brand": "vidaa"}]}),
+        )
+        .expect("a Hisense TV needs no key to be added");
+        let table =
+            build_section("tv", &checked, &BTreeMap::new(), true, &ctx(false)).expect("section");
+        let text = toml::to_string(&table).expect("toml");
+        let expected = secret_target("tv", "devices.den.key").expect("a vault place").handle;
+        assert!(text.contains("dialect = \"vidaa\""), "{text}");
+        assert!(text.contains(&format!("secret_handle = \"{expected}\"")), "{text}");
+        assert!(!text.contains("secure"), "{text}");
+
+        let handles: BTreeMap<String, String> =
+            [("devices.den.tls".to_string(), "secret://tv-den-tls".to_string())].into();
+        let table = build_section("tv", &checked, &handles, true, &ctx(false)).expect("section");
+        let text = toml::to_string(&table).expect("toml");
+        assert!(text.contains("tls_secret_handle = \"secret://tv-den-tls\""), "{text}");
+        assert!(text.contains("secure = true"), "{text}");
+
+        // Another brand is given no pairing place it would never write to.
+        let lg = check(
+            "tv",
+            json!({"devices": [{"name": "Den", "host": "192.168.1.95", "brand": "webos"}]}),
+        )
+        .expect("valid");
+        let table = build_section("tv", &lg, &BTreeMap::new(), true, &ctx(false)).expect("section");
+        assert!(!toml::to_string(&table).expect("toml").contains("secret_handle"));
     }
 
     /// A filled-in form for every integration the app adds.

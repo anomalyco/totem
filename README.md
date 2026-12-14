@@ -73,7 +73,7 @@ See [docs/adding-devices.md](docs/adding-devices.md) for app, CLI, and config-fi
 | ESPHome | A device running ESPHome | Its address and encryption key |
 | Shelly | Shelly switches, plugs and meters | Each device's address, and its password if set |
 | Zigbee | Zigbee devices through Zigbee2MQTT | Zigbee2MQTT and its MQTT broker |
-| Smart TVs | LG, Samsung, Sony and Roku TVs | Each TV's address and brand |
+| Smart TVs | LG, Samsung, Sony, Hisense and Roku TVs | Each TV's address and brand |
 | Apple Home | This hub's devices in the Home app | An iPhone, iPad or Mac on the same network |
 | Sonos | Sonos speakers | Each speaker's address and `RINCON_` ID |
 | Apple TV | Apple TV | Each device's address |

@@ -5251,7 +5251,10 @@ async fn start_tv_adapter(
     let needs_vault = section
         .televisions
         .iter()
-        .any(|television| handle_of(television.secret_handle.as_deref()).is_some());
+        .any(|television| {
+            handle_of(television.secret_handle.as_deref()).is_some()
+                || handle_of(television.tls_secret_handle.as_deref()).is_some()
+        });
     if needs_vault && vault_store.is_none() {
         return Err(adapter_failed(
             "tv",
@@ -5295,6 +5298,9 @@ async fn start_tv_adapter(
         }
         if let Some(handle) = handle_of(television.secret_handle.as_deref()) {
             endpoint = endpoint.with_secret_handle(handle);
+        }
+        if let Some(handle) = handle_of(television.tls_secret_handle.as_deref()) {
+            endpoint = endpoint.with_tls_secret_handle(handle);
         }
         televisions.push(endpoint);
     }

@@ -300,7 +300,14 @@ pub fn secret_uses(config: &DaemonConfig) -> Vec<SecretUse> {
     }
     if let Some(s) = on!(tv) {
         for television in &s.televisions {
-            c.flat("tv", format!("{} secret_handle", quoted("televisions", &television.host)), television.secret_handle.as_deref(), &s.name, Some(television.host.trim()));
+            // A Vidaa television's pairing is written by the hub when the television is paired,
+            // so it is not something to save beforehand.
+            let paired_later = totem_adapter_tv::TvDialect::from_word(television.dialect.trim())
+                == Some(totem_adapter_tv::TvDialect::Vidaa);
+            if !paired_later {
+                c.flat("tv", format!("{} secret_handle", quoted("televisions", &television.host)), television.secret_handle.as_deref(), &s.name, Some(television.host.trim()));
+            }
+            c.flat("tv", format!("{} tls_secret_handle", quoted("televisions", &television.host)), television.tls_secret_handle.as_deref(), &s.name, Some(television.host.trim()));
         }
     }
     if let Some(s) = on!(alarm) {
@@ -491,5 +498,20 @@ mod tests {
         assert_eq!(hub_resolved("adapters/other/k", "/adapters/hue"), ("/adapters/other".into(), "k".into()));
         assert_eq!(notify_owner("k"), ("/adapters/notify".into(), "k".into()));
         assert_eq!(notify_owner("mail/k"), ("/adapters/mail".into(), "k".into()));
+    }
+    /// A Vidaa television's pairing is written when it is paired; its certificates are saved
+    /// beforehand like any other secret.
+    #[test]
+    fn a_vidaa_pairing_is_not_a_secret_to_save_beforehand() {
+        let config = config(
+            "[tv]\nenabled = true\nallowed_cidrs = [\"192.168.1.94/32\"]\n\
+             [[tv.televisions]]\nid = \"den\"\ndialect = \"vidaa\"\nhost = \"192.168.1.94\"\n\
+             secure = true\nsecret_handle = \"secret://tv-den-pairing\"\n\
+             tls_secret_handle = \"secret://tv-den-tls\"\n\
+             [[tv.televisions]]\nid = \"lounge\"\ndialect = \"bravia\"\nhost = \"192.168.1.94\"\n\
+             secret_handle = \"secret://tv-lounge-key\"\n",
+        );
+        let names: Vec<String> = secret_uses(&config).into_iter().map(|used| used.name).collect();
+        assert_eq!(names, ["tv-den-tls", "tv-lounge-key"]);
     }
 }

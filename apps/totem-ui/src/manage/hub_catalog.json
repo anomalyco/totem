@@ -1135,7 +1135,7 @@
    "id": "tv",
    "name": "Smart TVs",
    "category": "media",
-   "summary": "Smart TVs from LG, Samsung, Sony and Roku.",
+   "summary": "Smart TVs from LG, Samsung, Sony, Hisense and Roku.",
    "connection": "local",
    "add": "form",
    "state": "not_added",
@@ -1170,7 +1170,7 @@
        "label": "Brand",
        "kind": "select",
        "required": true,
-       "help": "LG and Samsung TVs ask you to accept the hub on the TV screen the first time.",
+       "help": "LG and Samsung TVs ask you to accept the hub on the TV screen the first time. A Hisense TV shows a code to pair with.",
        "default": "webos",
        "options": [
         {
@@ -1188,6 +1188,10 @@
         {
          "value": "roku",
          "label": "Roku"
+        },
+        {
+         "value": "vidaa",
+         "label": "Hisense / Vidaa"
         }
        ]
       },
@@ -1201,6 +1205,18 @@
        "only_when": {
         "field": "brand",
         "value": "bravia"
+       }
+      },
+      {
+       "key": "tls",
+       "label": "Certificates",
+       "kind": "secret",
+       "required": false,
+       "help": "Only for a Hisense TV that needs an encrypted connection: the JSON document with the TV's certificate and, for newer models, your client certificate and key. Saved in the hub's vault.",
+       "default": null,
+       "only_when": {
+        "field": "brand",
+        "value": "vidaa"
        }
       }
      ],

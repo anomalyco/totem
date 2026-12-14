@@ -97,6 +97,8 @@ The first version.
   `SafetyClass::Critical` on legacy `lock.command.request@1` and `cover.command.request@1` schemas.
 - Pairing a Philips Hue bridge from the app keeps the bridge's certificate in the vault, so the
   bridge stays pinned afterwards with no certificate file to save.
+- Smart TVs adds Hisense TVs running Vidaa (`dialect = "vidaa"`): power off, volume, inputs, apps
+  and remote keys, paired once with the code the TV shows. Tested on a simulated TV only.
 - Philips Hue keeps pinned HTTPS by default and adds an explicit `allow_insecure_http = true`
   opt-in for local `http://` bridges or emulators.
 - Helpers adds device proxies (`[[helpers.proxies]]`) with fallback targets and linear or invert
