@@ -33,6 +33,11 @@ pub struct Found {
     /// Codec-private data kept with the device (a channel number, a cloud model). Never routed.
     #[serde(default)]
     pub data: Value,
+    /// A request whose reply decides what this is (a gate's own list of commands). The host
+    /// makes it and hands the reply to [`CodecRunner::identify_asked`] with this record;
+    /// nothing is added until then, and `profile` may be empty.
+    #[serde(skip)]
+    pub ask: Option<CodecRequest>,
 }
 
 impl Found {
@@ -43,6 +48,7 @@ impl Found {
             profile: profile.into(),
             name: None,
             data: Value::Null,
+            ask: None,
         }
     }
 
@@ -183,6 +189,17 @@ pub trait CodecRunner: Send + Sync + 'static {
 
     /// One discovery reply: the devices it describes.
     fn identify(&self, reply: &[u8], ctx: &CodecContext) -> Result<Vec<Found>, CodecError>;
+
+    /// The reply to the request a found record asked for ([`Found::ask`]): the devices it
+    /// confirms, or none to leave it out. A codec that never asks is never called.
+    fn identify_asked(
+        &self,
+        _asked: &Found,
+        _reply: &[u8],
+        _ctx: &CodecContext,
+    ) -> Result<Vec<Found>, CodecError> {
+        Ok(Vec::new())
+    }
 
     /// The request that reads `dev`'s state. `None` for a `[udp]` plugin means the manifest's
     /// `[poll] request`. Identical HTTP requests in one tick are sent once.

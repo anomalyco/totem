@@ -1094,7 +1094,7 @@ async fn oauth_grants_stay_in_the_vault_and_only_the_owner_can_open_the_gate_dir
         .request(ROOT_TOKEN, gate, "cover@1", json!({"action":"open"}))
         .await;
     assert_eq!(kind, "response", "{body}");
-    assert_eq!(cloud.gate_command.load(SeqCst), 2);
+    assert_eq!(cloud.gate_command.load(SeqCst), 3);
     // Rebuilding the supervised adapter must reuse the sealed rotation, never the form.
     for enabled in [false, true] {
         let (status, body) = api

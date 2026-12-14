@@ -1045,10 +1045,11 @@ async fn oauth_plugins_receive_only_redacted_api_replies_and_confirm_their_comma
         if gate {
             assert_eq!(fact.payload["state"], "closed");
             let member = hub::family_member(&harness, "/came-connect");
-            for (action, state) in [
-                ("open", "opening"),
-                ("stop", "stopped"),
-                ("close", "closing"),
+            // The numbers are the gate's own: this one opens on 3, which no plugin assumed.
+            for (action, state, number) in [
+                ("open", "opening", 3),
+                ("stop", "stopped", 129),
+                ("close", "closing", 5),
             ] {
                 let answer = harness
                     .assert_ask_required(
@@ -1062,6 +1063,7 @@ async fn oauth_plugins_receive_only_redacted_api_replies_and_confirm_their_comma
                     .await
                     .unwrap();
                 assert_eq!(answer.payload["state"], state, "{answer:?}");
+                assert_eq!(cloud.gate_command.load(Ordering::SeqCst), number);
             }
         } else {
             assert_eq!(fact.payload["current_celsius"], 21.2);

@@ -881,7 +881,18 @@ You can see whether the gate is open, closed, moving or offline, and ask it to o
 or stop. The hub protects each gate as a **Critical** device as soon as it appears. Family
 members need approval to move it. Assistants cannot open it.
 
-Both cloud plugins have been tested with simulated services only.
+A gate appears only when its own command list in CAME Connect names a full opening
+(`opentotal`), `close` and `stop`. The plugin sends the numbers that list gives, because they
+differ between control boards and installations. The gateway and other devices on the account
+are left out, and so is a gate whose list does not name all three. A gate that stands part
+way open shows as stopped.
+
+Both cloud plugins have been tested with simulated services only. The CAME replies they are
+tested against follow what owners have published: a
+[ZN7 board's command list](https://github.com/sdeagh/came_connect/pull/27) and
+[status entries](https://github.com/sdeagh/came_connect/pull/26), the
+[status codes](https://community.home-assistant.io/t/came-connect-new-custom-integration/927639/7)
+and an [installation numbered the other way round](https://github.com/jasonmadigan/came-connect#commands).
 
 ### Genie Aladdin Connect
 

@@ -22,6 +22,9 @@
 //! `facts` lists only the traits it asserts; `none = true` says a reply carries no state.
 //! `device = { id = "...", data = { ... } }` gives a case the device it is for; otherwise the
 //! first device an `[[identify]]` case finds with that profile is used.
+//!
+//! A found record that asks before it is added lists `ask` (as `sends`) instead of a profile;
+//! the case for its answer gives the record back as `asked = { id = "...", name = "..." }`.
 
 use std::collections::BTreeMap;
 
@@ -29,7 +32,7 @@ use psychoscript::TestClock;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::codec::{CodecContext, CodecError, CodecRequest, CodecRunner, Device, HttpCall};
+use crate::codec::{CodecContext, CodecError, CodecRequest, CodecRunner, Device, Found, HttpCall};
 use crate::engine::normalise_command;
 use crate::manifest::{Derived, Transport};
 use crate::psychoscript::PsychoScriptCodec;
@@ -74,6 +77,9 @@ pub struct IdentifyCase {
     pub reply: Option<String>,
     #[serde(default)]
     pub reply_hex: Option<String>,
+    /// The found record this reply answers, when it is the reply to that record's `ask`.
+    #[serde(default)]
+    pub asked: Option<DeviceCase>,
     pub found: Vec<FoundCase>,
 }
 
@@ -82,11 +88,16 @@ pub struct IdentifyCase {
 #[serde(deny_unknown_fields)]
 pub struct FoundCase {
     pub id: String,
+    /// Empty for a record that asks first.
+    #[serde(default)]
     pub profile: String,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub data: Option<Value>,
+    /// The request the record asks for before it is added.
+    #[serde(default)]
+    pub ask: Option<Sends>,
 }
 
 /// The device a case is for.
@@ -332,12 +343,23 @@ impl<'a> Replay<'a> {
         report
     }
 
-    fn identify_case(&self, case: &IdentifyCase) -> Result<(), String> {
+    /// What `identify` makes of a case's reply, given the record it answers if there is one.
+    fn identified(&self, case: &IdentifyCase) -> Result<Vec<Found>, String> {
         let reply = reply_bytes(&case.reply, &case.reply_hex)?;
-        let found = self
-            .codec
-            .identify(&reply, &self.ctx)
-            .map_err(|e| e.to_string())?;
+        match &case.asked {
+            Some(asked) => {
+                let mut record = Found::new(asked.id.clone().unwrap_or_default(), "");
+                record.name = asked.name.clone();
+                record.data = asked.data.clone().unwrap_or(Value::Null);
+                self.codec.identify_asked(&record, &reply, &self.ctx)
+            }
+            None => self.codec.identify(&reply, &self.ctx),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    fn identify_case(&self, case: &IdentifyCase) -> Result<(), String> {
+        let found = self.identified(case)?;
         let got: Vec<String> = found
             .iter()
             .map(|f| format!("{} ({})", f.id, f.profile))
@@ -364,6 +386,18 @@ impl<'a> Replay<'a> {
                 if !same(&f.data, data) {
                     return Err(format!("{} keeps data {}, expected {data}", f.id, f.data));
                 }
+            }
+            match (&f.ask, &w.ask) {
+                (Some(request), Some(_)) => compare_sends(request, w.ask.as_ref(), None)?,
+                (None, None) => {}
+                (Some(request), None) => {
+                    return Err(format!(
+                        "{} asks {}, expected a device",
+                        f.id,
+                        describe(request)
+                    ))
+                }
+                (None, Some(_)) => return Err(format!("{} does not ask first", f.id)),
             }
         }
         Ok(())
@@ -548,12 +582,9 @@ pub fn lint(derived: &Derived, codec: &PsychoScriptCodec, replies: &Replies) -> 
     let mut problems = Vec::new();
     let replay = Replay::new(derived, codec, replies);
     for (n, case) in replies.identify.iter().enumerate() {
-        let Ok(reply) = reply_bytes(&case.reply, &case.reply_hex) else {
-            continue;
-        };
-        if let Ok(found) = codec.identify(&reply, &replay.ctx) {
+        if let Ok(found) = replay.identified(case) {
             for item in found {
-                if !derived.profiles.contains_key(&item.profile) {
+                if item.ask.is_none() && !derived.profiles.contains_key(&item.profile) {
                     problems.push(format!(
                         "[[identify]] {}: identify gave profile '{}', which plugin.toml does not declare in [profiles]",
                         n + 1,

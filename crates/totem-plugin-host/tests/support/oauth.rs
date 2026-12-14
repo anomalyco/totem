@@ -2,14 +2,15 @@
 //! token expires inside the broker's refresh window; the next call needs the rotated grant.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 
 pub const ECOBEE: &str = "https://api.ecobee.com";
 pub const CAME: &str = "https://app.cameconnect.net";
@@ -20,6 +21,13 @@ pub struct Cloud {
     pub codes: AtomicUsize,
     pub refreshes: AtomicUsize,
     pub gate_command: AtomicUsize,
+    /// When set, the second grant rotates too: the service retires it the moment it is
+    /// used, says so on `held`, and keeps its answer back until `release`.
+    pub rotate_slowly: AtomicBool,
+    pub held: Notify,
+    pub release: Notify,
+    /// Times a grant the service had already retired was offered again.
+    pub retired_offered: AtomicUsize,
     heat: AtomicUsize,
 }
 
@@ -46,26 +54,41 @@ async fn token(
     State(cloud): State<Arc<Cloud>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
-) -> Json<Value> {
+) -> (StatusCode, Json<Value>) {
     let gate = headers.contains_key("authorization");
     if gate {
         basic(headers, &fields);
     } else {
         assert_eq!(fields["client_id"], "test-key");
     }
+    let granted = |body| (StatusCode::OK, Json(body));
     match fields["grant_type"].as_str() {
         "authorization_code" if gate => {
             assert_eq!(fields["code"], "test-code");
             assert_eq!(fields["code_verifier"].len(), 43);
         }
         "refresh_token" if fields["refresh_token"] == "test-rotated" => {
-            cloud.refreshes.fetch_add(1, SeqCst);
-            return Json(json!({"access_token":"test-fresh","expires_in":3600}));
+            let used = cloud.refreshes.fetch_add(1, SeqCst);
+            if !cloud.rotate_slowly.load(SeqCst) {
+                return granted(json!({"access_token":"test-fresh","expires_in":3600}));
+            }
+            if used > 0 {
+                cloud.retired_offered.fetch_add(1, SeqCst);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"invalid_grant"})),
+                );
+            }
+            cloud.held.notify_one();
+            cloud.release.notified().await;
+            return granted(
+                json!({"access_token":"test-fresh","refresh_token":"test-final","expires_in":3600}),
+            );
         }
         "refresh_token" if !gate => assert_eq!(fields["refresh_token"], "test-initial"),
         _ => panic!("unexpected token grant"),
     }
-    Json(json!({"access_token":"test-access","refresh_token":"test-rotated","expires_in":1}))
+    granted(json!({"access_token":"test-access","refresh_token":"test-rotated","expires_in":1}))
 }
 
 async fn thermostat(
@@ -112,7 +135,28 @@ async fn sites(headers: HeaderMap) -> Json<Value> {
         .strip_prefix("Bearer ")
         .unwrap();
     assert!(matches!(token, "test-access" | "test-fresh"));
-    Json(json!({"Data":[{"Devices":[{"Id":42,"Name":token,"Type":"Gate"}]}]}))
+    // The list does not say which device is a gate: 21 is the gateway beside it.
+    Json(
+        json!({"Success":true,"Data":[{"Id":7,"Name":"Home","Devices":[
+            {"Id":42,"Name":token},{"Id":21,"Name":"Gateway"}
+        ]}]}),
+    )
+}
+
+/// The gate's own commands, numbered as a ZN7 board numbers them: opening is 3, not 2.
+async fn commands(headers: HeaderMap, Path(id): Path<usize>) -> (StatusCode, Json<Value>) {
+    assert_eq!(headers["authorization"], "Bearer test-fresh");
+    if id != 42 {
+        return (StatusCode::NOT_FOUND, Json(json!({"Success":false})));
+    }
+    let list = json!([
+        {"Id":3,"Name":"opentotal"},{"Id":4,"Name":"openpartial"},{"Id":5,"Name":"close"},
+        {"Id":8,"Name":"openclose"},{"Id":9,"Name":"sequential"},{"Id":129,"Name":"stop"}
+    ]);
+    (
+        StatusCode::OK,
+        Json(json!({"Success":true,"Data":{"Commands":list}})),
+    )
 }
 
 async fn status(
@@ -122,14 +166,21 @@ async fn status(
 ) -> Json<Value> {
     assert_eq!(headers["authorization"], "Bearer test-fresh");
     assert_eq!(query["devices"], "[42]");
-    let status = match cloud.gate_command.load(SeqCst) {
-        0 => 0,
-        2 => 2,
-        5 => 3,
-        129 => 4,
+    // [phase, percent], as the board reports them after each command.
+    let phase = match cloud.gate_command.load(SeqCst) {
+        0 => json!([17, 0]),
+        3 => json!([32, 5]),
+        5 => json!([33, 90]),
+        129 => json!([19, 40]),
         _ => panic!("unsupported gate command"),
     };
-    Json(json!({"Data":[{"Id":42,"Online":true,"Status":status}]}))
+    Json(
+        json!({"Success":true,"Data":[{"Id":42,"Configured":0,"Online":true,"Limbo":false,"States":[
+            {"Data":phase,"OperationId":3,"CommandId":1},
+            {"Data":[0],"OperationId":3,"CommandId":3},
+            {"Data":[0,0,1,44,0,0,0,9],"OperationId":3,"CommandId":18}
+        ]}]}),
+    )
 }
 
 async fn command(
@@ -152,6 +203,7 @@ pub async fn start() -> (String, Arc<Cloud>) {
         .route("/api/oauth/token", post(token))
         .route("/api/sites", get(sites))
         .route("/api/devicestatus", get(status))
+        .route("/api/automations/{id}/commands", get(commands))
         .route("/api/automations/42/commands/{cmd}", post(command))
         .with_state(cloud.clone());
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

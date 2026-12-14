@@ -3,7 +3,7 @@
 //! The codec is the four functions the engine needs, written as ordinary JavaScript:
 //!
 //! ```js
-//! function identify(reply) { ... }          // a discovery reply: [{ id, profile, name?, data? }]
+//! function identify(reply, asked) { ... }   // a discovery reply: [{ id, profile, name?, data? }]
 //! function poll(dev) { ... }                // optional: the request that reads dev's state
 //! function decodeState(dev, reply) { ... }  // a poll reply: { switch: { on: true }, ... }
 //! function encodeCommand(dev, cmd) { ... }  // { trait, payload }: the request that does it
@@ -14,6 +14,12 @@
 //! `[udp]` codec answers with a string, a `Uint8Array` or an object (sent as JSON); an
 //! `[http]` codec with a path or `{ method, path, query, body }`. `null` from
 //! `encodeCommand` means the device cannot do that, and `refuse("why")` says the device said no.
+//!
+//! When a discovery reply does not say enough (a cloud lists a gate, and only the gate's own
+//! command list says how to run it), `identify` gives `{ id, name?, data?, ask }` with `ask` a
+//! request instead of a profile. The host makes that request and calls `identify` again with
+//! its reply and the record as `asked`. Nothing is added until that call gives a device, and
+//! an empty list leaves it out.
 //!
 //! What the codec cannot do is the point: it has no network, no files, no environment, no
 //! `require` and no `crypto`. `Date` reads the host's time for this call, with local time in
@@ -231,7 +237,7 @@ try {
   switch (__call.op) {
     case "exports": return { ok: Object.keys(__codec).filter((k) => __codec[k] !== null) };
     case "probe": return { ok: __wire(__codec.probe()) };
-    case "identify": { const r = __codec.identify(__reply(__call.reply)); return { ok: r == null ? [] : Array.isArray(r) ? r : [r] }; }
+    case "identify": { const r = __codec.identify(__reply(__call.reply), __call.asked); return { ok: (r == null ? [] : Array.isArray(r) ? r : [r]).map((f) => f && f.ask != null ? Object.assign({}, f, { ask: __wire(f.ask) }) : f) }; }
     case "poll": return { ok: __wire(__codec.poll(__call.dev)) };
     case "decodeState": return { ok: __codec.decodeState(__call.dev, __reply(__call.reply)) ?? null };
     case "decodeEvent": return { ok: __codec.decodeEvent(__call.dev, __reply(__call.reply)) ?? null };
@@ -717,25 +723,53 @@ impl PsychoScriptCodec {
     fn device(dev: &Device) -> Value {
         serde_json::to_value(dev).unwrap_or(Value::Null)
     }
-}
 
-fn found(item: &Value) -> Result<Found, CodecError> {
-    let id = match item.get("id") {
-        Some(Value::String(id)) => id.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        _ => return Err(malformed("identify gave a device without an id")),
-    };
-    let profile = item
-        .get("profile")
-        .and_then(Value::as_str)
-        .ok_or_else(|| malformed(format!("identify gave {id} no profile")))?
-        .to_string();
-    Ok(Found {
-        id,
-        profile,
-        name: item.get("name").and_then(Value::as_str).map(str::to_string),
-        data: item.get("data").cloned().unwrap_or(Value::Null),
-    })
+    fn found(&self, item: &Value) -> Result<Found, CodecError> {
+        let id = match item.get("id") {
+            Some(Value::String(id)) => id.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => return Err(malformed("identify gave a device without an id")),
+        };
+        let ask = match item.get("ask") {
+            Some(ask) => self.request(ask.clone())?,
+            None => None,
+        };
+        let profile = match item.get("profile").and_then(Value::as_str) {
+            Some(profile) => profile.to_string(),
+            None if ask.is_some() => String::new(),
+            None => return Err(malformed(format!("identify gave {id} no profile"))),
+        };
+        Ok(Found {
+            id,
+            profile,
+            name: item.get("name").and_then(Value::as_str).map(str::to_string),
+            data: item.get("data").cloned().unwrap_or(Value::Null),
+            ask,
+        })
+    }
+
+    fn identified(
+        &self,
+        reply: &[u8],
+        asked: Option<&Found>,
+        ctx: &CodecContext,
+    ) -> Result<Vec<Found>, CodecError> {
+        let mut args = Map::new();
+        args.insert("reply".to_string(), reply_value(reply));
+        if let Some(asked) = asked {
+            args.insert(
+                "asked".to_string(),
+                json!({ "id": asked.id, "name": asked.name, "data": asked.data }),
+            );
+        }
+        let value = self.call("identify", args, ctx)?;
+        value
+            .as_array()
+            .ok_or_else(|| malformed("identify must give a list"))?
+            .iter()
+            .map(|item| self.found(item))
+            .collect()
+    }
 }
 
 impl CodecRunner for PsychoScriptCodec {
@@ -757,15 +791,16 @@ impl CodecRunner for PsychoScriptCodec {
     }
 
     fn identify(&self, reply: &[u8], ctx: &CodecContext) -> Result<Vec<Found>, CodecError> {
-        let mut args = Map::new();
-        args.insert("reply".to_string(), reply_value(reply));
-        let value = self.call("identify", args, ctx)?;
-        value
-            .as_array()
-            .ok_or_else(|| malformed("identify must give a list"))?
-            .iter()
-            .map(found)
-            .collect()
+        self.identified(reply, None, ctx)
+    }
+
+    fn identify_asked(
+        &self,
+        asked: &Found,
+        reply: &[u8],
+        ctx: &CodecContext,
+    ) -> Result<Vec<Found>, CodecError> {
+        self.identified(reply, Some(asked), ctx)
     }
 
     fn poll_request(&self, dev: &Device, ctx: &CodecContext) -> Option<CodecRequest> {

@@ -1,6 +1,43 @@
+# Replies shaped as owners of ZN7 control boards have published them from the CAME Connect web
+# app, with placeholder ids. docs/integrations.md links the sources.
+
+# The site list names devices but not what they are: each is asked for its own commands.
 [[identify]]
-reply = '{"Data":[{"Name":"Home","Devices":[{"Id":42,"Type":"Gate","Name":"Driveway"},{"Id":21,"Type":"Gateway"}]},{"Devices":[{"Id":43,"Type":"Automation","Name":"Side"}]}]}'
-found = [{ id = "42", name = "Driveway", profile = "gate" }, { id = "43", name = "Side", profile = "gate" }]
+reply = '{"Success":true,"Data":[{"Id":7,"Name":"Home","Devices":[{"Id":42,"Name":"Driveway"},{"Id":21,"Name":"Gateway"}]},{"Id":8,"Name":"Yard","Devices":[{"Id":43}]}]}'
+found = [
+  { id = "42", name = "Driveway", ask = { path = "/api/automations/42/commands", query = { language = "en-US" } } },
+  { id = "21", name = "Gateway", ask = { path = "/api/automations/21/commands", query = { language = "en-US" } } },
+  { id = "43", name = "Yard", ask = { path = "/api/automations/43/commands", query = { language = "en-US" } } },
+]
+
+# A ZN7 board: full opening is 3 here, and there is no 2.
+[[identify]]
+asked = { id = "42", name = "Driveway" }
+reply = '{"Success":true,"Data":{"Commands":[{"Id":3,"Name":"opentotal","Description":"Full opening"},{"Id":4,"Name":"openpartial"},{"Id":5,"Name":"close"},{"Id":8,"Name":"openclose"},{"Id":9,"Name":"sequential"},{"Id":129,"Name":"stop"}]}}'
+found = [{ id = "42", profile = "gate", name = "Driveway", data = { commands = { open = 3, close = 5, stop = 129 } } }]
+
+# Made up, with the numbers the other way round (an installation with 2 closing and 5 opening
+# has been documented): the names decide, not the numbers.
+[[identify]]
+asked = { id = "43", name = "Yard" }
+reply = '{"Success":true,"Data":{"Commands":[{"Id":2,"Name":"Close"},{"Id":5,"Name":"OpenTotal"},{"Id":129,"Name":" stop "}]}}'
+found = [{ id = "43", profile = "gate", name = "Yard", data = { commands = { open = 5, close = 2, stop = 129 } } }]
+
+# No command list (a gateway), an unnamed open, and two closes: all left out.
+[[identify]]
+asked = { id = "21", name = "Gateway" }
+reply = '{"Success":true,"Data":{}}'
+found = []
+
+[[identify]]
+asked = { id = "44" }
+reply = '{"Success":true,"Data":{"Commands":[{"Id":2,"Name":"output1"},{"Id":5,"Name":"close"},{"Id":129,"Name":"stop"}]}}'
+found = []
+
+[[identify]]
+asked = { id = "45" }
+reply = '{"Success":true,"Data":{"Commands":[{"Id":3,"Name":"opentotal"},{"Id":5,"Name":"close"},{"Id":6,"Name":"close"},{"Id":129,"Name":"stop"}]}}'
+found = []
 
 [[poll]]
 profile = "gate"
@@ -8,48 +45,61 @@ sends = { path = "/api/devicestatus", query = { devices = "[42]" } }
 
 [[state]]
 profile = "gate"
-reply = '{"Data":[{"Id":43,"Status":0},{"Id":42,"Status":1,"Online":true}]}'
+reply = '{"Success":true,"Data":[{"Id":42,"Configured":0,"ConfiguredLastUpdate":"2025-01-01T00:00:00.000Z","Online":true,"Limbo":false,"Autodiscover":0,"States":[{"Data":[17,0],"OperationId":3,"CommandId":1},{"Data":[0],"OperationId":3,"CommandId":3},{"Data":[0,0,1,44,0,0,0,9],"OperationId":3,"CommandId":18}]}]}'
+facts = { cover = { state = "closed", position = 0 } }
+
+# The status entry is found by its CommandId, wherever it stands in the list.
+[[state]]
+profile = "gate"
+reply = '{"Success":true,"Data":[{"Id":43,"Online":true,"States":[{"Data":[17,0],"CommandId":1}]},{"Id":42,"Online":true,"States":[{"Data":[1],"CommandId":3},{"Data":[9,9,9,9],"CommandId":18},{"Data":[32,58],"CommandId":1}]}]}'
+facts = { cover = { state = "opening", position = 0.58 } }
+
+[[state]]
+profile = "gate"
+reply = '{"Success":true,"Data":[{"Id":42,"Online":true,"States":[{"Data":[16,100],"CommandId":1}]}]}'
 facts = { cover = { state = "open", position = 1 } }
 
 [[state]]
 profile = "gate"
-reply = '{"Data":[{"Id":42,"Status":0,"Moving":false}]}'
-facts = { cover = { state = "closed", position = 0 } }
+reply = '{"Success":true,"Data":[{"Id":42,"Online":true,"States":[{"Data":[33,23],"CommandId":1}]}]}'
+facts = { cover = { state = "closing", position = 0.23 } }
 
 [[state]]
 profile = "gate"
-reply = '{"Data":[{"Id":42,"Status":2,"Position":15}]}'
-facts = { cover = { state = "opening", position = 0.15 } }
+reply = '{"Success":true,"Data":[{"Id":42,"Online":true,"States":[{"Data":[19,40],"CommandId":1}]}]}'
+facts = { cover = { state = "stopped", position = 0.4 } }
+
+# After a partial opening the board reports no percent.
+[[state]]
+profile = "gate"
+reply = '{"Success":true,"Data":[{"Id":42,"Online":true,"States":[{"Data":[18,-1],"CommandId":1}]}]}'
+facts = { cover = { state = "stopped" } }
 
 [[state]]
 profile = "gate"
-reply = '{"Data":[{"Id":42,"Status":3}]}'
-facts = { cover = { state = "closing" } }
-
-[[state]]
-profile = "gate"
-reply = '{"Data":[{"Id":42,"Status":1,"Moving":true}]}'
-facts = { cover = { state = "closing" } }
-
-[[state]]
-profile = "gate"
-reply = '{"Data":[{"Id":42,"Status":4,"Position":50}]}'
-facts = { cover = { state = "stopped", position = 0.5 } }
-
-[[state]]
-profile = "gate"
-reply = '{"Data":[{"Id":42,"Status":1,"Online":false}]}'
+reply = '{"Success":true,"Data":[{"Id":42,"Online":false,"States":[{"Data":[17,0],"CommandId":1}]}]}'
 facts = { availability = { status = "down" } }
 
+# A phase nobody has reported, a flat status, and no status entry: no state is claimed.
 [[state]]
 profile = "gate"
-reply = '{"Data":[{"Id":42,"Status":99}]}'
+reply = '{"Success":true,"Data":[{"Id":42,"Online":true,"States":[{"Data":[99,0],"CommandId":1}]}]}'
+none = true
+
+[[state]]
+profile = "gate"
+reply = '{"Data":[{"Id":42,"Online":true,"Status":1}]}'
+none = true
+
+[[state]]
+profile = "gate"
+reply = '{"Success":true,"Data":[{"Id":42,"Online":true,"States":[{"Data":[0],"CommandId":3}]}]}'
 none = true
 
 [[command]]
 profile = "gate"
 request = { schema = "cover@1", payload = { action = "open" } }
-sends = { method = "POST", path = "/api/automations/42/commands/2" }
+sends = { method = "POST", path = "/api/automations/42/commands/3" }
 
 [[command]]
 profile = "gate"
@@ -63,5 +113,18 @@ sends = { method = "POST", path = "/api/automations/42/commands/129" }
 
 [[command]]
 profile = "gate"
+device = { id = "43", data = { commands = { open = 5, close = 2, stop = 129 } } }
+request = { schema = "cover@1", payload = { action = "open" } }
+sends = { method = "POST", path = "/api/automations/43/commands/5" }
+
+[[command]]
+profile = "gate"
 request = { schema = "cover@1", payload = { action = "toggle" } }
+unsupported = true
+
+# A gate kept from before its commands were known is not sent a guessed number.
+[[command]]
+profile = "gate"
+device = { id = "42", data = {} }
+request = { schema = "cover@1", payload = { action = "open" } }
 unsupported = true

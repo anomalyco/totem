@@ -54,6 +54,14 @@ async fn tick(core: &mut EngineCore, transport: &dyn Transport) -> Vec<EngineEve
                         let result = transport.exchange(&wire, std::time::Duration::ZERO).await;
                         events.extend(core.apply_probe(target.as_ref(), result));
                     }
+                    DiscoveryJob::Ask {
+                        asked,
+                        target,
+                        wire,
+                    } => {
+                        let result = transport.exchange(&wire, std::time::Duration::ZERO).await;
+                        events.extend(core.apply_asked(&asked, target.as_ref(), result));
+                    }
                 }
             }
         }
@@ -1092,4 +1100,146 @@ remote = ["button", "switch"]
         second_switches.is_empty(),
         "unchanged switch must remain deduplicated"
     );
+}
+
+#[tokio::test]
+async fn a_found_record_that_asks_is_added_only_when_its_own_reply_says_what_it_is() {
+    use totem_plugin_host::codec::{
+        CodecContext, CodecError, CodecRequest, CodecRunner, Command, Device, FactMap, Found,
+        HttpCall,
+    };
+
+    /// A cloud that lists ids only: each is asked what it is before it is a device.
+    struct AskingCodec;
+    impl CodecRunner for AskingCodec {
+        fn identify(&self, _reply: &[u8], _ctx: &CodecContext) -> Result<Vec<Found>, CodecError> {
+            Ok(["gate", "gateway", "silent"]
+                .into_iter()
+                .map(|id| {
+                    let mut found = Found::new(id, "").name(id);
+                    found.ask = Some(CodecRequest::Http(HttpCall::get(format!("/what/{id}"))));
+                    found
+                })
+                .collect())
+        }
+        fn identify_asked(
+            &self,
+            asked: &Found,
+            reply: &[u8],
+            _ctx: &CodecContext,
+        ) -> Result<Vec<Found>, CodecError> {
+            if reply != b"opens on 3" {
+                return Ok(Vec::new());
+            }
+            let mut found = Found::new(asked.id.clone(), "gate").data(json!({ "open": 3 }));
+            found.name = asked.name.clone();
+            Ok(vec![found])
+        }
+        fn poll_request(&self, _dev: &Device, _ctx: &CodecContext) -> Option<CodecRequest> {
+            Some(CodecRequest::Http(HttpCall::get("/state")))
+        }
+        fn decode_state(
+            &self,
+            _dev: &Device,
+            _reply: &[u8],
+            _ctx: &CodecContext,
+        ) -> Result<FactMap, CodecError> {
+            Ok(FactMap::from([("switch".to_string(), json!({ "on": true }))]))
+        }
+        fn encode_command(
+            &self,
+            _dev: &Device,
+            _cmd: &Command,
+            _ctx: &CodecContext,
+        ) -> Result<CodecRequest, CodecError> {
+            Err(CodecError::Unsupported)
+        }
+    }
+
+    let manifest = r#"
+id = "asking-test"
+name = "Asking Test"
+category = "other"
+summary = "Devices that are asked what they are"
+
+[http]
+base_url = "https://cloud.example.test"
+
+[discovery]
+probe = "/list"
+every_secs = 20
+
+[poll]
+every_secs = 10
+
+[profiles]
+gate = ["switch"]
+"#;
+    let derived = totem_plugin_host::PluginManifest::parse(manifest)
+        .unwrap()
+        .derive()
+        .unwrap();
+    let mut engine = core(derived, Arc::new(AskingCodec), &MemoryKv::new(), Vec::new());
+    let script = Script::new(|wire| {
+        let Wire::Http { url, .. } = wire else {
+            panic!("an [http] plugin sends HTTP")
+        };
+        let (status, body) = match url.rsplit('/').next().unwrap() {
+            "gate" => (200, "opens on 3"),
+            "gateway" => (404, ""),
+            "silent" => return Err(TransportError::Timeout),
+            _ => (200, "{}"),
+        };
+        Ok(Reply::Http {
+            status,
+            body: body.as_bytes().to_vec(),
+        })
+    });
+    let asked = |script: &Script| -> Vec<String> {
+        script
+            .take_sent()
+            .into_iter()
+            .filter_map(|wire| match wire {
+                Wire::Http { url, .. } => url.split_once("/what/").map(|(_, id)| id.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // The list alone adds nothing: it does not say what any of them is.
+    let listed = tick(&mut engine, script.as_ref()).await;
+    assert!(listed.is_empty(), "{listed:?}");
+    assert!(engine.devices().is_empty());
+    assert!(asked(&script).is_empty());
+
+    // A tick's worth are asked. The one that answers is added with what its answer said;
+    // the one refused is left out.
+    let answered = tick(&mut engine, script.as_ref()).await;
+    assert_eq!(asked(&script), ["gate", "gateway"]);
+    assert_eq!(
+        mounts(&answered),
+        vec![("gate".to_string(), "gate".to_string())]
+    );
+    let devices = engine.devices();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].data, json!({ "open": 3 }));
+
+    // The gate is read before anyone else is asked: a waiting record never holds up a poll.
+    assert!(!facts(&tick(&mut engine, script.as_ref()).await, "switch").is_empty());
+    assert!(asked(&script).is_empty());
+
+    // The one left waiting is asked next, never answers, and is left out.
+    assert!(tick(&mut engine, script.as_ref()).await.is_empty());
+    assert_eq!(asked(&script), ["silent"]);
+    assert!(tick(&mut engine, script.as_ref()).await.is_empty());
+    assert!(asked(&script).is_empty(), "a poll follows every asking tick");
+
+    // The next look lists all three and asks again: the gate is neither added twice nor
+    // made to forget what it learned.
+    assert!(tick(&mut engine, script.as_ref()).await.is_empty());
+    let again = tick(&mut engine, script.as_ref()).await;
+    assert_eq!(asked(&script), ["gate", "gateway"]);
+    assert!(mounts(&again).is_empty(), "{again:?}");
+    assert_eq!(engine.devices().len(), 1);
+    assert_eq!(engine.devices()[0].data, json!({ "open": 3 }));
 }

@@ -1,16 +1,33 @@
-// The device id belongs to the automation, not its site or gateway.
-function identify(reply) {
-  const found = [];
-  for (const site of reply.json().Data || []) {
-    for (const device of site.Devices || []) {
-      const id = device.Id ?? device.DeviceId;
-      const type = device.Type ?? device.DeviceType;
-      if (id == null || !/^[0-9]+$/.test(String(id))) continue;
-      if (typeof type === "string" && !/^(gate|automation|garage|barrier)$/i.test(type)) continue;
-      found.push({ id: String(id), profile: "gate", name: device.Name || site.Name });
+// A gate's own command list says how to run it: the numbers differ between control boards,
+// so none is assumed, and a device that does not name all three commands is left out.
+const NAMES = { opentotal: "open", close: "close", stop: "stop" };
+// States[].Data of CommandId 1 is [phase, percent]; 18 and 19 stand part way open.
+const PHASES = { 16: "open", 17: "closed", 18: "stopped", 19: "stopped", 32: "opening", 33: "closing" };
+const whole = (n) => Number.isSafeInteger(n) && n >= 0;
+
+function identify(reply, asked) {
+  const data = reply.json().Data;
+  if (!asked) {
+    const found = [];
+    for (const site of Array.isArray(data) ? data : []) {
+      for (const device of site.Devices || []) {
+        if (!whole(device.Id)) continue;
+        const ask = { path: "/api/automations/" + device.Id + "/commands", query: { language: "en-US" } };
+        found.push({ id: String(device.Id), name: device.Name || site.Name, ask });
+      }
     }
+    return found;
   }
-  return found;
+  const commands = {};
+  for (const command of (data && data.Commands) || []) {
+    const action = NAMES[String(command.Name).trim().toLowerCase()];
+    if (!action) continue;
+    // Two numbers for one action, or a number that is not one: not a list to act on.
+    if (!whole(command.Id) || commands[action] !== undefined) return [];
+    commands[action] = command.Id;
+  }
+  if (Object.keys(commands).length !== 3) return [];
+  return [{ id: asked.id, profile: "gate", name: asked.name, data: { commands } }];
 }
 
 function poll(dev) {
@@ -19,34 +36,23 @@ function poll(dev) {
 
 function decodeState(dev, reply) {
   const rows = reply.json().Data;
-  if (!Array.isArray(rows)) return null;
-  const row = rows.find((d) => String(d.Id ?? d.DeviceId) === dev.id);
+  const row = Array.isArray(rows) && rows.find((d) => String(d.Id) === dev.id);
   if (!row) return null;
-  const online = row.Online ?? row.IsOnline;
-  if (online === false || online === 0 || online === "false") return { availability: { status: "down" } };
-
-  const status = row.Status ?? row.State;
-  const states = ["closed", "open", "opening", "closing", "stopped"];
-  let state = /^[0-4]$/.test(String(status)) ? states[status] : String(status).toLowerCase();
-  if (!states.includes(state)) return null;
-  const moving = row.Moving ?? row.IsMoving;
-  if (moving === true || moving === 1) {
-    if (state === "closed") state = "opening";
-    else if (state === "open") state = "closing";
-  }
+  if (row.Online === false) return { availability: { status: "down" } };
+  const entry = (row.States || []).find((s) => s && s.CommandId === 1);
+  const [phase, percent] = entry && Array.isArray(entry.Data) ? entry.Data : [];
+  const state = PHASES[phase];
+  if (!state) return null;
   const cover = { state };
   if (state === "closed") cover.position = 0;
   else if (state === "open") cover.position = 1;
-  else if (typeof row.Position === "number" && row.Position >= 0 && row.Position <= 100) {
-    cover.position = row.Position / 100;
-  }
+  else if (Number.isFinite(percent) && percent >= 0 && percent <= 100) cover.position = percent / 100;
   return { cover };
 }
 
 function encodeCommand(dev, cmd) {
-  if (cmd.trait !== "cover" || dev.profile !== "gate") return null;
-  const action = cmd.payload.action;
-  const code = action === "open" ? 2 : action === "close" ? 5 : action === "stop" ? 129 : null;
-  if (code === null || cmd.payload.position !== undefined) return null;
-  return { method: "POST", path: "/api/automations/" + dev.id + "/commands/" + code };
+  if (cmd.trait !== "cover" || dev.profile !== "gate" || cmd.payload.position !== undefined) return null;
+  const commands = (dev.data && dev.data.commands) || {};
+  const id = Object.hasOwn(commands, cmd.payload.action) ? commands[cmd.payload.action] : null;
+  return whole(id) ? { method: "POST", path: "/api/automations/" + dev.id + "/commands/" + id } : null;
 }
