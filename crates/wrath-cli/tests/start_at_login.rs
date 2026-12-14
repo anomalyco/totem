@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const LABEL: &str = "ai.opencode.wrath";
+const LABEL: &str = "anomaly.wrath";
 
 fn script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

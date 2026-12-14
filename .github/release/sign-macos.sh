@@ -37,7 +37,7 @@ if [ ! -d "$app" ] || [ "$(find "$work/unpacked" -mindepth 1 -maxdepth 1 | wc -l
   die "The macOS build must hold exactly Wrath.app."
 fi
 plist="$app/Contents/Info.plist"
-[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = ai.opencode.wrath ] ||
+[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = anomaly.wrath ] ||
   die "Wrath.app has the wrong bundle identifier."
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")" = Wrath ] ||
   die "Wrath.app has the wrong executable name."

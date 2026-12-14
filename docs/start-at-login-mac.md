@@ -17,7 +17,7 @@ wrath status
 
 You should see `The hub starts now and at every login`, then `Status        Running`.
 
-The script writes `~/Library/LaunchAgents/ai.opencode.wrath.plist`, a launchd agent, and
+The script writes `~/Library/LaunchAgents/anomaly.wrath.plist`, a launchd agent, and
 loads it. The hub's messages go to `~/Library/Logs/wrath/wrathd.log`. The hub keeps its
 configuration in `~/.config/wrath` and its data in `~/.local/share/wrath`, as before.
 

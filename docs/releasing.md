@@ -71,7 +71,7 @@ All third-party GitHub Actions across `.github/workflows/ci.yml`, `.github/workf
 `sign-macos` runs in `environment: release` with a sparse checkout of `.github/release/` only:
 
 1. Imports `shared/APPLE_SIGNING_CERTIFICATE` into a throwaway keychain and writes `shared/APPLE_NOTARY_KEY` (`.p8`) with `umask 077` via `.github/release/with-secrets.sh` and `.github/release/macos-credentials.sh`.
-2. Verifies `Wrath.app` contains only the expected `arm64` Mach-O executable (`Contents/MacOS/Wrath`) and matching `Info.plist` (`ai.opencode.wrath`, `$WRATH_VERSION`).
+2. Verifies `Wrath.app` contains only the expected `arm64` Mach-O executable (`Contents/MacOS/Wrath`) and matching `Info.plist` (`anomaly.wrath`, `$WRATH_VERSION`).
 3. Signs `Wrath.app` inside-out with Developer ID Application, hardened runtime (`--options runtime`), secure timestamp (`--timestamp`), and `.github/release/wrath.entitlements`.
 4. Submits `Wrath.app` to `xcrun notarytool submit --wait`, staples and validates the ticket on `Wrath.app`, packages `wrath-<version>-macos-arm64.zip` and `wrath-<version>-macos-arm64.dmg` (APFS ULFO with `/Applications` symlink), signs and notarizes the `.dmg`, and staples and validates the `.dmg`.
 5. Deletes the throwaway keychain and temporary credentials directory in an `if: always()` step.

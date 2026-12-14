@@ -593,7 +593,7 @@ fn watch_sign_in_links(handle: rune::AppHandle<State>) {
 pub fn start() {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        rune::set_app_id("ai.opencode.wrath");
+        rune::set_app_id("anomaly.wrath");
         // macOS shows app icons as an inset rounded square; the square art is for elsewhere.
         #[cfg(target_os = "macos")]
         let icon = include_bytes!("../assets/wrath-icon-macos-512.png").as_slice();

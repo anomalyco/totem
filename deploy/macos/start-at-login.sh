@@ -5,7 +5,7 @@
 #   deploy/macos/start-at-login.sh --remove   # stop the hub and stop starting it at login
 #
 # What it does, and nothing else:
-#   - writes ~/Library/LaunchAgents/ai.opencode.wrath.plist, a launchd agent that runs
+#   - writes ~/Library/LaunchAgents/anomaly.wrath.plist, a launchd agent that runs
 #     wrathd as you, at every login, and starts it again if it stops by mistake
 #   - loads the agent, so the hub starts now
 #   - sends the hub's messages to ~/Library/Logs/wrath/wrathd.log
@@ -15,7 +15,7 @@
 # up where you left off. Use another binary with WRATH_BIN=/path/to/wrathd.
 set -euo pipefail
 
-label=ai.opencode.wrath
+label=anomaly.wrath
 agents_dir=$HOME/Library/LaunchAgents
 plist=$agents_dir/$label.plist
 log_dir=$HOME/Library/Logs/wrath

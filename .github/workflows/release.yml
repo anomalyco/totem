@@ -721,7 +721,7 @@ jobs:
           app="$check/zip/Wrath.app"
           codesign --verify --deep --strict --verbose=2 "$app"
           details=$(codesign --display --verbose=4 "$app" 2>&1)
-          grep -qx 'Identifier=ai.opencode.wrath' <<< "$details" || {
+          grep -qx 'Identifier=anomaly.wrath' <<< "$details" || {
             echo "::error::Wrong bundle identifier in signature."
             exit 1
           }
@@ -741,7 +741,7 @@ jobs:
             echo "::error::Not signed with a Developer ID Application certificate."
             exit 1
           }
-          codesign --verify -R="anchor apple generic and certificate leaf[subject.OU] = \"$WRATH_TEAM_ID\" and identifier \"ai.opencode.wrath\"" "$app"
+          codesign --verify -R="anchor apple generic and certificate leaf[subject.OU] = \"$WRATH_TEAM_ID\" and identifier \"anomaly.wrath\"" "$app"
 
           spctl --assess --type execute --verbose=4 "$app" 2>&1 | tee "$check/spctl.txt"
           grep -q 'source=Notarized Developer ID' "$check/spctl.txt" || {
@@ -751,7 +751,7 @@ jobs:
           xcrun stapler validate "$app"
 
           plist="$app/Contents/Info.plist"
-          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = ai.opencode.wrath ] || {
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = anomaly.wrath ] || {
             echo "::error::Info.plist has wrong CFBundleIdentifier."
             exit 1
           }
