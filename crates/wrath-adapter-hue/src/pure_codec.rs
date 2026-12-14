@@ -1511,9 +1511,20 @@ impl HueState {
         }
     }
 
-    fn reduce_discovered_services(&mut self, resources: Vec<ClipEventItem>) -> Vec<HueEffect> {
+    fn reduce_discovered_services(&mut self, mut resources: Vec<ClipEventItem>) -> Vec<HueEffect> {
         let mut effects = Vec::new();
-        let resources = capped_valid(resources, |item| item.id.as_str());
+        // The shell combines the collections. Keep each one's first valid items in bridge order.
+        let mut counts = SERVICE_COLLECTIONS.map(|kind| (kind, 0usize));
+        resources.retain(|item| {
+            let Some((_, count)) = counts.iter_mut().find(|(kind, _)| *kind == item.rtype) else {
+                return false;
+            };
+            if *count >= MAX_TRACKED_RESOURCES || !is_valid_resource_id(&item.id) {
+                return false;
+            }
+            *count = count.saturating_add(1);
+            true
+        });
         let services: Vec<&ClipEventItem> = resources
             .iter()
             .filter(|item| ServiceKind::from_rtype(&item.rtype).is_some())
@@ -4441,6 +4452,27 @@ mod tests {
         assert_eq!(
             rejection(&room_rejected).map(|(code, _)| code),
             Some(CODE_UNSUPPORTED.to_string())
+        );
+    }
+
+    #[test]
+    fn a_full_motion_collection_does_not_hide_initial_group_state() {
+        let mut reducer = HueReducer::new("/hue");
+        reducer.reduce(HueInput::Discovered {
+            devices: vec![],
+            rooms: vec![room("room-1", "Hall", &[], Some("gl-room"))],
+            lights: vec![],
+        });
+        let mut resources: Vec<_> = (0..MAX_TRACKED_RESOURCES)
+            .map(|i| clip_item(serde_json::json!({"id": format!("motion-{i}"), "type": "motion"})))
+            .collect();
+        resources.push(clip_item(serde_json::json!({
+            "id": "gl-room", "type": "grouped_light", "on": {"on": true}
+        })));
+        let effects = reducer.reduce(HueInput::DiscoveredServices { resources });
+        assert_eq!(
+            facts_at(&effects, "/hue/rooms/hall"),
+            vec![HueFact::Switch(SwitchState { on: true })]
         );
     }
 

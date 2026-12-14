@@ -763,6 +763,7 @@ allowed_cidrs = ["127.0.0.1/32"]
 | `mode` | `"sidecar"` | `"sidecar"` connects to an external Matter server at `ws_url`; `"native"` runs the hub's built-in Matter controller backed by the vault (requires `[vault]` with `enabled = true`). |
 | `ws_url` | `"ws://127.0.0.1:5580/ws"` | The Matter server's address (used in `"sidecar"` mode). |
 | `bind_addr` | `"[::]:0"` | Optional local UDP bind address for `"native"` mode. |
+| `paa_trust_dir` | none | In `"native"` mode, the hub loads PEM or DER Product Attestation Authority (PAA) root certificates from this folder to commission certified devices. See [Matter configuration](configuration.md#matter) for native setup and Linux routing (RFC 4191). |
 
 ### ESPHome
 

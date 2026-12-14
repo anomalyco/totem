@@ -3782,6 +3782,15 @@ fn validate_unifi_section(
             "unifi.site must be 1 to 64 characters of [A-Za-z0-9_-]".to_string(),
         ));
     }
+    if section.integration_api
+        && (section.legacy_network_api || section.auth_kind.trim() != "api_key")
+    {
+        return Err(ConfigError::Validation(
+            "unifi.integration_api requires a UniFi OS console. Set legacy_network_api = false \
+             and auth_kind = \"api_key\"."
+                .to_string(),
+        ));
+    }
     require_one_of(
         &section.auth_kind,
         &["api_key", "session_cookie", "bearer"],
@@ -12248,6 +12257,30 @@ owned_prefix = "/adapters/ha-bridge"
                 }
                 other => panic!("unhandled section {other}"),
             }
+        }
+    }
+
+    #[test]
+    fn unifi_integration_api_requires_a_console_and_api_key() {
+        let mut section = UnifiSection {
+            enabled: true,
+            console_host: "console.local".into(),
+            secret_handle: Some("secret://unifi-console".into()),
+            integration_api: true,
+            ..UnifiSection::default()
+        };
+        validate_unifi_section(&section, &mut HashSet::new()).expect("UniFi OS with an API key");
+        for (legacy, auth) in [
+            (true, "api_key"),
+            (false, "password"),
+            (false, "session_cookie"),
+            (false, "bearer"),
+        ] {
+            section.legacy_network_api = legacy;
+            section.auth_kind = auth.into();
+            let err = validate_unifi_section(&section, &mut HashSet::new())
+                .expect_err("incompatible integration API settings");
+            assert!(err.to_string().contains("unifi.integration_api"), "{err}");
         }
     }
 

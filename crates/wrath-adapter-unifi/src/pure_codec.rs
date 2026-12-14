@@ -193,6 +193,8 @@ pub struct UnifiRequest {
 pub enum FailureKind {
     /// The console could not be reached.
     Unreachable,
+    /// The console certificate was rejected.
+    Tls,
     /// The console refused the credential.
     Unauthorized,
     /// The console answered with something this adapter cannot read.
@@ -206,6 +208,7 @@ impl FailureKind {
     pub fn reason(self) -> &'static str {
         match self {
             FailureKind::Unreachable => "unifi console could not be reached",
+            FailureKind::Tls => "unifi console certificate was rejected",
             FailureKind::Unauthorized => "unifi console refused the credential",
             FailureKind::Payload => "unifi console answered with an unreadable payload",
             FailureKind::Timeout => "unifi console did not answer in time",

@@ -115,13 +115,13 @@ impl UnifiError {
         match self {
             UnifiError::Unauthorized { .. } => FailureKind::Unauthorized,
             UnifiError::Timeout => FailureKind::Timeout,
+            UnifiError::Tls => FailureKind::Tls,
             UnifiError::Status { .. } | UnifiError::Socket | UnifiError::Config(_) => {
                 FailureKind::Payload
             }
-            UnifiError::Credential
-            | UnifiError::Unreachable
-            | UnifiError::Tls
-            | UnifiError::EgressDenied => FailureKind::Unreachable,
+            UnifiError::Credential | UnifiError::Unreachable | UnifiError::EgressDenied => {
+                FailureKind::Unreachable
+            }
         }
     }
 }
@@ -684,6 +684,14 @@ mod tests {
             "tok\r\nX-Evil: 1",
         );
         assert_eq!(injected.header(), Err(UnifiError::Credential));
+    }
+
+    #[test]
+    fn tls_failure_preserves_the_certificate_availability_reason() {
+        assert_eq!(
+            UnifiError::Tls.failure_kind().reason(),
+            "unifi console certificate was rejected"
+        );
     }
 
     #[test]
