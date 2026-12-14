@@ -290,8 +290,12 @@ struct Settle {
 /// reports it, and the key is removed before the fact is published. A fact without it is
 /// published every time, as before. The names are kept in memory only, so a codec that reads a
 /// history must also stop reporting an event once it is no longer recent.
+///
+/// A reply that holds several events gives the fact as a list of them, oldest first, so that
+/// none is lost to a newer one: every event not yet published is published, in that order.
 pub const EVENT_KEY: &str = "event";
-/// How many event names are remembered per device and trait.
+/// How many event names are remembered per device and trait, and so the most events one reply
+/// may report for a trait: of a longer list the newest are taken.
 pub const MAX_SEEN_EVENTS: usize = 16;
 /// The longest event name; a fact with a longer or empty one is dropped.
 pub const MAX_EVENT_ID_BYTES: usize = 128;
@@ -1412,31 +1416,41 @@ impl EngineCore {
                 continue;
             }
             if !is_retained_trait(&trait_name) {
-                let mut payload = payload;
-                // A service that is polled reports the same press in every reply until it
-                // ages out. The codec names the press, and a press already published is not
-                // published again. The name never leaves the host.
-                if let Some(event) = payload.as_object_mut().and_then(|o| o.remove(EVENT_KEY)) {
-                    let Some(event) = event
-                        .as_str()
-                        .filter(|id| !id.is_empty() && id.len() <= MAX_EVENT_ID_BYTES)
-                    else {
-                        continue;
-                    };
-                    let seen = entry.seen.entry(trait_name.clone()).or_default();
-                    if seen.iter().any(|known| known == event) {
-                        continue;
+                // One reply can hold several events (two presses since the last read): a list,
+                // oldest first, each published in turn. Only as many as are remembered are
+                // taken, the newest, so none is forgotten while it is still being reported.
+                let reported = match payload {
+                    Value::Array(several) => several,
+                    one => vec![one],
+                };
+                let older = reported.len().saturating_sub(MAX_SEEN_EVENTS);
+                for mut payload in reported.into_iter().skip(older) {
+                    // A service that is polled reports the same press in every reply until it
+                    // ages out. The codec names the press, and a press already published is
+                    // not published again. The name never leaves the host.
+                    if let Some(event) = payload.as_object_mut().and_then(|o| o.remove(EVENT_KEY))
+                    {
+                        let Some(event) = event
+                            .as_str()
+                            .filter(|id| !id.is_empty() && id.len() <= MAX_EVENT_ID_BYTES)
+                        else {
+                            continue;
+                        };
+                        let seen = entry.seen.entry(trait_name.clone()).or_default();
+                        if seen.iter().any(|known| known == event) {
+                            continue;
+                        }
+                        if seen.len() >= MAX_SEEN_EVENTS {
+                            seen.pop_front();
+                        }
+                        seen.push_back(event.to_owned());
                     }
-                    if seen.len() >= MAX_SEEN_EVENTS {
-                        seen.pop_front();
-                    }
-                    seen.push_back(event.to_owned());
+                    events.push(EngineEvent::Fact {
+                        slug: slug.to_string(),
+                        trait_name: trait_name.clone(),
+                        payload,
+                    });
                 }
-                events.push(EngineEvent::Fact {
-                    slug: slug.to_string(),
-                    trait_name,
-                    payload,
-                });
                 continue;
             }
             if entry.last.get(&trait_name) == Some(&payload) {

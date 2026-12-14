@@ -1173,8 +1173,9 @@ async fn a_command_that_arrives_while_the_grant_rotates_does_not_lose_the_new_gr
 }
 
 /// Ring, read from its cloud: the refresh token is replaced at first use and the newest one is
-/// used next, the access token never reaches the codec, and a press that stays in the history
-/// for several reads is published once.
+/// used next, the access token never reaches the codec, and every press is published once:
+/// a press that stays in the history for several reads, and each of two that fall between
+/// two reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ring_publishes_each_press_once_and_keeps_its_rotated_token() {
     use totem_adapter_vault::OAuthCredential;
@@ -1281,8 +1282,40 @@ async fn ring_publishes_each_press_once_and_keeps_its_rotated_token() {
         assert!(cloud.ring_reads.load(Ordering::SeqCst) > reads, "the history was not read");
     }
 
-    // A second press is a new event.
-    cloud.ring_presses.store(2, Ordering::SeqCst);
+    // Two more presses before the next read: the history now holds three, newest first. Both
+    // new ones are published, not only the newest, and the first is not published again.
+    cloud.ring_presses.store(3, Ordering::SeqCst);
+    ticks.tick().await;
+    for nth in ["first", "second"] {
+        let press = harness
+            .next_fact_matching(path, hub::schema("button@1"), WAIT)
+            .await
+            .unwrap_or_else(|_| panic!("the {nth} of two presses in one read was lost"));
+        assert_eq!(press.payload, json!({"action":"press"}));
+    }
+    assert!(
+        harness
+            .next_fact_matching(path, hub::schema("button@1"), brief)
+            .await
+            .is_err(),
+        "two new presses were published as three"
+    );
+    // The same three stay in every reply that follows, and none is published again.
+    for _ in 0..3 {
+        let reads = cloud.ring_reads.load(Ordering::SeqCst);
+        ticks.tick().await;
+        assert!(
+            harness
+                .next_fact_matching(path, hub::schema("button@1"), brief)
+                .await
+                .is_err(),
+            "a press already published was published again"
+        );
+        assert!(cloud.ring_reads.load(Ordering::SeqCst) > reads, "the history was not read");
+    }
+
+    // A press after those is a new event again.
+    cloud.ring_presses.store(4, Ordering::SeqCst);
     ticks.tick().await;
     let press = harness
         .next_fact_matching(path, hub::schema("button@1"), WAIT)

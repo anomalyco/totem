@@ -24,7 +24,9 @@
 //! A momentary fact, a `button` press, is published every time `decodeState` returns it. A
 //! codec that reads a history, where one press stays in every reply for a while, adds
 //! `event: "<the press's own id>"`: the hub then publishes that press once and drops the key
-//! (see [`crate::engine::EVENT_KEY`]).
+//! (see [`crate::engine::EVENT_KEY`]). Two presses can fall between two reads, so such a codec
+//! gives every press that is still recent, as a list with the oldest first: `button: [{ ...,
+//! event: "41" }, { ..., event: "42" }]`. Each one not yet published is published, in order.
 //!
 //! What the codec cannot do is the point: it has no network, no files, no environment, no
 //! `require` and no `crypto`. `Date` reads the host's time for this call, with local time in

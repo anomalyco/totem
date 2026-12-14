@@ -285,7 +285,7 @@ async fn ring_history(
 ) -> Json<Value> {
     assert_eq!(ring_caller(&headers), "ring-fresh");
     assert_eq!(id, 7001);
-    assert_eq!(query["limit"], "5");
+    assert_eq!(query["limit"], "10");
     cloud.ring_reads.fetch_add(1, SeqCst);
     // Ten seconds before the hub's test clock (2023-11-14 22:13:20 UTC), newest first: a press
     // stays in the history for every read that follows it.

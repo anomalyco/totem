@@ -914,9 +914,9 @@ signs in on your behalf. Ring replaces the token every time it is used and the v
 newest, so a token saved here cannot also be used anywhere else.
 
 A press shows as a button press on the doorbell, up to 20 seconds after it happened, and can
-start a routine. Motion shows for a minute after Ring records it. Battery level and whether
-the doorbell is online are read every 15 minutes. There is no video, and nothing on the
-doorbell can be changed from the hub.
+start a routine. Every press does, also when two come close together. Motion shows for a
+minute after Ring records it. Battery level and whether the doorbell is online are read every
+15 minutes. There is no video, and nothing on the doorbell can be changed from the hub.
 
 ### Genie Aladdin Connect
 

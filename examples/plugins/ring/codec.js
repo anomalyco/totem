@@ -16,7 +16,7 @@ function identify(reply) {
 }
 
 function poll(dev) {
-  return { path: "/clients_api/doorbots/" + dev.id + "/history", query: { limit: "5" } };
+  return { path: "/clients_api/doorbots/" + dev.id + "/history", query: { limit: "10" } };
 }
 
 function decodeState(dev, reply) {
@@ -24,16 +24,17 @@ function decodeState(dev, reply) {
   if (!Array.isArray(events)) return null;
   const data = dev.data || {};
   if (data.online === false) return { availability: { status: "down" } };
-  // The newest event of a kind, if it happened within `window` of now. History is newest first.
-  const recent = (kind, window) => events.find((e) => {
+  // Whether an event is of a kind and happened within `window` of now.
+  const recent = (e, kind, window) => {
     const age = e && e.kind === kind ? Date.now() - Date.parse(e.created_at) : NaN;
     return age >= 0 && age < window && e.id != null;
-  });
-  const facts = { motion: { detected: Boolean(recent("motion", MOTION_MS)) } };
-  // The same press is in every reply until it ages out: `event` names it, so the hub
-  // publishes it once.
-  const ring = recent("ding", RING_MS);
-  if (ring) facts.button = { action: "press", event: String(ring.id) };
+  };
+  const facts = { motion: { detected: events.some((e) => recent(e, "motion", MOTION_MS)) } };
+  // Every recent press, oldest first (the history is newest first): two can fall between two
+  // reads. Each is in every reply until it ages out: `event` names it, so the hub publishes
+  // it once.
+  const rings = events.filter((e) => recent(e, "ding", RING_MS)).reverse();
+  if (rings.length) facts.button = rings.map((e) => ({ action: "press", event: String(e.id) }));
   if (data.battery !== undefined) facts.battery = { level: data.battery };
   return facts;
 }
