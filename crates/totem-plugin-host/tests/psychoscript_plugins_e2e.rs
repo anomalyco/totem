@@ -1077,3 +1077,95 @@ async fn oauth_plugins_receive_only_redacted_api_replies_and_confirm_their_comma
     assert_eq!(cloud.codes.load(Ordering::SeqCst), 1);
     assert_eq!(cloud.refreshes.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_arrives_while_the_grant_rotates_does_not_lose_the_new_grant() {
+    use totem_adapter_vault::OAuthCredential;
+    use totem_plugin_host::manifest::OAUTH_ACCESS;
+
+    let (origin, cloud) = oauth::start().await;
+    let loaded = load_with("ecobee", &[(oauth::ECOBEE, &origin)]);
+    let derived = &loaded.derived;
+    let plan = derived.http.oauth.as_ref().unwrap();
+    let broker = Arc::new(EgressBroker::with_http_oauth(Arc::new(
+        VaultStore::in_memory(),
+    )));
+    broker
+        .oauth()
+        .store_credential(
+            derived.principal(),
+            OAUTH_ACCESS,
+            OAuthCredential {
+                token_url: plan.token_url.clone(),
+                token_auth: plan.token_auth,
+                client_id: "test-key".into(),
+                client_secret: None,
+                pkce_bootstrap: None,
+                refresh_token: Some(SecretValue::from_utf8("test-initial")),
+                access_token: SecretValue::new(Vec::new()),
+                allowed_hosts: vec!["127.0.0.1".into()],
+                expires_at: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
+    let transport = HostTransport::http(
+        broker.clone(),
+        derived.adapter_manifest("0.1.0"),
+        derived.egress_options(),
+    );
+    let (adapter, ticks) = PluginAdapter::new(
+        derived.clone(),
+        "0.1.0",
+        loaded.codec,
+        Arc::new(transport),
+        Arc::new(MemoryKv::new()),
+        vec![],
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    let path = "/ecobee/d-101";
+    ticks.tick().await;
+    harness
+        .next_fact_matching(path, hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+
+    // The next poll rotates the grant: the service retires the old one at once and keeps
+    // its answer back, so the new grant exists only in a reply that has not arrived.
+    cloud.rotate_slowly.store(true, Ordering::SeqCst);
+    let poll = ticks.start();
+    cloud.held.notified().await;
+    // A request is served at once, which drops that poll. Only then does the service answer.
+    let (answer, ()) = tokio::join!(
+        harness.request(
+            path,
+            hub::schema("thermostat@1"),
+            json!({"target_celsius":21.5})
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cloud.release.notify_one();
+        }
+    );
+    assert_eq!(answer.unwrap().payload["target_celsius"], 21.5);
+    poll.await.unwrap();
+    assert_eq!(
+        cloud.retired_offered.load(Ordering::SeqCst),
+        0,
+        "the retired grant was offered again"
+    );
+    let sealed = broker
+        .oauth()
+        .load_persisted_bundle(&derived.principal(), OAUTH_ACCESS)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sealed.refresh_token.as_ref().unwrap().as_str().unwrap(),
+        "test-final",
+        "the rotated grant is sealed for the next refresh and the next start"
+    );
+}

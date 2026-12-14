@@ -612,8 +612,12 @@ impl OAuthBroker {
     ///
     /// Automatically reloads persisted sealed OAuth bundles from [`VaultStore`] after restarts
     /// and serializes concurrent refreshes under a per-secret async mutex.
+    ///
+    /// A refresh runs on its own task. A provider that rotates the grant has retired the old
+    /// one by the time it answers, so a caller that stops waiting (a poll dropped to serve a
+    /// request) must not take the new grant with it: the refresh still finishes and is sealed.
     pub async fn resolve_if_oauth(
-        &self,
+        self: &Arc<Self>,
         adapter_id: &PrincipalId,
         secret_name: &str,
     ) -> Result<Option<SecretEntry>, VaultError> {
@@ -633,45 +637,67 @@ impl OAuthBroker {
         };
 
         if needs_refresh {
-            let lock = self.lock_for(&key);
-            let _guard = lock.lock().await;
-
-            // Double-check after acquiring the per-secret refresh lock.
-            let snapshot = {
-                let guard = self.credentials.read();
-                match guard.get(&key) {
-                    Some(cred) if self.is_expiring(cred) => Some(cred.clone()),
-                    Some(_) => None,
-                    None => return Ok(None),
-                }
-            };
-
-            if let Some(mut cred) = snapshot {
-                if cred.refresh_token.is_none() && cred.pkce_bootstrap.is_none() {
-                    return Err(VaultError::OAuthRefreshFailed {
-                        secret_name: secret_name.to_string(),
-                        reason: "access token expired and no refresh token is sealed".to_string(),
-                    });
-                }
-
-                let refreshed = self.refresher.refresh(&cred).await.map_err(|e| {
-                    VaultError::OAuthRefreshFailed {
-                        secret_name: secret_name.to_string(),
-                        reason: e.to_string(),
-                    }
-                })?;
-
-                cred.access_token = refreshed.access_token;
-                if refreshed.refresh_token.is_some() || cred.pkce_bootstrap.is_some() {
-                    cred.refresh_token = refreshed.refresh_token;
-                }
-                cred.expires_at = refreshed.expires_at;
-
-                self.store_credential(adapter_id.clone(), secret_name, cred)?;
+            let broker = Arc::clone(self);
+            let (adapter, name) = (adapter_id.clone(), secret_name.to_string());
+            let registered = tokio::spawn(async move { broker.refresh(&adapter, &name).await })
+                .await
+                .map_err(|_| VaultError::OAuthRefreshFailed {
+                    secret_name: secret_name.to_string(),
+                    reason: "the refresh stopped before it finished".to_string(),
+                })??;
+            if !registered {
+                return Ok(None);
             }
         }
 
         self.store.get(adapter_id, secret_name)
+    }
+
+    /// One refresh of `(adapter_id, secret_name)` under its lock, sealed before it returns.
+    /// `false` when the credential was revoked while this waited.
+    async fn refresh(
+        &self,
+        adapter_id: &PrincipalId,
+        secret_name: &str,
+    ) -> Result<bool, VaultError> {
+        let key = SecretKey::new(adapter_id.clone(), secret_name);
+        let lock = self.lock_for(&key);
+        let _guard = lock.lock().await;
+
+        // Double-check after acquiring the per-secret refresh lock.
+        let snapshot = {
+            let guard = self.credentials.read();
+            match guard.get(&key) {
+                Some(cred) if self.is_expiring(cred) => Some(cred.clone()),
+                Some(_) => None,
+                None => return Ok(false),
+            }
+        };
+
+        if let Some(mut cred) = snapshot {
+            if cred.refresh_token.is_none() && cred.pkce_bootstrap.is_none() {
+                return Err(VaultError::OAuthRefreshFailed {
+                    secret_name: secret_name.to_string(),
+                    reason: "access token expired and no refresh token is sealed".to_string(),
+                });
+            }
+
+            let refreshed = self.refresher.refresh(&cred).await.map_err(|e| {
+                VaultError::OAuthRefreshFailed {
+                    secret_name: secret_name.to_string(),
+                    reason: e.to_string(),
+                }
+            })?;
+
+            cred.access_token = refreshed.access_token;
+            if refreshed.refresh_token.is_some() || cred.pkce_bootstrap.is_some() {
+                cred.refresh_token = refreshed.refresh_token;
+            }
+            cred.expires_at = refreshed.expires_at;
+
+            self.store_credential(adapter_id.clone(), secret_name, cred)?;
+        }
+        Ok(true)
     }
 
     fn is_expiring(&self, cred: &OAuthCredential) -> bool {
@@ -810,7 +836,10 @@ mod tests {
             .store_credential(principal.clone(), "access", cred)
             .unwrap();
         for want in ["first", "second", "first"] {
-            let broker = OAuthBroker::new(store.clone(), Arc::new(HttpOAuthRefresher::new()));
+            let broker = Arc::new(OAuthBroker::new(
+                store.clone(),
+                Arc::new(HttpOAuthRefresher::new()),
+            ));
             let entry = broker
                 .resolve_if_oauth(&principal, "access")
                 .await
@@ -818,6 +847,80 @@ mod tests {
                 .unwrap();
             assert_eq!(entry.value.as_str().unwrap(), want);
         }
+    }
+
+    /// Retires each grant the moment it is offered, and answers only when released.
+    struct SlowRotation {
+        offered: std::sync::atomic::AtomicUsize,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl OAuthRefresher for SlowRotation {
+        async fn refresh(&self, cred: &OAuthCredential) -> Result<RefreshedToken, VaultError> {
+            let n = self
+                .offered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let offered = cred.refresh_token.as_ref().unwrap().as_str()?;
+            if offered != format!("grant-{n}") {
+                return Err(refresh_failed("invalid_grant"));
+            }
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(RefreshedToken {
+                access_token: SecretValue::from_utf8(format!("access-{}", n + 1)),
+                refresh_token: Some(SecretValue::from_utf8(format!("grant-{}", n + 1))),
+                expires_at: Utc::now().checked_add_signed(Duration::hours(1)),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rotated_grant_is_sealed_although_its_caller_stopped_waiting() {
+        let mut cred = serve(Router::new()).await;
+        cred.refresh_token = Some(SecretValue::from_utf8("grant-0"));
+        let store = Arc::new(VaultStore::in_memory());
+        let principal = PrincipalId::new("/adapters/test").unwrap();
+        let rotation = Arc::new(SlowRotation {
+            offered: Default::default(),
+            started: Default::default(),
+            release: Default::default(),
+        });
+        let broker = Arc::new(OAuthBroker::new(store.clone(), rotation.clone()));
+        broker
+            .store_credential(principal.clone(), "access", cred)
+            .unwrap();
+
+        // The provider has retired grant-0 and not yet answered when the caller is dropped.
+        tokio::select! {
+            biased;
+            _ = broker.resolve_if_oauth(&principal, "access") => panic!("answered while held"),
+            () = rotation.started.notified() => {}
+        }
+        // The next caller waits for that same refresh instead of offering grant-0 again.
+        let next = tokio::spawn({
+            let (broker, principal) = (broker.clone(), principal.clone());
+            async move { broker.resolve_if_oauth(&principal, "access").await }
+        });
+        rotation.release.notify_one();
+        let entry = next.await.unwrap().unwrap().unwrap();
+        assert_eq!(entry.value.as_str().unwrap(), "access-1");
+        assert_eq!(
+            rotation.offered.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // Sealed, so a restart continues from the rotated grant.
+        let sealed = OAuthBroker::disabled(store)
+            .load_persisted_bundle(&principal, "access")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sealed.refresh_token.as_ref().unwrap().as_str().unwrap(),
+            "grant-1"
+        );
+        assert_eq!(sealed.access_token.as_str().unwrap(), "access-1");
     }
 
     #[tokio::test]
