@@ -80,6 +80,7 @@ use super::dialect::TvDialect;
 use super::roku::{self, RokuApp, RokuDeviceInfo, RokuMediaPlayer, RokuPlayerState};
 use super::schema::{MEDIA_PLAYER_SCHEMA_TAG, STATUS_SCHEMA_TAG, TV_SCHEMA_TAG};
 use super::tizen::{self, TizenKey};
+use super::vidaa;
 use super::webos::{self, WebosInput};
 use super::wol::MacAddress;
 
@@ -517,6 +518,9 @@ pub struct TvRequest {
     /// How many volume steps to take; negative lowers the volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steps: Option<i32>,
+    /// The four-digit code a television shows while pairing; only `pair` accepts this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 impl TvRequest {
@@ -549,6 +553,9 @@ impl TvRequest {
         }
         if self.steps.is_some() {
             present.push("steps");
+        }
+        if self.code.is_some() {
+            present.push("code");
         }
         present
     }
@@ -597,6 +604,11 @@ pub enum TvIntent {
         /// The message, already bounded and printable.
         message: String,
     },
+    /// Pair with a television that shows a code: ask for the code, or answer it.
+    Pair {
+        /// The four digits on the screen; `None` asks the television to show them.
+        code: Option<String>,
+    },
 }
 
 impl TvRequest {
@@ -627,6 +639,7 @@ impl TvRequest {
                 "volume_step" => &["steps"],
                 "set_volume" => &["level"],
                 "toast" => &["message"],
+                "pair" => &["code"],
                 _ => return Err(unsupported("unknown tv action")),
             };
             if let Some(extra) = present.iter().find(|name| !allowed.contains(name)) {
@@ -662,10 +675,26 @@ impl TvRequest {
                         .level
                         .ok_or_else(|| unsupported("action 'set_volume' requires a level"))?,
                 }),
+                "pair" => {
+                    let code = self.code.as_deref().map(str::trim);
+                    if code.is_some_and(|code| {
+                        code.len() != 4 || !code.bytes().all(|byte| byte.is_ascii_digit())
+                    }) {
+                        return Err(unsupported(
+                            "action 'pair' takes the four digits shown on the television as its code",
+                        ));
+                    }
+                    Ok(TvIntent::Pair {
+                        code: code.map(str::to_owned),
+                    })
+                }
                 _ => Ok(TvIntent::Toast {
                     message: required_text(self.message.as_deref(), "toast", "message")?,
                 }),
             };
+        }
+        if self.code.is_some() {
+            return Err(unsupported("a code is only accepted by the pair action"));
         }
 
         let mut intents: Vec<TvIntent> = Vec::new();
@@ -756,6 +785,13 @@ pub enum TvCall {
         /// An opaque label the shell hands back with the reply, as for [`TvCall::Http`].
         label: String,
     },
+    /// One publish on a Vidaa television's MQTT broker.
+    Mqtt {
+        /// The topic.
+        topic: String,
+        /// The payload, exactly as published.
+        payload: String,
+    },
     /// One Wake-on-LAN magic packet.
     WakeOnLan {
         /// The target hardware address.
@@ -794,6 +830,8 @@ pub struct TvState {
     pub observed: bool,
     /// Whether the pairing handshake has completed.
     pub paired: bool,
+    /// The stable MQTT client identifier a Vidaa television's topics use.
+    pub client_id: Option<String>,
 }
 
 impl TvState {
@@ -815,6 +853,7 @@ impl TvState {
             active_source: None,
             observed: false,
             paired: false,
+            client_id: None,
         }
     }
 
@@ -986,6 +1025,8 @@ impl PureReducer for TvCodec {
                 if let Some(entry) = ensure_tv(&mut next, &id, dialect) {
                     entry.secure = secure;
                     entry.mac = mac;
+                    entry.client_id = (dialect == TvDialect::Vidaa)
+                        .then(|| vidaa::client_id(&id));
                     if let Some(name) = name {
                         entry.name = sanitize_text(Some(name.as_str()));
                     }
@@ -1348,7 +1389,7 @@ pub fn tv_schemas() -> Vec<SchemaTag> {
 /// [`AlgebraError::UnsupportedCommand`] when a query this dialect needs cannot be expressed,
 /// which cannot happen for the constant inputs used here; the fallible signature exists so no
 /// production path in this crate can panic.
-pub fn snapshot_calls(dialect: TvDialect) -> Result<Vec<TvCall>, AlgebraError> {
+pub fn snapshot_calls(dialect: TvDialect, id: &str) -> Result<Vec<TvCall>, AlgebraError> {
     Ok(match dialect {
         TvDialect::Webos => vec![
             ws_call(webos::URI_VOLUME, webos::get_volume_frame("1")?, true),
@@ -1390,6 +1431,12 @@ pub fn snapshot_calls(dialect: TvDialect) -> Result<Vec<TvCall>, AlgebraError> {
             roku_call(roku::apps()),
             roku_call(roku::media_player()),
         ],
+        // A Vidaa television is pushed to as soon as the session exists; these four publishes
+        // are the questions its broker answers on the feedback topics.
+        TvDialect::Vidaa => vidaa::snapshot_publishes(&vidaa::client_id(id))
+            .into_iter()
+            .map(vidaa_call)
+            .collect(),
     })
 }
 
@@ -1582,6 +1629,126 @@ pub fn updates_from_roku_active_app(id: &str, app: Option<&RokuApp>) -> Vec<TvUp
     }
 }
 
+/// Turns one Vidaa feedback document into the updates it means.
+///
+/// A topic this adapter does not read yields nothing rather than an error: a television
+/// publishes its own housekeeping on the same roots.
+#[must_use]
+pub fn updates_from_vidaa_message(id: &str, topic: &str, payload: &[u8]) -> Vec<TvUpdate> {
+    match vidaa::message_kind(topic) {
+        vidaa::MessageKind::State => {
+            let Some(state) = vidaa::parse_state(payload) else {
+                return Vec::new();
+            };
+            let mut updates = Vec::new();
+            if let Some(on) = vidaa::power_from_state(&state) {
+                updates.push(TvUpdate::Power {
+                    id: id.to_owned(),
+                    on,
+                });
+            }
+            if let Some(source) = state.source_id.as_deref() {
+                updates.push(TvUpdate::ActiveSource {
+                    id: id.to_owned(),
+                    identifier: Some(identifier_for(source)),
+                });
+            }
+            updates
+        }
+        vidaa::MessageKind::Volume => {
+            let Some(volume) = vidaa::parse_volume(payload) else {
+                return Vec::new();
+            };
+            let mut updates = Vec::new();
+            if let Some(percent) = volume.level {
+                updates.push(TvUpdate::Volume {
+                    id: id.to_owned(),
+                    percent,
+                });
+            }
+            if let Some(muted) = volume.muted {
+                updates.push(TvUpdate::Mute {
+                    id: id.to_owned(),
+                    muted,
+                });
+            }
+            updates
+        }
+        vidaa::MessageKind::SourceList => {
+            let sources = vidaa::parse_sources(payload);
+            if sources.is_empty() {
+                Vec::new()
+            } else {
+                vec![TvUpdate::Sources {
+                    id: id.to_owned(),
+                    sources: sources.iter().map(source_from_vidaa).collect(),
+                }]
+            }
+        }
+        vidaa::MessageKind::AppList => {
+            let apps: Vec<TvApp> = vidaa::parse_apps(payload)
+                .into_iter()
+                .map(|app| TvApp {
+                    id: app.id,
+                    name: app.name,
+                })
+                .collect();
+            if apps.is_empty() {
+                Vec::new()
+            } else {
+                vec![TvUpdate::Apps {
+                    id: id.to_owned(),
+                    apps,
+                }]
+            }
+        }
+        vidaa::MessageKind::AuthCode => match vidaa::parse_auth_code(payload) {
+            Some(vidaa::AuthResult::Accepted) => vec![TvUpdate::Paired {
+                id: id.to_owned(),
+                paired: true,
+            }],
+            _ => Vec::new(),
+        },
+        vidaa::MessageKind::AppConnect => match vidaa::parse_app_connect(payload) {
+            Some(true) => vec![TvUpdate::Paired {
+                id: id.to_owned(),
+                paired: true,
+            }],
+            _ => Vec::new(),
+        },
+        // Some firmware answers an accepted code with the tokens alone.
+        vidaa::MessageKind::Tokens => match vidaa::parse_tokens(payload) {
+            Some(_) => vec![TvUpdate::Paired {
+                id: id.to_owned(),
+                paired: true,
+            }],
+            None => Vec::new(),
+        },
+        vidaa::MessageKind::Authentication
+        | vidaa::MessageKind::Busy
+        | vidaa::MessageKind::AuthClosed
+        | vidaa::MessageKind::Other => Vec::new(),
+    }
+}
+
+/// Turns one Vidaa source entry into a [`TvSource`].
+#[must_use]
+pub fn source_from_vidaa(source: &vidaa::Source) -> TvSource {
+    let name = source
+        .display_name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&source.name);
+    TvSource {
+        identifier: identifier_for(&source.id),
+        source_type: InputSourceType::from_word(&source.name),
+        device_type: InputDeviceType::Tv,
+        configured: true,
+        native_id: source.id.clone(),
+        name: sanitize_text(Some(name)).unwrap_or_default(),
+    }
+}
+
 /// Turns one Roku media-player reply into the updates it means.
 #[must_use]
 pub fn updates_from_roku_media_player(id: &str, player: &RokuMediaPlayer) -> Vec<TvUpdate> {
@@ -1715,6 +1882,7 @@ pub fn plan_intent(tv: &TvState, intent: TvIntent) -> Result<Vec<TvCall>, Algebr
         TvIntent::SetVolume { fraction } => plan_set_volume(tv, fraction),
         TvIntent::Mute { muted } => plan_mute(tv, muted),
         TvIntent::Toast { message } => plan_toast(tv, &message),
+        TvIntent::Pair { code } => plan_pair(tv, code.as_deref()),
     }
 }
 
@@ -1801,6 +1969,24 @@ fn transport_calls(tv: &TvState, verb: TransportVerb) -> Result<Vec<TvCall>, Alg
         (TvDialect::Roku, TransportVerb::Pause) => {
             vec![roku_call(roku::keypress(roku::RokuKey::Pause))]
         }
+        (TvDialect::Vidaa, TransportVerb::Play) => {
+            vec![vidaa_call(vidaa::key_publish(
+                vidaa_client(tv)?,
+                "KEY_PLAY",
+            ))]
+        }
+        (TvDialect::Vidaa, TransportVerb::Pause) => {
+            vec![vidaa_call(vidaa::key_publish(
+                vidaa_client(tv)?,
+                "KEY_PAUSE",
+            ))]
+        }
+        (TvDialect::Vidaa, TransportVerb::Stop) => {
+            vec![vidaa_call(vidaa::key_publish(
+                vidaa_client(tv)?,
+                "KEY_STOP",
+            ))]
+        }
         (dialect, _) => {
             return Err(unsupported(format!(
                 "the {dialect} dialect this adapter speaks has no such transport verb"
@@ -1834,6 +2020,13 @@ fn plan_power(tv: &TvState, on: bool) -> Result<Vec<TvCall>, AlgebraError> {
             TvDialect::Bravia => {
                 calls.push(http_call(bravia::set_power_status(1, true)));
             }
+            TvDialect::Vidaa => {
+                if calls.is_empty() {
+                    return Err(unsupported(
+                        "a vidaa television in standby answers nothing on its broker; configure a MAC address so a magic packet can be sent",
+                    ));
+                }
+            }
         }
         return Ok(calls);
     }
@@ -1847,6 +2040,18 @@ fn plan_power(tv: &TvState, on: bool) -> Result<Vec<TvCall>, AlgebraError> {
         TvDialect::Tizen => vec![tizen_call(tizen::key_frame(TizenKey::PowerOff))],
         TvDialect::Bravia => vec![http_call(bravia::set_power_status(1, false))],
         TvDialect::Roku => vec![roku_call(roku::keypress(roku::RokuKey::PowerOff))],
+        // KEY_POWER toggles, so it is only safe when the last state said the television is on.
+        TvDialect::Vidaa => {
+            if tv.power != Some(true) {
+                return Err(unsupported(
+                    "a vidaa television only reports standby or a running screen; powering off is refused until a state reports it is on",
+                ));
+            }
+            vec![vidaa_call(vidaa::key_publish(
+                vidaa_client(tv)?,
+                "KEY_POWER",
+            ))]
+        }
     })
 }
 
@@ -1866,6 +2071,10 @@ fn plan_select_input(tv: &TvState, input: &str) -> Result<Vec<TvCall>, AlgebraEr
                 "the tizen remote channel has no input-selection command; use a remote key instead",
             ))
         }
+        TvDialect::Vidaa => vec![vidaa_call(vidaa::source_publish(
+            vidaa_client(tv)?,
+            &source.native_id,
+        ))],
     })
 }
 
@@ -1884,6 +2093,11 @@ fn plan_launch_app(tv: &TvState, app: &str) -> Result<Vec<TvCall>, AlgebraError>
                 "the tizen remote channel cannot launch an application; use a remote key instead",
             ))
         }
+        TvDialect::Vidaa => vec![vidaa_call(vidaa::launch_app_publish(
+            vidaa_client(tv)?,
+            &resolved.name,
+            &resolved.id,
+        ))],
     })
 }
 
@@ -1908,6 +2122,11 @@ fn plan_remote_key(tv: &TvState, key: RemoteKey) -> Result<Vec<TvCall>, AlgebraE
             return Err(unsupported(
                 "the bravia json-rpc surface this adapter speaks has no remote-key command",
             ))
+        }
+        TvDialect::Vidaa => {
+            let key = vidaa_key_for(key)
+                .ok_or_else(|| unsupported("this remote key has no vidaa equivalent"))?;
+            vec![vidaa_call(vidaa::key_publish(vidaa_client(tv)?, key))]
         }
     })
 }
@@ -1945,6 +2164,13 @@ fn plan_volume_step(tv: &TvState, steps: i32) -> Result<Vec<TvCall>, AlgebraErro
                 .map(roku_call)
                 .collect()
         }
+        TvDialect::Vidaa => {
+            let client = vidaa_client(tv)?;
+            let key = if up { "KEY_VOLUMEUP" } else { "KEY_VOLUMEDOWN" };
+            (0..magnitude)
+                .map(|_| vidaa_call(vidaa::key_publish(client, key)))
+                .collect()
+        }
         TvDialect::Webos | TvDialect::Bravia => {
             return Err(unsupported(
                 "this dialect sets an absolute volume; use set_volume or level instead of steps",
@@ -1962,6 +2188,10 @@ fn plan_set_volume(tv: &TvState, fraction: f64) -> Result<Vec<TvCall>, AlgebraEr
             true,
         )],
         TvDialect::Bravia => vec![http_call(bravia::set_audio_volume(1, percent)?)],
+        TvDialect::Vidaa => vec![vidaa_call(vidaa::volume_publish(
+            vidaa_client(tv)?,
+            percent,
+        ))],
         TvDialect::Tizen | TvDialect::Roku => {
             return Err(unsupported(
                 "this dialect has no absolute volume; use volume_step instead",
@@ -1986,6 +2216,20 @@ fn plan_mute(tv: &TvState, muted: bool) -> Result<Vec<TvCall>, AlgebraError> {
             return Err(unsupported(
                 "this dialect can only toggle mute, so unmuting cannot be expressed",
             ))
+        }
+        // Vidaa only sends a mute toggle, so the last reported state decides whether the key
+        // would reach the state the caller asked for.
+        TvDialect::Vidaa => {
+            if tv.muted == Some(!muted) {
+                vec![vidaa_call(vidaa::key_publish(
+                    vidaa_client(tv)?,
+                    "KEY_MUTE",
+                ))]
+            } else {
+                return Err(unsupported(
+                    "a vidaa television reports its mute state only through its media renderer; a toggle is refused until that state is known to be the opposite",
+                ));
+            }
         }
     })
 }
@@ -2207,6 +2451,62 @@ fn http_call(call: bravia::BraviaCall) -> TvCall {
         body: call.body().ok(),
         headers: call.headers(),
         label: call.method.to_owned(),
+    }
+}
+
+/// Plans one step of pairing with a television that shows a code.
+///
+/// Without a code the television is asked to show one; with a code the code is answered. Every
+/// other dialect pairs on its own screen the first time it is reached, so a code means nothing
+/// to it.
+fn plan_pair(tv: &TvState, code: Option<&str>) -> Result<Vec<TvCall>, AlgebraError> {
+    if tv.dialect != TvDialect::Vidaa {
+        return Err(unsupported(
+            "only a vidaa television pairs with a code; this one asks on its own screen",
+        ));
+    }
+    let client = vidaa_client(tv)?;
+    Ok(vec![vidaa_call(match code {
+        None => vidaa::app_connect_publish(client),
+        Some(code) => vidaa::auth_code_publish(client, code)
+            .map_err(|err| unsupported(err.to_string()))?,
+    })])
+}
+
+fn vidaa_client(tv: &TvState) -> Result<&str, AlgebraError> {
+    tv.client_id.as_deref().ok_or_else(|| {
+        unsupported("this television has no vidaa client id; add it as a vidaa television")
+    })
+}
+
+/// Maps a HomeKit remote key onto a Vidaa key name.
+#[must_use]
+pub fn vidaa_key_for(key: RemoteKey) -> Option<&'static str> {
+    Some(match key {
+        RemoteKey::Rewind => "KEY_BACKS",
+        RemoteKey::FastForward => "KEY_FORWARDS",
+        RemoteKey::NextTrack => "KEY_NEXT",
+        RemoteKey::PreviousTrack => "KEY_PREVIOUS",
+        RemoteKey::ArrowUp => "KEY_UP",
+        RemoteKey::ArrowDown => "KEY_DOWN",
+        RemoteKey::ArrowLeft => "KEY_LEFT",
+        RemoteKey::ArrowRight => "KEY_RIGHT",
+        RemoteKey::Select => "KEY_OK",
+        RemoteKey::Back => "KEY_RETURNS",
+        RemoteKey::Exit => "KEY_EXIT",
+        RemoteKey::PlayPause => "KEY_PLAY",
+        RemoteKey::Information => "KEY_INFO",
+        RemoteKey::Home => "KEY_HOME",
+        RemoteKey::Menu => "KEY_MENU",
+        RemoteKey::VolumeUp => "KEY_VOLUMEUP",
+        RemoteKey::VolumeDown => "KEY_VOLUMEDOWN",
+    })
+}
+
+fn vidaa_call(publish: vidaa::Publish) -> TvCall {
+    TvCall::Mqtt {
+        topic: publish.topic,
+        payload: publish.payload,
     }
 }
 
@@ -2709,17 +3009,17 @@ mod tests {
 
     #[test]
     fn every_dialect_plans_the_snapshot_it_can_answer() {
-        assert_eq!(snapshot_calls(TvDialect::Tizen).expect("plan").len(), 1);
-        for call in snapshot_calls(TvDialect::Tizen).expect("plan") {
+        assert_eq!(snapshot_calls(TvDialect::Tizen, "tv").expect("plan").len(), 1);
+        for call in snapshot_calls(TvDialect::Tizen, "tv").expect("plan") {
             assert!(matches!(call, TvCall::Http { .. }), "{call:?}");
         }
-        assert_eq!(snapshot_calls(TvDialect::Webos).expect("plan").len(), 4);
-        assert_eq!(snapshot_calls(TvDialect::Bravia).expect("plan").len(), 4);
-        assert_eq!(snapshot_calls(TvDialect::Roku).expect("plan").len(), 4);
-        for call in snapshot_calls(TvDialect::Roku).expect("plan") {
+        assert_eq!(snapshot_calls(TvDialect::Webos, "tv").expect("plan").len(), 4);
+        assert_eq!(snapshot_calls(TvDialect::Bravia, "tv").expect("plan").len(), 4);
+        assert_eq!(snapshot_calls(TvDialect::Roku, "tv").expect("plan").len(), 4);
+        for call in snapshot_calls(TvDialect::Roku, "tv").expect("plan") {
             assert!(matches!(call, TvCall::Http { .. }), "{call:?}");
         }
-        for call in snapshot_calls(TvDialect::Webos).expect("plan") {
+        for call in snapshot_calls(TvDialect::Webos, "tv").expect("plan") {
             assert!(matches!(call, TvCall::WebSocket { .. }), "{call:?}");
         }
     }

@@ -24,7 +24,12 @@ const ALLOWED_DEPENDENCIES: &[&str] = &[
     "futures-util",
     "reqwest",
     "tokio",
+    "tokio-rustls",
     "tokio-tungstenite",
+    // A Vidaa television's broker checks credentials that are MD5 digests of the clock.
+    "md5",
+    // Tests only: the certificates of a fake television that speaks TLS.
+    "rcgen",
 ];
 
 fn crate_root() -> PathBuf {

@@ -17,10 +17,12 @@ host = [
     "dep:reqwest",
     "dep:tokio",
     "dep:tokio-tungstenite",
+    "dep:tokio-rustls",
     "dep:totem-adapter-vault",
 ]
 
 [dependencies]
+md5.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
@@ -29,11 +31,13 @@ async-trait = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 totem-adapter-vault = { path = "../totem-adapter-vault", optional = true }
 
 [dev-dependencies]
 axum.workspace = true
+rcgen.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 # The `host` feature of the media adapter is enabled for tests only, so a test can assert this

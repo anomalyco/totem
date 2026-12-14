@@ -107,7 +107,9 @@ iana-time-zone = "0.1"
 futures-util = "0.3"
 getrandom = "0.4"
 hmac = "0.12"
+md5 = { package = "md-5", version = "0.10" }
 parking_lot = "0.12"
+rcgen = "0.13"
 rand_core = { version = "0.6", features = ["getrandom"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

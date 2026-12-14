@@ -113,6 +113,15 @@ pub const FINGERPRINTS: &[DiscoveryFingerprint] = &[
         ssdp_usn_prefixes: &["uuid:sony-", "uuid:Sony-"],
     },
     DiscoveryFingerprint {
+        dialect: TvDialect::Vidaa,
+        // Hisense models have no vendor-specific mDNS record in the published captures; the
+        // UPnP description carries the modelDescription block that names the MQTT port.
+        mdns_service_types: &[],
+        mdns_secondary_service_types: &[],
+        ssdp_search_targets: &["urn:schemas-upnp-org:device:MediaRenderer:1"],
+        ssdp_usn_prefixes: &["uuid:hisense-", "uuid:hisense"],
+    },
+    DiscoveryFingerprint {
         dialect: TvDialect::Roku,
         // Roku's remote-pairing service.
         mdns_service_types: &["_roku-remote._tcp.local"],
@@ -396,7 +405,7 @@ mod tests {
 
     #[test]
     fn every_dialect_has_a_fingerprint_and_the_tables_are_unique() {
-        assert_eq!(FINGERPRINTS.len(), 4);
+        assert_eq!(FINGERPRINTS.len(), 5);
         for dialect in TvDialect::all() {
             assert!(
                 FINGERPRINTS

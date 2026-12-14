@@ -122,6 +122,7 @@ pub mod endpoint;
 pub mod roku;
 pub mod schema;
 pub mod tizen;
+pub mod vidaa;
 pub mod webos;
 pub mod wol;
 pub mod xml;
@@ -179,6 +180,12 @@ pub use schema::{
     all_json_schemas, media_player_json_schema, status_json_schema, tv_json_schema,
     tv_request_json_schema, MAX_REMOTE_KEY, MAX_TEXT_CHARS, MEDIA_PLAYER_SCHEMA_TAG,
     STATUS_SCHEMA_TAG, TV_REQUEST_SCHEMA_TAG, TV_SCHEMA_TAG,
+};
+pub use vidaa::{
+    client_id as vidaa_client_id, dynamic_credentials as vidaa_credentials,
+    message_kind as vidaa_message_kind, static_credentials as vidaa_static_credentials,
+    token_credentials as vidaa_token_credentials, Credentials as VidaaCredentials,
+    MessageKind as VidaaMessageKind, Pairing as VidaaPairing, DEFAULT_PORT as VIDAA_DEFAULT_PORT,
 };
 pub use tizen::{
     base64_encode, connect_query, encode_remote_name, key_down_frame, key_frame, key_up_frame,

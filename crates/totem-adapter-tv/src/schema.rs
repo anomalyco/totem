@@ -124,7 +124,8 @@ pub fn tv_request_json_schema() -> Value {
                     "set_volume",
                     "mute",
                     "unmute",
-                    "toast"
+                    "toast",
+                    "pair"
                 ]
             },
             "active": {
@@ -170,6 +171,11 @@ pub fn tv_request_json_schema() -> Value {
                 "type": "integer",
                 "minimum": -20,
                 "maximum": 20
+            },
+            "code": {
+                "description": "The four digits a television shows while pairing; only pair accepts this, and pair without it asks the television to show them",
+                "type": "string",
+                "pattern": "^[0-9]{4}$"
             }
         }
     })
@@ -293,7 +299,8 @@ mod tests {
                 "set_volume",
                 "mute",
                 "unmute",
-                "toast"
+                "toast",
+                "pair"
             ])
         );
         assert_eq!(

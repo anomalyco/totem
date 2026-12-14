@@ -69,7 +69,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::{json, Value};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 use totem_adapter_media::schema::MediaCommand;
@@ -95,6 +96,7 @@ use crate::endpoint;
 use crate::roku;
 use crate::schema;
 use crate::tizen::{self, TizenMessage};
+use crate::vidaa;
 use crate::webos::{self, WebosMessage};
 use crate::wol::{self, MacAddress};
 
@@ -256,6 +258,8 @@ pub struct TvEndpoint {
     pub friendly_name: Option<String>,
     /// An opaque `secret://` vault handle naming this television's pairing credential.
     pub secret_handle: Option<String>,
+    /// An opaque `secret://` vault handle holding the TLS bundle a secure Vidaa television needs.
+    pub tls_secret_handle: Option<String>,
 }
 
 impl TvEndpoint {
@@ -280,6 +284,7 @@ impl TvEndpoint {
             mac: None,
             friendly_name: None,
             secret_handle: None,
+            tls_secret_handle: None,
         })
     }
 
@@ -325,6 +330,13 @@ impl TvEndpoint {
     #[must_use]
     pub fn with_secret_handle(mut self, handle: impl Into<String>) -> Self {
         self.secret_handle = Some(handle.into());
+        self
+    }
+
+    /// Names the opaque vault handle holding the TLS bundle for a secure Vidaa television.
+    #[must_use]
+    pub fn with_tls_secret_handle(mut self, handle: impl Into<String>) -> Self {
+        self.tls_secret_handle = Some(handle.into());
         self
     }
 
@@ -543,6 +555,37 @@ impl TvConfig {
                 if self.vault.is_none() {
                     return Err(SdkError::Protocol(
                         "a television names a secret handle but no vault was supplied".to_owned(),
+                    ));
+                }
+            }
+            if tv.dialect == TvDialect::Vidaa && tv.secure && tv.tls_secret_handle.is_none() {
+                return Err(SdkError::Protocol(
+                    "a secure vidaa television needs a tls_secret_handle holding its certificate"
+                        .to_owned(),
+                ));
+            }
+            if let Some(handle) = tv.tls_secret_handle.as_deref() {
+                if tv.dialect != TvDialect::Vidaa || !tv.secure {
+                    return Err(SdkError::Protocol(
+                        "tls_secret_handle is only used by a secure vidaa television".to_owned(),
+                    ));
+                }
+                if !handle.starts_with("secret://") {
+                    return Err(SdkError::Protocol(
+                        "tls_secret_handle must be an opaque secret:// vault reference; raw keys are forbidden"
+                            .to_owned(),
+                    ));
+                }
+                let name = normalize_secret_name(handle)
+                    .map_err(|err| SdkError::Protocol(err.to_string()))?;
+                if !is_valid_secret_name(name) {
+                    return Err(SdkError::Protocol(
+                        "tls_secret_handle is not a valid vault secret name".to_owned(),
+                    ));
+                }
+                if self.vault.is_none() {
+                    return Err(SdkError::Protocol(
+                        "a television names a TLS bundle but no vault was supplied".to_owned(),
                     ));
                 }
             }
@@ -981,6 +1024,16 @@ async fn perform_all(
                 updates.extend(read_http_reply(dialect, id, label, status, &bytes)?);
                 index += 1;
             }
+            TvCall::Mqtt { .. } => {
+                let mut publishes: Vec<(String, String)> = Vec::new();
+                let mut end = index;
+                while let Some(TvCall::Mqtt { topic, payload }) = calls.get(end) {
+                    publishes.push((topic.clone(), payload.clone()));
+                    end += 1;
+                }
+                updates.extend(run_vidaa(shell, runtime, id, &publishes).await?);
+                index = end;
+            }
             TvCall::WakeOnLan { mac } => {
                 send_magic_packet(shell, mac).await?;
                 updates.push(TvUpdate::WakeSent { id: id.to_owned() });
@@ -992,6 +1045,429 @@ async fn perform_all(
     Ok(updates)
 }
 
+/// One inbound MQTT packet, owned so the read buffer can be reused.
+enum VidaaRead {
+    /// A CONNACK return code.
+    ConnAck(u8),
+    /// One published document.
+    Publish { topic: String, payload: Vec<u8> },
+    /// A packet this shell does not act on.
+    Other,
+}
+
+trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
+
+type VidaaStream = Box<dyn AsyncReadWrite>;
+
+/// How long a session keeps listening after the television accepted a pairing code, for the
+/// tokens current firmware publishes next.
+const VIDAA_TOKEN_WAIT: Duration = Duration::from_secs(2);
+/// How long a command's session listens for the state broadcast that usually follows it.
+const VIDAA_COMMAND_WAIT: Duration = Duration::from_millis(600);
+
+/// What one Vidaa session is for, which decides how long it listens and for what.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VidaaSession {
+    /// A poll: the session needs the television's answers.
+    Poll,
+    /// A command: the television only has to receive it.
+    Command,
+    /// A request to show the pairing code.
+    ShowCode,
+    /// The answer to the pairing code.
+    AnswerCode,
+}
+
+impl VidaaSession {
+    /// Reads the purpose of a session off the actions it publishes.
+    fn of(publishes: &[(String, String)]) -> Self {
+        let action = |topic: &str| topic.rsplit('/').next().unwrap_or("").to_owned();
+        let actions: Vec<String> = publishes.iter().map(|(topic, _)| action(topic)).collect();
+        if actions.iter().any(|action| action == "authenticationcode") {
+            Self::AnswerCode
+        } else if actions.iter().any(|action| action == "vidaa_app_connect") {
+            Self::ShowCode
+        } else if actions
+            .iter()
+            .all(|action| action.starts_with("get") || matches!(action.as_str(), "sourcelist" | "applist"))
+        {
+            Self::Poll
+        } else {
+            Self::Command
+        }
+    }
+}
+
+/// The JSON document a secure Vidaa television's TLS secret holds.
+///
+/// `server_cert_pem` is the television's own certificate, saved by its owner; the session is
+/// pinned to it. The client certificate and key are the ones current firmware asks a remote
+/// control for. They are the owner's to supply: this crate ships neither.
+#[derive(serde::Deserialize)]
+struct VidaaTlsBundle {
+    server_cert_pem: String,
+    #[serde(default)]
+    client_cert_pem: Option<String>,
+    #[serde(default)]
+    client_key_pem: Option<String>,
+}
+
+/// Performs one short-lived Vidaa MQTT session: connect, subscribe, publish, collect feedback.
+///
+/// A session is deliberately short. A television in standby keeps a TCP connection open without
+/// answering, so a missed reply is the only reliable sign it is asleep; closing after each round
+/// also means no long-lived task owns a socket for every television in the house. The pairing
+/// the television issued is the only thing that survives, in the vault.
+async fn run_vidaa(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    id: &str,
+    publishes: &[(String, String)],
+) -> SdkResult<Vec<TvUpdate>> {
+    let endpoint = shell.endpoint(id)?;
+    if endpoint.dialect != TvDialect::Vidaa {
+        return Err(SdkError::Protocol(
+            "an mqtt call was planned for a non-vidaa television".to_owned(),
+        ));
+    }
+    shell
+        .policy
+        .check_host_only(&endpoint.host)
+        .map_err(|err| SdkError::EgressDenied(err.to_string()))?;
+    let session = VidaaSession::of(publishes);
+
+    let (mut stream, client_id) = open_vidaa(shell, runtime, id).await?;
+    shell.hear(id);
+    let own_root = format!("{}/{client_id}/#", vidaa::FEEDBACK_ROOT);
+    let broadcast = format!("{}/broadcast/#", vidaa::FEEDBACK_ROOT);
+    let topics = [broadcast.as_str(), own_root.as_str()];
+    write_vidaa(&mut stream, vidaa::encode_subscribe(1, &topics)).await?;
+    for (topic, payload) in publishes {
+        // The planner addressed the television's stable client id; the broker knows this session
+        // by the identity it signed in with, which wraps that id.
+        let topic = topic.replacen(&vidaa::client_id(id), &client_id, 1);
+        write_vidaa(&mut stream, vidaa::encode_publish(&topic, payload.as_bytes())).await?;
+    }
+
+    // A poll needs its answers; a command only needs the television to have received it, and a
+    // state broadcast usually follows within a few hundred milliseconds. Pairing waits for the
+    // television's own word.
+    let patience = match session {
+        VidaaSession::Poll => shell.request_timeout.min(Duration::from_secs(2)),
+        VidaaSession::Command => VIDAA_COMMAND_WAIT,
+        VidaaSession::ShowCode | VidaaSession::AnswerCode => shell.request_timeout,
+    };
+    let mut deadline = tokio::time::Instant::now() + patience;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut updates: Vec<TvUpdate> = Vec::new();
+    let mut heard = false;
+    let mut code_shown = false;
+    let mut already_paired = false;
+    let mut answer: Option<vidaa::AuthResult> = None;
+    let mut pairing: Option<vidaa::Pairing> = None;
+    while let Ok(packet) =
+        tokio::time::timeout_at(deadline, read_vidaa(&mut stream, &mut buffer)).await
+    {
+        let VidaaRead::Publish { topic, payload } = packet? else {
+            continue;
+        };
+        heard = true;
+        updates.extend(codec::updates_from_vidaa_message(id, &topic, &payload));
+        match (session, vidaa::message_kind(&topic)) {
+            (VidaaSession::ShowCode, vidaa::MessageKind::Authentication) => {
+                code_shown = true;
+                break;
+            }
+            (VidaaSession::ShowCode, vidaa::MessageKind::AppConnect) => {
+                if vidaa::parse_app_connect(&payload) == Some(true) {
+                    already_paired = true;
+                    break;
+                }
+            }
+            (VidaaSession::AnswerCode, vidaa::MessageKind::AuthCode) => {
+                answer = vidaa::parse_auth_code(&payload);
+                match answer {
+                    Some(vidaa::AuthResult::Accepted) if pairing.is_none() => {
+                        deadline = tokio::time::Instant::now() + VIDAA_TOKEN_WAIT;
+                    }
+                    Some(_) => break,
+                    None => {}
+                }
+            }
+            (VidaaSession::AnswerCode, vidaa::MessageKind::Tokens) => {
+                pairing = vidaa::parse_tokens(&payload);
+                if pairing.is_some() {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = stream.write_all(&vidaa::encode_disconnect()).await;
+
+    match session {
+        VidaaSession::Poll if !heard => Err(SdkError::Protocol(
+            "the television's broker accepted the session but published nothing; it may be in standby or not paired yet".to_owned(),
+        )),
+        VidaaSession::ShowCode if !(code_shown || already_paired) => Err(SdkError::handler(
+            "no_pairing_code",
+            "the television did not show a pairing code; check that it is on and try again",
+        )),
+        VidaaSession::AnswerCode => match (answer, pairing) {
+            (Some(vidaa::AuthResult::Rejected), _) => Err(SdkError::handler(
+                "pairing_refused",
+                "the television refused the code; ask it to show a new one and try again",
+            )),
+            (None, None) => Err(SdkError::handler(
+                "pairing_unanswered",
+                "the television did not answer the code; ask it to show a new one and try again",
+            )),
+            // Older firmware accepts the code and issues nothing: it remembers the client id.
+            (_, issued) => {
+                keep_vidaa_pairing(shell, runtime, id, &issued.unwrap_or_default())?;
+                Ok(updates)
+            }
+        },
+        _ => Ok(updates),
+    }
+}
+
+/// Keeps what the television issued when it accepted the code.
+///
+/// A television that issued an access token only obeys sessions that sign in with it, so a
+/// television with nowhere to keep one is told so rather than left half paired.
+fn keep_vidaa_pairing(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    id: &str,
+    pairing: &vidaa::Pairing,
+) -> SdkResult<()> {
+    let has_place = shell.endpoint(id)?.secret_handle.is_some() && shell.vault.is_some();
+    if pairing.access_token.is_some() && !has_place {
+        return Err(SdkError::handler(
+            "pairing_not_kept",
+            "the television issued a sign-in token but this television has no secret_handle to keep it under",
+        ));
+    }
+    persist_secret(shell, runtime, id, &pairing.to_secret())
+}
+
+async fn write_vidaa(
+    stream: &mut VidaaStream,
+    packet: Result<Vec<u8>, vidaa::VidaaError>,
+) -> SdkResult<()> {
+    stream
+        .write_all(&packet.map_err(protocol)?)
+        .await
+        .map_err(io_error)
+}
+
+/// The host's clock in Unix seconds, which a television checks its credentials against.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .unwrap_or_default()
+}
+
+/// Opens one MQTT session and returns it with the client identity the broker accepted.
+///
+/// The identities are tried in the order a television would want them: the access token it
+/// issued when it was paired, the timestamped identity current firmware accepts from a client it
+/// has not paired with yet, and the fixed identity of older firmware. A refusal moves on to the
+/// next; a television that cannot be reached at all is reported at once.
+async fn open_vidaa(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    id: &str,
+) -> SdkResult<(VidaaStream, String)> {
+    let endpoint = shell.endpoint(id)?;
+    let uuid = vidaa::client_id(id);
+    let now = unix_now();
+    let paired = secret_for(shell, runtime, id)?
+        .as_deref()
+        .and_then(vidaa::Pairing::from_secret);
+    let mut identities = Vec::with_capacity(3);
+    if let Some(token) = paired.as_ref().and_then(|pairing| pairing.usable_token(now)) {
+        identities.push(vidaa::token_credentials(&uuid, now, token));
+    }
+    identities.push(vidaa::dynamic_credentials(&uuid, now));
+    identities.push(vidaa::static_credentials(uuid));
+
+    let mut last = String::new();
+    for credentials in identities {
+        let connect = vidaa::encode_connect(&credentials, vidaa::KEEPALIVE_SECS, true);
+        let attempt = async {
+            let mut stream = connect_vidaa(shell, runtime, endpoint).await?;
+            write_vidaa(&mut stream, connect).await?;
+            let mut buffer = Vec::new();
+            let first = read_vidaa(&mut stream, &mut buffer).await;
+            Ok::<_, SdkError>((stream, first))
+        };
+        let (stream, first) = tokio::time::timeout(shell.request_timeout, attempt)
+            .await
+            .map_err(|_| {
+                SdkError::Timeout("the television did not answer on its MQTT port in time".to_owned())
+            })??;
+        match first {
+            Ok(VidaaRead::ConnAck(0)) => return Ok((stream, credentials.client_id)),
+            Ok(VidaaRead::ConnAck(code)) => last = format!("its broker answered with code {code}"),
+            Ok(_) => last = "its broker answered with something other than a CONNACK".to_owned(),
+            // A broker may close the socket instead of refusing.
+            Err(_) => last = "its broker closed the session".to_owned(),
+        }
+    }
+    Err(SdkError::Protocol(format!(
+        "the television accepted none of the Vidaa sign-ins: {last}"
+    )))
+}
+
+/// Opens the TCP or TLS channel one Vidaa session runs on.
+async fn connect_vidaa(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    endpoint: &TvEndpoint,
+) -> SdkResult<VidaaStream> {
+    let address = format!("{}:{}", endpoint.host, endpoint.port);
+    let tcp = TcpStream::connect(&address).await.map_err(io_error)?;
+    if !endpoint.secure {
+        return Ok(Box::new(tcp));
+    }
+    let bundle = tls_bundle_for(shell, runtime, &endpoint.id)?.ok_or_else(|| {
+        SdkError::Tls(
+            "a secure vidaa television needs a tls_secret_handle holding its certificate".to_owned(),
+        )
+    })?;
+    let config = vidaa_tls_config(&bundle)?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(endpoint.host.clone())
+        .map_err(|_| SdkError::Tls("the television's host is not a TLS server name".to_owned()))?;
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|err| SdkError::Tls(format!("the TLS session with the television failed: {err}")))?;
+    Ok(Box::new(tls))
+}
+
+/// Builds the TLS client from the bundle sealed in the vault.
+///
+/// The television is trusted through [`PinnedBridgeCertVerifier`] and nothing else: standard
+/// validation against the saved certificate, or an exact match with it for a television whose
+/// certificate names no address. There is no way to accept a certificate that was not saved.
+fn vidaa_tls_config(bundle: &VidaaTlsBundle) -> SdkResult<tokio_rustls::rustls::ClientConfig> {
+    use tokio_rustls::rustls;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use totem_adapter_sdk::tls_pin::PinnedBridgeCertVerifier;
+
+    let unusable = |what: &str, why: String| SdkError::Tls(format!("the Vidaa {what} is not usable: {why}"));
+    let pinned: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(bundle.server_cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| unusable("television certificate", err.to_string()))?;
+    if pinned.is_empty() {
+        return Err(unusable("television certificate", "the bundle holds none".to_owned()));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in &pinned {
+        // A leaf that is not a CA cannot be a root; it is still pinned by exact match below.
+        let _ = roots.add(cert.clone());
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = PinnedBridgeCertVerifier::new(roots, pinned, Arc::clone(&provider))?;
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| SdkError::Tls(err.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier));
+
+    match (bundle.client_cert_pem.as_deref(), bundle.client_key_pem.as_deref()) {
+        (Some(cert_pem), Some(key_pem)) => {
+            let certs: Vec<CertificateDer<'static>> =
+                CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| unusable("client certificate", err.to_string()))?;
+            let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+                .map_err(|err| unusable("client key", err.to_string()))?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|err| unusable("client certificate", err.to_string()))
+        }
+        (None, None) => Ok(builder.with_no_client_auth()),
+        _ => Err(unusable(
+            "client certificate",
+            "client_cert_pem and client_key_pem go together".to_owned(),
+        )),
+    }
+}
+
+/// Reads the TLS bundle named by a television's `tls_secret_handle`.
+fn tls_bundle_for(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    id: &str,
+) -> SdkResult<Option<VidaaTlsBundle>> {
+    let Some(handle) = shell.endpoint(id)?.tls_secret_handle.as_deref() else {
+        return Ok(None);
+    };
+    let Some(value) = vault_secret(shell, runtime, id, handle)? else {
+        return Ok(None);
+    };
+    // The parser's message could quote the document, which holds a private key.
+    serde_json::from_str(&value)
+        .map(Some)
+        .map_err(|_| SdkError::Tls("the Vidaa TLS bundle is not the JSON document it should be".to_owned()))
+}
+
+/// Reads one MQTT packet, waiting for the rest of a frame when the channel delivered only part.
+async fn read_vidaa(stream: &mut VidaaStream, buffer: &mut Vec<u8>) -> SdkResult<VidaaRead> {
+    loop {
+        if let Some(packet) = take_vidaa_packet(buffer)? {
+            return Ok(packet);
+        }
+        let mut chunk = [0u8; 4096];
+        let read = stream.read(&mut chunk).await.map_err(io_error)?;
+        if read == 0 {
+            return Err(SdkError::Protocol(
+                "the television closed the MQTT session".to_owned(),
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if buffer.len() > vidaa::MAX_PACKET_BYTES * 2 {
+            return Err(SdkError::Protocol(
+                "the television sent more MQTT bytes than one session may hold".to_owned(),
+            ));
+        }
+    }
+}
+
+fn take_vidaa_packet(buffer: &mut Vec<u8>) -> SdkResult<Option<VidaaRead>> {
+    let Some((packet, used)) = vidaa::decode_packet(buffer).map_err(protocol)? else {
+        return Ok(None);
+    };
+    let owned = match packet {
+        vidaa::Packet::ConnAck { code } => VidaaRead::ConnAck(code),
+        vidaa::Packet::Publish { topic, payload } => VidaaRead::Publish {
+            topic: topic.to_owned(),
+            payload: payload.to_vec(),
+        },
+        vidaa::Packet::SubAck { .. } | vidaa::Packet::PingResp | vidaa::Packet::Other { .. } => {
+            VidaaRead::Other
+        }
+    };
+    buffer.drain(..used);
+    Ok(Some(owned))
+}
+
+fn protocol(err: vidaa::VidaaError) -> SdkError {
+    SdkError::Protocol(err.to_string())
+}
+
+fn io_error(err: std::io::Error) -> SdkError {
+    SdkError::Io(err)
+}
 /// Performs one HTTP request against one television and returns its status and body.
 async fn perform_http(
     shell: &Arc<Shell>,
@@ -1406,6 +1882,16 @@ fn secret_for(
     let Some(handle) = shell.endpoint(id)?.secret_handle.as_deref() else {
         return Ok(None);
     };
+    vault_secret(shell, runtime, id, handle)
+}
+
+/// Reads one opaque secret handle for one television out of the vault.
+fn vault_secret(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    id: &str,
+    handle: &str,
+) -> SdkResult<Option<String>> {
     let Some(vault) = shell.vault.as_ref() else {
         return Ok(None);
     };
@@ -1455,6 +1941,7 @@ fn persist_secret(
         TvDialect::Tizen => "samsung-tizen-token",
         TvDialect::Bravia => "sony-bravia-psk",
         TvDialect::Roku => "roku-ecp",
+        TvDialect::Vidaa => "vidaa-mqtt",
     };
     vault
         .put(SecretEntry::new(
@@ -1482,7 +1969,7 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
             ok = false;
             continue;
         };
-        let calls = match codec::snapshot_calls(endpoint.dialect) {
+        let calls = match codec::snapshot_calls(endpoint.dialect, id) {
             Ok(calls) => calls,
             Err(_) => {
                 ok = false;

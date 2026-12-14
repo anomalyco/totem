@@ -32,6 +32,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -42,6 +43,7 @@ use totem_adapter_tv::host::{
     build_tv_adapter, media_player_schema_name, status_schema_name, tv_request_schema_name,
     tv_schema_name, TvAdapter, TvConfig, TvEndpoint, MIN_POLL_INTERVAL,
 };
+use totem_adapter_tv::vidaa;
 use totem_adapter_tv::wol;
 use totem_adapter_vault::{SecretEntry, SecretKind, SecretValue, VaultStore};
 
@@ -1486,4 +1488,594 @@ async fn a_roku_television_that_never_answers_is_listed_without_a_state() {
         !mounted(&harness, STATUS_PATH),
         "a status device is listed for nothing heard"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vidaa: a minimal MQTT 3.1.1 broker on a loopback port, plain or TLS.
+// ---------------------------------------------------------------------------------------------
+
+const VIDAA_CODE: &str = "1234";
+const VIDAA_TOKEN: &str = "issued-access-token";
+const VIDAA_TLS_SECRET: &str = "living-room-tls";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedVidaa {
+    action: String,
+    payload: String,
+}
+
+/// The identity one CONNECT carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VidaaSignIn {
+    client_id: String,
+    username: String,
+    secret: String,
+}
+
+/// Which firmware generation a fake television imitates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VidaaFirmware {
+    /// Accepts only the fixed sign-in and obeys any client.
+    Older,
+    /// Accepts the timestamped sign-in, pairs with a code, issues a token and obeys only a
+    /// session that signed in with it.
+    Current,
+    /// Accepts the session and then closes it without a word.
+    Dropping,
+}
+
+struct FakeVidaa {
+    firmware: VidaaFirmware,
+    packets: Mutex<Vec<RecordedVidaa>>,
+    sign_ins: Mutex<Vec<VidaaSignIn>>,
+}
+
+impl FakeVidaa {
+    fn record(&self, action: &str, payload: &[u8]) {
+        self.packets
+            .lock()
+            .expect("packet log")
+            .push(RecordedVidaa {
+                action: action.to_owned(),
+                payload: String::from_utf8_lossy(payload).to_string(),
+            });
+    }
+
+    fn sign_ins(&self) -> Vec<VidaaSignIn> {
+        self.sign_ins.lock().expect("sign-in log").clone()
+    }
+
+    fn actions(&self) -> Vec<RecordedVidaa> {
+        self.packets.lock().expect("packet log").clone()
+    }
+
+    fn saw(&self, action: &str, payload: &str) -> Option<RecordedVidaa> {
+        self.actions()
+            .into_iter()
+            .find(|packet| packet.action == action && packet.payload == payload)
+    }
+}
+
+/// Reads one whole MQTT packet from a fake television's channel.
+async fn read_mqtt<S>(stream: &mut S, buffer: &mut Vec<u8>) -> Option<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    loop {
+        if let Some((_, used)) = vidaa::decode_packet(buffer).ok().flatten() {
+            let packet = buffer[..used].to_vec();
+            buffer.drain(..used);
+            return Some(packet);
+        }
+        let mut chunk = [0u8; 1024];
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// Reads the three identity strings out of an MQTT 3.1.1 CONNECT packet.
+fn sign_in_of(packet: &[u8]) -> Option<VidaaSignIn> {
+    let marker = b"MQTT";
+    let at = packet.windows(marker.len()).position(|window| window == marker)? + marker.len();
+    assert_eq!(packet.get(at), Some(&4), "the CONNECT must name MQTT 3.1.1");
+    // level, flags and keepalive come before the length-prefixed strings.
+    let mut cursor = at + 4;
+    let mut next = || {
+        let length = usize::from(u16::from_be_bytes([
+            *packet.get(cursor)?,
+            *packet.get(cursor + 1)?,
+        ]));
+        let text = String::from_utf8(packet.get(cursor + 2..cursor + 2 + length)?.to_vec()).ok()?;
+        cursor += 2 + length;
+        Some(text)
+    };
+    Some(VidaaSignIn {
+        client_id: next()?,
+        username: next()?,
+        secret: next()?,
+    })
+}
+
+async fn publish_vidaa<S>(stream: &mut S, topic: &str, payload: &[u8])
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let _ = stream
+        .write_all(&vidaa::encode_publish(topic, payload).expect("publish"))
+        .await;
+}
+
+async fn serve_fake_vidaa<S>(mut stream: S, fake: Arc<FakeVidaa>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut client_id = String::new();
+    // Whether this session may command the television, not just pair with it.
+    let mut obeyed = false;
+    let mut buffer = Vec::new();
+    while let Some(packet) = read_mqtt(&mut stream, &mut buffer).await {
+        match packet.first().map(|byte| byte >> 4) {
+            Some(1) => {
+                let sign_in = sign_in_of(&packet).expect("a CONNECT with three strings");
+                client_id.clone_from(&sign_in.client_id);
+                let fixed = sign_in.username == vidaa::STATIC_USERNAME;
+                let accepted = match fake.firmware {
+                    VidaaFirmware::Older => fixed,
+                    VidaaFirmware::Current | VidaaFirmware::Dropping => !fixed,
+                };
+                obeyed = match fake.firmware {
+                    VidaaFirmware::Older => fixed,
+                    VidaaFirmware::Current => sign_in.secret == VIDAA_TOKEN,
+                    VidaaFirmware::Dropping => false,
+                };
+                fake.sign_ins.lock().expect("sign-in log").push(sign_in);
+                let code = if accepted { 0x00 } else { 0x05 };
+                let _ = stream.write_all(&[0x20, 0x02, 0x00, code]).await;
+                if !accepted || fake.firmware == VidaaFirmware::Dropping {
+                    return;
+                }
+            }
+            Some(8) => {
+                let _ = stream.write_all(&[0x90, 0x04, 0x00, 0x01, 0x00, 0x00]).await;
+            }
+            Some(3) => {
+                let Some((vidaa::Packet::Publish { topic, payload }, _)) =
+                    vidaa::decode_packet(&packet).ok().flatten()
+                else {
+                    continue;
+                };
+                assert!(
+                    topic.contains(&format!("/{client_id}/actions/")),
+                    "a command must be addressed with the identity the session signed in with: {topic}"
+                );
+                let action = topic.rsplit('/').next().unwrap_or("").to_owned();
+                fake.record(&action, payload);
+                let own = |kind: &str| format!("/remoteapp/mobile/{client_id}/ui_service/data/{kind}");
+
+                match action.as_str() {
+                    "vidaa_app_connect" => {
+                        publish_vidaa(&mut stream, &own("authentication"), b"").await;
+                    }
+                    "authenticationcode" => {
+                        let right = String::from_utf8_lossy(payload)
+                            == format!(r#"{{"authNum":"{VIDAA_CODE}"}}"#);
+                        if !right {
+                            publish_vidaa(
+                                &mut stream,
+                                &own("authenticationcode"),
+                                br#"{"result":100,"info":"Wrong authNum!!"}"#,
+                            )
+                            .await;
+                            continue;
+                        }
+                        publish_vidaa(
+                            &mut stream,
+                            &own("authenticationcode"),
+                            br#"{"result":1,"info":""}"#,
+                        )
+                        .await;
+                        if fake.firmware == VidaaFirmware::Current {
+                            publish_vidaa(
+                                &mut stream,
+                                &format!(
+                                    "/remoteapp/mobile/{client_id}/platform_service/data/tokenissuance"
+                                ),
+                                format!(
+                                    r#"{{"accesstoken":"{VIDAA_TOKEN}","accesstoken_duration_day":30,"accesstoken_time":4102444800,"refreshtoken":"issued-refresh-token","refreshtoken_duration_day":365,"refreshtoken_time":4102444800}}"#
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                        }
+                    }
+                    _ if !obeyed => {}
+                    "gettvstate" => {
+                        publish_vidaa(
+                            &mut stream,
+                            "/remoteapp/mobile/broadcast/ui_service/state",
+                            br#"{"statetype":"sourceswitch","sourceid":"3","sourcename":"HDMI1","displayname":"HDMI 1"}"#,
+                        )
+                        .await;
+                    }
+                    "getvolume" => {
+                        publish_vidaa(
+                            &mut stream,
+                            "/remoteapp/mobile/broadcast/platform_service/actions/volumechange",
+                            br#"{"volume_type":0,"volume_value":50}"#,
+                        )
+                        .await;
+                    }
+                    "sourcelist" => {
+                        publish_vidaa(
+                            &mut stream,
+                            &own("sourcelist"),
+                            br#"[{"sourceid":"0","sourcename":"TV","displayname":"TV"},{"sourceid":"3","sourcename":"HDMI1","displayname":"HDMI 1"}]"#,
+                        )
+                        .await;
+                    }
+                    "applist" => {
+                        publish_vidaa(
+                            &mut stream,
+                            &own("applist"),
+                            br#"{"appList":[{"name":"Netflix","url":"netflix"}]}"#,
+                        )
+                        .await;
+                    }
+                    "changevolume" => {
+                        let level = String::from_utf8_lossy(payload)
+                            .parse::<u64>()
+                            .unwrap_or(0);
+                        publish_vidaa(
+                            &mut stream,
+                            "/remoteapp/mobile/broadcast/platform_service/actions/volumechange",
+                            format!(r#"{{"volume_type":0,"volume_value":{level}}}"#).as_bytes(),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Starts a fake television, behind `tls` when one is given.
+async fn start_fake_vidaa(
+    firmware: VidaaFirmware,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> (Arc<FakeVidaa>, SocketAddr) {
+    let fake = Arc::new(FakeVidaa {
+        firmware,
+        packets: Mutex::new(Vec::new()),
+        sign_ins: Mutex::new(Vec::new()),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let state = Arc::clone(&fake);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _peer)) = listener.accept().await else {
+                return;
+            };
+            let fake = Arc::clone(&state);
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                match tls {
+                    None => serve_fake_vidaa(stream, fake).await,
+                    Some(acceptor) => {
+                        // A client the television's own certificate rules do not admit never
+                        // reaches the broker.
+                        if let Ok(stream) = acceptor.accept(stream).await {
+                            serve_fake_vidaa(stream, fake).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (fake, addr)
+}
+
+fn vidaa_endpoint(addr: SocketAddr) -> TvEndpoint {
+    TvEndpoint::new(TV_ID, TvDialect::Vidaa, addr.ip().to_string())
+        .expect("endpoint")
+        .with_port(addr.port())
+}
+
+/// The power state retained for the television, if one was told.
+fn told_power(harness: &TestHarness) -> Option<bool> {
+    let path = totem_adapter_sdk::totem_core::Path::new(TV_PATH).expect("a valid path");
+    let bus = harness.bus();
+    let thing = bus.paths().resolve(&path)?;
+    let event = bus.retained_event(thing, &tv_schema_name().expect("schema"))?;
+    event.payload.get("on").and_then(Value::as_bool)
+}
+
+/// Submits one request and returns the adapter's refusal.
+async fn refusal(harness: &TestHarness, payload: Value) -> Value {
+    let response = harness
+        .request(TV_PATH, tv_request_schema_name().expect("schema"), payload.clone())
+        .await
+        .expect("the request is answered with an error");
+    assert_eq!(
+        response.schema.as_str(),
+        "adapter.error@1",
+        "the request must be refused: {payload} -> {}",
+        response.payload
+    );
+    response.payload
+}
+
+/// An older television: the timestamped sign-in is refused, the fixed one is accepted, and the
+/// poll and every command work without pairing.
+#[tokio::test]
+async fn a_vidaa_television_answers_a_poll_and_obeys_commands() {
+    let (fake, addr) = start_fake_vidaa(VidaaFirmware::Older, None).await;
+    let (harness, _adapter) = start_adapter(config(vec![vidaa_endpoint(addr)])).await;
+
+    let player = await_fact_where(
+        &harness,
+        TV_PATH,
+        media_player_schema_name().expect("schema"),
+        |payload| payload["volume"] == json!(0.5),
+    )
+    .await;
+    assert_eq!(player["state"], "idle");
+
+    let television = await_fact_where(
+        &harness,
+        TV_PATH,
+        tv_schema_name().expect("schema"),
+        |payload| payload["on"] == json!(true) && payload["input_name"] == json!("HDMI 1"),
+    )
+    .await;
+    assert_eq!(television["dialect"], json!("vidaa"));
+
+    // The sign-ins were offered newest first, and the one the television accepted is the one
+    // its topics were addressed with.
+    let sign_ins = fake.sign_ins();
+    assert!(sign_ins[0].username.starts_with("his$"), "{sign_ins:?}");
+    assert!(sign_ins[0].client_id.ends_with("_vidaacommon_001"), "{sign_ins:?}");
+    assert_eq!(sign_ins[1].username, vidaa::STATIC_USERNAME);
+
+    let request = || tv_request_schema_name().expect("schema");
+    expect_ok(&harness, request(), json!({ "action": "remote_key", "remote_key": "home" })).await;
+    await_until("the home key", || fake.saw("sendkey", "KEY_HOME")).await;
+
+    expect_ok(&harness, request(), json!({ "action": "set_volume", "level": 0.3 })).await;
+    await_until("the volume change", || fake.saw("changevolume", "30")).await;
+
+    expect_ok(&harness, request(), json!({ "action": "launch_app", "app": "Netflix" })).await;
+    let launch = await_until("the application launch", || {
+        fake.actions()
+            .into_iter()
+            .find(|packet| packet.action == "launchapp")
+    })
+    .await;
+    assert!(launch.payload.contains("\"url\":\"netflix\""));
+
+    expect_ok(&harness, request(), json!({ "action": "power_off" })).await;
+    await_until("the power key", || fake.saw("sendkey", "KEY_POWER")).await;
+
+    expect_refused(&harness, request(), json!({ "action": "toast", "message": "hello" })).await;
+}
+
+/// A current television: nothing is told of it until it is paired, a wrong code is refused and
+/// keeps nothing, the right code keeps the issued token in the vault, and every later session
+/// signs in with that token.
+#[tokio::test]
+async fn a_vidaa_television_pairs_with_the_code_on_its_screen_and_keeps_its_token() {
+    let (fake, addr) = start_fake_vidaa(VidaaFirmware::Current, None).await;
+    let vault = Arc::new(VaultStore::in_memory());
+    let mut configuration = config(vec![vidaa_endpoint(addr)]);
+    with_vault(&mut configuration, Arc::clone(&vault));
+    let (harness, _adapter) = start_adapter(configuration).await;
+
+    assert_eq!(
+        told_power(&harness),
+        None,
+        "a power state was told for a television that is not paired"
+    );
+    assert!(
+        !fake.actions().iter().any(|packet| packet.action == "vidaa_app_connect"),
+        "a poll must never put a pairing code on the screen"
+    );
+
+    let request = || tv_request_schema_name().expect("schema");
+    expect_ok(&harness, request(), json!({ "action": "pair" })).await;
+    assert!(fake.actions().iter().any(|packet| packet.action == "vidaa_app_connect"));
+
+    let refused = refusal(&harness, json!({ "action": "pair", "code": "0000" })).await;
+    assert!(refused.to_string().contains("pairing_refused"), "{refused}");
+    assert!(
+        vault.get(&tv_principal(), SECRET_NAME).expect("vault").is_none(),
+        "a refused code must keep nothing"
+    );
+    let malformed = refusal(&harness, json!({ "action": "pair", "code": "12a4" })).await;
+    assert!(!malformed.to_string().contains("pairing_refused"), "{malformed}");
+
+    expect_ok(&harness, request(), json!({ "action": "pair", "code": VIDAA_CODE })).await;
+    let entry = vault
+        .get(&tv_principal(), SECRET_NAME)
+        .expect("the vault answers")
+        .expect("the pairing was stored");
+    let kept = vidaa::Pairing::from_secret(entry.value.as_str().expect("utf-8"))
+        .expect("a vidaa pairing");
+    assert_eq!(kept.access_token.as_deref(), Some(VIDAA_TOKEN));
+    assert_eq!(kept.refresh_token.as_deref(), Some("issued-refresh-token"));
+
+    // From here on the television is signed in to with the token, and obeys.
+    expect_ok(&harness, request(), json!({ "action": "set_volume", "level": 0.3 })).await;
+    await_until("the volume change", || fake.saw("changevolume", "30")).await;
+    let last = fake.sign_ins().pop().expect("a sign-in");
+    assert_eq!(last.secret, VIDAA_TOKEN);
+    assert!(last.username.starts_with("his$"), "{last:?}");
+
+    let player = await_fact_where(
+        &harness,
+        TV_PATH,
+        media_player_schema_name().expect("schema"),
+        |payload| payload["volume"] == json!(0.3),
+    )
+    .await;
+    assert!(
+        !player.to_string().contains(VIDAA_TOKEN),
+        "a token must never reach a payload"
+    );
+
+    // Another brand has no code to take.
+    assert!(fake.sign_ins().iter().all(|sign_in| sign_in.username != vidaa::STATIC_USERNAME));
+}
+
+/// A television that accepts the session and then drops it: the integration is not working, and
+/// the television is listed with nothing said about its state.
+#[tokio::test]
+async fn a_vidaa_television_that_drops_the_session_is_listed_without_a_state() {
+    let (fake, addr) = start_fake_vidaa(VidaaFirmware::Dropping, None).await;
+    let (harness, _adapter) = start_adapter(config(vec![vidaa_endpoint(addr)])).await;
+
+    assert_eq!(health_status(&harness).await, "disconnected");
+    assert!(mounted(&harness, TV_PATH), "the television entered is not listed");
+    assert_eq!(
+        told_power(&harness),
+        None,
+        "a power state was told for a television whose session dropped"
+    );
+    assert!(!fake.sign_ins().is_empty());
+
+    let refused = refusal(&harness, json!({ "action": "remote_key", "remote_key": "home" })).await;
+    assert!(!refused.to_string().contains("\"ok\":true"), "{refused}");
+    assert!(fake.actions().is_empty(), "nothing can have reached a dropped session");
+}
+
+/// One self-signed certificate and its key, in PEM.
+fn vidaa_certificate(name: &str) -> (rcgen::Certificate, rcgen::KeyPair) {
+    let key = rcgen::KeyPair::generate().expect("key");
+    let params = rcgen::CertificateParams::new(vec![name.to_owned()]).expect("params");
+    (params.self_signed(&key).expect("certificate"), key)
+}
+
+/// A TLS acceptor that presents `server` and admits only a client `authority` issued a
+/// certificate to.
+fn vidaa_acceptor(
+    server: &(rcgen::Certificate, rcgen::KeyPair),
+    authority: &rcgen::Certificate,
+) -> tokio_rustls::TlsAcceptor {
+    use tokio_rustls::rustls;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut admitted = rustls::RootCertStore::empty();
+    admitted.add(authority.der().clone()).expect("client authority");
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(admitted),
+        Arc::clone(&provider),
+    )
+    .build()
+    .expect("client verifier");
+    let key = rustls::pki_types::PrivateKeyDer::try_from(server.1.serialize_der()).expect("key");
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(vec![server.0.der().clone()], key)
+        .expect("server certificate");
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+}
+
+/// Starts the adapter against a secure television with `bundle` sealed as its TLS secret.
+async fn start_secure_vidaa(addr: SocketAddr, bundle: Value) -> TestHarness {
+    let vault = Arc::new(VaultStore::in_memory());
+    vault
+        .put(SecretEntry::new(
+            tv_principal(),
+            VIDAA_TLS_SECRET,
+            vec!["127.0.0.1".to_owned()],
+            SecretKind::StaticToken,
+            SecretValue::from_utf8(bundle.to_string()),
+            None,
+        ))
+        .expect("the bundle is sealed");
+    let mut configuration = config(vec![vidaa_endpoint(addr)]);
+    configuration.tvs[0].secure = true;
+    configuration.tvs[0].tls_secret_handle = Some(format!("secret://{VIDAA_TLS_SECRET}"));
+    with_vault(&mut configuration, vault);
+    start_adapter(configuration).await.0
+}
+
+/// A secure television is reached with the saved certificate and the owner's client
+/// certificate, and with nothing else: a different saved certificate never reaches the broker.
+#[tokio::test]
+async fn a_secure_vidaa_television_is_reached_only_through_its_saved_certificate() {
+    let server = vidaa_certificate("vidaa.test");
+    // The fake admits a client whose certificate was issued by this authority, as a television
+    // admits the remote controls its maker issued certificates to.
+    let authority_key = rcgen::KeyPair::generate().expect("key");
+    let mut authority_params =
+        rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+    authority_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let authority = authority_params.self_signed(&authority_key).expect("authority");
+    let client_key = rcgen::KeyPair::generate().expect("key");
+    let mut client_params =
+        rcgen::CertificateParams::new(vec!["remote.test".to_owned()]).expect("params");
+    client_params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    let client = client_params
+        .signed_by(&client_key, &authority, &authority_key)
+        .expect("client certificate");
+    let acceptor = vidaa_acceptor(&server, &authority);
+
+    let (fake, addr) = start_fake_vidaa(VidaaFirmware::Older, Some(acceptor.clone())).await;
+    let harness = start_secure_vidaa(
+        addr,
+        json!({
+            "server_cert_pem": server.0.pem(),
+            "client_cert_pem": client.pem(),
+            "client_key_pem": client_key.serialize_pem(),
+        }),
+    )
+    .await;
+    await_fact_where(
+        &harness,
+        TV_PATH,
+        media_player_schema_name().expect("schema"),
+        |payload| payload["volume"] == json!(0.5),
+    )
+    .await;
+    assert!(!fake.sign_ins().is_empty());
+
+    // The same television, but the certificate saved for it is another one.
+    let (fake, addr) = start_fake_vidaa(VidaaFirmware::Older, Some(acceptor)).await;
+    let other = vidaa_certificate("vidaa.test");
+    let harness = start_secure_vidaa(
+        addr,
+        json!({
+            "server_cert_pem": other.0.pem(),
+            "client_cert_pem": client.pem(),
+            "client_key_pem": client_key.serialize_pem(),
+        }),
+    )
+    .await;
+    assert_eq!(health_status(&harness).await, "disconnected");
+    assert!(!retained_any(&harness, TV_PATH));
+    assert_eq!(told_power(&harness), None);
+    assert!(
+        fake.sign_ins().is_empty(),
+        "no sign-in may be sent to a television showing an unsaved certificate"
+    );
+}
+
+/// A secure television with no saved certificate is refused before anything starts.
+#[test]
+fn a_secure_vidaa_television_needs_its_certificate_saved() {
+    let endpoint = TvEndpoint::new(TV_ID, TvDialect::Vidaa, "127.0.0.1")
+        .expect("endpoint")
+        .with_secure(true);
+    let err = TvConfig::new(vec![endpoint])
+        .and_then(|config| config.validate())
+        .expect_err("a secure vidaa television without a certificate is refused");
+    assert!(err.to_string().contains("tls_secret_handle"), "{err}");
 }
