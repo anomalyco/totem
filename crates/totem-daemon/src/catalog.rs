@@ -752,6 +752,13 @@ const TV_ITEMS: &[FieldSpec] = &[
     .only_when("brand", "vidaa"),
 ];
 
+/// The brand of TV that is paired after it is added, with a code on its screen.
+const TV_PAIRED_BRAND: &str = "vidaa";
+/// Where such a TV's pairing is kept, as a secret value key: `devices.<id>.pairing`. It is not
+/// a field of the form. The hub writes it when the TV is paired, and it stays through every
+/// change to the TV's settings until the TV is taken off the list or given another brand.
+const TV_PAIRING_SLOT: &str = "pairing";
+
 const FRIGATE_ITEMS: &[FieldSpec] = &[
     DEVICE_NAME,
     host("Address", "The Frigate server's or camera's address."),
@@ -2155,8 +2162,10 @@ pub fn secret_in_use(key: &str, values: &Validated) -> bool {
     }
     let mut parts = key.splitn(3, '.');
     match (parts.next(), parts.next(), parts.next()) {
-        (Some(group), Some(item), Some(_)) => values.items(group).iter().any(|entry| {
+        (Some(group), Some(item), Some(field)) => values.items(group).iter().any(|entry| {
             entry.get("name").and_then(Value::as_str) == Some(item)
+                // A TV's pairing is only good for the brand that issued it.
+                && (field != TV_PAIRING_SLOT || entry.get("brand").and_then(Value::as_str) == Some(TV_PAIRED_BRAND))
         }),
         _ => true,
     }
@@ -2409,15 +2418,15 @@ pub fn build_section(
                         toml::Value::String(device.get("brand")?.as_str()?.to_string()),
                     );
                     entry.insert("friendly_name".into(), toml::Value::String(name.to_string()));
-                    let vidaa = device.get("brand").and_then(Value::as_str) == Some("vidaa");
-                    // A Hisense TV is paired later, with the code on its screen; this names
-                    // where the hub keeps what the TV issues then.
-                    let key = handle(&format!("devices.{name}.key")).or_else(|| {
-                        vidaa
-                            .then(|| secret_target(id, &format!("devices.{name}.key")))
-                            .flatten()
-                            .map(|place| place.handle)
-                    });
+                    // A Hisense TV is paired later, with the code on its screen. What the TV
+                    // issues then is kept in a place of its own, not under the key a person
+                    // types for a Sony TV, so no change to the settings takes it away.
+                    let key = if device.get("brand").and_then(Value::as_str) == Some(TV_PAIRED_BRAND) {
+                        let pairing = format!("devices.{name}.{TV_PAIRING_SLOT}");
+                        handle(&pairing).or_else(|| secret_target(id, &pairing).map(|place| place.handle))
+                    } else {
+                        handle(&format!("devices.{name}.key"))
+                    };
                     if let Some(key) = key {
                         entry.insert("secret_handle".into(), toml::Value::String(key));
                     }
@@ -3070,7 +3079,8 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
                 items.push(serde_json::json!({
                     "name": television.id, "host": television.host, "brand": television.dialect,
                 }));
-                secrets.push((format!("devices.{}.key", television.id), television.secret_handle.clone()));
+                let slot = if television.dialect.trim() == TV_PAIRED_BRAND { TV_PAIRING_SLOT } else { "key" };
+                secrets.push((format!("devices.{}.{slot}", television.id), television.secret_handle.clone()));
                 secrets.push((format!("devices.{}.tls", television.id), television.tls_secret_handle.clone()));
             }
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
@@ -3268,10 +3278,12 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
     saved.enabled = enabled;
     for (key, value) in secrets {
         let value = value.filter(|value| !value.trim().is_empty());
-        if !matches!(
+        // What the hub keeps for itself is no setting a person saved: it is never listed.
+        let kept_by_the_hub = matches!(
             key.as_str(),
             "application_key" | "pinned_ca" | "ca_cert" | "client_cert" | "client_key"
-        ) {
+        ) || key.rsplit('.').next() == Some(TV_PAIRING_SLOT);
+        if !kept_by_the_hub {
             saved.secrets.insert(key.clone(), value.is_some());
         }
         if let Some(handle) = value.filter(|value| crate::config::is_vault_handle(value)) {
@@ -3350,7 +3362,8 @@ mod tests {
         let table =
             build_section("tv", &checked, &BTreeMap::new(), true, &ctx(false)).expect("section");
         let text = toml::to_string(&table).expect("toml");
-        let expected = secret_target("tv", "devices.den.key").expect("a vault place").handle;
+        let expected = secret_target("tv", "devices.den.pairing").expect("a vault place").handle;
+        assert_eq!(expected, "secret://tv-den-pairing");
         assert!(text.contains("dialect = \"vidaa\""), "{text}");
         assert!(text.contains(&format!("secret_handle = \"{expected}\"")), "{text}");
         assert!(!text.contains("secure"), "{text}");
@@ -3370,6 +3383,68 @@ mod tests {
         .expect("valid");
         let table = build_section("tv", &lg, &BTreeMap::new(), true, &ctx(false)).expect("section");
         assert!(!toml::to_string(&table).expect("toml").contains("secret_handle"));
+    }
+
+    /// A Hisense TV's pairing is the hub's own to keep. It is not listed with the settings,
+    /// and renaming the TV or changing its address neither drops it nor moves it; only taking
+    /// the TV off the list or giving it another brand lets it go.
+    #[test]
+    fn a_hisense_tv_keeps_its_pairing_through_every_change_to_its_settings() {
+        let slot = "devices.den.pairing";
+        let checked = check(
+            "tv",
+            json!({"devices": [{"name": "Den", "host": "192.168.1.95", "brand": "vidaa"}]}),
+        )
+        .expect("valid");
+        let (saved, section) = saved_again("tv", &checked);
+        let handle = saved.handles.get(slot).cloned().expect("the settings know where the pairing is");
+        assert_eq!(handle, "secret://tv-den-pairing");
+        assert!(!saved.handles.contains_key("devices.den.key"), "a pairing is not a typed key: {:?}", saved.handles);
+        assert!(saved.secrets.keys().all(|key| key != slot), "the pairing is listed as a setting: {:?}", saved.secrets);
+
+        // Once paired, every saved secret the settings report is passed back with a change.
+        let secrets: BTreeSet<String> = saved.secrets.iter().filter(|(_, saved)| **saved).map(|(key, _)| key.clone()).collect();
+        let listed = saved.values["devices"].as_array().unwrap().clone();
+        let change = |edit: &dyn Fn(&mut Value)| {
+            let mut sent = listed.clone();
+            edit(&mut sent[0]);
+            check_with("tv", json!({"devices": sent}), &saved.values, &secrets).expect("valid")
+        };
+        let unchanged = check_with("tv", json!({}), &saved.values, &secrets).expect("valid");
+        let renamed = change(&|tv| tv["name"] = json!("Family Room"));
+        let moved = change(&|tv| tv["host"] = json!("192.168.1.96"));
+        for (what, after) in [("no change", &unchanged), ("a rename", &renamed), ("a new address", &moved)] {
+            assert!(after.dropped_secrets.is_empty(), "{what} dropped {:?}", after.dropped_secrets);
+            assert!(secret_in_use(slot, after), "{what} let go of the pairing");
+            let kept: BTreeMap<String, String> =
+                saved.handles.iter().filter(|(key, _)| secret_in_use(key, after)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let (again, after_section) = saved_again_with("tv", after, &kept);
+            assert_eq!(again.handles.get(slot), Some(&handle), "{what} moved the pairing");
+            assert_eq!(
+                after_section["televisions"][0]["secret_handle"],
+                section["televisions"][0]["secret_handle"],
+                "{what} changed where the TV looks for its pairing"
+            );
+        }
+        assert_eq!(renamed.names["devices.den"], "Family Room");
+
+        // Another brand's TV has no use for it, and a TV taken off the list takes it along.
+        let sony = check_with(
+            "tv",
+            json!({"devices": [{"id": "den", "name": "Den", "host": "192.168.1.95", "brand": "bravia", "key": "0000"}]}),
+            &saved.values,
+            &secrets,
+        )
+        .expect("valid");
+        assert!(!secret_in_use(slot, &sony));
+        let other = check_with(
+            "tv",
+            json!({"devices": [{"name": "Loft", "host": "192.168.1.97", "brand": "vidaa"}]}),
+            &saved.values,
+            &secrets,
+        )
+        .expect("valid");
+        assert!(!secret_in_use(slot, &other));
     }
 
     /// A filled-in form for every integration the app adds.
