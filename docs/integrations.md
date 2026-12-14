@@ -882,10 +882,15 @@ or stop. The hub protects each gate as a **Critical** device as soon as it appea
 members need approval to move it. Assistants cannot open it.
 
 A gate appears only when its own command list in CAME Connect names a full opening
-(`opentotal`), `close` and `stop`. The plugin sends the numbers that list gives, because they
-differ between control boards and installations. The gateway and other devices on the account
-are left out, and so is a gate whose list does not name all three. A gate that stands part
-way open shows as stopped.
+(`opentotal`), `close` and `stop`, each with a number of its own. The plugin sends the numbers
+that list gives, because they differ between control boards and installations. The gateway and
+other devices on the account are left out, and so is a gate whose list does not name all three
+or gives two of them the same number. A gate that stands part way open shows as stopped.
+
+The hub reads each gate's list again every 15 minutes and after a restart. If a control board
+is set up again and its list changes, the gate follows the new numbers. If the new list can no
+longer run the gate, the gate stays in the app and still shows its state, but the hub sends it
+nothing until its list names all three again.
 
 Both cloud plugins have been tested with simulated services only. The CAME replies they are
 tested against follow what owners have published: a

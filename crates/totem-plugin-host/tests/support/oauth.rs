@@ -30,6 +30,8 @@ pub struct Cloud {
     pub retired_offered: AtomicUsize,
     /// Times the sign-in that took the first one's place (`test-second`) was used.
     pub second_sign_ins: AtomicUsize,
+    /// How the gate's control board is set up: one of the `BOARD_` lists of commands.
+    pub board: AtomicUsize,
     heat: AtomicUsize,
 }
 
@@ -154,16 +156,34 @@ async fn sites(headers: HeaderMap) -> Json<Value> {
     )
 }
 
-/// The gate's own commands, numbered as a ZN7 board numbers them: opening is 3, not 2.
-async fn commands(headers: HeaderMap, Path(id): Path<usize>) -> (StatusCode, Json<Value>) {
+/// A board set up so that one number both opens and closes: not a list to run a gate by.
+pub const BOARD_SHARES_A_NUMBER: usize = 1;
+/// A board set up to open on 4.
+pub const BOARD_OPENS_ON_4: usize = 2;
+
+/// The gate's own commands. Until its board is set up again they are numbered as a ZN7 board
+/// numbers them: opening is 3, not 2.
+async fn commands(
+    State(cloud): State<Arc<Cloud>>,
+    headers: HeaderMap,
+    Path(id): Path<usize>,
+) -> (StatusCode, Json<Value>) {
     assert_eq!(headers["authorization"], "Bearer test-fresh");
     if id != 42 {
         return (StatusCode::NOT_FOUND, Json(json!({"Success":false})));
     }
-    let list = json!([
-        {"Id":3,"Name":"opentotal"},{"Id":4,"Name":"openpartial"},{"Id":5,"Name":"close"},
-        {"Id":8,"Name":"openclose"},{"Id":9,"Name":"sequential"},{"Id":129,"Name":"stop"}
-    ]);
+    let list = match cloud.board.load(SeqCst) {
+        BOARD_SHARES_A_NUMBER => json!([
+            {"Id":5,"Name":"opentotal"},{"Id":5,"Name":"close"},{"Id":129,"Name":"stop"}
+        ]),
+        BOARD_OPENS_ON_4 => json!([
+            {"Id":4,"Name":"opentotal"},{"Id":5,"Name":"close"},{"Id":129,"Name":"stop"}
+        ]),
+        _ => json!([
+            {"Id":3,"Name":"opentotal"},{"Id":4,"Name":"openpartial"},{"Id":5,"Name":"close"},
+            {"Id":8,"Name":"openclose"},{"Id":9,"Name":"sequential"},{"Id":129,"Name":"stop"}
+        ]),
+    };
     (
         StatusCode::OK,
         Json(json!({"Success":true,"Data":{"Commands":list}})),
@@ -180,7 +200,7 @@ async fn status(
     // [phase, percent], as the board reports them after each command.
     let phase = match cloud.gate_command.load(SeqCst) {
         0 => json!([17, 0]),
-        3 => json!([32, 5]),
+        3 | 4 => json!([32, 5]),
         5 => json!([33, 90]),
         129 => json!([19, 40]),
         _ => panic!("unsupported gate command"),

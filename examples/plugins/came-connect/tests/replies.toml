@@ -39,6 +39,18 @@ asked = { id = "45" }
 reply = '{"Success":true,"Data":{"Commands":[{"Id":3,"Name":"opentotal"},{"Id":5,"Name":"close"},{"Id":6,"Name":"close"},{"Id":129,"Name":"stop"}]}}'
 found = []
 
+# One number for opening and closing, or for closing and stopping: neither can be told to do
+# one without the other, so neither is a gate to run.
+[[identify]]
+asked = { id = "46" }
+reply = '{"Success":true,"Data":{"Commands":[{"Id":5,"Name":"opentotal"},{"Id":5,"Name":"close"},{"Id":129,"Name":"stop"}]}}'
+found = []
+
+[[identify]]
+asked = { id = "47" }
+reply = '{"Success":true,"Data":{"Commands":[{"Id":3,"Name":"opentotal"},{"Id":129,"Name":"close"},{"Id":129,"Name":"stop"}]}}'
+found = []
+
 [[poll]]
 profile = "gate"
 sends = { path = "/api/devicestatus", query = { devices = "[42]" } }
@@ -126,5 +138,25 @@ unsupported = true
 [[command]]
 profile = "gate"
 device = { id = "42", data = {} }
+request = { schema = "cover@1", payload = { action = "open" } }
+unsupported = true
+
+# Nor is one kept with one number for two actions, or with a number missing: the board is
+# asked again before anything is sent.
+[[command]]
+profile = "gate"
+device = { id = "42", data = { commands = { open = 5, close = 5, stop = 129 } } }
+request = { schema = "cover@1", payload = { action = "open" } }
+unsupported = true
+
+[[command]]
+profile = "gate"
+device = { id = "42", data = { commands = { open = 5, close = 5, stop = 129 } } }
+request = { schema = "cover@1", payload = { action = "stop" } }
+unsupported = true
+
+[[command]]
+profile = "gate"
+device = { id = "42", data = { commands = { open = 3, stop = 129 } } }
 request = { schema = "cover@1", payload = { action = "open" } }
 unsupported = true

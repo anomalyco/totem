@@ -4,6 +4,12 @@ const NAMES = { opentotal: "open", close: "close", stop: "stop" };
 // States[].Data of CommandId 1 is [phase, percent]; 18 and 19 stand part way open.
 const PHASES = { 16: "open", 17: "closed", 18: "stopped", 19: "stopped", 32: "opening", 33: "closing" };
 const whole = (n) => Number.isSafeInteger(n) && n >= 0;
+// A number for each of the three, and no number for two of them: a board set up so that
+// opening and closing share one would close on "open".
+const usable = (commands) => {
+  const ids = commands ? Object.values(NAMES).map((action) => commands[action]) : [];
+  return ids.length === 3 && ids.every(whole) && new Set(ids).size === 3;
+};
 
 function identify(reply, asked) {
   const data = reply.json().Data;
@@ -26,8 +32,7 @@ function identify(reply, asked) {
     if (!whole(command.Id) || commands[action] !== undefined) return [];
     commands[action] = command.Id;
   }
-  if (Object.keys(commands).length !== 3) return [];
-  return [{ id: asked.id, profile: "gate", name: asked.name, data: { commands } }];
+  return usable(commands) ? [{ id: asked.id, profile: "gate", name: asked.name, data: { commands } }] : [];
 }
 
 function poll(dev) {
@@ -52,7 +57,7 @@ function decodeState(dev, reply) {
 
 function encodeCommand(dev, cmd) {
   if (cmd.trait !== "cover" || dev.profile !== "gate" || cmd.payload.position !== undefined) return null;
-  const commands = (dev.data && dev.data.commands) || {};
-  const id = Object.hasOwn(commands, cmd.payload.action) ? commands[cmd.payload.action] : null;
-  return whole(id) ? { method: "POST", path: "/api/automations/" + dev.id + "/commands/" + id } : null;
+  const commands = dev.data && dev.data.commands;
+  if (!usable(commands) || !Object.hasOwn(commands, cmd.payload.action)) return null;
+  return { method: "POST", path: "/api/automations/" + dev.id + "/commands/" + commands[cmd.payload.action] };
 }

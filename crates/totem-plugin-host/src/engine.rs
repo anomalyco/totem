@@ -13,7 +13,8 @@
 //!
 //! - **Discovery** by broadcast and/or each typed address; new devices mounted, a changed
 //!   address followed, a changed profile remounted; paths kept across restarts in the private
-//!   store. A found record that asks first is mounted only once its own reply says what it is.
+//!   store. A found record that asks first is mounted only once its own reply says what it is,
+//!   and a mounted one whose reply stops saying so forgets what the earlier reply taught.
 //! - **Polling** round-robin, `polls_per_tick` devices a tick; identical requests in one tick
 //!   (channels of one device, locks behind one bridge) sent once; a tick ends after two
 //!   timeouts and the skipped devices go first next time.
@@ -1151,6 +1152,9 @@ impl EngineCore {
                 if found.is_empty() {
                     tracing::debug!(plugin = %self.derived.id, device = %asked.id, "a found device was left out: the plugin does not know how to run it");
                 }
+                if !found.iter().any(|item| item.id.trim() == asked.id.trim()) {
+                    self.unlearn(asked.id.trim());
+                }
                 self.record_all(found, target)
             }
             Err(err) => {
@@ -1159,6 +1163,21 @@ impl EngineCore {
                 Vec::new()
             }
         }
+    }
+
+    /// The device `id` was asked what it is, and its answer no longer says. What an earlier
+    /// answer taught (a gate's own command numbers) may describe a device that has since been
+    /// set up differently, so it is dropped, here and in the store: nothing is sent by it
+    /// now or after a restart. The device stays mounted and read, and learns again from the
+    /// next answer that confirms it. No answer at all is no evidence, and drops nothing.
+    fn unlearn(&mut self, id: &str) {
+        let known = self.by_id.get(id).and_then(|slug| self.devices.get_mut(slug));
+        let Some(entry) = known.filter(|entry| !entry.device.data.is_null()) else {
+            return;
+        };
+        entry.device.data = Value::Null;
+        tracing::warn!(plugin = %self.derived.id, device = %id, "{} no longer describes itself as it did when it was added; it is read but not controlled until it does", entry.device.name);
+        self.persist();
     }
 
     fn record_all(&mut self, found: Vec<Found>, target: Option<&Target>) -> Vec<EngineEvent> {

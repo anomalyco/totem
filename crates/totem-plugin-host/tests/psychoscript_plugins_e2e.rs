@@ -1169,3 +1169,138 @@ async fn a_command_that_arrives_while_the_grant_rotates_does_not_lose_the_new_gr
         "the rotated grant is sealed for the next refresh and the next start"
     );
 }
+
+/// A CAME gate is run by the numbers its own board listed when it was found, and they are
+/// remembered across restarts. The board is set up again while the hub is off, so that one
+/// number both opens and closes. The hub must not go on sending what it remembers: once the
+/// board has been asked, the gate is run by nothing until its list can be trusted again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gate_whose_board_was_set_up_again_is_not_run_by_the_numbers_it_had() {
+    use totem_adapter_vault::{OAuthCredential, PkceBootstrap};
+    use totem_plugin_host::manifest::OAUTH_ACCESS;
+
+    let (origin, cloud) = oauth::start().await;
+    let loaded = load_with("came-connect", &[(oauth::CAME, &origin)]);
+    let derived = &loaded.derived;
+    let plan = derived.http.oauth.as_ref().unwrap();
+    let bootstrap = plan.bootstrap.as_ref().unwrap();
+    let broker = Arc::new(EgressBroker::with_http_oauth(Arc::new(
+        VaultStore::in_memory(),
+    )));
+    broker
+        .oauth()
+        .store_credential(
+            derived.principal(),
+            OAUTH_ACCESS,
+            OAuthCredential {
+                token_url: plan.token_url.clone(),
+                token_auth: plan.token_auth,
+                client_id: "app".into(),
+                client_secret: Some(SecretValue::from_utf8("private")),
+                pkce_bootstrap: Some(PkceBootstrap {
+                    auth_code_url: bootstrap.auth_code_url.clone(),
+                    redirect_uri: bootstrap.redirect_uri.clone(),
+                    username: "tester".into(),
+                    password: SecretValue::from_utf8("test-password"),
+                }),
+                refresh_token: None,
+                access_token: SecretValue::new(Vec::new()),
+                allowed_hosts: vec!["127.0.0.1".into()],
+                expires_at: None,
+                scopes: vec![],
+            },
+        )
+        .unwrap();
+    // One run of the hub: the plugin started on whatever it remembers in `kv`.
+    let kv = MemoryKv::new();
+    let start = || async {
+        let transport = HostTransport::http(
+            broker.clone(),
+            derived.adapter_manifest("0.1.0"),
+            derived.egress_options(),
+        );
+        let (adapter, ticks) = PluginAdapter::new(
+            derived.clone(),
+            "0.1.0",
+            loaded.codec.clone(),
+            Arc::new(transport),
+            Arc::new(kv.clone()),
+            vec![],
+        )
+        .unwrap()
+        .with_clock(hub::clock())
+        .with_manual_ticks();
+        let harness = hub::hub();
+        harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+        (harness, ticks)
+    };
+    // A family member asks the gate to do `action` and the owner agrees: the state it
+    // answers with, or the code it is refused with.
+    async fn run(
+        harness: &totem_adapter_sdk::testing::TestHarness,
+        action: &str,
+    ) -> Result<Value, Value> {
+        let sam = PrincipalId::new("/principals/sam").unwrap();
+        let known = harness.bus().grants().list_for_principal(&sam);
+        let member = if known.is_empty() {
+            hub::family_member(harness, "/came-connect")
+        } else {
+            sam
+        };
+        let answer = harness
+            .assert_ask_required(
+                &member,
+                "/came-connect/d-42",
+                hub::schema("cover@1"),
+                json!({"action":action}),
+            )
+            .await
+            .approve()
+            .await
+            .unwrap();
+        if answer.schema == hub::schema("cover@1") {
+            Ok(answer.payload["state"].clone())
+        } else {
+            Err(answer.payload["code"].clone())
+        }
+    }
+    let sent = || cloud.gate_command.load(Ordering::SeqCst);
+
+    // Found and added: it opens on 3, as its board lists.
+    let (harness, ticks) = start().await;
+    ticks.tick().await;
+    ticks.tick().await;
+    assert_eq!(run(&harness, "open").await, Ok(json!("opening")));
+    assert_eq!(sent(), 3);
+    harness.shutdown();
+
+    // The board is set up again while the hub is off. Started again, the hub reads the gate,
+    // then looks again and asks the board for its commands.
+    cloud.board.store(oauth::BOARD_SHARES_A_NUMBER, Ordering::SeqCst);
+    let (harness, ticks) = start().await;
+    ticks.tick().await;
+    ticks.tick().await;
+    for action in ["open", "close", "stop"] {
+        let refused = run(&harness, action).await;
+        assert_eq!(refused, Err(json!("unsupported_capability")), "{action}");
+    }
+    assert_eq!(sent(), 3, "a number the gate had before was sent to its board");
+    harness.shutdown();
+
+    // Nor does another restart bring those numbers back, before the board is asked anything.
+    let (harness, ticks) = start().await;
+    harness
+        .next_fact_matching("/came-connect/d-42", hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+    let refused = run(&harness, "close").await;
+    assert_eq!(refused, Err(json!("unsupported_capability")));
+    assert_eq!(sent(), 3);
+
+    // Set up once more with a number for each: the gate is run by the new list.
+    cloud.board.store(oauth::BOARD_OPENS_ON_4, Ordering::SeqCst);
+    ticks.tick().await;
+    ticks.tick().await;
+    assert_eq!(run(&harness, "open").await, Ok(json!("opening")));
+    assert_eq!(sent(), 4);
+}

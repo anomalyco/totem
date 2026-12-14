@@ -11,7 +11,9 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use support::*;
 use totem_core::SchemaName;
-use totem_plugin_host::codec::CodecRunner;
+use totem_plugin_host::codec::{
+    CodecContext, CodecError, CodecRequest, CodecRunner, Command, Device, FactMap, Found, HttpCall,
+};
 use totem_plugin_host::engine::{
     codes, Answer, DiscoveryJob, EngineCore, EngineEvent, ManualClock, Target, TickPlan,
     DEVICES_KEY,
@@ -1102,60 +1104,63 @@ remote = ["button", "switch"]
     );
 }
 
-#[tokio::test]
-async fn a_found_record_that_asks_is_added_only_when_its_own_reply_says_what_it_is() {
-    use totem_plugin_host::codec::{
-        CodecContext, CodecError, CodecRequest, CodecRunner, Command, Device, FactMap, Found,
-        HttpCall,
-    };
+/// A cloud that lists ids only: each is asked what it is before it is a device, and its own
+/// answer says which number runs it.
+struct AskingCodec;
 
-    /// A cloud that lists ids only: each is asked what it is before it is a device.
-    struct AskingCodec;
-    impl CodecRunner for AskingCodec {
-        fn identify(&self, _reply: &[u8], _ctx: &CodecContext) -> Result<Vec<Found>, CodecError> {
-            Ok(["gate", "gateway", "silent"]
-                .into_iter()
-                .map(|id| {
-                    let mut found = Found::new(id, "").name(id);
-                    found.ask = Some(CodecRequest::Http(HttpCall::get(format!("/what/{id}"))));
-                    found
-                })
-                .collect())
-        }
-        fn identify_asked(
-            &self,
-            asked: &Found,
-            reply: &[u8],
-            _ctx: &CodecContext,
-        ) -> Result<Vec<Found>, CodecError> {
-            if reply != b"opens on 3" {
-                return Ok(Vec::new());
-            }
-            let mut found = Found::new(asked.id.clone(), "gate").data(json!({ "open": 3 }));
-            found.name = asked.name.clone();
-            Ok(vec![found])
-        }
-        fn poll_request(&self, _dev: &Device, _ctx: &CodecContext) -> Option<CodecRequest> {
-            Some(CodecRequest::Http(HttpCall::get("/state")))
-        }
-        fn decode_state(
-            &self,
-            _dev: &Device,
-            _reply: &[u8],
-            _ctx: &CodecContext,
-        ) -> Result<FactMap, CodecError> {
-            Ok(FactMap::from([("switch".to_string(), json!({ "on": true }))]))
-        }
-        fn encode_command(
-            &self,
-            _dev: &Device,
-            _cmd: &Command,
-            _ctx: &CodecContext,
-        ) -> Result<CodecRequest, CodecError> {
-            Err(CodecError::Unsupported)
+impl CodecRunner for AskingCodec {
+    fn identify(&self, _reply: &[u8], _ctx: &CodecContext) -> Result<Vec<Found>, CodecError> {
+        Ok(["gate", "gateway", "silent"]
+            .into_iter()
+            .map(|id| {
+                let mut found = Found::new(id, "").name(id);
+                found.ask = Some(CodecRequest::Http(HttpCall::get(format!("/what/{id}"))));
+                found
+            })
+            .collect())
+    }
+    fn identify_asked(
+        &self,
+        asked: &Found,
+        reply: &[u8],
+        _ctx: &CodecContext,
+    ) -> Result<Vec<Found>, CodecError> {
+        let number = std::str::from_utf8(reply)
+            .ok()
+            .and_then(|reply| reply.strip_prefix("opens on "))
+            .and_then(|number| number.parse::<u64>().ok());
+        let Some(number) = number else {
+            return Ok(Vec::new());
+        };
+        let mut found = Found::new(asked.id.clone(), "gate").data(json!({ "open": number }));
+        found.name = asked.name.clone();
+        Ok(vec![found])
+    }
+    fn poll_request(&self, _dev: &Device, _ctx: &CodecContext) -> Option<CodecRequest> {
+        Some(CodecRequest::Http(HttpCall::get("/state")))
+    }
+    fn decode_state(
+        &self,
+        _dev: &Device,
+        _reply: &[u8],
+        _ctx: &CodecContext,
+    ) -> Result<FactMap, CodecError> {
+        Ok(FactMap::from([("switch".to_string(), json!({ "on": true }))]))
+    }
+    fn encode_command(
+        &self,
+        dev: &Device,
+        _cmd: &Command,
+        _ctx: &CodecContext,
+    ) -> Result<CodecRequest, CodecError> {
+        match dev.data["open"].as_u64() {
+            Some(number) => Ok(CodecRequest::Http(HttpCall::get(format!("/run/{number}")))),
+            None => Err(CodecError::Unsupported),
         }
     }
+}
 
+fn asking_derived() -> Derived {
     let manifest = r#"
 id = "asking-test"
 name = "Asking Test"
@@ -1175,10 +1180,25 @@ every_secs = 10
 [profiles]
 gate = ["switch"]
 "#;
-    let derived = totem_plugin_host::PluginManifest::parse(manifest)
+    totem_plugin_host::PluginManifest::parse(manifest)
         .unwrap()
         .derive()
-        .unwrap();
+        .unwrap()
+}
+
+/// The last part of each address in `sent` that follows `after` (`/what/`, `/run/`).
+fn sent_after(sent: Vec<Wire>, after: &str) -> Vec<String> {
+    sent.into_iter()
+        .filter_map(|wire| match wire {
+            Wire::Http { url, .. } => url.split_once(after).map(|(_, id)| id.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_found_record_that_asks_is_added_only_when_its_own_reply_says_what_it_is() {
+    let derived = asking_derived();
     let mut engine = core(derived, Arc::new(AskingCodec), &MemoryKv::new(), Vec::new());
     let script = Script::new(|wire| {
         let Wire::Http { url, .. } = wire else {
@@ -1195,16 +1215,7 @@ gate = ["switch"]
             body: body.as_bytes().to_vec(),
         })
     });
-    let asked = |script: &Script| -> Vec<String> {
-        script
-            .take_sent()
-            .into_iter()
-            .filter_map(|wire| match wire {
-                Wire::Http { url, .. } => url.split_once("/what/").map(|(_, id)| id.to_string()),
-                _ => None,
-            })
-            .collect()
-    };
+    let asked = |script: &Script| sent_after(script.take_sent(), "/what/");
 
     // The list alone adds nothing: it does not say what any of them is.
     let listed = tick(&mut engine, script.as_ref()).await;
@@ -1242,4 +1253,114 @@ gate = ["switch"]
     assert!(mounts(&again).is_empty(), "{again:?}");
     assert_eq!(engine.devices().len(), 1);
     assert_eq!(engine.devices()[0].data, json!({ "open": 3 }));
+}
+
+/// A gate is run by the number its own answer gave. The board behind it is set up again
+/// while the hub is off: the number it was added with may now do something else. Once the
+/// gate's answer stops confirming it, that number is never sent again, before or after
+/// another restart, until an answer gives a number to run it by.
+#[tokio::test]
+async fn what_a_device_taught_is_dropped_when_its_own_answer_stops_saying_it() {
+    use std::sync::atomic::AtomicUsize;
+
+    const ADDED: usize = 0;
+    const SILENT: usize = 1;
+    const SET_UP_AGAIN: usize = 2;
+    const RUNS_ON_4: usize = 3;
+    let board = Arc::new(AtomicUsize::new(ADDED));
+    let script = Script::new({
+        let board = Arc::clone(&board);
+        move |wire| {
+            let Wire::Http { url, .. } = wire else {
+                panic!("an [http] plugin sends HTTP")
+            };
+            let body = match (url.rsplit('/').next().unwrap(), board.load(Ordering::SeqCst)) {
+                ("gateway" | "silent", _) | ("gate", SILENT) => return Err(TransportError::Timeout),
+                ("gate", ADDED) => "opens on 3",
+                ("gate", SET_UP_AGAIN) => "opens and closes on 5",
+                ("gate", _) => "opens on 4",
+                _ => "{}",
+            };
+            Ok(Reply::Http {
+                status: 200,
+                body: body.as_bytes().to_vec(),
+            })
+        }
+    });
+    // Ticks until the gate has been asked what it is once more.
+    async fn asked_again(engine: &mut EngineCore, script: &Script) {
+        script.take_sent();
+        for _ in 0..8 {
+            tick(engine, script).await;
+            if sent_after(script.take_sent(), "/what/").contains(&"gate".to_string()) {
+                return;
+            }
+        }
+        panic!("the gate was never asked again");
+    }
+    // Asks the gate to open: the answer, and the numbers sent to run it.
+    async fn open(engine: &mut EngineCore, script: &Script) -> (Answer, Vec<String>) {
+        script.take_sent();
+        let (_, answer) = engine
+            .command(script, "gate", &schema("switch@1"), &json!({"on": true}))
+            .await;
+        (answer, sent_after(script.take_sent(), "/run/"))
+    }
+    let refused = |answer: &Answer| {
+        matches!(
+            answer,
+            Answer::Refused {
+                code: codes::UNSUPPORTED_CAPABILITY,
+                ..
+            }
+        )
+    };
+
+    let kv = MemoryKv::new();
+    let mut first = core(asking_derived(), Arc::new(AskingCodec), &kv, Vec::new());
+    asked_again(&mut first, &script).await;
+    assert_eq!(first.devices()[0].data, json!({ "open": 3 }));
+    assert_eq!(open(&mut first, &script).await.1, ["3"]);
+    drop(first);
+
+    // Restarted, it is mounted as it was remembered. An answer that never comes says nothing
+    // about the board, so what was learned is kept.
+    board.store(SILENT, Ordering::SeqCst);
+    let mut second = core(asking_derived(), Arc::new(AskingCodec), &kv, Vec::new());
+    assert_eq!(
+        mounts(&second.restore()),
+        [("gate".to_string(), "gate".to_string())]
+    );
+    asked_again(&mut second, &script).await;
+    assert_eq!(second.devices()[0].data, json!({ "open": 3 }));
+
+    // The board was set up again: its answer no longer says how to open it. The gate stays,
+    // and is still read, but the number it was added with is not sent.
+    board.store(SET_UP_AGAIN, Ordering::SeqCst);
+    asked_again(&mut second, &script).await;
+    assert_eq!(second.devices().len(), 1, "the gate is still a device");
+    assert_eq!(second.devices()[0].data, Value::Null);
+    let (answer, ran) = open(&mut second, &script).await;
+    assert!(refused(&answer), "{answer:?}");
+    assert!(ran.is_empty(), "the gate was run by a number it no longer names: {ran:?}");
+    tick(&mut second, script.as_ref()).await;
+    let read = script.take_sent();
+    assert!(
+        read.iter().any(|wire| http_parts(wire).0 == "/state"),
+        "the gate is no longer read: {read:?}"
+    );
+    drop(second);
+
+    // That holds across a restart, before the board has been asked anything.
+    let mut third = core(asking_derived(), Arc::new(AskingCodec), &kv, Vec::new());
+    assert_eq!(mounts(&third.restore()).len(), 1);
+    let (answer, ran) = open(&mut third, &script).await;
+    assert!(refused(&answer), "{answer:?}");
+    assert!(ran.is_empty(), "a restart brought the old number back: {ran:?}");
+
+    // An answer that says how to run it again is learned like the first.
+    board.store(RUNS_ON_4, Ordering::SeqCst);
+    asked_again(&mut third, &script).await;
+    assert_eq!(third.devices()[0].data, json!({ "open": 4 }));
+    assert_eq!(open(&mut third, &script).await.1, ["4"]);
 }
