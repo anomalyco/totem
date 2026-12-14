@@ -21,6 +21,11 @@
 //! its reply and the record as `asked`. Nothing is added until that call gives a device, and
 //! an empty list leaves it out.
 //!
+//! A momentary fact, a `button` press, is published every time `decodeState` returns it. A
+//! codec that reads a history, where one press stays in every reply for a while, adds
+//! `event: "<the press's own id>"`: the hub then publishes that press once and drops the key
+//! (see [`crate::engine::EVENT_KEY`]).
+//!
 //! What the codec cannot do is the point: it has no network, no files, no environment, no
 //! `require` and no `crypto`. `Date` reads the host's time for this call, with local time in
 //! UTC whatever the host's zone, and `Math.random()` is seeded by the host, so the same inputs
