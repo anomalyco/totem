@@ -1490,19 +1490,27 @@ allowed_cidrs = ["127.0.0.1/32"]
                 .bearer_auth(ROOT_TOKEN).send().await.unwrap().error_for_status().unwrap()
                 .json::<Value>().await.unwrap()
         };
-        let devices = get("devices").await;
+        let directory = get("devices?policy=true").await;
+        let devices = directory["devices"].as_array().unwrap();
+        let scenes = directory["integration_scenes"].as_array().unwrap();
         let rooms = get("rooms").await;
         let listed = rooms["rooms"].as_array().unwrap();
-        assert!(listed.iter().any(|r| r["id"] == "g-strum" && r["name"] == "Gästrum" && r["device_count"] == 3));
+        assert!(listed.iter().any(|r| r["id"] == "g-strum" && r["name"] == "Gästrum" && r["device_count"] == 2));
         assert!(!listed.iter().any(|r| r["name"] == "G Strum"));
         let saved: Value = serde_json::from_slice(&std::fs::read(home.path().join("hue-paths.json")).unwrap()).unwrap();
         let ids = expected.map(|(kind, rid, path, name)| {
             assert_eq!(saved["paths"][format!("{kind}/{rid}")], path);
-            let device = devices["devices"].as_array().unwrap().iter().find(|d| d["path"] == path).unwrap();
-            assert_eq!(device["room"], "Gästrum");
-            assert_eq!(device["own_name"], name);
-            assert_eq!(device["name"], name);
-            device["id"].as_str().unwrap().to_owned()
+            let item = if kind == "scene" {
+                assert!(devices.iter().all(|d| d["path"] != path));
+                scenes.iter().find(|s| s["path"] == path).unwrap()
+            } else {
+                let device = devices.iter().find(|d| d["path"] == path).unwrap();
+                assert_eq!(device["own_name"], name);
+                device
+            };
+            assert_eq!(item["room"], "Gästrum");
+            assert_eq!(item["name"], name);
+            item["id"].as_str().unwrap().to_owned()
         });
         if let Some(first) = first_ids.replace(ids.clone()) {
             assert_eq!(first, ids);

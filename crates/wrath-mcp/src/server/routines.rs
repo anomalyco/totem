@@ -71,17 +71,23 @@ impl McpServer {
         let (Ok(path), Ok(schema)) = (Path::new(ROUTINES_PATH), SchemaName::parse(schema)) else {
             return Err(worker_stopped());
         };
+        // No visible routines engine means no stored scenes. Integration scenes
+        // still have their own directory and independent activation grants.
+        let listing_scenes = schema.as_str() == SCENE_LIST && payload.get("preview_activation").is_none();
         let unavailable = || {
-            tool_error(&json!({
+            if listing_scenes {
+                return Ok(json!({"scenes":[]}));
+            }
+            Err(tool_error(&json!({
                 "status": "routines_unavailable",
                 "message": format!("{what} are not available on this hub: its routines engine is not running."),
-            }))
+            })))
         };
         match self.send_watching(SubmitRequestBody {
             path,schema,payload,deadline_ms:30_000,caused_by:caused_by.map(EventId),
         }, None, None).await {
             Sent::Reply(reply) => match &reply.outcome.kind {
-                EventKind::Rejection { reason: RejectionReason::NoRoute, .. } => Err(unavailable()),
+                EventKind::Rejection { reason: RejectionReason::NoRoute, .. } => unavailable(),
                 EventKind::Rejection { reason, .. } => Err(tool_error(&json!({
                     "status": rejection_status(reason),
                     "message": rejection_message(reason, what),
@@ -105,11 +111,12 @@ impl McpServer {
                 }
             },
             Sent::Pending { approval_id } => Err(pending_result(approval_id, what)),
+            Sent::Denied if listing_scenes => unavailable(),
             Sent::Denied => Err(denied_result(what)),
             Sent::Failed(ClientError::Api { status: 400 | 404, code, .. })
                 if code == "unknown_path" || code == "unknown_device" =>
             {
-                Err(unavailable())
+                unavailable()
             }
             Sent::Failed(err) => Err(self.client_err(&err)),
             Sent::Stopped => Err(worker_stopped()),
@@ -272,13 +279,19 @@ impl McpServer {
 
     /// The scenes this assistant may see, and for each that sets a device no longer in the
     /// hub, those devices' paths (by scene id).
-    async fn scenes(&self) -> Result<(Vec<Value>, Value), Value> {
+    async fn scenes(&self, inventory: &crate::index::Inventory) -> Result<(Vec<Value>, Value), Value> {
         let payload = self.manage(SCENE_LIST, json!({}), "Scenes",None).await?;
-        let scenes = payload
+        let mut scenes = payload
             .get("scenes")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        // Stored scene ids cannot contain a colon. Keep integration paths private
+        // and resolve the selected id against this same scoped snapshot on recall.
+        scenes.extend(inventory.integration_scenes.iter().map(|scene| json!({
+            "id": format!("integration:{}", scene.id), "name": scene.name,
+            "source": "integration", "room": scene.room, "room_id": scene.room_id,
+        })));
         Ok((scenes, payload.get("gone").cloned().unwrap_or(Value::Null)))
     }
 
@@ -320,11 +333,14 @@ impl McpServer {
             Ok(list) => list,
             Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
         };
-        let (scenes, gone) = match self.scenes().await {
+        let (scenes, gone) = match self.scenes(&inventory).await {
             Ok(found) => found,
             Err(result) => return JsonRpcResponse::ok(id, result),
         };
         let project = |s: &Value| {
+            if s["source"] == "integration" {
+                return s.clone();
+            }
             let mut item = json!({
                 "id": s.get("id"),
                 "name": display_name(s),
@@ -379,17 +395,14 @@ impl McpServer {
             .iter()
             .filter(|s| {
                 filter.room.as_deref().is_none_or(|room| {
-                    s["entries"].as_array().into_iter().flatten().any(|entry| {
-                        entry["target_path"]
-                            .as_str()
-                            .and_then(|p| inventory.get(p))
-                            .is_some_and(|d| {
-                                [d.room.as_deref(), d.room_id.as_deref()]
-                                    .into_iter()
-                                    .flatten()
-                                    .any(|r| find::normalize(r) == find::normalize(room))
-                            })
-                    })
+                    let matches = |name: Option<&str>, id: Option<&str>| {
+                        [name, id].into_iter().flatten().any(|r| find::normalize(r) == find::normalize(room))
+                    };
+                    matches(s["room"].as_str(), s["room_id"].as_str())
+                        || s["entries"].as_array().into_iter().flatten().any(|entry| {
+                            entry["target_path"].as_str().and_then(|p| inventory.get(p))
+                                .is_some_and(|d| matches(d.room.as_deref(), d.room_id.as_deref()))
+                        })
                 })
             })
             .map(project)
@@ -408,7 +421,11 @@ impl McpServer {
         let Ok(args) = serde_json::from_value::<Activation>(args) else {
             return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a scene name or id, optional dry_run and one event id.", None);
         };
-        let (scenes, _) = match self.scenes().await {
+        let inventory = match self.index.read().await {
+            Ok(list) => list,
+            Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
+        };
+        let (scenes, _) = match self.scenes(&inventory).await {
             Ok(found) => found,
             Err(result) => return JsonRpcResponse::ok(id, result),
         };
@@ -419,18 +436,29 @@ impl McpServer {
         let scene_id = scene.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
         let name = display_name(scene);
         let what = format!("Activating the scene {name}");
+        let integration = scene_id.strip_prefix("integration:")
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .and_then(|id| inventory.integration_scenes.iter().find(|s| s.id == id));
+        let (path, schema, payload) = match integration {
+            Some(s) => (Ok(s.path.clone()), "scene@1", json!({"active":true})),
+            None => (Path::new(ROUTINES_PATH), SCENE_ACTIVATE, json!({"id":scene_id})),
+        };
+        let (Ok(path), Ok(schema)) = (path, SchemaName::parse(schema)) else {
+            return JsonRpcResponse::ok(id, worker_stopped());
+        };
+        let activation = SubmitRequestBody {
+            path, schema, payload, deadline_ms:30_000, caused_by:args.caused_by.map(EventId),
+        };
+        let recall = integration.map(|s| (s.id, json!({
+            "target":scene, "schema":activation.schema, "payload":activation.payload
+        })));
         if args.dry_run {
-            // Check this token's exact activation scope before asking the
-            // read-only directory operation to project the stored members.
-            let (Ok(path), Ok(schema)) = (Path::new(ROUTINES_PATH), SchemaName::parse(SCENE_ACTIVATE)) else {
-                return JsonRpcResponse::ok(id,worker_stopped());
-            };
-            let activation = SubmitRequestBody {
-                path,schema,payload:json!({"id":scene_id}),deadline_ms:30_000,
-                caused_by:args.caused_by.map(EventId),
-            };
+            // Check this token's exact activation scope before projecting any members.
             match self.client.preview_request(&activation).await {
                 Err(err) => return JsonRpcResponse::ok(id,self.client_err(&err)),
+                Ok(plan) if integration.is_some_and(|s| s.id != plan.revision.thing_id.id) => {
+                    return JsonRpcResponse::ok(id, denied_result(&what));
+                }
                 Ok(plan) => match plan.admission(false) {
                     Err(reason) => return JsonRpcResponse::ok(id,outcomes::refusal(reason,&plan,
                         json!({"scene":scene_id}),&what,None)),
@@ -438,7 +466,12 @@ impl McpServer {
                         "outcome":ActionOutcome::DryRunPreview,"would_apply":[],
                         "excluded":[{"scene":scene_id,"reason":"approval_required"}]
                     }))),
-                    Ok(false) => {}
+                    Ok(false) => if let Some((_, change)) = recall {
+                        return JsonRpcResponse::ok(id, tool_ok(&json!({
+                            "status":"preview","outcome":ActionOutcome::DryRunPreview,
+                            "would_apply":[change],"excluded":[]
+                        })));
+                    },
                 },
             }
             let reply = self.manage(SCENE_LIST,json!({"preview_activation":activation.payload}),&what,args.caused_by).await;
@@ -458,8 +491,17 @@ impl McpServer {
             };
             return JsonRpcResponse::ok(id,result);
         }
+        if let Some((expected, change)) = recall {
+            let result = match self.submit_request(activation, Some(expected), &what).await {
+                Ok(_) => tool_ok(&json!({
+                    "status":"ok","outcome":ActionOutcome::Applied,"applied":[change],"excluded":[]
+                })),
+                Err(problem) => problem,
+            };
+            return JsonRpcResponse::ok(id, result);
+        }
         match self
-            .manage(SCENE_ACTIVATE, json!({ "id": scene_id }), &what, args.caused_by)
+            .manage(SCENE_ACTIVATE, activation.payload, &what, args.caused_by)
             .await
         {
             Ok(result) => {

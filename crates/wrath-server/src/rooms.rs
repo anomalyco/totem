@@ -376,7 +376,7 @@ async fn prepare(
         Ok(layout) => layout,
         Err(err) => return Err(refused(&err, store).await.into_response()),
     };
-    let (devices, _) = crate::session_devices(session, &layout).map_err(IntoResponse::into_response)?;
+    let devices = crate::session_devices(session, &layout).map_err(IntoResponse::into_response)?.devices;
     let placements: Vec<_> = devices.iter().map(crate::devices::placement_of).collect();
     let listed = rooms::list_rooms(&layout, &placements);
     let room_error = |err| layout_error(err, "room").into_response();
@@ -411,7 +411,7 @@ async fn prepare(
             } else if let Change::Move(_, body) = change {
                 rooms::assign_room(&mut layout, &listed, path, body.room.flatten().as_deref()).map_err(room_error)?;
             }
-            let device = crate::session_devices(session, &layout).map_err(IntoResponse::into_response)?.0
+            let device = crate::session_devices(session, &layout).map_err(IntoResponse::into_response)?.devices
                 .into_iter().find(|d| d.path.as_str() == path).ok_or_else(unknown)?;
             Json(DeviceResponse { device }).into_response()
         }

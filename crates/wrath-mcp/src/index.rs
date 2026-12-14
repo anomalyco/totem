@@ -17,13 +17,16 @@ const LIVENESS: [&str; 4] = ["liveness", "last_seen", "evaluated_at", "missed_in
 #[derive(Default, Clone)]
 pub(crate) struct Inventory {
     pub devices: Vec<Device>,
+    pub integration_scenes: Vec<wrath_protocol::IntegrationScene>,
     policies: HashMap<Uuid, DevicePolicy>,
     by_path: HashMap<String, usize>,
 }
 
 impl Inventory {
     pub fn new(mut response: DevicesResponse) -> Result<Self, ClientError> {
-        if response.devices.len() > MAX_DEVICES || response.policies.len() > MAX_DEVICES {
+        if response.devices.len() > MAX_DEVICES || response.policies.len() > MAX_DEVICES
+            || response.integration_scenes.len() > MAX_DEVICES
+        {
             // A truncated set could turn an ambiguous name into a unique match.
             return Err(ClientError::Decode("The device index is full.".into()));
         }
@@ -36,6 +39,7 @@ impl Inventory {
             .collect();
         Ok(Self {
             devices: response.devices,
+            integration_scenes: response.integration_scenes,
             policies: response.policies.into_iter().map(|p| (p.id, p)).collect(),
             by_path,
         })
@@ -153,6 +157,7 @@ impl Inventory {
             device.kind,
             Some(&policy.readings),
             device.not_answering_since_ms,
+            wrath_routines::names::stateless_button(device.capabilities.iter().map(|s| s.as_str())),
         );
         for key in LIVENESS {
             if let Some(value) = device.state.remove(key) {

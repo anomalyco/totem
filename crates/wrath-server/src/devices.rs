@@ -99,7 +99,6 @@ fn channels_by_device(records: &[ThingRecord]) -> BTreeMap<String, Vec<u32>> {
 /// Whether a registered Thing should be listed as a device at all.
 pub fn is_device(record: &ThingRecord) -> bool {
     wrath_routines::names::listed_device(record.primary_path.as_str(), all_schemas(record))
-
 }
 
 fn all_schemas(record: &ThingRecord) -> impl Iterator<Item = &str> {
@@ -313,7 +312,12 @@ fn derive_listed_device(
     layout: &HomeLayout,
 ) -> Device {
     let kind = derive_kind(record);
-    let reading = wrath_protocol::readings::project(kind, retained, not_answering_since);
+    let reading = wrath_protocol::readings::project(
+        kind,
+        retained,
+        not_answering_since,
+        wrath_routines::names::stateless_button(all_schemas(record)),
+    );
 
     let mut capabilities: Vec<SchemaName> = record
         .schemas_emitted
@@ -357,6 +361,40 @@ fn wire_source(source: rooms::RoomSource) -> RoomSource {
     }
 }
 
+fn named_layout(records: &[ThingRecord], retained: &RetainedState, layout: &HomeLayout) -> HomeLayout {
+    let mut layout = layout.clone();
+    layout.group_names = Some(records.iter().filter_map(|record| {
+        let path = record.primary_path.as_str();
+        let name = retained_name(retained.get(&record.thing_id)?)?;
+        (rooms::suggested_room_path(None, path).as_deref() == Some(path))
+            .then(|| (path.to_owned(), name.to_owned()))
+    }).collect());
+    layout
+}
+
+/// Use the same scoped name facts and room assignments as the device directory.
+pub(crate) fn integration_scenes(
+    records: &[ThingRecord],
+    retained: &RetainedState,
+    layout: &HomeLayout,
+) -> Vec<wrath_protocol::IntegrationScene> {
+    let layout = named_layout(records, retained, layout);
+    let scene = wrath_adapter_sdk::schemas::scene();
+    records.iter()
+        .filter(|r| r.schemas_accepted.contains(&scene))
+        .map(|r| {
+            let placement = rooms::place(r.primary_path.as_str(), r.owner.as_ref().map(|o| o.as_str()), &layout);
+            wrath_protocol::IntegrationScene {
+                id: r.thing_id.id,
+                path: r.primary_path.clone(),
+                name: display_name(r, retained.get(&r.thing_id), &BTreeMap::new()),
+                room: placement.room_name().map(str::to_owned),
+                room_id: placement.room_id().map(str::to_owned),
+            }
+        })
+        .collect()
+}
+
 /// Derives every device among `records`, sorted by room (devices in no room last), then name,
 /// then path. `integrations` holds the ids of the integrations the hub runs (see
 /// [`integration_id_for_owner`]) and `layout` what the person set.
@@ -368,13 +406,7 @@ pub fn derive_devices(
     layout: &HomeLayout,
 ) -> Vec<Device> {
     let channels = channels_by_device(records);
-    let mut layout = layout.clone();
-    layout.group_names = Some(records.iter().filter_map(|record| {
-        let path = record.primary_path.as_str();
-        let name = retained_name(retained.get(&record.thing_id)?)?;
-        (rooms::suggested_room_path(None, path).as_deref() == Some(path))
-            .then(|| (path.to_owned(), name.to_owned()))
-    }).collect());
+    let layout = named_layout(records, retained, layout);
     let mut devices: Vec<Device> = records
         .iter()
         .filter(|record| is_device(record))
@@ -1033,6 +1065,37 @@ mod tests {
         assert_eq!(a.state["mean"], json!(51.0));
         let empty = device(&aggregate, &[("derived.aggregate", json!({"count": 0, "sum": 0.0, "sources": {}}))]);
         assert_eq!(empty.summary, "No readings yet");
+    }
+
+    #[test]
+    fn a_button_needs_no_retained_press_to_be_ready() {
+        let button = record("/bridge/remote", &["button@1", "battery@1", "name@1"], &["identify.request@1"], None);
+        let idle = device(&button, &[]);
+        assert!(idle.available);
+        assert_eq!(idle.summary, "Ready");
+        let charged = device(&button, &[("battery", json!({"level":80}))]);
+        assert_eq!(charged.summary, "Ready");
+        assert_eq!(charged.state["battery_percent"], 80.0);
+        assert_eq!(device(&button, &[("availability", json!({"status":"down"}))]).summary, "Offline");
+    }
+
+    #[test]
+    fn integration_scenes_have_room_names_without_adding_hardware() {
+        let scene = record("/bridge/rooms/caf/scenes/dim", &["scene@1", "name@1", "availability@1"], &["scene@1"], None);
+        let light = record("/bridge/rooms/caf", &["switch@1", "name@1"], &["switch@1"], None);
+        let retained = RetainedState::from([
+            (scene.thing_id, facts(&[("name", json!({"name":"Evening"}))])),
+            (light.thing_id, facts(&[("name", json!({"name":"Café"}))])),
+        ]);
+        let records = [scene, light];
+        let devices = derive_devices(&records, &retained, &NotAnswering::new(), &[], &HomeLayout::EMPTY);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "Café");
+        let scenes = integration_scenes(&records, &retained, &HomeLayout::EMPTY);
+        assert_eq!(scenes.len(), 1);
+        assert_eq!(scenes[0].room.as_deref(), Some("Café"));
+        assert_eq!(scenes[0].name, "Evening");
+        assert!(is_device(&record("/bridge/panel", &["scene@1", "switch@1"], &[], None)));
     }
 
     #[test]

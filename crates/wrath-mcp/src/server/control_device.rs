@@ -33,21 +33,36 @@ impl McpServer {
         let deadline_ms =
             clamp_deadline_ms(parsed.deadline_ms.or(parsed.timeout_ms).unwrap_or(5_000));
         let what = format!("This request to {}", device_words(&path));
-        let (asked_path, asked_schema) = (path.clone(), schema.clone());
+        let body = SubmitRequestBody {
+            path, schema, payload: parsed.payload, deadline_ms, caused_by: parsed.caused_by.map(EventId),
+        };
+        let result = match self.submit_request(body, None, &what).await {
+            Ok(reply) if matches!(reply.outcome.kind, EventKind::Response { .. }) => tool_ok(&json!({
+                "status": "ok",
+                "correlation_id": reply.correlation_id,
+                "outcome": reply.outcome,
+            })),
+            Ok(reply) => tool_ok(&reply),
+            Err(problem) => problem,
+        };
+        JsonRpcResponse::ok(id, result)
+    }
 
-        let sent = self
-            .send_watching(SubmitRequestBody {
-                path, schema, payload:parsed.payload, deadline_ms, caused_by:parsed.caused_by.map(EventId)
-            }, None, None)
-            .await;
+    pub(super) async fn submit_request(
+        &self,
+        body: SubmitRequestBody,
+        expected: Option<Uuid>,
+        what: &str,
+    ) -> Result<Box<RequestResponse>, Value> {
+        let (asked_path, asked_schema) = (body.path.clone(), body.schema.clone());
+        let sent = self.send_watching(body, expected, None).await;
         let result = match sent {
             Sent::Reply(reply) => match &reply.outcome.kind {
                 EventKind::Rejection { reason, .. } => {
                     if matches!(reason, RejectionReason::Timeout) {
                         let (name, kind) = self.target_name_and_kind(&asked_path, &asked_schema).await;
                         if let Some(slow) = SlowChange::of(kind) {
-                            return JsonRpcResponse::ok(
-                                id,
+                            return Err(
                                 tool_error(&json!({
                                     "status": "not_confirmed",
                                     "message": slow.may_still_be_going(&name),
@@ -59,7 +74,7 @@ impl McpServer {
                     tool_error(&json!({
                         "status": rejection_status(reason),
                         "message": refusal_for(&asked_path, &asked_schema, reason)
-                            .unwrap_or_else(|| rejection_message(reason, &what)),
+                            .unwrap_or_else(|| rejection_message(reason, what)),
                         "correlation_id": reply.correlation_id,
                     }))
                 }
@@ -83,26 +98,21 @@ impl McpServer {
                         }))
                     }
                 }
-                EventKind::Response { .. } => tool_ok(&json!({
-                    "status": "ok",
-                    "correlation_id": reply.correlation_id,
-                    "outcome": reply.outcome,
-                })),
-                _ => tool_ok(&reply),
+                _ => return Ok(reply),
             },
-            Sent::Pending { approval_id } => pending_result(approval_id, &what),
+            Sent::Pending { approval_id } => pending_result(approval_id, what),
             Sent::Denied => match refusal_for(
                 &asked_path,
                 &asked_schema,
                 &RejectionReason::Denied { detail: String::new() },
             ) {
                 Some(message) => tool_error(&json!({ "status": "denied", "message": message })),
-                None => denied_result(&what),
+                None => denied_result(what),
             },
             Sent::Failed(err) => self.client_err(&err),
             Sent::Stopped => worker_stopped(),
         };
-        JsonRpcResponse::ok(id, result)
+        Err(result)
     }
 
     /// Submits a request as this assistant and watches for the hub asking a person to

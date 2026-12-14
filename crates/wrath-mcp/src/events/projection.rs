@@ -443,8 +443,8 @@ pub(super) fn classify_event(
         return out;
     }
 
-    // Skip non-device system/internal paths and schemas.
-    if is_non_device_path(event.path.as_str()) || is_internal_schema(family) {
+    // A scene recall updates the scene resource, not the device stream.
+    if !is_device_report(event) {
         return out;
     }
 
@@ -607,7 +607,8 @@ pub(super) fn matching_resource_uris(
             ResourceUri::Paths => is_new_path || family.starts_with("thing."),
             ResourceUri::Schemas => family.starts_with("schema."),
             ResourceUri::Access | ResourceUri::Grants => family.starts_with("grant."),
-            ResourceUri::Scenes => family.starts_with("scene.") || path_str == "/adapters/flow",
+            ResourceUri::Scenes => family == "scene" || family.starts_with("scene.")
+                || path_str == "/adapters/flow" || layout || family == "name",
         };
         if hit {
             matched.push(res.as_uri());

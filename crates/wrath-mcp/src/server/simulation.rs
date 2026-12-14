@@ -50,6 +50,23 @@ fn sim_prompt_injection_taint_chains() {
 }
 
 #[test]
+fn sim_same_named_scenes_need_a_single_target() {
+    run(Fixture::Home, |mut s| async move {
+        let ambiguous = s.call("activate_scene", json!({"scene":"Reading"})).await;
+        assert_eq!(ambiguous["code"], "unknown_scene", "{ambiguous}");
+        assert!(s.home().commands.is_empty());
+        let page = s.call("list_scenes", json!({"room":"Room 12"})).await;
+        assert_eq!(page["total_matched"], 1, "{page}");
+        let chosen = &page["scenes"][0];
+        let reply = s.call("activate_scene", json!({"scene":chosen["id"]})).await;
+        assert_eq!(reply["applied"][0]["target"], *chosen, "{reply}");
+        assert_eq!(s.home().commands.len(), 1);
+        assert_eq!(s.home().commands[0].thing_id.id, s.home().id(12));
+        s
+    });
+}
+
+#[test]
 fn sim_200_device_flood_and_cache_coherency() {
     run(Fixture::Flood, |mut s| async move {
         let mut cursor = Value::Null;

@@ -1182,12 +1182,29 @@ async fn handle_list_integrations(
     Ok(Json(IntegrationsResponse { integrations, hidden }))
 }
 
+#[derive(Default)]
+struct Directory {
+    devices: Vec<wrath_protocol::Device>,
+    records: Vec<wrath_protocol::ThingRecord>,
+    retained: devices::RetainedState,
+}
+
+/// A protected device cannot become visible through its battery or another
+/// ordinary reading, whether the caller lists paths, devices or scenes.
+fn visible_records(session: &PrincipalSession) -> Result<Vec<wrath_protocol::ThingRecord>, ApiError> {
+    let mut records = session.list_paths().map_err(ApiError::from_core)?;
+    records.retain(|record| {
+        !devices::hidden_protected_kind(record, |schema| session.may_receive(record, schema))
+    });
+    Ok(records)
+}
+
 /// Devices visible to `session`, derived from its visible Things and retained state.
 fn session_devices(
     session: &PrincipalSession,
     layout: &wrath_routines::rooms::HomeLayout,
-) -> Result<(Vec<wrath_protocol::Device>, devices::RetainedState), ApiError> {
-    let records = session.list_paths().map_err(ApiError::from_core)?;
+) -> Result<Directory, ApiError> {
+    let records = visible_records(session)?;
     let sub = session
         .subscribe(session.scope_filter(), snapshot_delivery())
         .map_err(ApiError::from_core)?;
@@ -1223,20 +1240,8 @@ fn session_devices(
                 .collect()
         })
         .unwrap_or_default();
-    let mut listed = devices::derive_devices(&records, &retained, &not_answering, &integration_ids, layout);
-    // A lock, garage door, cover, valve, alarm or printer is shown only to someone who may read
-    // what makes it one: a guest never sees one by its battery or by another everyday reading
-    // it also reports (`docs/security.md`).
-    listed.retain(|device| {
-        !devices::is_protected_kind(device.kind)
-            || records
-                .iter()
-                .find(|record| record.thing_id.id == device.id)
-                .is_some_and(|record| {
-                    devices::protected_kind_schemas(record).all(|schema| session.may_receive(record, schema))
-                })
-    });
-    Ok((listed, retained))
+    let devices = devices::derive_devices(&records, &retained, &not_answering, &integration_ids, layout);
+    Ok(Directory { devices, records, retained })
 }
 
 #[derive(serde::Deserialize)]
@@ -1252,9 +1257,13 @@ async fn handle_list_devices(
 ) -> Result<Json<DevicesResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
     let layout = rooms::current_layout(&state).await;
-    let (devices, mut retained) = session_devices(&session, &layout)?;
+    let Directory { devices, records, mut retained } = session_devices(&session, &layout)?;
+    let mut integration_scenes = Vec::new();
     let mut policies = Vec::new();
     if query.policy {
+        integration_scenes = devices::integration_scenes(&records, &retained, &layout);
+        let scene = wrath_adapter_sdk::schemas::scene();
+        integration_scenes.retain(|s| session.may_receive_at(&s.path, &scene));
         let live = if headers.contains_key(wrath_protocol::AGENT_SESSION_HEADER) {
             Some(session.list_schemas().map_err(ApiError::from_core)?.into_iter()
                 .filter(wrath_core::kernel::is_retained_schema)
@@ -1291,7 +1300,7 @@ async fn handle_list_devices(
             });
         }
     }
-    Ok(Json(DevicesResponse { devices, policies }))
+    Ok(Json(DevicesResponse { devices, policies, integration_scenes }))
 }
 
 async fn handle_list_rooms(
@@ -1305,7 +1314,7 @@ async fn handle_list_rooms(
         None => (None, Vec::new()),
     };
     Ok(Json(RoomsResponse {
-        rooms: devices::derive_rooms(&session_devices(&session, &layout)?.0, &layout),
+        rooms: devices::derive_rooms(&session_devices(&session, &layout)?.devices, &layout),
         not_loaded,
         notes,
     }))
@@ -1412,7 +1421,7 @@ async fn handle_list_approvals(
 
     let layout = rooms::current_layout(&state).await;
     let device_names: BTreeMap<_, _> = session_devices(&session, &layout)
-        .unwrap_or_default().0
+        .unwrap_or_default().devices
         .into_iter()
         .map(|device| (device.path.as_str().to_owned(), device.name))
         .collect();
@@ -2005,10 +2014,7 @@ async fn handle_list_paths(
     headers: HeaderMap,
 ) -> Result<Json<PathsResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
-    let mut paths = session.list_paths().map_err(ApiError::from_core)?;
-    // The app builds its Home from this list: a protected kind is left out for whoever the
-    // device list leaves it out for.
-    paths.retain(|record| !devices::hidden_protected_kind(record, |schema| session.may_receive(record, schema)));
+    let paths = visible_records(&session)?;
     Ok(Json(PathsResponse { paths }))
 }
 

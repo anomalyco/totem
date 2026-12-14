@@ -360,6 +360,7 @@ async fn without_a_store_rooms_are_listed_and_changes_say_not_available() {
 async fn hue_utf8_room_names_and_room_scenes_flow_through_http_devices_and_rooms() {
     let hub = start(true).await;
     let switch = SchemaName::parse("switch@1").unwrap();
+    hub.bus.schemas().register(wrath_adapter_sdk::schemas::scene_schema()).unwrap();
     let name_schema = SchemaName::parse("name@1").unwrap();
     hub.bus
         .schemas()
@@ -379,18 +380,19 @@ async fn hue_utf8_room_names_and_room_scenes_flow_through_http_devices_and_rooms
         ))
         .unwrap();
 
-    for (path, display) in [
-        ("/hue/rooms/g-strum", "Gästrum"),
-        ("/hue/rooms/g-strum/taklampa", "Taklampa"),
-        ("/hue/rooms/g-strum/scenes/dimrad", "Dimrad"),
+    let scene_path = "/hue/rooms/g-strum/scenes/dimrad";
+    for (path, display, command) in [
+        ("/hue/rooms/g-strum", "Gästrum", switch.clone()),
+        ("/hue/rooms/g-strum/taklampa", "Taklampa", switch),
+        (scene_path, "Dimrad", wrath_adapter_sdk::schemas::scene()),
     ] {
         let thing_id = hub
             .bus
             .paths()
             .register_owned(
                 Path::new(path).unwrap(),
-                vec![switch.clone(), name_schema.clone()],
-                vec![switch.clone()],
+                vec![command.clone(), name_schema.clone()],
+                vec![command],
                 hue_owner.clone(),
             )
             .unwrap();
@@ -410,17 +412,29 @@ async fn hue_utf8_room_names_and_room_scenes_flow_through_http_devices_and_rooms
     assert_eq!(lamp["room_id"], "g-strum");
     assert_eq!(lamp["name"], "Taklampa");
 
-    let scene = hub.device("/hue/rooms/g-strum/scenes/dimrad").await;
+    let plain = hub.send("GET", "/v1/devices", &hub.root, None).await;
+    assert!(plain.body.get("integration_scenes").is_none());
+    let scoped = hub.send("GET", "/v1/devices?policy=true", &hub.root, None).await;
+    assert_eq!(plain.body["devices"], scoped.body["devices"]);
+    assert!(scoped.body["devices"].as_array().unwrap().iter().all(|d| d["path"] != scene_path));
+    let scene = &scoped.body["integration_scenes"][0];
+    assert_eq!(scene["path"], scene_path);
     assert_eq!(scene["room"], "Gästrum");
     assert_eq!(scene["room_id"], "g-strum");
     assert_eq!(scene["name"], "Dimrad");
+    let names_only = hub.bus.grants().mint_stream_token(
+        &PrincipalId::root(), GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Exact(name_schema), 600,
+    ).unwrap().encode_bearer().unwrap();
+    let limited = hub.send("GET", "/v1/devices?policy=true", &names_only, None).await;
+    assert_eq!(limited.status, 200);
+    assert!(limited.body.get("integration_scenes").is_none());
 
     let rooms = hub.rooms().await;
     assert!(
         rooms
             .iter()
-            .any(|(id, name, count)| id == "g-strum" && name == "Gästrum" && *count == 3),
-        "expected Gästrum with 3 devices in GET /v1/rooms, got {rooms:?}"
+            .any(|(id, name, count)| id == "g-strum" && name == "Gästrum" && *count == 2),
+        "expected Gästrum with 2 devices in GET /v1/rooms, got {rooms:?}"
     );
     assert!(
         !rooms.iter().any(|(_, name, _)| name == "G Strum"),

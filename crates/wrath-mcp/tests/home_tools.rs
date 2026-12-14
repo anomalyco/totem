@@ -418,6 +418,10 @@ fn estimate(frame: &wrath_mcp::JsonRpcResponse) -> usize {
 async fn compact_discovery_budget_and_stable_pages() {
     let home = start_home().await;
     let owner = PrincipalId::new("/adapters/demo").unwrap();
+    home.bus.schemas().register(Schema::new(schema("scene@1"), json!({})).with_retained(true)).unwrap();
+    home.bus.paths().register_owned(
+        p("/home/den/scenes/reading"), vec![schema("scene@1")], vec![schema("scene@1")], owner.clone(),
+    ).unwrap();
     for i in 0..198 {
         let path = p(&format!("/home/room-{}/lamp-{i}", i % 16));
         home.bus.paths().register_owned(path, vec![schema("switch@1")], vec![schema("switch@1")], owner.clone()).unwrap();
@@ -441,6 +445,14 @@ async fn compact_discovery_budget_and_stable_pages() {
         body = call(&assistant, "list_devices", json!({"cursor":cursor})).await.1;
     }
     assert_eq!(ids.len(),200);
+    // This hub has no routines engine. The integration is visible, but the
+    // assistant's lamp grant does not authorize recalling the scene.
+    let (failed, scenes) = call(&assistant, "list_scenes", json!({})).await;
+    assert!(!failed, "{scenes}");
+    assert_eq!(scenes["scenes"][0]["name"], "Reading", "{scenes}");
+    let (failed, refused) = call(&assistant, "activate_scene", json!({"scene":"Reading"})).await;
+    assert!(failed, "{refused}");
+    assert_eq!(refused["status"], "denied", "{refused}");
     assert_eq!(call(&assistant, "list_devices", json!({"cursor":"not-a-page"})).await.1["code"],"invalid_cursor");
     let one = call(&assistant,"list_devices",json!({"query":"ceiling","kind":"switch","room":"Living Room",
         "has_issue":false,"overridden":false,"available":true,"hazard":"normal","limit":0,"include_actions":true})).await.1;

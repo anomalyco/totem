@@ -177,6 +177,7 @@ const LIGHTS: [&str; 6] = ["/house/a", "/house/b", "/house/c", "/house/d", "/hou
 /// The devices of the simulated house: `(path, the kinds it reports and takes, protected)`.
 fn house() -> Vec<(&'static str, Vec<&'static str>, bool)> {
     let mut devices = vec![
+        ("/house/rooms/den/scenes/read", vec!["scene@1"], false),
         ("/house/lamp", vec!["switch@1", "brightness@1"], false),
         ("/house/thermostat", vec!["thermostat@1"], false),
         ("/house/front-door", vec!["lock@1"], true),
@@ -607,10 +608,27 @@ async fn scene_undo_compares_each_light_and_restores_both_settings() {
     let bus = daemon.bus();
     let id = |path| bus.paths().resolve(&p(path)).unwrap();
     let state = |path,name| bus.retained_event(id(path),&schema(name)).unwrap().payload;
+    let integration = "/house/rooms/den/scenes/read";
+    let inventory = call(&assistant, "list_devices", json!({"query":"Read"})).await;
+    assert_eq!(inventory["total_matched"], 0, "{inventory}");
+    let den = call(&assistant, "list_scenes", json!({"room":"Den"})).await;
+    let read = &den["scenes"][0];
+    assert_eq!(read["name"], "Read", "{den}");
+    assert_eq!(read["source"], "integration");
+    assert_eq!(call(&assistant, "get_scene", json!({"scene":read["id"]})).await, *read);
+    let plan = call(&assistant, "activate_scene", json!({"scene":"Read","dry_run":true})).await;
+    assert_eq!(plan["would_apply"][0]["schema"], "scene@1", "{plan}");
+    assert!(bus.retained_event(id(integration), &schema("scene@1")).is_none());
+    let activated = call(&assistant, "activate_scene", json!({"scene":read["id"]})).await;
+    assert_eq!(activated["status"], "ok", "{activated}");
+    assert_eq!(activated["outcome"], "applied");
+    assert_eq!(activated["applied"], plan["would_apply"]);
+    assert_eq!(state(integration, "scene@1"), json!({"active":true}));
     let saved = call(&assistant, "get_scene", json!({"scene":"Everything"})).await;
     let listed = call(&assistant, "list_scenes", json!({"include_members":true})).await;
     assert_eq!(saved["id"], SCENE, "{saved}");
-    assert_eq!(saved, listed["scenes"][0]);
+    let scenes = listed["scenes"].as_array().unwrap();
+    assert!(scenes.contains(&saved) && scenes.contains(read), "{listed}");
     let contents = assistant
         .handle_raw_message(
             &json!({"jsonrpc":"2.0","id":1,

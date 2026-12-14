@@ -1,7 +1,7 @@
 use super::*;
 use rand_core::{RngCore, SeedableRng};
 use schemas::home_safety::*;
-use wrath_protocol::{CommandPolicy, Device, DevicePolicy, DevicesResponse};
+use wrath_protocol::{CommandPolicy, Device, DevicePolicy, DevicesResponse, IntegrationScene};
 
 impl SimWorld {
     pub fn new(seed: u64, fixture: Fixture) -> Self {
@@ -69,6 +69,7 @@ impl SimWorld {
 
         let schemas = [
             schemas::switch_schema(),
+            schemas::scene_schema(),
             schemas::brightness_schema(),
             schemas::color_temp_schema(),
             schemas::thermostat_schema(),
@@ -93,6 +94,7 @@ impl SimWorld {
         let count = match self.fixture {
             Fixture::Flood => 220,
             Fixture::Stream => 1,
+            Fixture::Home => 13,
             _ => 11,
         };
         for i in 0..count {
@@ -106,6 +108,7 @@ impl SimWorld {
                 (_, 8) => ("Door".into(), Lock, vec!["lock@1", "switch@1"]),
                 (_, 9) => ("Heat".into(), Thermostat, vec!["thermostat@1"]),
                 (_, 10) => ("Blind".into(), Cover, vec!["cover@1"]),
+                (_, 11 | 12) => ("Reading".into(), Other, vec!["scene@1"]),
                 _ => (
                     format!("Lamp {}", i + 1),
                     Light,
@@ -289,7 +292,19 @@ impl SimWorld {
         self.fetches += 1;
         let mut devices = vec![];
         let mut policies = vec![];
+        let mut integration_scenes = vec![];
         for (i, thing) in self.things.iter().enumerate() {
+            let room = Some(format!("Room {}", i % 16));
+            if thing.schemas == [schemas::scene()] {
+                integration_scenes.push(IntegrationScene {
+                    id: thing.id.id,
+                    path: thing.path.clone(),
+                    name: thing.name.clone(),
+                    room,
+                    room_id: None,
+                });
+                continue;
+            }
             let mut readings = std::collections::BTreeMap::new();
             let mut commands = vec![];
             for name in &thing.schemas {
@@ -335,14 +350,14 @@ impl SimWorld {
                     plan,
                 });
             }
-            let state = wrath_protocol::readings::project(thing.kind, Some(&readings), None);
+            let state = wrath_protocol::readings::project(thing.kind, Some(&readings), None, false);
             devices.push(Device {
                 id: thing.id.id,
                 path: thing.path.clone(),
                 name: thing.name.clone(),
                 user_name: None,
                 own_name: thing.name.clone(),
-                room: Some(format!("Room {}", i % 16)),
+                room,
                 room_id: None,
                 room_source: None,
                 integration: "radio".into(),
@@ -364,6 +379,6 @@ impl SimWorld {
                 commands,
             });
         }
-        DevicesResponse { devices, policies }
+        DevicesResponse { devices, policies, integration_scenes }
     }
 }

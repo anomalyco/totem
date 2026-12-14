@@ -241,6 +241,19 @@ pub struct DevicesResponse {
     /// Effective command gates by UUID, for callers requesting policy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policies: Vec<DevicePolicy>,
+    /// Separate recall targets for policy clients. Never counted as devices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integration_scenes: Vec<IntegrationScene>,
+}
+
+/// A scene whose settings live in its integration, outside the hub's scene store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct IntegrationScene {
+    pub id: Uuid,
+    pub path: Path,
+    pub name: String,
+    pub room: Option<String>,
+    pub room_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]

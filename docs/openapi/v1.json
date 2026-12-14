@@ -980,6 +980,13 @@
             },
             "type": "array"
           },
+          "integration_scenes": {
+            "description": "Separate recall targets for policy clients. Never counted as devices.",
+            "items": {
+              "$ref": "#/components/schemas/IntegrationScene"
+            },
+            "type": "array"
+          },
           "policies": {
             "description": "Effective command gates by UUID, for callers requesting policy.",
             "items": {
@@ -2110,6 +2117,39 @@
         "required": [
           "running",
           "failed"
+        ],
+        "type": "object"
+      },
+      "IntegrationScene": {
+        "description": "A scene whose settings live in its integration, outside the hub's scene store.",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "$ref": "#/components/schemas/Path"
+          },
+          "room": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "name"
         ],
         "type": "object"
       },

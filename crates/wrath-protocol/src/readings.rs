@@ -22,12 +22,13 @@ pub fn project(
     kind: DeviceKind,
     retained: Option<&BTreeMap<String, Value>>,
     not_answering_since: Option<i64>,
+    stateless_button: bool,
 ) -> Reading {
     let mut facts = Facts {
         source: Source::Snapshot(retained),
         fields: None,
     };
-    render(kind, &mut facts, not_answering_since)
+    render(kind, &mut facts, not_answering_since, stateless_button)
 }
 
 /// Keep just the fields used by the device model. Inspect families separately:
@@ -51,7 +52,7 @@ pub fn input(kind: DeviceKind, family: &str, payload: &Value) -> Option<Value> {
         source: Source::Report(family, payload),
         fields: Some(&mut fields),
     };
-    render(kind, &mut facts, None);
+    render(kind, &mut facts, None, false);
     // Repeated advertised bounds do not represent a policy change.
     for key in ["min", "max"] {
         facts.num(family, key);
@@ -59,7 +60,12 @@ pub fn input(kind: DeviceKind, family: &str, payload: &Value) -> Option<Value> {
     (!fields.is_empty()).then_some(Value::Object(fields))
 }
 
-fn render(kind: DeviceKind, facts: &mut Facts<'_>, not_answering_since: Option<i64>) -> Reading {
+fn render(
+    kind: DeviceKind,
+    facts: &mut Facts<'_>,
+    not_answering_since: Option<i64>,
+    stateless_button: bool,
+) -> Reading {
     let mut projection = Projection::new();
     match kind {
         DeviceKind::Light => project_light(facts, &mut projection),
@@ -79,11 +85,11 @@ fn render(kind: DeviceKind, facts: &mut Facts<'_>, not_answering_since: Option<i
     project_group(facts, &mut projection);
     project_helpers(facts, &mut projection);
     // Sensors lead with their readings; other kinds only add hazards, power and low battery.
-    let lead = matches!(kind, DeviceKind::Sensor | DeviceKind::Other);
+    let lead = !stateless_button && matches!(kind, DeviceKind::Sensor | DeviceKind::Other);
     project_readings(facts, &mut projection, lead);
 
     let offline = reports_offline(facts);
-    let available = !facts.is_empty() && !offline && not_answering_since.is_none();
+    let available = (stateless_button || !facts.is_empty()) && !offline && not_answering_since.is_none();
     // What it said before it stopped answering is not its state now, and nothing it offers can
     // be done until it answers.
     if not_answering_since.is_some() {
@@ -94,7 +100,8 @@ fn render(kind: DeviceKind, facts: &mut Facts<'_>, not_answering_since: Option<i
     } else if offline {
         "Offline".to_owned()
     } else if projection.parts.is_empty() {
-        NO_DATA.to_owned()
+        // A button has no resting value to retain.
+        if stateless_button { "Ready" } else { NO_DATA }.to_owned()
     } else {
         projection.parts.join(", ")
     };
@@ -923,5 +930,5 @@ fn reports_offline(facts: &mut Facts<'_>) -> bool {
     facts.bool("camera.status", "online") == Some(false)
         || facts
             .str("availability", "status")
-            .is_some_and(|status| status.eq_ignore_ascii_case("down"))
+            .is_some_and(|status| ["down", "offline", "stale"].iter().any(|s| status.eq_ignore_ascii_case(s)))
 }
