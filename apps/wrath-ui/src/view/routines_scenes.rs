@@ -1,19 +1,19 @@
 //! Scenes sub-view: save how the home is set right now, then bring it back in one tap.
 //!
 //! A new scene needs no form: the hub numbers each one, so the button only has to say "save
-//! what is true now". Every row opens the scene, which lists each device and the setting
+//! what is true now". Each saved row opens the scene, which lists each device and the setting
 //! `Activate` restores, so nothing changes unseen. Opening a row never activates anything.
 //! Renaming and replacing a scene's settings are separate, labelled actions: a rename keeps the
 //! settings, and replacing them keeps the name.
 
 use rune::{Align, Color, El, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::routine_edit::RoutineMsg;
 use crate::state::{Msg, SceneEntryView, SceneInspector, SceneSummary, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
-use crate::view::{ty_device_title, ty_mono_strong, ty_overline, ty_section_title};
+use crate::view::{Kit, ty_device_title, ty_mono_strong, ty_overline, ty_section_title};
 
 /// Scenes body: a short explainer with the capture action, the open inspector, and the list.
 pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
@@ -27,7 +27,73 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         pane = pane.child(scene_inspector_card(s, k, dark, &s.scene_inspector));
     }
 
-    pane.child(scenes_card(s, k, dark))
+    let integrations = integration_scenes(s, k, dark, None);
+    if !s.scenes.is_empty() || integrations.is_none() {
+        pane = pane.child(scenes_card(s, k, dark));
+    }
+    pane.children(integrations)
+}
+
+/// Integration scenes are recalled in place. Only captured scenes have editable settings.
+pub(super) fn integration_scenes(s: &State, k: &Kit, dark: bool, room: Option<&str>) -> Option<El> {
+    use crate::devices::command::DeviceAction;
+    use super::controls_devices;
+
+    let mut scenes = Vec::new();
+    for thing in &s.things {
+        if !thing.schemas_accepted.iter().any(|schema| schema == "scene@1") {
+            continue;
+        }
+        let room_id = s.room_id_for(thing);
+        let label = room_id.as_deref().map(|id| s.room_name(id));
+        if let Some(key) = room
+            && room_id.as_deref() != Some(key)
+            && !label.as_deref().is_some_and(|name| wrath_routines::same_name::same(name, key))
+        {
+            continue;
+        }
+        let path = &thing.primary_path;
+        let name = s.latest_value(path, "name@1")
+            .and_then(|v| v["name"].as_str()).map(str::trim).filter(|name| !name.is_empty())
+            .map_or_else(|| s.own_device_name(path), str::to_owned);
+        scenes.push((label, name, path));
+    }
+    if scenes.is_empty() {
+        return None;
+    }
+    scenes.sort_by_cached_key(|(label, name, _)| (label.as_deref().unwrap_or("").to_lowercase(), name.to_lowercase()));
+    let mut card = col().key("integration-scenes-card").w_full()
+        .fill(k.c.layer_01).radius(14.0).border(1.0, k.c.border_muted);
+    for (label, name, path) in scenes {
+        let pending = s.devices.pending_label(path);
+        let active = s.latest_value(path, "scene@1").is_some_and(|v| v["active"] == true);
+        let title = match label.filter(|_| room.is_none()) {
+            Some(room) => wrath_routines::rooms::room_and_name(&room, &name),
+            None => name,
+        };
+        card = card.child(
+            row().key(format!("integration-scene-{path}"))
+                .w_full().center_y().gap(12.0).px(16.0).py(8.0)
+                .child(text(&title).font(ty_device_title()).color(k.c.text_base)
+                    .grow(1.0).min_w(0.0).truncate())
+                .children((active && pending.is_none()).then(|| {
+                    text("Active").font(k.ty.text_xsmall).color(k.c.text_muted)
+                }))
+                .child(pill_action_button_compact(
+                    k, dark, format!("integration-activate-{path}"),
+                    pending.as_deref().unwrap_or("Activate"), None, false,
+                    pending.is_some() || s.showing_stale_state(),
+                    controls_devices::send(path, DeviceAction::ActivateScene),
+                ).label(format!("Activate {title}"))),
+        );
+        if let Some(failure) = s.devices.failures.get(path) {
+            card = card.child(controls_devices::failure_line(k, dark, path, failure));
+        }
+    }
+    let heading = if room.is_some() { "Scenes" } else { "From integrations" };
+    Some(col().key("integration-scenes").w_full().gap(8.0)
+        .child(text(heading).font(ty_section_title()).color(k.c.text_base))
+        .child(card))
 }
 
 /// Title, one-line explainer and the primary capture button.

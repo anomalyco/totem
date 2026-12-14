@@ -150,6 +150,45 @@ fn rooms_come_from_the_hub_with_no_room_last_and_no_integration_named_as_a_room(
 }
 
 #[test]
+fn integration_scenes_are_actions_in_their_room_and_in_scenes_never_device_rows() {
+    use crate::devices::{command::DeviceAction, ui::DeviceMsg};
+    use crate::state::{RoutinesTab, Section};
+
+    let mut s = loaded();
+    let count = s.home_things_count();
+    let path = "/bridge/rooms/kitchen/scenes/read";
+    let mut scene = thing("scene", path, "/adapters/bridge");
+    scene.schemas_emitted = vec!["name@1".into(), "scene@1".into(), "availability@1".into()];
+    scene.schemas_accepted = vec!["scene@1".into()];
+    s.things.push(scene);
+    apply_name_fact(&mut s, path, &json!({"name":"Reading time"}));
+    s.refresh_room_index();
+    assert_eq!(s.home_things_count(), count);
+    assert_eq!(s.devices_in_room(Some("kitchen")).len(), 2);
+    s.selected_room = Some("kitchen".into());
+    s.section = Section::Home;
+    let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(rt.a11y_json().contains("Activate Reading time"));
+    rt.state.selected_room = None;
+    rt.invalidate();
+    rt.frame(0.1);
+    assert!(rt.find("integration-scenes").is_none());
+    rt.state.section = Section::Routines;
+    rt.state.routines_tab = RoutinesTab::Scenes;
+    rt.state.scenes.clear();
+    rt.invalidate();
+    rt.frame(0.2);
+    assert!(rt.a11y_json().contains("Activate Kitchen Reading time"));
+    assert!(rt.find("scenes-empty").is_none());
+    let effects = app_update(&mut rt.state, Msg::Device(DeviceMsg::Run {
+        path: path.into(), action: DeviceAction::ActivateScene,
+    }));
+    assert!(matches!(effects.as_slice(), [Effect::SendRequest { body, .. }]
+        if body.path == path && body.schema == "scene@1" && body.payload == json!({"active":true})));
+}
+
+#[test]
 fn every_room_count_equals_the_rows_home_shows_including_no_room() {
     let mut s = loaded();
     let mut total = 0;

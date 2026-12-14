@@ -32,7 +32,7 @@ pub(super) const fn ty_label() -> TextStyle {
 
 const STEP_CAP: f32 = 26.0;
 
-fn send(path: &str, action: DeviceAction) -> impl Fn(&mut State, &mut Tx) + 'static {
+pub(super) fn send(path: &str, action: DeviceAction) -> impl Fn(&mut State, &mut Tx) + 'static {
     let path = path.to_owned();
     move |s: &mut State, tx: &mut Tx| {
         dispatch(

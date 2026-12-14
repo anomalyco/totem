@@ -56,6 +56,7 @@ impl ArmMode {
 /// One thing a person asked a device to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeviceAction {
+    ActivateScene,
     TurnOn,
     TurnOff,
     SetColorTemp(u32),
@@ -173,6 +174,7 @@ impl DeviceAction {
     /// The state line shown while the command is in flight.
     pub fn pending_label(&self) -> String {
         match self {
+            Self::ActivateScene => "Activating…".to_owned(),
             Self::TurnOn => "Turning on…".to_owned(),
             Self::TurnOff => "Turning off…".to_owned(),
             Self::SetColorTemp(_) | Self::SetColor { .. } => "Changing colour…".to_owned(),
@@ -317,6 +319,7 @@ fn round1(v: f64) -> f64 {
 /// `pin` is only ever attached to an alarm command.
 pub fn build_request(t: &Target<'_>, action: &DeviceAction, pin: Option<&str>) -> Option<DeviceRequest> {
     match action {
+        DeviceAction::ActivateScene => req(t.pick("scene")?, json!({"active":true})),
         DeviceAction::TurnOn | DeviceAction::TurnOff => {
             let on = matches!(action, DeviceAction::TurnOn);
             let schema = ["switch", "outlet", "fan"]
@@ -611,6 +614,7 @@ fn merged(base: Option<&Value>, patch: Value) -> Value {
 pub fn expected_facts(t: &Target<'_>, action: &DeviceAction) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     match action {
+        DeviceAction::ActivateScene => out.push(("scene@1".to_owned(), json!({"active":true}))),
         DeviceAction::TurnOn | DeviceAction::TurnOff => {
             let on = matches!(action, DeviceAction::TurnOn);
             if let Some(req) = build_request(t, action, None) {

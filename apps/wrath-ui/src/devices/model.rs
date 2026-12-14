@@ -706,8 +706,14 @@ pub fn device_view(f: &DeviceFacts<'_>, name: &str) -> DeviceView {
     let kind = classify(f, name);
     let battery = battery_view(f);
     let detail = detail_for(kind, f);
-    let presence = presence(f, kind, &detail);
+    let button = wrath_routines::names::stateless_button(
+        f.emitted.iter().chain(f.accepted).map(String::as_str),
+    );
+    let presence = presence(f, kind, &detail, button);
     let (mut subtitle, readout, mut alert) = describe(kind, f, &detail);
+    if button {
+        subtitle = Some(f.get("button@1").map_or_else(|| "Ready".to_owned(), button_press_words));
+    }
     let group = group_parts(f);
     if !group.is_empty() {
         subtitle = join(&subtitle.into_iter().chain(group).collect::<Vec<_>>());
@@ -851,7 +857,7 @@ fn at_home(f: &DeviceFacts<'_>, ts: &str) -> String {
     human_time_12h(ts, f.zone, f.utc_offset_minutes, false)
 }
 
-fn presence(f: &DeviceFacts<'_>, kind: DeviceKind, detail: &Detail) -> Presence {
+fn presence(f: &DeviceFacts<'_>, kind: DeviceKind, detail: &Detail, button: bool) -> Presence {
     if let Some(since) = f.not_answering {
         return Presence::NotAnswering { since: since.map(|ts| at_home(f, ts)) };
     }
@@ -879,7 +885,7 @@ fn presence(f: &DeviceFacts<'_>, kind: DeviceKind, detail: &Detail) -> Presence 
         !matches!(*schema, "availability@1" | "battery@1" | "adapter.error@1" | "name@1")
     });
     // A camera that only ever told us it exists has still reported; anything else needs state.
-    if !reported && kind != DeviceKind::Other {
+    if !reported && !button && kind != DeviceKind::Other {
         return Presence::NoData;
     }
     Presence::Live
@@ -1932,6 +1938,24 @@ mod tests {
         let mut never = Fixture::new(&["switch@1"], &["switch@1"]);
         never.not_answering = Some(None);
         assert_eq!(never.view("Porch").subtitle.as_deref(), Some("Not answering"));
+    }
+
+    #[test]
+    fn a_stateless_button_is_ready_until_pressed_unless_offline() {
+        let remote = Fixture::new(&["button@1", "battery@1", "name@1"], &["identify.request@1"])
+            .with("battery@1", json!({"level":24}));
+        let idle = remote.view("Remote");
+        assert_eq!(idle.presence, Presence::Live);
+        assert_eq!(idle.subtitle.as_deref(), Some("Ready"));
+        assert_eq!(idle.readout.as_deref(), Some("Battery 24%"));
+        let pressed = remote.with("button@1", json!({"action":"press","button":2})).view("Remote");
+        assert_eq!(pressed.subtitle.as_deref(), Some("Button 2 pressed"));
+        let button = Fixture::new(&["button@1"], &[]);
+        assert_eq!(button.view("Button").subtitle.as_deref(), Some("Ready"));
+        let offline = button.with("availability@1", json!({"status":"offline"})).view("Button");
+        assert_eq!(offline.subtitle.as_deref(), Some("Unavailable"));
+        let mixed = Fixture::new(&["button@1", "motion@1"], &[]).view("Sensor");
+        assert_eq!(mixed.presence, Presence::NoData);
     }
 
     #[test]

@@ -231,6 +231,14 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         }
     }
 
+    if let Some(key) = s.selected_room.as_deref()
+        && key != crate::rooms::NO_ROOM_KEY
+        && s.thing_search.text.trim().is_empty()
+        && let Some(scenes) = super::routines_scenes::integration_scenes(s, k, dark, Some(key))
+    {
+        body = body.child(scenes);
+    }
+
     let page_title = active_room.as_deref().unwrap_or("Home");
 
     col()

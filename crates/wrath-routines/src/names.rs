@@ -121,16 +121,42 @@ pub fn channel_of(path: &str) -> Option<(&str, &str, u32)> {
     }
 }
 
+/// A button reports presses, not a retained resting state. A battery and
+/// identification support do not make it a stateful sensor.
+pub fn stateless_button<'a>(schemas: impl Iterator<Item = &'a str>) -> bool {
+    let mut button = false;
+    for schema in schemas {
+        match schema {
+            "button@1" => button = true,
+            "battery@1" | "name@1" | "availability@1" | "identify.request@1" | "adapter.error@1" => {}
+            _ => return false,
+        }
+    }
+    button
+}
+
 /// Which paths participate in naming on the hub and in the app, including folded sensors.
+/// Scenes are recalled separately. A device that also offers a scene stays a device.
 pub fn listed_device<'a>(path: &str, schemas: impl Iterator<Item = &'a str>) -> bool {
     let path = path.to_ascii_lowercase();
+    let mut scene = false;
+    let mut metadata = false;
+    let hardware = schemas.map(device_family).any(|family| {
+        match family {
+            "adapter.health" | "adapter.error" | "clock.tick" | "state" | "command" => {}
+            "name" | "availability" | "identify" => metadata = true,
+            "scene" => scene = true,
+            _ => return true,
+        }
+        false
+    });
     !matches!(path.split('/').nth(1), Some("adapters" | "clock" | "system" | "principals" | "net"
         | "vault" | "recorder" | "flow" | "flows"))
         && !matches!(path.rsplit('/').nth(1), Some("adapters" | "adapter" | "clock" | "system"
             | "vault" | "recorder" | "flow" | "flows" | "principals" | "net" | "internal"
             | "diagnostics" | "backup" | "update" | "updates" | "automation" | "automations"))
-        && schemas.map(device_family).any(|s| !matches!(s,
-            "adapter.health" | "adapter.error" | "clock.tick" | "state" | "command"))
+        // A lone metadata report can still update a device in the live directory.
+        && (hardware || (metadata && !scene))
 }
 
 /// Display labels in listing order. Channel numbers, inherited parent labels and
@@ -201,11 +227,10 @@ pub fn normalize_brightness_unit(raw: f64) -> f64 {
 }
 
 pub fn is_home_thing(thing: &ThingRecord) -> bool {
-    if !thing.schemas_emitted.is_empty()
-        && thing
-            .schemas_emitted
-            .iter()
-            .all(|s| s == "adapter.health@1")
+    // Home also supports generic state-only rows from older integrations.
+    let schemas = thing.schemas_emitted.iter().chain(&thing.schemas_accepted);
+    if !listed_device(&thing.primary_path, schemas.map(String::as_str))
+        && !thing.schemas_emitted.iter().any(|s| s == "state@1")
     {
         return false;
     }
