@@ -1146,6 +1146,21 @@ async fn oauth_grants_stay_in_the_vault_and_only_the_owner_can_open_the_gate_dir
     daemon.shutdown().await.unwrap();
 }
 
+/// Drops `examples/plugins/ring` into the hub's plugins folder with both of its addresses moved
+/// to the loopback service (Ring's token service lives at a second one), and its history read
+/// every `poll_secs`.
+fn install_ring(data_dir: &FsPath, origin: &str, poll_secs: u32) {
+    install(data_dir, "ring", oauth::RING_API, origin);
+    let manifest = data_dir.join("plugins/ring/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let every = "[poll]\nevery_secs = 20";
+    assert!(text.contains(oauth::RING_OAUTH) && text.contains(every));
+    let text = text
+        .replace(oauth::RING_OAUTH, origin)
+        .replace(every, &format!("[poll]\nevery_secs = {poll_secs}"));
+    std::fs::write(&manifest, text).unwrap();
+}
+
 /// Ring is added with a refresh token and the hardware id it belongs to. The token becomes a
 /// grant only the hub can use, the hardware id is held for Ring's address alone, and both
 /// leave the vault when the plugin is removed.
@@ -1155,12 +1170,7 @@ async fn a_ring_grant_and_hardware_id_stay_in_the_vault_and_leave_with_the_plugi
 
     let dir = tempfile::tempdir().unwrap();
     let (origin, _cloud) = oauth::start().await;
-    install(dir.path(), "ring", oauth::RING_API, &origin);
-    // Ring's token service lives at a second address.
-    let manifest = dir.path().join("plugins/ring/plugin.toml");
-    let text = std::fs::read_to_string(&manifest).unwrap();
-    assert!(text.contains(oauth::RING_OAUTH));
-    std::fs::write(&manifest, text.replace(oauth::RING_OAUTH, &origin)).unwrap();
+    install_ring(dir.path(), &origin, 20);
     let options = DaemonOptions {
         plugin_network: Some(PluginNetwork {
             lan_ranges: vec!["127.0.0.0/8".into()],
@@ -1425,6 +1435,115 @@ async fn a_refresh_answered_after_the_sign_in_was_replaced_keeps_the_new_one() {
     let principal = PrincipalId::new("/adapters/ecobee").unwrap();
     let access = store.get(&principal, OAUTH_ACCESS).unwrap().unwrap();
     assert_eq!(access.value.as_str().unwrap(), "test-fresh");
+    assert_eq!(cloud.second_sign_ins.load(SeqCst), 1);
+    assert_eq!(cloud.retired_offered.load(SeqCst), 0);
+    daemon.shutdown().await.unwrap();
+}
+
+/// Ring signed in to on a running hub, at the moment its service has taken the refresh token
+/// (Ring replaces it at every use) and is keeping its answer back: the first read of the
+/// doorbell's history is waiting for it.
+async fn ring_with_a_refresh_held(dir: &FsPath) -> (RunningDaemon, Arc<Api>, Arc<oauth::Cloud>) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (origin, cloud) = oauth::start().await;
+    install_ring(dir, &origin, 1);
+    cloud.rotate_slowly.store(true, SeqCst);
+    let values = json!({"refresh_token":"ring-initial","hardware_id":"test-hardware"});
+    let (daemon, api) = oauth_hub(dir, "ring", values).await;
+    tokio::time::timeout(Duration::from_secs(20), cloud.held.notified())
+        .await
+        .expect("the replaced token was never offered");
+    assert_eq!(sealed_grant(&daemon, "ring").as_deref(), Some("ring-rotated"));
+    (daemon, api, cloud)
+}
+
+/// Ring is removed while its service still owes the answer to a refresh. The answer carries
+/// the only token Ring will accept next, and it belongs to nothing any more: neither it nor the
+/// hardware id is back in the vault afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ring_refresh_answered_after_ring_was_removed_puts_no_sign_in_back() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use totem_plugin_host::manifest::OAUTH_ACCESS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, api, cloud) = ring_with_a_refresh_held(dir.path()).await;
+
+    let (status, body) = api
+        .call(
+            ROOT_TOKEN,
+            reqwest::Method::DELETE,
+            "/v1/integrations/ring",
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let store = daemon.vault_store().unwrap();
+    let principal = PrincipalId::new("/adapters/ring").unwrap();
+    let bundle = format!("__oauth_bundle:{OAUTH_ACCESS}");
+    let gone = || {
+        [OAUTH_ACCESS, bundle.as_str(), "hardware_id"]
+            .iter()
+            .all(|name| store.get(&principal, name).unwrap().is_none())
+    };
+    assert!(gone(), "removing Ring left something of it in the vault");
+
+    cloud.release.notify_one();
+    stays("a late answer put Ring's sign-in back after it was removed", gone).await;
+    assert_eq!(cloud.retired_offered.load(SeqCst), 0);
+    daemon.shutdown().await.unwrap();
+}
+
+/// The owner signs Ring in with another token while the service still owes the answer to a
+/// refresh of the first. The late answer is for the token that was replaced: the new one stays
+/// as it was sealed, is the one used next, and the doorbell is read with what it was given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ring_refresh_answered_after_its_token_was_replaced_keeps_the_new_one() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use totem_plugin_host::manifest::OAUTH_ACCESS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, api, cloud) = ring_with_a_refresh_held(dir.path()).await;
+
+    let changing = tokio::spawn({
+        let api = Arc::clone(&api);
+        async move {
+            api.call(
+                ROOT_TOKEN,
+                reqwest::Method::PATCH,
+                "/v1/integrations/ring",
+                Some(json!({"values":{"refresh_token":"ring-second"}})),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while sealed_grant(&daemon, "ring").as_deref() != Some("ring-second") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new token was never sealed");
+    assert_eq!(cloud.second_sign_ins.load(SeqCst), 0, "offered beside the answer still owed");
+    cloud.release.notify_one();
+    let (status, body) = changing.await.unwrap();
+    assert!(status.is_success(), "{body}");
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while cloud.second_sign_ins.load(SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new token was never used");
+    api.device("/ring/d-7001").await;
+    let kept = || sealed_grant(&daemon, "ring").as_deref() == Some("ring-second-rotated");
+    stays("the replaced token's late answer was sealed over the new one", kept).await;
+    let store = daemon.vault_store().unwrap();
+    let principal = PrincipalId::new("/adapters/ring").unwrap();
+    let access = store.get(&principal, OAUTH_ACCESS).unwrap().unwrap();
+    assert_eq!(access.value.as_str().unwrap(), "ring-fresh");
+    assert!(store.get(&principal, "hardware_id").unwrap().is_some());
     assert_eq!(cloud.second_sign_ins.load(SeqCst), 1);
     assert_eq!(cloud.retired_offered.load(SeqCst), 0);
     daemon.shutdown().await.unwrap();

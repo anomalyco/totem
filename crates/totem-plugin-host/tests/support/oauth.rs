@@ -246,18 +246,37 @@ async fn ring_token(
     State(cloud): State<Arc<Cloud>>,
     headers: HeaderMap,
     Form(fields): Form<Fields>,
-) -> Json<Value> {
+) -> (StatusCode, Json<Value>) {
     assert!(!headers.contains_key("authorization"));
     assert_eq!(fields["client_id"], "ring_official_android");
     assert_eq!(fields["grant_type"], "refresh_token");
     assert!(!fields.contains_key("client_secret"));
+    let granted = |body| (StatusCode::OK, Json(body));
     match fields["refresh_token"].as_str() {
-        "ring-initial" => Json(
+        "ring-initial" => granted(
             json!({"access_token":"ring-access","refresh_token":"ring-rotated","expires_in":1}),
         ),
         "ring-rotated" => {
-            cloud.ring_refreshes.fetch_add(1, SeqCst);
-            Json(json!({"access_token":"ring-fresh","refresh_token":"ring-rotated-again","expires_in":3600}))
+            // With `rotate_slowly` the token is replaced the moment it is used, and the answer
+            // is kept back until `release`; using it again is then refused.
+            let used = cloud.ring_refreshes.fetch_add(1, SeqCst);
+            if cloud.rotate_slowly.load(SeqCst) {
+                if used > 0 {
+                    cloud.retired_offered.fetch_add(1, SeqCst);
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":"invalid_grant"})),
+                    );
+                }
+                cloud.held.notify_one();
+                cloud.release.notified().await;
+            }
+            granted(json!({"access_token":"ring-fresh","refresh_token":"ring-rotated-again","expires_in":3600}))
+        }
+        // Another account, signed in to in place of the first.
+        "ring-second" => {
+            cloud.second_sign_ins.fetch_add(1, SeqCst);
+            granted(json!({"access_token":"ring-fresh","refresh_token":"ring-second-rotated","expires_in":3600}))
         }
         other => panic!("a refresh token that was already replaced was offered again: {other}"),
     }
