@@ -128,7 +128,7 @@ fn fixtures() -> BTreeMap<String, Value> {
         "room".to_string(),
         json!([
             { "id": ROOM_LIVING, "metadata": { "name": "Living Room", "archetype": "living_room" },
-              "children": [{ "rid": DEV_LAMP, "rtype": "device" }],
+              "children": [{ "rid": DEV_LAMP, "rtype": "device" }, { "rid": DEV_DIMMER, "rtype": "device" }],
               "services": [{ "rid": GROUPED_LIVING, "rtype": "grouped_light" }] }
         ]),
     );
@@ -313,7 +313,7 @@ fn assert_unit_xy(body: &Value) {
 const LAMP: &str = "/hue/rooms/living-room/color-lamp";
 const ROOM: &str = "/hue/rooms/living-room";
 const HALL: &str = "/hue/sensors/hall-sensor";
-const DIMMER: &str = "/hue/sensors/bedside-dimmer";
+const DIMMER: &str = "/hue/rooms/living-room/sensors/bedside-dimmer";
 const SCENE: &str = "/hue/rooms/living-room/scenes/relax";
 
 #[tokio::test]
@@ -372,8 +372,8 @@ async fn color_ct_sensors_buttons_and_scenes_end_to_end() {
         json!({ "level": 64.0, "low": false })
     );
     assert_eq!(
-        fact(&harness, SCENE, schemas::switch()).await,
-        json!({ "on": false })
+        fact(&harness, SCENE, schemas::scene()).await,
+        json!({ "active": false })
     );
     let lamp_color = fact(&harness, LAMP, schemas::color()).await;
     let hue_deg = lamp_color["hue"].as_f64().unwrap();
@@ -425,10 +425,11 @@ async fn color_ct_sensors_buttons_and_scenes_end_to_end() {
 
     // Scene recall.
     let recall = harness
-        .request(SCENE, schemas::switch(), json!({ "on": true }))
+        .request(SCENE, schemas::scene(), json!({ "active": true }))
         .await
         .unwrap();
-    assert_eq!(recall.payload, json!({ "on": true }));
+    assert_eq!(recall.schema, schemas::scene());
+    assert_eq!(recall.payload, json!({ "active": true }));
 
     let puts = bridge.take_puts();
     assert_eq!(puts.len(), 6, "{puts:?}");
@@ -458,9 +459,15 @@ async fn color_ct_sensors_buttons_and_scenes_end_to_end() {
         }
     );
 
+    for payload in [json!({}), json!({"action":"activate"})] {
+        let response = harness.request(SCENE, schemas::scene(), payload).await.unwrap();
+        assert_eq!(response.payload, json!({"active":true}));
+        assert_eq!(bridge.take_puts(), [puts[5].clone()]);
+    }
+
     // A scene cannot be switched off, and an off-scale colour never reaches the bridge.
     let off = harness
-        .request(SCENE, schemas::switch(), json!({ "on": false }))
+        .request(SCENE, schemas::scene(), json!({ "active": false }))
         .await
         .unwrap();
     assert_eq!(off.schema, schemas::adapter_error());
@@ -518,8 +525,8 @@ async fn color_ct_sensors_buttons_and_scenes_end_to_end() {
         json!({ "action": "press", "button": 3 })
     );
     assert_eq!(
-        fact(&harness, SCENE, schemas::switch()).await,
-        json!({ "on": true })
+        fact(&harness, SCENE, schemas::scene()).await,
+        json!({ "active": true })
     );
     let green = fact(&harness, LAMP, schemas::color()).await;
     let green_hue = green["hue"].as_f64().unwrap();

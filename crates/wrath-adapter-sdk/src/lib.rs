@@ -98,8 +98,8 @@ pub use schemas::{
     name_payload, MAX_NAME_LEN, NAME_SCHEMA,
     parse_color_payload, parse_color_str, rgb_to_hs, AdapterErrorPayload, BrightnessState,
     ClockTick, ColorRequest, ColorTempState, CoverState, HumidityReading, IdentifyDuration,
-    IdentifyDurationError, IdentifyRequest, OccupancyState, ParsedColor, SunPosition, SwitchState,
-    TemperatureReading, ThermostatState, TypedSchema,
+    IdentifyDurationError, IdentifyRequest, OccupancyState, ParsedColor, SceneState, SunPosition,
+    SwitchState, TemperatureReading, ThermostatState, TypedSchema,
 };
 pub use serial::{
     AsyncIoByteTransport, ByteChannel, ByteTransport, FrameCodec, ReplyAction, SerialFrameClient,

@@ -922,6 +922,16 @@ mod tests {
     }
 
     #[test]
+    fn nested_groups_scenes_and_sensors_share_the_room_group() {
+        let group = "/hue/rooms/kitchen";
+        for child in ["zones/sink", "sensors/wall-switch", "scenes/bright", "zones/sink/scenes/read"] {
+            let path = format!("{group}/{child}");
+            assert_eq!(suggested_room_path(Some("hue"), &path).as_deref(), Some(group));
+            assert_eq!(suggested_room(None, &path).as_deref(), Some("Kitchen"));
+        }
+    }
+
+    #[test]
     fn room_aware_integrations_keep_devices_without_a_room_in_no_room() {
         assert_eq!(
             suggested_room(Some("ha_bridge"), "/ha/unassigned/sensor.outdoor_temp"),

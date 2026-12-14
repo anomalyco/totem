@@ -28,6 +28,11 @@ pub fn switch() -> SchemaName {
     SchemaName::parse("switch@1").expect("static schema valid")
 }
 
+/// Canonical schema name for an integration-provided scene.
+pub fn scene() -> SchemaName {
+    SchemaName::parse("scene@1").expect("static schema valid")
+}
+
 /// Canonical schema name for `brightness@1`.
 pub fn brightness() -> SchemaName {
     SchemaName::parse("brightness@1").expect("static schema valid")
@@ -656,6 +661,25 @@ pub fn switch_schema() -> Schema {
     .with_retained(true)
     .with_safety(SafetyClass::Standard)
     .with_description("Normalized binary power/switch state and control")
+}
+
+/// A scene reports its activity. Requests recall it; there is no off command.
+pub fn scene_schema() -> Schema {
+    Schema::new(
+        scene(),
+        json!({
+            "type": "object",
+            "properties": {
+                "active": { "type": "boolean" },
+                "group": { "type": "string" },
+                "action": { "const": "activate" }
+            },
+            "additionalProperties": false
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Scene activity. Recall with {}, active: true or action: activate.")
 }
 
 /// Descriptor for `brightness@1` (retained, `SafetyClass::Standard`).
@@ -1555,6 +1579,7 @@ pub fn shared_reading_schemas() -> Vec<Schema> {
         energy_kwh_schema(),
         power_watts_schema(),
         availability_schema(),
+        scene_schema(),
         motion_schema(),
         contact_schema(),
         illuminance_schema(),
@@ -1599,6 +1624,24 @@ impl TypedSchema for SwitchState {
 
     fn schema_descriptor() -> Schema {
         switch_schema()
+    }
+}
+
+/// Retained activity reported by a scene's integration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneState {
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+impl TypedSchema for SceneState {
+    fn schema_name() -> SchemaName {
+        scene()
+    }
+
+    fn schema_descriptor() -> Schema {
+        scene_schema()
     }
 }
 

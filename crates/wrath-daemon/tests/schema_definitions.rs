@@ -253,7 +253,7 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             "HTTP",
             wrath_adapter_http::schemas::builtin_http_schemas(),
         ),
-        source("wrath-adapter-hue", "Hue", sdk::common_schemas()),
+        source("wrath-adapter-hue", "Hue", wrath_adapter_hue::payloads::hue_schemas()),
         source(
             "wrath-adapter-hvac",
             "HVAC",

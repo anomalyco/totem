@@ -308,6 +308,21 @@ impl HueAdapter {
             )?;
         }
 
+        {
+            let shell = Arc::clone(&shell);
+            builder = builder.on_request_json(
+                &request_glob,
+                SchemaPattern::Exact(schemas::scene()),
+                move |req| {
+                    let input = HueInput::SceneRequest {
+                        path: req.path().to_string(),
+                        payload: req.payload().clone(),
+                    };
+                    handle_request(shell.clone(), req, input)
+                },
+            )?;
+        }
+
         // Register brightness@1 outbound Request handler.
         {
             let shell = Arc::clone(&shell);
@@ -433,6 +448,7 @@ impl HueAdapter {
 
 fn schema_name(schema: HueSchema) -> SchemaName {
     match schema {
+        HueSchema::Scene => schemas::scene(),
         HueSchema::Switch => schemas::switch(),
         HueSchema::Brightness => schemas::brightness(),
         HueSchema::ColorTemp => schemas::color_temp(),
@@ -450,6 +466,7 @@ fn schema_name(schema: HueSchema) -> SchemaName {
 
 fn emit_fact(handle: &ThingHandle, path: &str, fact: &HueFact) {
     let outcome: SdkResult<()> = match fact {
+        HueFact::Scene(state) => handle.emit_typed(state).map(|_| ()),
         HueFact::Switch(state) => handle.emit_typed(state).map(|_| ()),
         HueFact::Brightness(state) => handle.emit_typed(state).map(|_| ()),
         HueFact::ColorTemp(state) => handle.emit_typed(state).map(|_| ()),
@@ -476,6 +493,10 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &HueFact) {
 
 fn confirm(req: &RequestContext, fact: &HueFact) -> SdkResult<HandlerResponse> {
     match fact {
+        HueFact::Scene(state) => {
+            let _ = req.emit_typed_fact_caused_by(state);
+            HandlerResponse::typed(state)
+        }
         HueFact::Switch(state) => {
             let _ = req.emit_typed_fact_caused_by(state);
             HandlerResponse::typed(state)

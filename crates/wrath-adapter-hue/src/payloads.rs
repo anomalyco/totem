@@ -66,6 +66,7 @@ standard_schema!(ColorRequest, schemas::color, schemas::color_schema);
 pub fn hue_schemas() -> Vec<Schema> {
     vec![
         schemas::switch_schema(),
+        schemas::scene_schema(),
         schemas::brightness_schema(),
         schemas::color_temp_schema(),
         schemas::color_schema(),

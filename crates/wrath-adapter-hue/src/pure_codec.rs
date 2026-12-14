@@ -18,7 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use wrath_adapter_sdk::{
-    BrightnessState, ColorTempState, IdentifyDuration, IdentifyRequest, SdkError, SwitchState,
+    BrightnessState, ColorTempState, IdentifyDuration, IdentifyRequest, SceneState, SdkError,
+    SwitchState,
 };
 
 use crate::clip::{
@@ -164,6 +165,8 @@ fn capped_valid<T>(items: Vec<T>, id_of: impl Fn(&T) -> &str) -> Vec<T> {
 /// Which Wrath schema a mounted Hue Thing publishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HueSchema {
+    /// `scene@1`.
+    Scene,
     /// `switch@1`.
     Switch,
     /// `brightness@1`.
@@ -197,7 +200,7 @@ impl HueSchema {
     pub fn is_controllable(self) -> bool {
         matches!(
             self,
-            Self::Switch | Self::Brightness | Self::ColorTemp | Self::Color | Self::Identify
+            Self::Scene | Self::Switch | Self::Brightness | Self::ColorTemp | Self::Color | Self::Identify
         )
     }
 
@@ -212,6 +215,8 @@ impl HueSchema {
 /// One normalized Wrath fact the shell should publish on a mounted Thing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HueFact {
+    /// `scene@1` payload.
+    Scene(SceneState),
     /// `switch@1` payload.
     Switch(SwitchState),
     /// `brightness@1` payload.
@@ -355,6 +360,13 @@ pub enum HueInput {
     SseFrame {
         /// Event containers in frame order.
         containers: Vec<ClipEventContainer>,
+    },
+    /// Recall a scene using `scene@1`.
+    SceneRequest {
+        /// Wrath path the request targets.
+        path: String,
+        /// Only an activation is meaningful, never a request to deactivate.
+        payload: serde_json::Value,
     },
     /// An outbound `switch@1` request.
     SwitchRequest {
@@ -994,6 +1006,7 @@ impl HueState {
             .filter(|rid| is_valid_resource_id(rid));
         let mut member_light_ids: Vec<String> = Vec::new();
         let (mut has_dimming, mut has_color_temp, mut has_color) = capabilities;
+        let mut parent_path = self.owned_prefix.as_str();
         if kind == GroupKind::Zone {
             for child in children.iter().take(MAX_TRACKED_RESOURCES) {
                 if !is_valid_resource_id(&child.rid) {
@@ -1015,6 +1028,12 @@ impl HueState {
                 .iter()
                 .filter_map(|id| self.lights.get(id))
                 .collect();
+            // A zone belongs to a room only if every mounted member shares it.
+            let shared_room = members
+                .first()
+                .and_then(|light| light.room_id.as_deref())
+                .filter(|id| members.iter().all(|light| light.room_id.as_deref() == Some(*id)));
+            parent_path = shared_room.and_then(|id| self.room_path(id)).unwrap_or(parent_path);
             has_dimming =
                 grouped_light_id.is_some() || members.iter().any(|light| light.dimmable);
             has_color_temp = members
@@ -1033,7 +1052,7 @@ impl HueState {
             schemas.push(HueSchema::Color);
         }
         schemas.push(HueSchema::Name);
-        let parent = format!("{}/{}", self.owned_prefix, kind.segment());
+        let parent = format!("{parent_path}/{}", kind.segment());
         let path = self.path_for_new(kind.path_key(), group_id, &parent, raw_name)?;
         effects.push(HueEffect::MountThing {
             path: path.clone(),
@@ -1363,7 +1382,12 @@ impl HueState {
             .map(|device| device.metadata.name.clone())
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| device_id.to_string());
-        let parent = format!("{}/{SENSORS_SEGMENT}", self.owned_prefix);
+        let base = self
+            .device_to_room
+            .get(device_id)
+            .and_then(|id| self.room_path(id))
+            .unwrap_or(&self.owned_prefix);
+        let parent = format!("{base}/{SENSORS_SEGMENT}");
         let path = self.path_for_new(SENSOR_PATH_KEY, device_id, &parent, &slug_source)?;
         effects.push(HueEffect::MountThing {
             path: path.clone(),
@@ -1450,7 +1474,7 @@ impl HueState {
             let display_name = self.resolve_scene_display_name(&path, group.as_ref(), &raw_name);
             effects.push(HueEffect::MountThing {
                 path: path.clone(),
-                schemas: vec![HueSchema::Switch, HueSchema::Name],
+                schemas: vec![HueSchema::Scene, HueSchema::Name],
             });
             return Some((path, display_name));
         }
@@ -1469,7 +1493,7 @@ impl HueState {
             self.resolve_scene_display_name(&path, scene_group.as_ref(), &scene_name);
         effects.push(HueEffect::MountThing {
             path: path.clone(),
-            schemas: vec![HueSchema::Switch, HueSchema::Name],
+            schemas: vec![HueSchema::Scene, HueSchema::Name],
         });
         self.targets_by_path
             .insert(path.clone(), HueTarget::Scene(item.id.clone()));
@@ -2134,12 +2158,12 @@ fn push_service_fact(
     }
 }
 
-/// Publishes a scene's active state as `switch@1`.
+/// Publishes a scene's active state as `scene@1`.
 fn push_scene_fact(effects: &mut Vec<HueEffect>, path: &str, item: &ClipEventItem) {
-    if let Some(on) = item.status.as_ref().and_then(scene_active) {
+    if let Some(active) = item.status.as_ref().and_then(scene_active) {
         effects.push(HueEffect::EmitFact {
             path: path.to_string(),
-            fact: HueFact::Switch(SwitchState { on }),
+            fact: HueFact::Scene(SceneState { active, group: None }),
         });
     }
 }
@@ -2210,6 +2234,29 @@ fn plan_target(state: &HueState, path: &str) -> Result<PlannedTarget, HueEffect>
     }
 }
 
+fn plan_scene(state: &HueState, path: &str, payload: &serde_json::Value) -> Vec<HueEffect> {
+    let id = match plan_target(state, path) {
+        Ok(PlannedTarget::Scene { id }) => id,
+        Ok(_) => return vec![unsupported_target(path, "scene@1")],
+        Err(rejected) => return vec![rejected],
+    };
+    if !payload.as_object().is_some_and(|fields| {
+        fields.is_empty()
+            || (fields.len() == 1 && (payload["active"] == true || payload["action"] == "activate"))
+    }) {
+        return vec![reject(CODE_UNSUPPORTED, "A scene can only be activated".to_owned())];
+    }
+    vec![
+        HueEffect::PutScene {
+            resource_id: id,
+            update: ClipSceneUpdate::recall_active(),
+        },
+        HueEffect::Confirmed {
+            fact: HueFact::Scene(SceneState { active: true, group: None }),
+        },
+    ]
+}
+
 fn plan_switch(state: &HueState, path: &str, on: bool) -> Vec<HueEffect> {
     let target = match plan_target(state, path) {
         Ok(target) => target,
@@ -2237,22 +2284,9 @@ fn plan_switch(state: &HueState, path: &str, on: bool) -> Vec<HueEffect> {
                 });
             }
         }
-        PlannedTarget::Scene { id } => {
-            // A scene is recalled; it has no "off". Turning its room off is what undoes it.
-            if !on {
-                return vec![reject(
-                    CODE_UNSUPPORTED,
-                    format!(
-                        "the Hue scene at '{path}' can only be turned on; turn its room off instead"
-                    ),
-                )];
-            }
-            effects.push(HueEffect::PutScene {
-                resource_id: id,
-                update: ClipSceneUpdate::recall_active(),
-            });
+        PlannedTarget::Scene { .. } | PlannedTarget::Sensor { .. } => {
+            return vec![unsupported_target(path, "switch@1")];
         }
-        PlannedTarget::Sensor { .. } => return vec![unsupported_target(path, "switch@1")],
     }
     effects.push(HueEffect::Confirmed {
         fact: HueFact::Switch(SwitchState { on }),
@@ -2656,6 +2690,7 @@ fn apply(state: &mut HueState, input: HueInput) -> Vec<HueEffect> {
             lights,
         } => state.reduce_discovered(devices, rooms, lights),
         HueInput::SseFrame { containers } => state.reduce_sse(containers),
+        HueInput::SceneRequest { path, payload } => plan_scene(state, &path, &payload),
         HueInput::SwitchRequest { path, on } => plan_switch(state, &path, on),
         HueInput::BrightnessRequest { path, level } => plan_brightness(state, &path, level),
         HueInput::ColorTempRequest {
@@ -3807,20 +3842,20 @@ mod tests {
         let (reducer, effects) = scene_reducer();
         assert_eq!(
             schemas_at(&effects, "/hue/rooms/living-room/scenes/relax"),
-            Some(vec![HueSchema::Switch, HueSchema::Name])
+            Some(vec![HueSchema::Scene, HueSchema::Name])
         );
         assert_eq!(
             facts_at(&effects, "/hue/rooms/living-room/scenes/relax"),
             vec![
                 HueFact::Name("Relax".to_string()),
-                HueFact::Switch(SwitchState { on: false })
+                HueFact::Scene(SceneState { active: false, group: None })
             ]
         );
         assert_eq!(
             facts_at(&effects, "/hue/scenes/movie-night"),
             vec![
                 HueFact::Name("Movie Night".to_string()),
-                HueFact::Switch(SwitchState { on: true })
+                HueFact::Scene(SceneState { active: true, group: None })
             ]
         );
         assert_eq!(
@@ -3830,11 +3865,11 @@ mod tests {
     }
 
     #[test]
-    fn switching_a_scene_on_recalls_it_and_off_is_refused() {
+    fn scene_requests_recall_and_switch_requests_are_refused() {
         let (mut reducer, _) = scene_reducer();
-        let on = reducer.reduce(HueInput::SwitchRequest {
+        let on = reducer.reduce(HueInput::SceneRequest {
             path: "/hue/rooms/living-room/scenes/relax".to_string(),
-            on: true,
+            payload: serde_json::json!({}),
         });
         assert_eq!(
             on,
@@ -3844,7 +3879,7 @@ mod tests {
                     update: ClipSceneUpdate::recall_active(),
                 },
                 HueEffect::Confirmed {
-                    fact: HueFact::Switch(SwitchState { on: true })
+                    fact: HueFact::Scene(SceneState { active: true, group: None })
                 },
             ]
         );
@@ -3871,7 +3906,7 @@ mod tests {
             Some(CODE_UNSUPPORTED.to_string())
         );
 
-        // A status change arrives as a switch fact; a deleted scene can no longer be recalled.
+        // A status change arrives as a scene fact; a deleted scene can no longer be recalled.
         let frame = r#"[{"type":"update","data":[{"id":"scene-relax","type":"scene","status":{"active":"dynamic_palette"}}]},
                         {"type":"delete","data":[{"id":"scene-relax","type":"scene"}]}]"#;
         let effects = reducer.reduce(HueInput::SseFrame {
@@ -3879,11 +3914,11 @@ mod tests {
         });
         assert_eq!(
             facts_at(&effects, "/hue/rooms/living-room/scenes/relax"),
-            vec![HueFact::Switch(SwitchState { on: true })]
+            vec![HueFact::Scene(SceneState { active: true, group: None })]
         );
-        let gone = reducer.reduce(HueInput::SwitchRequest {
+        let gone = reducer.reduce(HueInput::SceneRequest {
             path: "/hue/rooms/living-room/scenes/relax".to_string(),
-            on: true,
+            payload: serde_json::json!({}),
         });
         assert_eq!(
             rejection(&gone).map(|(code, _)| code),
@@ -4514,6 +4549,47 @@ mod tests {
     }
 
     #[test]
+    fn only_new_zones_whose_members_share_a_room_nest_under_it() {
+        let mut persisted = PathAllocations {
+            owned_prefix: "/hue".to_owned(),
+            ..PathAllocations::default()
+        };
+        persisted.paths.insert("zone/old".into(), "/hue/zones/original".into());
+        persisted.paths.insert("sensor/remote".into(), "/hue/sensors/original".into());
+        let mut reducer = HueReducer::with_allocations("/hue", persisted);
+        reducer.reduce(HueInput::Discovered {
+            devices: vec![],
+            rooms: vec![
+                room("a", "Den", &["one", "two", "remote"], None),
+                room("b", "Hall", &["three"], None),
+            ],
+            lights: vec![
+                light("l1", "One", Some("one")),
+                light("l2", "Two", Some("two")),
+                light("l3", "Three", Some("three")),
+                light("l4", "Four", None),
+            ],
+        });
+        let zone = |id: &str, second: &str| clip_item(serde_json::json!({
+            "id": id, "type": "zone", "metadata": {"name": id},
+            "children": [{"rid":"l1","rtype":"light"}, {"rid":second,"rtype":"light"}]
+        }));
+        let effects = reducer.reduce(HueInput::DiscoveredServices {
+            resources: vec![
+                zone("local", "l2"), zone("mixed", "l3"), zone("partial", "l4"), zone("old", "l2"),
+                clip_item(serde_json::json!({
+                    "id":"key", "type":"button", "owner":{"rid":"remote","rtype":"device"}
+                })),
+            ],
+        });
+        assert_eq!(reducer.state().zone_path("local"), Some("/hue/rooms/den/zones/local"));
+        assert_eq!(reducer.state().zone_path("mixed"), Some("/hue/zones/mixed"));
+        assert_eq!(reducer.state().zone_path("partial"), Some("/hue/zones/partial"));
+        assert_eq!(reducer.state().zone_path("old"), Some("/hue/zones/original"));
+        assert!(schemas_at(&effects, "/hue/sensors/original").is_some());
+    }
+
+    #[test]
     fn room_and_zone_scenes_mount_with_room_and_zone_context() {
         let mut persisted = PathAllocations {
             owned_prefix: "/hue".to_string(),
@@ -4558,23 +4634,23 @@ mod tests {
         });
 
         // Only room-nested scenes can omit their group from the display name.
-        for (id, path, name, on) in [
+        for (id, path, name, active) in [
             ("scene-gastrum-dimrad", "/hue/rooms/g-strum/scenes/dimrad", "Dimrad", false),
             ("scene-legacy", "/hue/scenes/g-strum-legacy", "Gästrum: Kväll", false),
-            ("scene-up-dimrad", "/hue/zones/verv-ning/scenes/dimrad", "Övervåning: Dimrad", false),
+            ("scene-up-dimrad", "/hue/rooms/g-strum/zones/verv-ning/scenes/dimrad", "Övervåning: Dimrad", false),
             ("scene-home-dimrad", "/hue/zones/hela-huset/scenes/dimrad", "Hela huset: Dimrad", true),
         ] {
             assert_eq!(reducer.state().scene_path(id), Some(path));
             assert_eq!(
                 facts_at(&effects, path),
-                vec![HueFact::Name(name.to_string()), HueFact::Switch(SwitchState { on })],
+                vec![HueFact::Name(name.to_string()), HueFact::Scene(SceneState { active, group: None })],
                 "{id}"
             );
         }
 
         // Zone group Things mount with their UTF-8 name@1 and support grouped_light control.
         for (path, name) in [
-            ("/hue/zones/verv-ning", "Övervåning"),
+            ("/hue/rooms/g-strum/zones/verv-ning", "Övervåning"),
             ("/hue/zones/hela-huset", "Hela huset"),
         ] {
             assert!(
@@ -4582,8 +4658,15 @@ mod tests {
                 "{path} zone group Thing must publish UTF-8 name@1"
             );
         }
+        let dim = reducer.reduce(HueInput::BrightnessRequest {
+            path: "/hue/rooms/g-strum/zones/verv-ning".to_owned(),
+            level: 0.5,
+        });
+        assert!(matches!(dim.first(), Some(HueEffect::PutClip {
+            resource_type: HueResourceType::GroupedLight, resource_id, ..
+        }) if resource_id == "gl-zone-up"));
         let zone_switch = reducer.reduce(HueInput::SwitchRequest {
-            path: "/hue/zones/verv-ning".to_string(),
+            path: "/hue/rooms/g-strum/zones/verv-ning".to_string(),
             on: true,
         });
         assert!(matches!(
@@ -4605,7 +4688,7 @@ mod tests {
             g: None,
             b: None,
         };
-        let zone_color = reducer.reduce(color("/hue/zones/verv-ning"));
+        let zone_color = reducer.reduce(color("/hue/rooms/g-strum/zones/verv-ning"));
         assert!(
             matches!(
                 zone_color.first(),
@@ -4634,11 +4717,11 @@ mod tests {
             containers: decode_sse_frame(rename_frame).expect("frame decodes"),
         });
         assert_eq!(
-            facts_at(&rename_effects, "/hue/zones/verv-ning"),
+            facts_at(&rename_effects, "/hue/rooms/g-strum/zones/verv-ning"),
             vec![HueFact::Name("Vind".to_string())]
         );
         assert_eq!(
-            facts_at(&rename_effects, "/hue/zones/verv-ning/scenes/dimrad"),
+            facts_at(&rename_effects, "/hue/rooms/g-strum/zones/verv-ning/scenes/dimrad"),
             vec![HueFact::Name("Vind: Dimrad".to_string())]
         );
 

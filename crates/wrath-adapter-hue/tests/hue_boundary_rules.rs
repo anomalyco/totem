@@ -226,6 +226,7 @@ const PURE_SDK_IMPORTS: &[&str] = &[
     "ColorTempState",
     "IdentifyDuration",
     "IdentifyRequest",
+    "SceneState",
     "SdkError",
     "SwitchState",
 ];

@@ -21,14 +21,13 @@
 //!   `color@1` requests sent as an `xy` clamped into the light's gamut
 //!   ([`color`] holds the parsed `CieXy`, `ColorGamut`, `HueSaturation` and `Mirek` types).
 //! - Sensors and remotes: `motion`, `contact`, `temperature`, `light_level`, `device_power` and
-//!   `button` services mounted as one Thing per device under `<prefix>/sensors/<device>`,
+//!   `button` services mounted as one Thing per device under `sensors/<device>` in their room or at the root,
 //!   publishing the standard `motion@1`, `contact@1`, `temperature@1`, `illuminance@1`,
 //!   `battery@1` and `button@1` schemas ([`readings`] parses each block).
-//! - Zones: CLIP v2 zones mounted at `<prefix>/zones/<zone>` with their UTF-8 `name@1`.
-//! - Scenes: room scenes mounted at `<prefix>/rooms/<room>/scenes/<scene>`, zone scenes at
-//!   `<prefix>/zones/<zone>/scenes/<scene>` (with `"<Zone>: <Scene>"` display names), and
-//!   ungrouped scenes at `<prefix>/scenes/<scene>` as `switch@1`; switching
-//!   one on recalls it with `PUT /clip/v2/resource/scene/<id>`.
+//! - Zones: `zones/<zone>` nests under the shared room of its lights, else under the prefix.
+//! - Scenes: `scene@1` Things under `scenes/<scene>` on the owning room, zone or prefix.
+//!   Zone scenes display as `"<Zone>: <Scene>"`. Activating a scene recalls it with
+//!   `PUT /clip/v2/resource/scene/<id>`.
 //! - Transport: [`transport`] refuses an unpinned `https` LAN bridge and cleartext `http` to the
 //!   LAN unless explicitly opted into; TLS verification is never turned off.
 //!
