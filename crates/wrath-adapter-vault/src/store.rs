@@ -107,6 +107,23 @@ impl VaultStore {
         *self.audit_sink.write() = sink;
     }
 
+    /// Only the binding and a fixed description belong in the log, never a provider reply.
+    pub(crate) fn warn_oauth(&self, adapter: &PrincipalId, name: &str, message: &'static str) {
+        let sink = self.audit_sink.read().clone();
+        if let Some(sink) = sink {
+            sink.emit_audit(VaultAuditEvent::audit(
+                adapter,
+                "oauth",
+                "warn",
+                None,
+                Some(name),
+                Some(message),
+            ));
+        } else {
+            eprintln!("WARN {message} for {adapter}/{name}");
+        }
+    }
+
     pub fn put(&self, entry: SecretEntry) -> Result<(), VaultError> {
         let is_internal = entry
             .metadata

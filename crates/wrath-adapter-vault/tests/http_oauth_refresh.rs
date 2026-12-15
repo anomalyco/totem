@@ -268,3 +268,27 @@ async fn egress_broker_with_http_oauth_refreshes_a_sealed_credential() {
         "the rotated refresh token is sealed"
     );
 }
+
+#[tokio::test]
+async fn short_lived_access_token_is_reused_across_brokers() {
+    let server = TokenServer::with_answer("brief-access", Some(20), None);
+    let url = spawn_token_server(server.clone()).await;
+    let store = Arc::new(VaultStore::in_memory());
+    let principal = wrath_core::PrincipalId::new("/adapters/test").unwrap();
+    let broker = EgressBroker::with_http_oauth(store.clone());
+    broker
+        .oauth()
+        .register(principal.clone(), "access", credential(&url))
+        .unwrap();
+    for _ in 0..2 {
+        let next = EgressBroker::with_http_oauth(store.clone());
+        let entry = next
+            .oauth()
+            .resolve_if_oauth(&principal, "access")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.value.as_str().unwrap(), "brief-access");
+    }
+    assert_eq!(server.seen.lock().unwrap().len(), 1);
+}

@@ -318,6 +318,23 @@ impl EgressBroker {
         request: EgressRequest,
         options: &EgressOptions,
     ) -> Result<EgressResponse, VaultError> {
+        // Retry only a read, from its original placeholders, through all authorization,
+        // redirect and redaction checks. A second 401 still expires the rejected token.
+        let retry = matches!(request.method.trim(), "GET" | "HEAD").then(|| request.clone());
+        let (response, unauthorized) = self.execute_attempt(manifest, request, options).await?;
+        if let Some(request) = retry.filter(|_| unauthorized) {
+            let (response, _) = self.execute_attempt(manifest, request, options).await?;
+            return Ok(response);
+        }
+        Ok(response)
+    }
+
+    async fn execute_attempt(
+        &self,
+        manifest: &AdapterManifest,
+        request: EgressRequest,
+        options: &EgressOptions,
+    ) -> Result<(EgressResponse, bool), VaultError> {
         // 1. Always enforce Exfiltration Triangle invariant on the manifest first.
         if let Err(err) = manifest.validate() {
             let verr = VaultError::from(err);
@@ -370,8 +387,8 @@ impl EgressBroker {
             err
         };
 
-        let mut injected_secrets: Vec<SecretValue> = Vec::new();
-        let mut injected_secret_names: Vec<String> = Vec::new();
+        let mut injected_secrets: Vec<SecretEntry> = Vec::new();
+        let mut basic_encoded = None;
         let mut injected_header_names: HashSet<String> = HashSet::new();
         // Secrets that would travel as they are (a header, a query value, basic or bearer):
         // the cleartext guard counts these, not a digest password, which never leaves.
@@ -416,8 +433,7 @@ impl EgressBroker {
                     Ok(Some(entry)) => {
                         let secret_str = entry.value.as_str()?.to_string();
                         rebuilt.push((key, secret_str));
-                        injected_secrets.push(entry.value);
-                        injected_secret_names.push(secret_name);
+                        injected_secrets.push(entry);
                         sent_as_is = true;
                     }
                     // Unset and optional: the pair is removed.
@@ -451,7 +467,7 @@ impl EgressBroker {
 
             let mut expanded = String::with_capacity(raw_value.len() + 64);
             let mut last = 0usize;
-            let mut header_secrets: Vec<(SecretValue, String)> = Vec::new();
+            let mut header_secrets = Vec::new();
             for (start, end, secret_name) in placeholders {
                 expanded.push_str(&raw_value[last..start]);
                 let entry = match self
@@ -465,14 +481,11 @@ impl EgressBroker {
                 };
                 let secret_str = entry.value.as_str()?;
                 expanded.push_str(secret_str);
-                header_secrets.push((entry.value, secret_name));
+                header_secrets.push(entry);
                 last = end;
             }
             expanded.push_str(&raw_value[last..]);
-            for (value, name) in header_secrets {
-                injected_secrets.push(value);
-                injected_secret_names.push(name);
-            }
+            injected_secrets.extend(header_secrets);
             sent_as_is = true;
             injected_header_names.insert(raw_name.to_ascii_lowercase());
             resolved_headers.push((raw_name.clone(), expanded));
@@ -499,8 +512,7 @@ impl EgressBroker {
                         ));
                         injected_header_names.insert("authorization".to_string());
                         sent_as_is = true;
-                        injected_secrets.push(SecretValue::from_utf8(encoded.as_str()));
-                        injected_secrets.push(entry.value);
+                        basic_encoded = Some(SecretValue::from_utf8(encoded.as_str()));
                     }
                     HttpAuth::Bearer { .. } => {
                         resolved_headers.push((
@@ -509,19 +521,19 @@ impl EgressBroker {
                         ));
                         injected_header_names.insert("authorization".to_string());
                         sent_as_is = true;
-                        injected_secrets.push(entry.value);
                     }
                     HttpAuth::Digest { user, .. } => {
-                        injected_secrets.push(entry.value.clone());
-                        digest = Some((user.clone(), entry.value));
+                        digest = Some((user.clone(), entry.value.clone()));
                     }
                 }
-                injected_secret_names.push(secret_name);
+                injected_secrets.push(entry);
             }
         }
 
         let has_injected_secrets = !injected_secrets.is_empty();
-        let primary_secret_name = injected_secret_names.first().map(String::as_str);
+        let primary_secret_name = injected_secrets
+            .first()
+            .map(|s| s.metadata.secret_name.as_str());
 
         // 5. A secret that would cross the network unencrypted needs the manifest's word.
         if sent_as_is
@@ -619,7 +631,11 @@ impl EgressBroker {
         })
         .await;
 
-        let secret_slices: Vec<&[u8]> = injected_secrets.iter().map(|s| s.as_bytes()).collect();
+        let secret_slices: Vec<&[u8]> = injected_secrets
+            .iter()
+            .map(|entry| entry.value.as_bytes())
+            .chain(basic_encoded.as_ref().map(SecretValue::as_bytes))
+            .collect();
 
         match result {
             Err(_) => {
@@ -633,6 +649,25 @@ impl EgressBroker {
                 Err(deny(redacted, primary_secret_name))
             }
             Ok(Ok(mut response)) => {
+                let mut unauthorized = false;
+                if response.status == StatusCode::UNAUTHORIZED.as_u16()
+                    && current_url.origin() == initial_origin
+                {
+                    for sent in &injected_secrets {
+                        if matches!(sent.metadata.kind, SecretKind::OAuthToken { .. }) {
+                            let name = &sent.metadata.secret_name;
+                            self.store.warn_oauth(
+                                &manifest.principal,
+                                name,
+                                "OAuth access rejected (401)",
+                            );
+                            unauthorized |= self
+                                .oauth
+                                .unauthorized(sent)
+                                .map_err(|err| deny(err, Some(name)))?;
+                        }
+                    }
+                }
                 // Fail closed if upstream returned a non-identity Content-Encoding on a
                 // secret-injected request (blocks compressed-body redaction bypass).
                 if has_injected_secrets {
@@ -657,7 +692,7 @@ impl EgressBroker {
                     primary_secret_name,
                     None,
                 );
-                Ok(response)
+                Ok((response, unauthorized))
             }
         }
     }

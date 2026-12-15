@@ -174,6 +174,96 @@ impl OAuthRefresher for CountingRefresher {
 }
 
 #[tokio::test]
+async fn early_oauth_401_retries_reads_once_and_invalidates_every_rejected_token() {
+    for (method, always_refuse, expected_status, attempts) in [
+        ("GET", false, 200, 2),
+        ("HEAD", true, 401, 2),
+        ("GET", true, 401, 2),
+        ("POST", false, 401, 1),
+    ] {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let addr = spawn_axum(Router::new().route(
+            "/",
+            axum::routing::any(move |headers: HeaderMap| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if !always_refuse && headers["authorization"] == "Bearer access_rotated_1" {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::UNAUTHORIZED
+                    }
+                }
+            }),
+        ))
+        .await;
+        let manifest = test_manifest(
+            "/adapters/test",
+            vec![
+                SandboxCapability::Egress(EgressRule::LocalOnly {
+                    cidrs: vec!["127.0.0.1/32".into()],
+                }),
+                SandboxCapability::Secret(SecretMode::OpaqueHandle {
+                    handle: "secret://access".into(),
+                }),
+            ],
+        );
+        let store = Arc::new(VaultStore::in_memory());
+        let refresher = Arc::new(CountingRefresher {
+            calls: AtomicUsize::new(0),
+        });
+        let oauth = Arc::new(OAuthBroker::new(store.clone(), refresher.clone()));
+        oauth
+            .register(
+                manifest.principal.clone(),
+                "access",
+                OAuthCredential {
+                    token_auth: Default::default(),
+                    pkce_bootstrap: None,
+                    token_url: "https://auth.example.test/token".into(),
+                    client_id: "client".into(),
+                    client_secret: None,
+                    access_token: SecretValue::from_utf8("revoked"),
+                    refresh_token: Some(SecretValue::from_utf8("refresh")),
+                    scopes: vec![],
+                    allowed_hosts: vec!["127.0.0.1".into()],
+                    expires_at: None,
+                },
+            )
+            .unwrap();
+        let dns = Arc::new(StaticDnsResolver::new());
+        dns.insert("127.0.0.1", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        let broker =
+            EgressBroker::with_components(store, oauth.clone(), dns, EgressBrokerConfig::default());
+        let response = broker
+            .execute(
+                &manifest,
+                EgressRequest {
+                    method: method.into(),
+                    url: format!("http://{addr}/"),
+                    headers: vec![("Authorization".into(), "Bearer secret://access".into())],
+                    body: None,
+                    timeout_ms: Some(2000),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, expected_status, "{method}");
+        assert_eq!(requests.load(Ordering::SeqCst), attempts);
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), attempts - 1);
+        oauth
+            .resolve_if_oauth(&manifest.principal, "access")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            refresher.calls.load(Ordering::SeqCst),
+            attempts - 1 + usize::from(expected_status == 401)
+        );
+    }
+}
+
+#[tokio::test]
 async fn oauth_broker_persists_sealed_bundle_across_restarts_and_serializes_refreshes() {
     let dir = std::env::temp_dir().join(format!("wrath-oauth-test-{}", uuid::Uuid::now_v7()));
     let vault_path = dir.join("vault.json");

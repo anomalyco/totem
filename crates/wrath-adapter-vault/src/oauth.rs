@@ -532,17 +532,12 @@ impl GrantGuards {
 pub struct OAuthBroker {
     store: Arc<VaultStore>,
     refresher: Arc<dyn OAuthRefresher>,
-    refresh_skew: Duration,
 }
 
 impl OAuthBroker {
     /// Creates an `OAuthBroker` backed by `store` and `refresher`.
     pub fn new(store: Arc<VaultStore>, refresher: Arc<dyn OAuthRefresher>) -> Self {
-        Self {
-            store,
-            refresher,
-            refresh_skew: Duration::seconds(DEFAULT_REFRESH_SKEW_SECS),
-        }
+        Self { store, refresher }
     }
 
     /// Creates an `OAuthBroker` with no active refresh transport.
@@ -595,6 +590,16 @@ impl OAuthBroker {
         adapter_id: &PrincipalId,
         secret_name: &str,
     ) -> Result<Option<OAuthCredential>, VaultError> {
+        Ok(self
+            .read_bundle(adapter_id, secret_name)?
+            .map(|(cred, _)| cred))
+    }
+
+    fn read_bundle(
+        &self,
+        adapter_id: &PrincipalId,
+        secret_name: &str,
+    ) -> Result<Option<(OAuthCredential, DateTime<Utc>)>, VaultError> {
         let Some(entry) = self
             .store
             .get(adapter_id, &Self::bundle_secret_name(secret_name))?
@@ -603,7 +608,7 @@ impl OAuthBroker {
         };
         let bundle: PersistedOAuthBundle = serde_json::from_slice(entry.value.as_bytes())
             .map_err(|_| VaultError::Crypto("corrupt persisted oauth bundle".into()))?;
-        Ok(Some(bundle.into_credential()?))
+        Ok(Some((bundle.into_credential()?, entry.metadata.updated_at)))
     }
 
     /// Registers an OAuth credential scoped to `(adapter_id, secret_name)` and seals
@@ -650,6 +655,23 @@ impl OAuthBroker {
         }
     }
 
+    /// Keep the refresh grant, expiring only the access token that actually got a 401.
+    /// A late rejection must never invalidate a newer token or restore a removed grant.
+    pub(crate) fn unauthorized(&self, sent: &SecretEntry) -> Result<bool, VaultError> {
+        let meta = &sent.metadata;
+        let result = self.edit(&meta.adapter_id, &meta.secret_name, |sealed| {
+            let mut credential = sealed.ok_or(false)?;
+            if credential.access_token.as_bytes() != sent.value.as_bytes() {
+                // Another request already refreshed it. Re-resolve before retrying.
+                return Err(true);
+            }
+            credential.access_token = SecretValue::new(Vec::new());
+            credential.expires_at = Some(Utc::now());
+            Ok(credential)
+        })?;
+        Ok(!matches!(result, Err(false)))
+    }
+
     /// Removes an OAuth credential and deletes both its access token and sealed refresh bundle.
     ///
     /// A refresh of it still in flight, on this broker or another, finds it gone when the
@@ -677,14 +699,21 @@ impl OAuthBroker {
         adapter_id: &PrincipalId,
         secret_name: &str,
     ) -> Result<Option<SecretEntry>, VaultError> {
-        let Some(sealed) = self.load_persisted_bundle(adapter_id, secret_name)? else {
+        let Some((sealed, issued)) = self.read_bundle(adapter_id, secret_name)? else {
             return Ok(None);
         };
 
-        if self.is_expiring(&sealed) {
+        if is_expiring(&sealed, issued) {
             let broker = Arc::clone(self);
             let (adapter, name) = (adapter_id.clone(), secret_name.to_string());
-            let registered = tokio::spawn(async move { broker.refresh(&adapter, &name).await })
+            let registered = tokio::spawn(async move {
+                broker.refresh(&adapter, &name).await.inspect_err(|_| {
+                    // Provider errors may contain credentials. Log only the binding.
+                    broker
+                        .store
+                        .warn_oauth(&adapter, &name, "OAuth refresh failed");
+                })
+            })
                 .await
                 .map_err(|_| VaultError::OAuthRefreshFailed {
                     secret_name: secret_name.to_string(),
@@ -721,10 +750,10 @@ impl OAuthBroker {
         let _turn = turn.lock().await;
 
         // Read again in turn: whoever went first may have refreshed, replaced or removed it.
-        let Some(offered) = self.load_persisted_bundle(adapter_id, secret_name)? else {
+        let Some((offered, issued)) = self.read_bundle(adapter_id, secret_name)? else {
             return Ok(false);
         };
-        if !self.is_expiring(&offered) {
+        if !is_expiring(&offered, issued) {
             return Ok(true);
         }
         if offered.refresh_token.is_none() && offered.pkce_bootstrap.is_none() {
@@ -754,15 +783,26 @@ impl OAuthBroker {
         }
         sealed.expires_at = refreshed.expires_at;
         self.seal(adapter_id, secret_name, &sealed)?;
+        // Even a zero-lifetime response may have rotated the grant. Keep the new grant,
+        // but never hand out an already expired access token.
+        if sealed.expires_at.is_some_and(|expiry| expiry <= Utc::now()) {
+            return Err(failed(
+                "the new access token has already expired".to_owned(),
+            ));
+        }
         Ok(true)
     }
+}
 
-    fn is_expiring(&self, cred: &OAuthCredential) -> bool {
-        cred.access_token.is_empty()
-            || cred
-                .expires_at
-                .is_some_and(|exp| Utc::now() + self.refresh_skew >= exp)
-    }
+fn is_expiring(cred: &OAuthCredential, issued: DateTime<Utc>) -> bool {
+    cred.access_token.is_empty()
+        || cred.expires_at.is_some_and(|expiry| {
+            // Measure from sealing, not from now: the refresh point stays fixed across calls
+            // and restarts, even for tokens whose entire lifetime is under thirty seconds.
+            let lifetime = (expiry - issued).max(Duration::zero());
+            let skew = (lifetime / 2).min(Duration::seconds(DEFAULT_REFRESH_SKEW_SECS));
+            Utc::now() >= expiry - skew
+        })
 }
 
 #[cfg(test)]
@@ -895,6 +935,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(entry.value.as_str().unwrap(), want);
+            // Force expiry rather than relying on a fixed skew to consume every grant.
+            broker.unauthorized(&entry).unwrap();
         }
     }
 
