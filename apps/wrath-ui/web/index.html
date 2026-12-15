@@ -24,6 +24,10 @@
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#161616">
 <title>Wrath</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Wrath">
 <script>
   // The app opens in the appearance saved in its preferences (dark unless light was chosen),
   // so the page and its loading cover take the same colours before anything is drawn.
@@ -62,6 +66,9 @@
 <noscript><p style="color:var(--muted);font:13px system-ui,sans-serif;text-align:center;padding-top:40vh">Wrath needs JavaScript to run in a browser.</p></noscript>
 <script type="module">
 import init from './app.js';
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
 const loading = document.querySelector('#loading');
 // The cover stays until the app's first frame is on screen, then fades out.
 const reveal = () => {

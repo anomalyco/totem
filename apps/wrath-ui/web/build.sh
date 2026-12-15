@@ -33,11 +33,14 @@ CARGO_TARGET_DIR=$target_dir \
     "$cargo" build --locked --manifest-path "$ui_dir/Cargo.toml" --lib --release --target wasm32-unknown-unknown
 
 wasm=$target_dir/wasm32-unknown-unknown/release/wrath_ui.wasm
-staging=$(mktemp -d "${TMPDIR:-/tmp}/wrath-web.XXXXXX")
+staging=$(mktemp -d "$target_dir/wrath-web.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
 
 wasm-bindgen --target web --no-typescript --remove-name-section --out-dir "$staging" --out-name app "$wasm"
-cp "$ui_dir/web/index.html" "$staging/index.html"
+cp "$ui_dir/web/"{index.html,manifest.webmanifest} "$staging/"
+cp "$ui_dir/assets/wrath-icon-512.png" "$staging/icon-512.png"
+# Pre-sized copies of the same artwork keep Linux builds independent of image tools.
+cp "$ui_dir/web/"{apple-touch-icon.png,icon-192.png} "$staging/"
 cp "$ui_dir/assets/wrath-icon-64.png" "$staging/icon.png" 2>/dev/null \
     || cp "$ui_dir/assets/wrath-icon-512.png" "$staging/icon.png"
 
@@ -54,6 +57,20 @@ for face in Inter-Regular.ttf Inter-Medium.ttf Inter-SemiBold.ttf; do
         cp "$rune_dir/assets/web/$face" "$staging/"
     fi
 done
+
+# Enumerate only this clean staging directory. wasm-bindgen's JS module names vary by build.
+python3 - "$staging" "$ui_dir/web/sw.js" <<'PY'
+import hashlib, json, pathlib, sys
+
+root, worker = map(pathlib.Path, sys.argv[1:])
+files = sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file())
+assets = 'const files = ' + json.dumps(['./', *files]) + ';\n'
+digest = hashlib.sha256(assets.encode())
+for path in files:
+    digest.update(hashlib.sha256((root / path).read_bytes()).digest())
+version = "const version = '" + digest.hexdigest()[:16] + "';\n"
+(root / 'sw.js').write_text(assets + version + worker.read_text())
+PY
 
 mkdir -p "$out"
 rm -f "$out"/app.js "$out"/app_bg.wasm "$out"/index.html "$out"/icon.png "$out"/Inter-*.ttf
