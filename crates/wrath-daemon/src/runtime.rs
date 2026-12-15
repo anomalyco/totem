@@ -76,8 +76,8 @@ use wrath_adapter_helpers::timer::TimerConfig;
 use wrath_adapter_helpers::utility_meter::{MeterSource, UtilityMeterConfig};
 use wrath_adapter_helpers::{build_adapter as build_helpers_adapter, HelpersConfig};
 use wrath_adapter_homekit::{
-    Advertiser, FilePairingStore, HomeKitBridgeAdapter, HomeKitBridgeConfig, InMemoryAdvertiser,
-    MdnsSdAdvertiser, MigrationOutcome, PairingStore, SlotName, UdpMdnsAdvertiser,
+    bind_hap_listener, Advertiser, FilePairingStore, HomeKitBridgeAdapter, HomeKitBridgeConfig,
+    InMemoryAdvertiser, MdnsSdAdvertiser, MigrationOutcome, PairingStore, SlotName, UdpMdnsAdvertiser,
     VaultPairingStore, VaultSlot, BRIDGE_PAIRINGS_SECRET_NAME,
 };
 use wrath_adapter_homekit_controller::{
@@ -2726,20 +2726,8 @@ fn start_homekit_adapter(
     // Take the port before anything else, so a port another program holds is reported by this
     // start attempt (the integration shows it at once) instead of a moment after it was shown
     // as running, and nothing is created for a bridge that cannot listen.
-    // Same socket options as `TcpListener::bind` (address reuse, so a restart is not refused
-    // while old connections linger), taken without awaiting.
-    let listener = (|| {
-        let socket = if homekit.bind_addr.is_ipv4() {
-            tokio::net::TcpSocket::new_v4()?
-        } else {
-            tokio::net::TcpSocket::new_v6()?
-        };
-        #[cfg(unix)]
-        socket.set_reuseaddr(true)?;
-        socket.bind(homekit.bind_addr)?;
-        socket.listen(1024)
-    })()
-    .map_err(|err| adapter_failed("homekit", format!("{}: {err}", homekit.bind_addr)))?;
+    let (listener, scope) = bind_hap_listener(homekit.bind_addr)
+        .map_err(|err| adapter_failed("homekit", format!("{}: {err}", homekit.bind_addr)))?;
 
     // The pairing store keeps the setup code. With none configured, a strong random code
     // is generated the first time the store is created (`wrathd homekit` prints it).
@@ -2789,7 +2777,7 @@ fn start_homekit_adapter(
     };
 
     let advertiser: Arc<dyn Advertiser> = if homekit.advertise_mdns {
-        match MdnsSdAdvertiser::new() {
+        match MdnsSdAdvertiser::for_scope(scope) {
             Ok(mdns) => Arc::new(mdns),
             Err(err) => {
                 tracing::warn!(error = %err, "mdns-sd init failed; falling back to UDP mDNS advertiser");
@@ -8489,6 +8477,7 @@ mod tests {
         let ctx = crate::catalog::SectionContext {
             data_dir: std::path::Path::new("/var/lib/wrath"),
             local_cidrs: &cidrs,
+            current_homekit_ip: None,
             watch_only: false,
         };
         let section = crate::catalog::build_section("camera", &checked, &handles, true, &ctx).expect("section");

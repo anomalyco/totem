@@ -5,7 +5,7 @@
 //! hardened `wrath_core::Supervisor`.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,7 +28,8 @@ use wrath_adapter_homekit::setup_uri::{
     decode_uri, format_setup_code, parse_setup_code, setup_hash, SetupPayload,
 };
 use wrath_adapter_homekit::{
-    hap_uuid, ClientError, ControllerIdentity, FilePairingStore, HapControllerClient, HapStatus,
+    bind_hap_listener, hap_uuid, AdvertisedAddressScope, ClientError, ControllerIdentity,
+    FilePairingStore, HapControllerClient, HapStatus,
     HomeKitBridgeAdapter, HomeKitBridgeConfig, InMemoryAdvertiser, InMemoryPairingStore,
     PairingMethod, PairingPermissions, PairingStore, TlvErrorCode, TlvList, TlvTag,
     BRIDGE_ROOT_AID,
@@ -58,6 +59,41 @@ where
     tokio::time::timeout(DEADLINE, fut)
         .await
         .expect("operation exceeded the explicit test deadline")
+}
+
+async fn assert_loopback_accepts(listener: &TcpListener, ip: IpAddr) {
+    let addr = SocketAddr::new(ip, listener.local_addr().unwrap().port());
+    let client = bounded(TcpStream::connect(addr)).await.unwrap();
+    let (_, peer) = bounded(listener.accept()).await.unwrap();
+    assert_eq!(peer.ip().to_canonical(), ip);
+    assert_eq!(peer.port(), client.local_addr().unwrap().port());
+}
+
+#[tokio::test]
+async fn hap_wildcard_accepts_every_advertised_family() {
+    let (listener, scope) = bind_hap_listener("[::]:0".parse().unwrap()).unwrap();
+    match scope {
+        AdvertisedAddressScope::DualStack => {
+            assert_loopback_accepts(&listener, Ipv6Addr::LOCALHOST.into()).await;
+            assert_loopback_accepts(&listener, Ipv4Addr::LOCALHOST.into()).await;
+        }
+        AdvertisedAddressScope::Ipv4Only => {
+            assert!(listener.local_addr().unwrap().is_ipv4());
+            assert_loopback_accepts(&listener, Ipv4Addr::LOCALHOST.into()).await;
+        }
+        AdvertisedAddressScope::Ipv6Only => {
+            assert_loopback_accepts(&listener, Ipv6Addr::LOCALHOST.into()).await;
+        }
+        AdvertisedAddressScope::Explicit(_) => panic!("wildcard bound a single address"),
+    }
+}
+
+#[tokio::test]
+async fn hap_legacy_ipv4_wildcard_stays_ipv4_only() {
+    let (listener, scope) = bind_hap_listener("0.0.0.0:0".parse().unwrap()).unwrap();
+    assert_eq!(scope, AdvertisedAddressScope::Ipv4Only);
+    assert_eq!(listener.local_addr().unwrap().ip(), Ipv4Addr::UNSPECIFIED);
+    assert_loopback_accepts(&listener, Ipv4Addr::LOCALHOST.into()).await;
 }
 
 /// Bounds a whole test body with [`TEST_WATCHDOG`], failing the test instead of hanging.

@@ -1,20 +1,76 @@
 //! Clean-room mDNS `_hap._tcp` TXT record builder and pluggable `Advertiser` trait.
 //!
 //! Implements HAP R2 Section 6.4 (Table 6-7) Bonjour / DNS-SD service advertisement
-//! without requiring external C libraries or multicast sockets during tests.
+//! without requiring external C libraries.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha512};
+use socket2::{Domain, Protocol, Socket, Type};
 use thiserror::Error;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, UdpSocket};
+
+/// Addresses Apple Home can use to reach the bound HAP listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdvertisedAddressScope {
+    DualStack,
+    Ipv4Only,
+    Ipv6Only,
+    Explicit(IpAddr),
+}
+
+/// Bind before publishing so a controller never prefers an unreachable AAAA record.
+/// Only the IPv6 wildcard requests dual stack and permits an IPv4 fallback.
+pub fn bind_hap_listener(
+    bind_addr: SocketAddr,
+) -> io::Result<(TcpListener, AdvertisedAddressScope)> {
+    let ipv6_wildcard = bind_addr.is_ipv6() && bind_addr.ip().is_unspecified();
+    let (socket, scope) = match bind_hap_socket(bind_addr) {
+        Err(err) if ipv6_wildcard && ipv6_unavailable(&err) => {
+            bind_hap_socket(SocketAddr::from((Ipv4Addr::UNSPECIFIED, bind_addr.port())))?
+        }
+        result => result?,
+    };
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    Ok((TcpListener::from_std(socket.into())?, scope))
+}
+
+fn bind_hap_socket(addr: SocketAddr) -> io::Result<(Socket, AdvertisedAddressScope)> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    let scope = match addr.ip() {
+        ip if !ip.is_unspecified() => AdvertisedAddressScope::Explicit(ip),
+        IpAddr::V4(_) => AdvertisedAddressScope::Ipv4Only,
+        IpAddr::V6(_) if socket.set_only_v6(false).is_ok() => AdvertisedAddressScope::DualStack,
+        IpAddr::V6(_) => AdvertisedAddressScope::Ipv6Only,
+    };
+    socket.bind(&addr.into())?;
+    Ok((socket, scope))
+}
+
+fn ipv6_unavailable(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    use libc::{EAFNOSUPPORT, EPROTONOSUPPORT};
+    #[cfg(windows)]
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAEAFNOSUPPORT as EAFNOSUPPORT, WSAEPROTONOSUPPORT as EPROTONOSUPPORT,
+    };
+
+    #[cfg(any(unix, windows))]
+    if matches!(err.raw_os_error(), Some(EAFNOSUPPORT | EPROTONOSUPPORT)) {
+        return true;
+    }
+    err.kind() == io::ErrorKind::AddrNotAvailable
+}
 
 /// Standard DNS-SD service type for HAP-IP accessories.
 pub const HAP_MDNS_SERVICE_TYPE: &str = "_hap._tcp.local.";
@@ -508,6 +564,25 @@ pub struct MdnsSdAdvertiser {
 }
 
 impl MdnsSdAdvertiser {
+    /// Limit automatic records to the families accepted by the listener.
+    pub fn for_scope(scope: AdvertisedAddressScope) -> Result<Self, AdvertiserError> {
+        let disabled = match scope {
+            AdvertisedAddressScope::DualStack => return Self::new(),
+            AdvertisedAddressScope::Explicit(ip) => return Self::with_ips(vec![ip]),
+            AdvertisedAddressScope::Ipv4Only => IfKind::IPv6,
+            AdvertisedAddressScope::Ipv6Only => IfKind::IPv4,
+        };
+        let advertiser = Self::new()?;
+        // mdns-sd 0.22 processes disable_interface and register on one FIFO.
+        // register_service fills automatic addresses from the selected interfaces.
+        // https://docs.rs/mdns-sd/0.22.0/src/mdns_sd/service_daemon.rs.html#2641-2647
+        advertiser
+            .daemon
+            .disable_interface(disabled)
+            .map_err(|e| AdvertiserError::Daemon(e.to_string()))?;
+        Ok(advertiser)
+    }
+
     /// Creates a new RFC 6762 mDNS responder with automatic LAN interface IP detection.
     pub fn new() -> Result<Self, AdvertiserError> {
         Self::with_ips(Vec::new())
@@ -632,9 +707,8 @@ mod tests {
         assert_eq!(&mdns_pkt[6..8], &[0x00, 0x03]); // 3 answer RRs
     }
 
-    #[test]
-    fn converts_hap_advertisement_to_mdns_sd_service_info() {
-        let ad = HapServiceAdvertisement {
+    fn test_advertisement() -> HapServiceAdvertisement {
+        HapServiceAdvertisement {
             instance_name: "Wrath Bridge".to_string(),
             host_name: "wrath-bridge".to_string(),
             port: 51826,
@@ -647,8 +721,110 @@ mod tests {
             category_id: HAP_CATEGORY_BRIDGE,
             protocol_version: "1.1".to_string(),
             setup_id: Some("TOTM".to_string()),
-        };
+        }
+    }
 
+    #[tokio::test]
+    async fn explicit_bind_advertises_just_its_address() {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (listener, scope) = bind_hap_listener(SocketAddr::new(ip, 0)).unwrap();
+        assert_eq!(listener.local_addr().unwrap().ip(), ip);
+        assert_eq!(scope, AdvertisedAddressScope::Explicit(ip));
+        let advertiser = MdnsSdAdvertiser::for_scope(scope).unwrap();
+        let info = test_advertisement()
+            .to_mdns_service_info(&advertiser.custom_ips)
+            .unwrap();
+        assert!(!info.is_addr_auto());
+        assert_eq!(info.get_addresses(), &[ip].into());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipv6_unavailable_does_not_hide_port_conflicts_or_permissions() {
+        for code in [
+            libc::EAFNOSUPPORT,
+            libc::EPROTONOSUPPORT,
+            libc::EADDRNOTAVAIL,
+        ] {
+            assert!(ipv6_unavailable(&io::Error::from_raw_os_error(code)));
+        }
+        for code in [libc::EADDRINUSE, libc::EACCES] {
+            assert!(!ipv6_unavailable(&io::Error::from_raw_os_error(code)));
+        }
+    }
+
+    #[test]
+    fn automatic_addresses_only_come_from_the_bound_family() {
+        for scope in [
+            AdvertisedAddressScope::Ipv4Only,
+            AdvertisedAddressScope::Ipv6Only,
+        ] {
+            let advertiser = MdnsSdAdvertiser::for_scope(scope).unwrap();
+            let info = test_advertisement()
+                .to_mdns_service_info(&advertiser.custom_ips)
+                .unwrap();
+            assert!(info.is_addr_auto() && info.get_addresses().is_empty());
+
+            // Status goes through the same FIFO as registration. These are the
+            // interfaces available to fill automatic A and AAAA records.
+            let status = advertiser
+                .daemon
+                .status()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            let mdns_sd::DaemonStatus::Running(state) = status else {
+                panic!("mDNS daemon stopped");
+            };
+            let interfaces = state.enabled_intfs();
+            if scope == AdvertisedAddressScope::Ipv4Only {
+                assert!(interfaces.iter().any(|i| i.ipv4().is_some()));
+                assert!(interfaces.iter().all(|i| i.ipv6().is_none()));
+            } else {
+                assert!(interfaces.iter().all(|i| i.ipv4().is_none()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv4_discovery_resolves_only_an_a_record_on_loopback() {
+        let advertiser = MdnsSdAdvertiser::for_scope(AdvertisedAddressScope::Ipv4Only).unwrap();
+        // Keep the test service on loopback without changing the family filter.
+        advertiser
+            .daemon
+            .disable_interface(IfKind::Predicate(mdns_sd::IfPredicate::new(|i| {
+                !i.is_loopback()
+            })))
+            .unwrap();
+        let mut ad = test_advertisement();
+        ad.host_name = "wrath-test-ipv4-only.local.".into();
+        ad.instance_name = "Wrath Test IPv4".into();
+        let events = advertiser.daemon.browse(HAP_MDNS_SERVICE_TYPE).unwrap();
+        advertiser.publish(ad).await.unwrap();
+        let fullname = advertiser.active_fullname().unwrap();
+        let resolved = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let mdns_sd::ServiceEvent::ServiceResolved(service) =
+                    events.recv_async().await.unwrap()
+                {
+                    if service.get_fullname() == fullname {
+                        break service;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("resolve loopback advertisement");
+        assert!(!resolved.get_addresses().is_empty());
+        assert!(resolved
+            .get_addresses()
+            .iter()
+            .all(|ip| ip.is_ipv4() && ip.is_loopback()));
+    }
+
+    #[test]
+    fn converts_hap_advertisement_to_mdns_sd_service_info() {
+        let ad = test_advertisement();
         let explicit_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
         let info = ad.to_mdns_service_info(&[explicit_ip]).unwrap();
         assert_eq!(info.get_type(), HAP_MDNS_SERVICE_TYPE);

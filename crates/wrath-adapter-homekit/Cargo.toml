@@ -22,6 +22,7 @@ rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+socket2 = "0.6"
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -31,6 +32,12 @@ tracing.workspace = true
 uuid.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

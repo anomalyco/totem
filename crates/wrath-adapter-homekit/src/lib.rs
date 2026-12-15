@@ -39,7 +39,8 @@ pub use mapper::{
     ServiceAttributes, ServiceLinkGroup, BRIDGE_ROOT_AID, MAX_BRIDGED_AID, MIN_BRIDGED_AID,
 };
 pub use mdns::{
-    Advertiser, AdvertiserError, BridgeMode, HapServiceAdvertisement, InMemoryAdvertiser,
+    bind_hap_listener, AdvertisedAddressScope, Advertiser, AdvertiserError, BridgeMode,
+    HapServiceAdvertisement, InMemoryAdvertiser,
     MdnsSdAdvertiser, MockAdvertiser, UdpMdnsAdvertiser, HAP_CATEGORY_BRIDGE,
     HAP_CATEGORY_CAMERA, HAP_CATEGORY_DOORBELL, HAP_CATEGORY_OTHER, HAP_CATEGORY_TELEVISION,
     HAP_MDNS_SERVICE_TYPE,

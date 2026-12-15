@@ -57,10 +57,10 @@ pub const MANAGED_BY_CONFIG_FILE_MESSAGE: &str =
 
 /// Default Apple Home bridge address when it is added from the app: every network connection
 /// of the hub's computer (Apple Home devices must reach it), on the usual HomeKit port.
-pub const APPLE_HOME_BIND_ADDR: &str = "0.0.0.0:51826";
+pub const APPLE_HOME_BIND_ADDR: &str = "[::]:51826";
 
 /// Default Apple Home bridge port.
-pub const APPLE_HOME_PORT: u16 = 51826;
+pub const APPLE_HOME_PORT: u16 = crate::config::DEFAULT_HOMEKIT_PORT;
 
 /// Message for a password given without the user name it only works with.
 pub const PASSWORD_NEEDS_USER_MESSAGE: &str =
@@ -2042,6 +2042,8 @@ fn url_host(host: &str) -> String {
 pub struct SectionContext<'a> {
     pub data_dir: &'a std::path::Path,
     pub local_cidrs: &'a [String],
+    /// Both wildcards appear blank in the form. Keep the saved family on edits.
+    pub current_homekit_ip: Option<IpAddr>,
     /// `true` under `safety_profile = side_by_side_readonly`.
     pub watch_only: bool,
 }
@@ -2334,7 +2336,9 @@ pub fn build_section(
         "homekit" => {
             let ip = match values.str("listen_address").filter(|address| !address.is_empty()) {
                 Some(address) => address.parse::<IpAddr>().ok()?,
-                None => IpAddr::from([0, 0, 0, 0]),
+                None => ctx.current_homekit_ip
+                    .filter(IpAddr::is_unspecified)
+                    .unwrap_or(crate::config::DEFAULT_HOMEKIT_IP),
             };
             let bind = std::net::SocketAddr::new(ip, port.unwrap_or(APPLE_HOME_PORT));
             put_str(&mut table, "bind_addr", bind.to_string());
@@ -3579,6 +3583,7 @@ mod tests {
         SectionContext {
             data_dir: std::path::Path::new("/var/lib/wrath"),
             local_cidrs: Box::leak(local().into_boxed_slice()),
+            current_homekit_ip: None,
             watch_only,
         }
     }
@@ -3623,8 +3628,22 @@ mod tests {
             let section = build_section("homekit", &checked, &BTreeMap::new(), true, &ctx(false)).expect("section");
             section.get("bind_addr").and_then(toml::Value::as_str).map(str::to_owned)
         };
+        assert_eq!(APPLE_HOME_BIND_ADDR, "[::]:51826");
         assert_eq!(section_for(json!({})).as_deref(), Some(APPLE_HOME_BIND_ADDR));
-        assert_eq!(section_for(json!({ "port": 51900 })).as_deref(), Some("0.0.0.0:51900"));
+        assert_eq!(section_for(json!({ "port": 51900 })).as_deref(), Some("[::]:51900"));
+        for bind in ["0.0.0.0:51826", "[::]:51826"] {
+            let raw = format!("{}[homekit]\nenabled = true\nbind_addr = \"{bind}\"\n", base("/tmp/hk", false));
+            let config = DaemonConfig::from_toml_str(&raw).unwrap();
+            let addr = config.homekit.as_ref().unwrap().bind_addr;
+            assert_eq!(addr.to_string(), bind);
+            let saved = values_from_config("homekit", &config).unwrap();
+            assert_eq!(saved.values.get("port"), Some(&json!(51826)));
+            assert!(!saved.values.contains_key("listen_address"));
+            let checked = check("homekit", json!(saved.values)).unwrap();
+            let editing = SectionContext { current_homekit_ip: Some(addr.ip()), ..ctx(false) };
+            let section = build_section("homekit", &checked, &BTreeMap::new(), true, &editing).unwrap();
+            assert_eq!(section["bind_addr"].as_str(), Some(bind));
+        }
         assert_eq!(
             section_for(json!({ "port": 51900, "listen_address": "192.168.1.20" })).as_deref(),
             Some("192.168.1.20:51900")

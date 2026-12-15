@@ -867,6 +867,7 @@ impl AdminActor {
         SectionContext {
             data_dir: &config.daemon.data_dir,
             local_cidrs: cidrs,
+            current_homekit_ip: config.homekit.as_ref().map(|section| section.bind_addr.ip()),
             watch_only: Self::watch_only(config),
         }
     }

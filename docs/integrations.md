@@ -861,9 +861,13 @@ existing `homekit-pairings.json` file is moved into the vault automatically.
 ```toml
 [homekit]
 enabled = true
-bind_addr = "0.0.0.0:51826"
+bind_addr = "[::]:51826"
 bridge_name = "Wrath"
 ```
+
+The default listens on IPv4 and IPv6 when both are available. On a hub without IPv6 it
+falls back to IPv4. An existing `0.0.0.0:51826` setting stays IPv4-only. Set a specific
+address to listen on and advertise just that address.
 
 ### Ecobee
 

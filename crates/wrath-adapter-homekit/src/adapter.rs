@@ -15,7 +15,7 @@ use wrath_adapter_sdk::wrath_core::{
 };
 
 use crate::mapper::{is_critical_rule, ProjectionRegistry};
-use crate::mdns::{Advertiser, InMemoryAdvertiser};
+use crate::mdns::{bind_hap_listener, Advertiser, InMemoryAdvertiser};
 use crate::server::{serve_hap_listener, BridgeOwner, Command, HomeKitBridgeConfig};
 use crate::store::PairingStore;
 
@@ -302,8 +302,8 @@ impl Adapter for HomeKitBridgeAdapter {
 
         let listener = match self.prebound_listener.lock().await.take() {
             Some(l) => l,
-            None => TcpListener::bind(self.bind_addr)
-                .await
+            None => bind_hap_listener(self.bind_addr)
+                .map(|(listener, _)| listener)
                 .map_err(|e| CoreError::Adapter(format!("failed to bind {}: {e}", self.bind_addr)))?,
         };
         let local_addr = listener

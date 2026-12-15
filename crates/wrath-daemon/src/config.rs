@@ -63,6 +63,10 @@ pub const DEFAULT_HOMEKIT_SCOPE: &str = "/**";
 /// Default HomeKit accessory-server port used by the bridge scope.
 pub const DEFAULT_HOMEKIT_PORT: u16 = 51826;
 
+/// Request a dual-stack listener, falling back to IPv4 on hosts without IPv6.
+pub(crate) const DEFAULT_HOMEKIT_IP: std::net::IpAddr =
+    std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+
 /// Environment placeholders that must never receive a hard-coded default on a
 /// secret-bearing field. `${VAR:-literal}` would embed the literal in the file.
 const ENV_DEFAULT_SEPARATOR: &str = ":-";
@@ -1165,7 +1169,7 @@ max_active_candidates = 128
 # the pairing code. Leave setup_code out and the hub picks one for you.
 # [homekit]
 # enabled = true
-# bind_addr = "0.0.0.0:{DEFAULT_HOMEKIT_PORT}"
+# bind_addr = "[::]:{DEFAULT_HOMEKIT_PORT}"
 # bridge_name = "Wrath"
 # pairing_store_path = "{data_dir}/homekit-pairings.json"
 "#
@@ -5357,7 +5361,7 @@ impl Default for HomeKitSection {
     fn default() -> Self {
         Self {
             enabled: false,
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], DEFAULT_HOMEKIT_PORT)),
+            bind_addr: SocketAddr::new(DEFAULT_HOMEKIT_IP, DEFAULT_HOMEKIT_PORT),
             bridge_name: "Wrath".to_string(),
             host_name: "wrath-bridge".to_string(),
             setup_code: String::new(),
@@ -11293,14 +11297,9 @@ mod tests {
             "the daemon must never bind 0.0.0.0 by default"
         );
 
-        // Every other listener that has a default is loopback too.
-        if let Some(homekit) = &config.homekit {
-            assert!(
-                homekit.bind_addr.ip().is_loopback(),
-                "the HomeKit bridge must bind loopback by default, got {}",
-                homekit.bind_addr
-            );
-        }
+        // The LAN-facing Apple Home listener is opt-in.
+        assert!(config.homekit.is_none());
+        assert!(!HomeKitSection::default().enabled);
 
         // There is no relay section at all, so there is nothing to enable and no outbound relay
         // connection is ever made: the document is `deny_unknown_fields`, so a `[relay]` table
@@ -13138,7 +13137,9 @@ secret_handle = "secret://camera_unit"
             "[daemon]\ndata_dir = \"/tmp/x\"\nstate_db = \"/tmp/x/state.db\"\n[homekit]\nenabled = true\n",
         )
         .expect("a bare [homekit] section is valid");
-        let scope = wrath_core::PathGlob::new(&config.homekit.expect("section").scope).expect("glob");
+        let bridge = config.homekit.expect("section");
+        assert_eq!(bridge.bind_addr.to_string(), "[::]:51826");
+        let scope = wrath_core::PathGlob::new(&bridge.scope).expect("glob");
         for device in ["/hue/lights/1", "/home/kitchen/pendants", "/zigbee/hall_sensor", "/aladdin/garage/main"] {
             assert!(scope.matches(&wrath_core::Path::new(device).unwrap()), "{device}");
         }
