@@ -951,8 +951,11 @@ impl BridgeOwner {
         } else {
             mapper.apply_wrath_response(event.thing_id, &event.schema, &event.payload)
         };
-        if !updates.is_empty() {
+        // Reachability changes read status without changing any characteristic value.
+        if !updates.is_empty() || event.schema.as_str() == "availability@1" {
             self.snapshots.send_replace(self.current.clone());
+        }
+        if !updates.is_empty() {
             self.state.broadcast_characteristic_updates(&updates, exclude);
         }
     }

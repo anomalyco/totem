@@ -1525,6 +1525,7 @@ async fn lan_dos_hardening_connection_cap_handshake_timeout_and_lease_ttl_inner(
 /// downgrades to `Ask` and is refused while no policy adapter is active.
 fn register_all_schemas(bus: &EventBus, critical_cover_request: bool) {
     let retained = [
+        "availability@1",
         "switch@1",
         "brightness@1",
         "color@1",
@@ -1602,6 +1603,7 @@ impl ThingSpec {
 /// Maps a Wrath request schema + payload onto the state schema + payload the owner confirms.
 fn state_response_for(request_schema: &str, payload: &Value) -> Option<(&'static str, Value)> {
     let state = match request_schema {
+        "thermostat@1" => ("thermostat@1", payload.clone()),
         "switch.request@1" => ("switch@1", json!({ "on": payload.get("on") })),
         "brightness.request@1" => ("brightness@1", json!({ "level": payload.get("level") })),
         "color.request@1" => {
@@ -2189,7 +2191,7 @@ fn service_matrix() -> Vec<ThingSpec> {
         ThingSpec::new("/rooms/hall/occupancy", &["occupancy@1"], &[]),
         ThingSpec::new(
             "/rooms/living/bulb",
-            &["switch@1", "brightness@1", "color@1", "color_temp@1"],
+            &["switch@1", "brightness@1", "color@1", "color_temp@1", "availability@1"],
             &[
                 "switch.request@1",
                 "brightness.request@1",
@@ -2564,6 +2566,30 @@ async fn writable_new_services_round_trip_write_read_over_an_encrypted_session()
                 json!(300)
             ]
         );
+
+        // An offline bulb keeps its identity but not a readable cached value.
+        let (_, name_iid) = find_char_iid(&accessories, "bulb", hap_uuid::NAME).unwrap();
+        let ids = format!("{bulb_aid}.{on_iid},{bulb_aid}.{name_iid}");
+        for (status, expected) in [("down", 207), ("up", 200)] {
+            owner.emit_fact("/rooms/living/bulb", "availability@1", json!({"status": status}));
+            let chars = bounded(async {
+                loop {
+                    let (code, chars) = client.get_characteristics(&ids).await.unwrap();
+                    if code == expected {
+                        break chars;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            let on = &chars["characteristics"][0];
+            assert!(chars["characteristics"][1]["value"].is_string());
+            if status == "down" {
+                assert_eq!(on["status"], -70402);
+                assert!(on.get("value").is_none());
+            } else {
+                assert_eq!(on["value"], true);
+            }
+        }
 
         // Window Covering target position.
         let (blind_aid, target_pos_iid) =
@@ -3531,7 +3557,7 @@ async fn a_change_made_from_the_hub_side_moves_the_target_apple_home_shows() {
                 ThingSpec::new("/rooms/garage/door", &["cover@1"], &["cover.request@1"]),
                 ThingSpec::new("/rooms/bedroom/blind", &["blind@1"], &["blind.request@1"]),
                 ThingSpec::new("/rooms/hall/lock", &["lock@1"], &["lock.request@1"]),
-                ThingSpec::new("/rooms/living/thermostat", &["thermostat@1"], &["thermostat.request@1"]),
+                ThingSpec::new("/rooms/living/thermostat", &["thermostat@1"], &["thermostat@1"]),
             ],
             false,
         ));
@@ -3629,6 +3655,37 @@ async fn a_change_made_from_the_hub_side_moves_the_target_apple_home_shows() {
             .await
             .unwrap();
             assert_eq!(unsub, 204, "{name}");
+        }
+
+        let path = "/rooms/living/thermostat";
+        let thermostat = |kind| find_char_iid(&accessories, "thermostat", kind).unwrap();
+        let (aid, current) = thermostat(hap_uuid::CURRENT_TEMPERATURE);
+        let (_, target) = thermostat(hap_uuid::TARGET_TEMPERATURE);
+        let (_, mode) = thermostat(hap_uuid::TARGET_HEATING_COOLING_STATE);
+        let (sub, _) = bounded(client.put_characteristics(&json!({
+            "characteristics": [{"aid": aid, "iid": current, "ev": true}]
+        }))).await.unwrap();
+        assert_eq!(sub, 204);
+        owner.emit_fact(path, "thermostat@1", json!({
+            "current_celsius": 20.5, "target_celsius": 22.0, "mode": "heat"
+        }));
+        bounded(client.recv_event()).await.unwrap();
+        let ids = format!("{aid}.{current},{aid}.{target},{aid}.{mode}");
+        let (status, read) = bounded(client.get_characteristics(&ids)).await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(read["characteristics"][0]["value"], 20.5);
+        assert_eq!(read["characteristics"][1]["value"], 22.0);
+        assert_eq!(read["characteristics"][2]["value"], 1);
+
+        for (iid, value, payload) in [
+            (target, json!(23.5), json!({"target_celsius": 23.5})),
+            (mode, json!(2), json!({"mode": "cool"})),
+        ] {
+            let (status, body) = bounded(client.put_characteristics(&json!({
+                "characteristics": [{"aid": aid, "iid": iid, "value": value}]
+            }))).await.unwrap();
+            assert_eq!(status, 204, "{body:?}");
+            assert_eq!(owner.last_response(path), Some(payload));
         }
 
         supervisor.shutdown_all();

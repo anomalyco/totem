@@ -386,7 +386,12 @@ impl Adapter for HomeKitBridgeAdapter {
         // projected state schemas so the bridge observes every state Fact while
         // never intercepting or counting as a handler for Requests.
         let mut observers = tokio::task::JoinSet::new();
-        let state_subs = self.registry.state_schemas().into_iter().map(|schema| {
+        let mut schemas = self.registry.state_schemas();
+        let availability = wrath_adapter_sdk::schemas::availability();
+        if !schemas.contains(&availability) {
+            schemas.push(availability);
+        }
+        let state_subs = schemas.into_iter().map(|schema| {
             let filter = RouteFilter::new(
                 GrantTarget::PathGlob(self.config.scope.clone()),
                 SchemaPattern::Exact(schema),
