@@ -5629,6 +5629,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
+ "crc32fast",
+ "md-5",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -5636,16 +5639,22 @@ dependencies = [
  "oxc_span",
  "parking_lot",
  "psychoscript",
+ "rcgen",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
  "url",
  "wrath-adapter-sdk",
  "wrath-adapter-vault",
  "wrath-core",
+ "x509-parser",
 ]
 
 [[package]]
