@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio::process::Command;
 use wrath_core::{
     BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin,
-    Path, PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, Schema,
+    Path, PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, SafetyClass, Schema,
     SchemaName, SchemaPattern, SubscriberClass, Supervisor,
 };
 use wrath_server::ServerAdapter;
@@ -414,6 +414,48 @@ async fn garage_control_only_offers_devices_that_can_do_it() {
     assert!(text(&none.stderr).contains("None of the matching devices can be locked"));
     let exact = run(home.wrath(), &["close", "Garage/Garage Overheads", "--yes"]).await;
     assert!(text(&exact.stderr).contains("Garage Overheads can't close"));
+}
+
+#[tokio::test]
+async fn device_list_and_help_explain_confirmation_before_a_change() {
+    let home = start_home().await;
+    let cover = schema("cover@1");
+    home.bus.schemas().register(
+        Schema::new(cover.clone(), json!({})).with_safety(SafetyClass::Critical),
+    ).unwrap();
+    for path in ["/home/garage/garage-door", "/home/hall/blinds"] {
+        let id = home.bus.paths().register_owned(
+            p(path), vec![cover.clone()], vec![cover.clone()], PrincipalId::new(OWNER).unwrap(),
+        ).unwrap();
+        for action in [BusAction::Receive, BusAction::Request] {
+            home.bus.grants().add_grant(Grant::new(
+                PrincipalId::root(), action, GrantTarget::Thing(id), SchemaPattern::Any,
+                GrantEffect::Allow, PrincipalId::root(),
+            )).unwrap();
+        }
+    }
+    let heater = home.bus.paths().resolve(&p("/home/garage/heater")).unwrap();
+    home.bus.protect_load(heater, true).unwrap();
+    let list = json_of(&run(home.wrath(), &["devices", "--json"]).await);
+    let devices = list["devices"].as_array().unwrap();
+    for (name, expected) in [
+        ("Garage Door", true), ("Front Door", true), ("Blinds", true),
+        ("Ceiling Lamp", false), ("Heater", true),
+    ] {
+        let row = devices.iter().find(|d| d["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}: {devices:?}"));
+        assert_eq!(row["requires_confirmation"], expected, "{name}");
+    }
+    for args in [["off", "Heater"], ["open", "Blinds"]] {
+        let change = run(home.wrath(), &args).await;
+        assert!(text(&change.stderr).contains("--yes"), "{}", text(&change.stderr));
+    }
+    for verb in ["open", "close", "lock", "unlock"] {
+        let help = text(&run(home.bare(), &[verb, "--help"]).await.stdout);
+        for word in ["--yes", "lock", "door", "cover", "valve", "protected load"] {
+            assert!(help.contains(word), "{help}");
+        }
+    }
 }
 
 #[tokio::test]

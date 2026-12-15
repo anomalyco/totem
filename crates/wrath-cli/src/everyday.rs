@@ -12,10 +12,11 @@ use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
 use wrath_client::{ClientError, SseMessage, WrathClient};
 use wrath_core::compute_request_payload_hash;
+use wrath_core::safety::HazardClass;
 use wrath_protocol::answer::{device_answer_words, effective_kind, Refusal, RefusalWords, SlowChange};
 use wrath_protocol::deadlines;
 use wrath_protocol::{
-    Device, DeviceKind, DevicePolicy, EventKind, EventStreamQuery, GrantAskPayload, IntegrationStatus, Path,
+    Device, DeviceKind, EventKind, EventStreamQuery, GrantAskPayload, IntegrationStatus, Path,
     PendingApproval, PrincipalId, RejectionReason, RequestResponse, SchemaName, StreamControl,
     SubmitRequestBody,
 };
@@ -63,10 +64,10 @@ impl Hub {
             .map_err(|e| self.problem(&e))
     }
 
-    /// Match names, accepted commands and confirmation rules from one hub snapshot.
-    async fn inventory(&self) -> Result<(Vec<Device>, BTreeMap<uuid::Uuid, DevicePolicy>), Problem> {
+    /// Read names and confirmation rules from the same hub snapshot.
+    async fn inventory(&self) -> Result<(Vec<Device>, BTreeMap<uuid::Uuid, HazardClass>), Problem> {
         let list = self.client.device_policies().await.map_err(|e| self.problem(&e))?;
-        Ok((list.devices, list.policies.into_iter().map(|p| (p.id, p)).collect()))
+        Ok((list.devices, list.policies.into_iter().map(|p| (p.id, p.hazard)).collect()))
     }
 }
 
@@ -311,7 +312,11 @@ fn no_devices_message(room: Option<&str>) -> String {
 }
 
 pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Done {
-    let mut devices = hub.devices().await?;
+    let (mut devices, hazards) = if hub.json {
+        hub.inventory().await?
+    } else {
+        (hub.devices().await?, BTreeMap::new())
+    };
     let mut room_name: Option<String> = None;
     if let Some(room) = &args.room {
         if find::normalize(room) == find::normalize(crate::rooms::NO_ROOM) {
@@ -333,7 +338,17 @@ pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Do
         }
     }
     if hub.json {
-        return json_out(out, &json!({ "devices": devices }));
+        #[derive(serde::Serialize)]
+        struct ListedDevice<'a> {
+            #[serde(flatten)]
+            device: &'a Device,
+            requires_confirmation: bool,
+        }
+        let rows: Vec<_> = devices.iter().map(|device| ListedDevice {
+            device,
+            requires_confirmation: needs_confirmation(device, hazards.get(&device.id)),
+        }).collect();
+        return json_out(out, &json!({ "devices": rows }));
     }
     if devices.is_empty() {
         return print(out, &no_devices_message(room_name.as_deref()));
@@ -638,7 +653,7 @@ fn lower_first(text: &str) -> String {
     }
 }
 
-/// How `wrath` confirms a change to a lock, garage door or the alarm before it sends it, as
+/// How `wrath` confirms a critical or protected change before it sends it, as
 /// the app does (`docs/security.md`): it asks the person at the terminal, and a script says
 /// `--yes`.
 pub struct Confirm<'a> {
@@ -648,10 +663,10 @@ pub struct Confirm<'a> {
     pub interactive: bool,
 }
 
-/// Whether a change to `device` is one `wrath` confirms before sending: a lock, a garage door
-/// or the alarm.
-fn needs_confirmation(device: &Device) -> bool {
+/// Always confirm locks, garage doors and alarms, even on hubs without hazard metadata.
+fn needs_confirmation(device: &Device, hazard: Option<&HazardClass>) -> bool {
     matches!(device.kind, DeviceKind::Lock | DeviceKind::GarageDoor | DeviceKind::Alarm)
+        || matches!(hazard, Some(HazardClass::Critical | HazardClass::ProtectedLoad))
 }
 
 async fn run_action<W: Write, E: Write>(
@@ -663,11 +678,17 @@ async fn run_action<W: Write, E: Write>(
     out: &mut W,
     err: &mut E,
 ) -> Done {
-    let (devices, policies) = hub.inventory().await?;
+    let (devices, hazards) = hub.inventory().await?;
+    // The hub can omit a command preview while busy. Use the mounted schemas for
+    // capability, keyed by identity so a replacement never inherits an old match.
+    let paths = hub.client.list_paths().await.map_err(|e| hub.problem(&e))?;
+    let accepted: BTreeMap<_, _> = paths.paths.into_iter()
+        .map(|record| (record.thing_id.id, record.schemas_accepted))
+        .collect();
     let schemas = |device: &Device| -> Vec<String> {
-        policies.get(&device.id).into_iter()
-            .flat_map(|p| &p.commands)
-            .map(|command| command.schema.to_string())
+        accepted.get(&device.id).into_iter()
+            .flatten()
+            .map(ToString::to_string)
             .collect()
     };
     let device = if words.is_empty() && matches!(action, Action::Arm(_) | Action::Disarm) {
@@ -691,7 +712,10 @@ async fn run_action<W: Write, E: Write>(
     let asked = action.clone();
     let plan = control::plan(device, &accepted, action)
         .map_err(|cannot| Problem::failed("not_supported", cannot.0))?;
-    if !matches!(asked, Action::Identify { .. }) && needs_confirmation(device) && !wait.yes {
+    if !matches!(asked, Action::Identify { .. })
+        && needs_confirmation(device, hazards.get(&device.id))
+        && !wait.yes
+    {
         if !confirm.interactive {
             return Err(Problem::usage(
                 "confirm_change",
@@ -2695,12 +2719,12 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_garage_door_or_alarm_change_is_confirmed_first_and_nothing_else_is() {
-        assert!(needs_confirmation(&protected("lock", "Front Door", json!({}))));
-        assert!(needs_confirmation(&protected("garage_door", "Garage", json!({}))));
-        assert!(needs_confirmation(&protected("alarm", "Alarm", json!({}))));
-        assert!(!needs_confirmation(&protected("cover", "Blinds", json!({}))));
-        assert!(!needs_confirmation(&lamp("/home/lamp", None)));
+    fn locks_garage_doors_and_alarms_are_confirmed_even_without_a_policy() {
+        assert!(needs_confirmation(&protected("lock", "Front Door", json!({})), None));
+        assert!(needs_confirmation(&protected("garage_door", "Garage", json!({})), None));
+        assert!(needs_confirmation(&protected("alarm", "Alarm", json!({})), None));
+        assert!(!needs_confirmation(&protected("cover", "Blinds", json!({})), None));
+        assert!(!needs_confirmation(&lamp("/home/lamp", None), None));
     }
 
     #[test]

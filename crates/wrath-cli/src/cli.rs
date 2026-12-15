@@ -240,8 +240,8 @@ pub struct WaitArgs {
     #[arg(long, value_name = "SECONDS")]
     pub wait: Option<u64>,
 
-    /// Send a change to a lock, garage door or the alarm without asking to confirm it first
-    /// (for scripts)
+    /// Confirm changes to locks, garage doors, alarms, critical covers and valves, or
+    /// protected loads. Scripts must pass --yes for these changes.
     #[arg(long)]
     pub yes: bool,
 }
