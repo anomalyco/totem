@@ -1690,6 +1690,14 @@ pub fn service_attributes(service_type: &str) -> ServiceAttributes {
     }
 }
 
+fn is_lighting_schema(schema: &SchemaName) -> bool {
+    let family = schema.family();
+    matches!(
+        family.strip_suffix(".request").unwrap_or(family),
+        "switch" | "brightness" | "color_temp" | "color"
+    ) || family.starts_with("light.")
+}
+
 /// Information and battery services only describe an accessory.
 fn can_be_primary(service_type: &str) -> bool {
     !matches!(
@@ -2542,6 +2550,8 @@ type CachedValues = HashMap<(String, String), Value>;
 pub struct BridgeMapper {
     metadata: BridgeMetadata,
     registry: Arc<ProjectionRegistry>,
+    /// Include virtual groups as accessories on the next topology sync.
+    pub include_groups: bool,
     persist_aids: bool,
     /// How this accessory presents itself: a `ci=2` bridge with bridged accessories, or a
     /// single standalone accessory (camera, doorbell, television).
@@ -2588,6 +2598,7 @@ impl BridgeMapper {
         let mut mapper = Self {
             metadata,
             registry: Arc::new(registry),
+            include_groups: false,
             persist_aids: false,
             mode,
             thing_to_aid: HashMap::new(),
@@ -2727,6 +2738,10 @@ impl BridgeMapper {
         }
 
         let paths: HashSet<_> = records.iter().map(|r| r.primary_path.as_str()).collect();
+        let parents: HashSet<_> = paths
+            .iter()
+            .filter_map(|path| path.rsplit_once('/').map(|(parent, _)| parent))
+            .collect();
         let mut availability_by_parent = HashMap::new();
         let registry = Arc::clone(&self.registry);
         let mut eligible = Vec::new();
@@ -2752,7 +2767,7 @@ impl BridgeMapper {
             // A real device can also report these facts or be named "status".
             let status_path = path.ends_with("/status");
             let mut device_schemas = all_schemas.iter().filter(|schema| {
-                !matches!(schema.family(), "availability" | "name" | "identify")
+                !matches!(schema.family(), "availability" | "name" | "identify" | "identify.request")
             });
             let device = device_schemas.clone().any(|schema| match schema.family() {
                 "scene" | "sun" | "weather" => false,
@@ -2764,6 +2779,19 @@ impl BridgeMapper {
             });
             if !device {
                 continue;
+            }
+            if !self.include_groups {
+                let explicit_group = device_schemas.clone().any(|schema| {
+                    let family = schema.family();
+                    family.starts_with("group.") || family == "speaker.group"
+                });
+                // Some groups speak only their members' lighting schemas. A path
+                // alone is not enough: a sprinkler valve also lives under zones.
+                let container = matches!(path.rsplit('/').nth(1), Some("rooms" | "zones" | "groups"))
+                    || parents.contains(path);
+                if explicit_group || (container && device_schemas.clone().all(is_lighting_schema)) {
+                    continue;
+                }
             }
             let rules = registry.project(&all_schemas);
             if rules.is_empty() {
@@ -3757,6 +3785,91 @@ mod tests {
         assert_eq!(mapper.aid_for_thing(sensor), Some(MIN_BRIDGED_AID));
         assert_eq!(mapper.accessories.len(), 2);
         assert!(mapper.find_characteristic(sensor, hap_uuid::BATTERY_LEVEL).is_some());
+    }
+
+    fn mount_lighting_groups(tree: &PathTree) {
+        for path in [
+            "/home/hue/rooms/bedroom",
+            "/home/hue/zones/upstairs",
+            "/home/hue/rooms/bedroom/zones/bedside",
+        ] {
+            tree.register(
+                Path::new(path).unwrap(),
+                vec![schema("switch@1"), schema("brightness@1"), schema("availability@1")],
+                vec![schema("switch.request@1"), schema("brightness.request@1")],
+            ).unwrap();
+        }
+    }
+
+    #[test]
+    fn virtual_groups_are_hidden_by_default_but_devices_still_bridge() {
+        let tree = PathTree::new();
+        mount_lighting_groups(&tree);
+        for (path, kind) in [
+            ("/hue/groups/downstairs", "name@1"),
+            ("/lighting/all", "light.effect@1"),
+            ("/helpers/lamps", "group.light@1"),
+            ("/helpers/sensors", "group.binary_sensor@1"),
+            ("/helpers/audio", "speaker.group@1"),
+        ] {
+            tree.register(
+                Path::new(path).unwrap(),
+                vec![schema("switch@1"), schema(kind)],
+                vec![],
+            ).unwrap();
+        }
+        tree.register(
+            Path::new("/helpers/switches").unwrap(),
+            vec![schema("switch@1")],
+            vec![schema("group.switch@1")],
+        ).unwrap();
+
+        let groups = tree.list();
+
+        for (path, kind) in [
+            ("/home/hue/rooms/bedroom/desk-lamp", "brightness@1"),
+            ("/home/hue/rooms/bedroom/floor-lamp", "switch@1"),
+            ("/rooms/living/lamp", "switch@1"),
+            ("/lighting/all/lamp", "switch@1"),
+            ("/lighting/all-lamps", "switch@1"),
+            ("/irrigation/yard/zones/1", "valve@1"),
+            ("/rooms/office/thermostat", "thermostat@1"),
+            ("/zones/climate", "thermostat@1"),
+            ("/rooms/entry", "lock@1"),
+            ("/groups/garage", "cover@1"),
+            ("/zones/hall", "motion@1"),
+        ] {
+            tree.register(Path::new(path).unwrap(), vec![schema(kind)], vec![]).unwrap();
+        }
+        tree.register(
+            Path::new("/zones/porch").unwrap(),
+            vec![schema("switch@1"), schema("motion@1")],
+            vec![],
+        ).unwrap();
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        let records = tree.list();
+        mapper.sync_things(&records);
+        for rec in records {
+            let path = rec.primary_path.as_str();
+            assert_eq!(
+                mapper.aid_for_thing(rec.thing_id).is_some(),
+                !groups.iter().any(|group| group.thing_id == rec.thing_id),
+                "{path}",
+            );
+        }
+    }
+
+    #[test]
+    fn virtual_groups_can_be_included_as_lights() {
+        let tree = PathTree::new();
+        mount_lighting_groups(&tree);
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.include_groups = true;
+        let records = tree.list();
+        mapper.sync_things(&records);
+        for rec in records {
+            assert!(mapper.find_characteristic(rec.thing_id, hap_uuid::ON).is_some(), "{}", rec.primary_path);
+        }
     }
 
     /// Apple Home shows the name the person sees in Wrath and plain maker, model and serial,

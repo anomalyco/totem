@@ -2804,6 +2804,7 @@ fn start_homekit_adapter(
         bridge_name: homekit.bridge_name.clone(),
         host_name: homekit.host_name.clone(),
         scope: PathGlob::new(&homekit.scope)?,
+        include_groups: homekit.include_groups,
         ..HomeKitBridgeConfig::default()
     };
     let adapter = HomeKitBridgeAdapter::with_listener(listener, config, pairing_store, advertiser)

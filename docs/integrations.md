@@ -851,9 +851,12 @@ configuration file below is the alternative.
 
 **You need:** an iPhone, iPad or Mac on the same network.
 
-**Devices that appear:** in Apple Home, every Wrath device the bridge knows how to show. Set
-`scope` to offer fewer. Unlocking a door, moving a garage door or changing the alarm from Apple
-Home waits for your approval in the Wrath app; see [Apple Home](apple-home.md).
+**Devices that appear:** Apple Home shows individual devices by default. Set `scope` to offer
+fewer. To also show virtual groups, including room and zone lights, as separate accessories,
+set `include_groups = true` under `[homekit]`.
+
+Unlocking a door, moving a garage door or changing the alarm from Apple Home waits for your
+approval in the Wrath app; see [Apple Home](apple-home.md).
 
 When `[vault]` is enabled, bridge keys and paired controllers are sealed in the vault and any
 existing `homekit-pairings.json` file is moved into the vault automatically.

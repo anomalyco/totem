@@ -5349,6 +5349,9 @@ pub struct HomeKitSection {
     /// Thing-pinned grant exists (Genie Aladdin Connect pins its doors for the bridge when
     /// Apple Home is on), exactly as with a narrower scope.
     pub scope: String,
+    /// Also offer virtual groups as accessories alongside their members.
+    #[serde(default)]
+    pub include_groups: bool,
     /// Whether to advertise the bridge over mDNS.
     pub advertise_mdns: bool,
 }
@@ -5363,6 +5366,7 @@ impl Default for HomeKitSection {
             setup_code: String::new(),
             pairing_store_path: PathBuf::from("wrath-data/homekit-pairings.json"),
             scope: DEFAULT_HOMEKIT_SCOPE.to_string(),
+            include_groups: false,
             advertise_mdns: true,
         }
     }
@@ -5378,6 +5382,7 @@ impl fmt::Debug for HomeKitSection {
             .field("setup_code", &REDACTED)
             .field("pairing_store_path", &self.pairing_store_path)
             .field("scope", &self.scope)
+            .field("include_groups", &self.include_groups)
             .field("advertise_mdns", &self.advertise_mdns)
             .finish()
     }
@@ -13141,6 +13146,15 @@ secret_handle = "secret://camera_unit"
         let scope = wrath_core::PathGlob::new(&config.homekit.expect("section").scope).expect("glob");
         for device in ["/hue/lights/1", "/home/kitchen/pendants", "/zigbee/hall_sensor", "/aladdin/garage/main"] {
             assert!(scope.matches(&wrath_core::Path::new(device).unwrap()), "{device}");
+        }
+    }
+
+    #[test]
+    fn homekit_groups_are_opt_in() {
+        for (setting, expected) in [("", false), ("include_groups = true", true)] {
+            let raw = minimal_toml(&format!("[homekit]\n{setting}\n"));
+            let config = DaemonConfig::from_toml_str_with_env(&raw, |_| None).unwrap();
+            assert_eq!(config.homekit.unwrap().include_groups, expected);
         }
     }
 

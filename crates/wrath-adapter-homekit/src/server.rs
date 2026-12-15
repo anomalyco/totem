@@ -398,6 +398,8 @@ pub struct HomeKitBridgeConfig {
     /// Wrath path glob defining which Things this bridge observes and controls.
     /// Defaults to the narrow `/rooms/**` subtree (not global `/**`).
     pub scope: PathGlob,
+    /// Also expose virtual groups as accessories alongside individual devices.
+    pub include_groups: bool,
     /// Request deadline in milliseconds when translating Apple Home writes to Wrath Requests.
     pub request_deadline_ms: u64,
     /// Request deadline in milliseconds for a write to a protected device (see
@@ -457,6 +459,7 @@ impl Default for HomeKitBridgeConfig {
             model: "Wrath-Bridge".to_string(),
             setup_id: Some("TOTM".to_string()),
             scope: PathGlob::new("/rooms/**").expect("static default scope valid"),
+            include_groups: false,
             request_deadline_ms: 5_000,
             critical_request_deadline_ms: DEFAULT_CRITICAL_REQUEST_DEADLINE_MS,
             put_total_timeout: DEFAULT_PUT_TOTAL_TIMEOUT,
@@ -623,12 +626,13 @@ impl BridgeOwner {
             serial_number: identity.pairing_id,
             firmware_revision: env!("CARGO_PKG_VERSION").to_string(),
         };
-        let mapper = BridgeMapper::with_store_and_mode(
+        let mut mapper = BridgeMapper::with_store_and_mode(
             metadata,
             registry,
             Arc::clone(&store),
             config.mode,
         );
+        mapper.include_groups = config.include_groups;
         let topology = structural_fingerprint(mapper.accessories_json());
         let current = Arc::new(Snapshot {
             mapper,
