@@ -13,6 +13,7 @@ use crate::connection::{
     DEFAULT_HUB_URL, SavedConnection, display_host, normalize_address, reconnect_delay_ms,
 };
 use crate::fixtures::build_preview_bundle;
+use crate::devices::format::{self, TempUnit};
 use crate::hub_error::{HubError, Plain, describe};
 use crate::integrations::{HubInfo, INTEGRATION_PATH_PREFIX, INTEGRATION_STATUS_SCHEMA};
 use crate::protocol::{
@@ -89,10 +90,9 @@ pub const MAX_EVENTS: usize = 500;
 const ROUTINES_NOT_ALLOWED: &str = "This access token can't see or change routines. Ask the person who runs the hub.";
 /// Status shown when a routine could only be kept on this computer.
 const LOCAL_ONLY_STATUS: &str = "Saved on this computer only. None of its devices are on the hub yet.";
-/// Thermostat setpoint bounds and step increment in degrees Celsius.
+/// Thermostat setpoint bounds in degrees Celsius.
 pub const THERMOSTAT_MIN_C: f64 = 10.0;
 pub const THERMOSTAT_MAX_C: f64 = 30.0;
-pub const THERMOSTAT_STEP_C: f64 = 0.5;
 /// State updates a committed compare-and-set stays authoritative for before the server wins
 /// again. At ~60 updates/second this is roughly a 1.5 s settle window.
 pub const CAS_SETTLE_TICKS: u32 = 90;
@@ -562,8 +562,8 @@ impl SceneEntryView {
     }
 
     /// Plain-English target state this entry would restore (`"On"`, `"72%"`, `"Locked"`).
-    pub fn state_label(&self) -> String {
-        crate::protocol::summarize_payload(&self.schema, &self.payload)
+    pub fn state_label(&self, unit: TempUnit) -> String {
+        crate::protocol::summarize_payload(&self.schema, &self.payload, unit)
     }
 }
 
@@ -1658,7 +1658,7 @@ impl State {
                 if query.is_empty() {
                     return true;
                 }
-                let headline = human_event_headline(ev).to_ascii_lowercase();
+                let headline = human_event_headline(self.devices.unit, ev).to_ascii_lowercase();
                 let room = self.room_label_of(&ev.path).to_ascii_lowercase();
                 headline.contains(&query)
                     || room.contains(&query)
@@ -2412,10 +2412,10 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .and_then(|v| v.get("target_celsius"))
                 .and_then(Value::as_f64)
                 .unwrap_or(21.0);
-            let updated_target =
-                ((current_target + delta_c).clamp(THERMOSTAT_MIN_C, THERMOSTAT_MAX_C) * 2.0)
-                    .round()
-                    / 2.0;
+            let updated_target = format::setpoint_celsius(
+                (current_target + delta_c).clamp(THERMOSTAT_MIN_C, THERMOSTAT_MAX_C),
+                state.devices.unit,
+            );
             let mut next = previous.clone().unwrap_or_else(|| json!({}));
             if let Some(obj) = next.as_object_mut() {
                 obj.insert("target_celsius".to_owned(), json!(updated_target));
@@ -2948,7 +2948,6 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 return Vec::new();
             }
             let Some(flow) = state.flows.iter().find(|f| f.id == flow_id) else {
-                state.dry_run.running = false;
                 state.dry_run.error = Some("That routine is no longer on your hub.".to_owned());
                 return Vec::new();
             };
@@ -2961,7 +2960,6 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     .and_then(|spec| synthesise_flow_spec(state, spec, &flow_id, None, None)),
             };
             let Some(spec_json) = spec_json else {
-                state.dry_run.running = false;
                 state.dry_run.error = Some("This routine can't be tested yet.".to_owned());
                 return Vec::new();
             };
@@ -3269,7 +3267,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             let spec = state.routine_builder.spec.clone();
             let custom_name = state.routine_builder.name.text.trim();
             let name = if custom_name.is_empty() {
-                spec.suggested_name()
+                spec.suggested_name(state.devices.unit)
             } else {
                 custom_name.to_owned()
             };
@@ -4085,7 +4083,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
             {
                 let change = req_payload
                     .as_ref()
-                    .map(|p| crate::approval_words::change_words(&ask.schema, p));
+                    .map(|p| crate::approval_words::change_words(state.devices.unit, &ask.schema, p));
                 let expires_ms = crate::approval_words::timestamp_ms(&ask.expires_at);
                 state.approvals.push(PendingApproval {
                     provenance: event.provenance,
@@ -4357,7 +4355,7 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
             .change
             .clone()
             .filter(|c| !c.trim().is_empty())
-            .or_else(|| payload.as_ref().map(|p| crate::approval_words::change_words(&item.schema, p)));
+            .or_else(|| payload.as_ref().map(|p| crate::approval_words::change_words(state.devices.unit, &item.schema, p)));
         let headline = if asked_by_me {
             own_headline(&name)
         } else {
@@ -4770,14 +4768,7 @@ fn build_routine_proposal(state: &State) -> Option<RoutineProposal> {
         .collect();
     let outcome =
         crate::nl_parser::parse_in_home(&sentence, &state.things, &scenes, wrath_routines::Home::layout(state));
-    let mut proposal = crate::routine_edit::proposal_from(
-        &state.routine_builder.spec,
-        sentence,
-        outcome,
-    );
-    resolve_parsed_colours(state, &mut proposal.candidate);
-    proposal.items = diff_routine(&state.routine_builder.spec, &proposal.candidate, &Default::default());
-    Some(proposal)
+    Some(crate::routine_edit::proposal_from(state, sentence, outcome))
 }
 
 /// Replaces every colour the sentence reader named with the exact request Home's colour control
@@ -4804,24 +4795,24 @@ pub(crate) fn resolve_parsed_colours(state: &State, spec: &mut RoutineSpec) {
 pub(crate) fn diff_routine(
     draft: &RoutineSpec,
     candidate: &RoutineSpec,
-    details: &BTreeMap<String, String>,
+    unit: TempUnit,
 ) -> Vec<ProposalItem> {
     let mut items = Vec::new();
 
-    let when_label = candidate.trigger_summary();
+    let when_label = candidate.trigger_summary_in(unit);
     items.push(ProposalItem {
         kind: ProposalClauseKind::When,
-        change: if draft.trigger_summary() == when_label {
+        change: if draft.trigger_summary_in(unit) == when_label {
             ProposalChange::Unchanged
         } else {
             ProposalChange::Change
         },
-        detail: details.get(&when_label).cloned(),
+        detail: None,
         label: when_label,
     });
 
     for condition in &candidate.conditions {
-        let label = condition.label();
+        let label = condition.label_in(unit);
         let present = draft
             .conditions
             .iter()
@@ -4833,7 +4824,7 @@ pub(crate) fn diff_routine(
             } else {
                 ProposalChange::Add
             },
-            detail: details.get(&label).cloned(),
+            detail: None,
             label,
         });
     }
@@ -4841,7 +4832,7 @@ pub(crate) fn diff_routine(
     let draft_actions = draft.actions();
     let candidate_actions = candidate.actions();
     for (index, action) in candidate_actions.iter().enumerate() {
-        let label = action.summary();
+        let label = action.summary_in(unit);
         let change = match draft_actions.get(index) {
             Some(existing) if existing == action => ProposalChange::Unchanged,
             Some(_) => ProposalChange::Change,
@@ -4850,14 +4841,14 @@ pub(crate) fn diff_routine(
         items.push(ProposalItem {
             kind: ProposalClauseKind::Then,
             change,
-            detail: details.get(&label).cloned(),
+            detail: None,
             label,
         });
     }
     // A sentence that yields fewer actions than the draft would drop the rest, so say so
     // rather than letting Apply remove them unseen.
     for action in draft_actions.iter().skip(candidate_actions.len()) {
-        let label = action.summary();
+        let label = action.summary_in(unit);
         items.push(ProposalItem {
             kind: ProposalClauseKind::Then,
             change: ProposalChange::Remove,
@@ -6503,7 +6494,7 @@ pub fn describe_approval_headline(
 }
 
 /// Plain-English timeline headline for an Event (e.g. `"Assistant requested unlock"`).
-pub fn human_event_headline(ev: &Event) -> String {
+pub fn human_event_headline(unit: TempUnit, ev: &Event) -> String {
     let actor = human_actor_name(&ev.emitter);
     match ev.schema.as_str() {
         // A routine that did not run as planned says what happened, in its own words.
@@ -6637,7 +6628,7 @@ pub fn human_event_headline(ev: &Event) -> String {
                 Some("locked") => "Locked".to_owned(),
                 Some("unlocked") => "Unlocked".to_owned(),
                 _ => {
-                    let fallback = crate::protocol::human_fallback_value(&ev.payload);
+                    let fallback = crate::protocol::human_fallback_value(&ev.payload, unit);
                     if fallback == crate::protocol::NO_DATA {
                         "Updated".to_owned()
                     } else {
@@ -6651,7 +6642,7 @@ pub fn human_event_headline(ev: &Event) -> String {
                 .payload
                 .get("target_celsius")
                 .and_then(Value::as_f64)
-                .map(|t| format!("{t:.1}°"))
+                .map(|t| format::temp(t, unit))
                 .unwrap_or_else(|| "an unknown temperature".to_owned());
             let verb = match ev.payload.get("mode").and_then(Value::as_str) {
                 Some("cool") => "Cooling to",
@@ -6665,7 +6656,7 @@ pub fn human_event_headline(ev: &Event) -> String {
                 .payload
                 .get("celsius")
                 .and_then(Value::as_f64)
-                .map(|t| format!("{t:.1}°"))
+                .map(|t| format::temp(t, unit))
                 .unwrap_or_else(|| "with no reading".to_owned());
             format!("Temperature {c}")
         }
@@ -6743,7 +6734,7 @@ pub fn human_event_headline(ev: &Event) -> String {
             if ev.payload.get("confirmed").and_then(Value::as_bool) == Some(true) {
                 return "Confirmed".to_owned();
             }
-            let summary = crate::protocol::summarize_payload(&ev.schema, &ev.payload);
+            let summary = crate::protocol::summarize_payload(&ev.schema, &ev.payload, unit);
             if summary == crate::protocol::NO_DATA || summary.starts_with('{') || summary.starts_with('[') {
                 match ev.kind {
                     EventKind::Request { .. } => format!("{actor} requested update"),
@@ -7318,31 +7309,31 @@ mod tests {
 
         // button@1 presses: never raw JSON, always clean everyday words
         assert_eq!(
-            human_event_headline(&make("button@1", EventKind::Fact, json!({ "action": "press" }))),
+            human_event_headline(TempUnit::default(), &make("button@1", EventKind::Fact, json!({ "action": "press" }))),
             "Pressed"
         );
         assert_eq!(
-            human_event_headline(&make("button@1", EventKind::Fact, json!({ "action": "double_press" }))),
+            human_event_headline(TempUnit::default(), &make("button@1", EventKind::Fact, json!({ "action": "double_press" }))),
             "Pressed twice"
         );
         assert_eq!(
-            human_event_headline(&make("button@1", EventKind::Fact, json!({ "action": "triple_press" }))),
+            human_event_headline(TempUnit::default(), &make("button@1", EventKind::Fact, json!({ "action": "triple_press" }))),
             "Pressed three times"
         );
         assert_eq!(
-            human_event_headline(&make("button@1", EventKind::Fact, json!({ "action": "long_press" }))),
+            human_event_headline(TempUnit::default(), &make("button@1", EventKind::Fact, json!({ "action": "long_press" }))),
             "Long-pressed"
         );
         assert_eq!(
-            human_event_headline(&make("button@1", EventKind::Fact, json!({ "action": "hold_press" }))),
+            human_event_headline(TempUnit::default(), &make("button@1", EventKind::Fact, json!({ "action": "hold_press" }))),
             "Held"
         );
         assert_eq!(
-            human_event_headline(&make("button@1", EventKind::Fact, json!({ "action": "hold_release" }))),
+            human_event_headline(TempUnit::default(), &make("button@1", EventKind::Fact, json!({ "action": "hold_release" }))),
             "Released"
         );
         assert_eq!(
-            human_event_headline(&make(
+            human_event_headline(TempUnit::default(), &make(
                 "button@1",
                 EventKind::Fact,
                 json!({ "action": "double_press", "button": 2 })
@@ -7350,14 +7341,14 @@ mod tests {
             "Button 2 pressed twice"
         );
         assert_eq!(
-            human_event_headline(&make(
+            human_event_headline(TempUnit::default(), &make(
                 "button@1",
                 EventKind::Fact,
                 json!({ "action": "brightness_up", "button": 1 })
             )),
             "Button 1: brightness up"
         );
-        let malformed = human_event_headline(&make(
+        let malformed = human_event_headline(TempUnit::default(), &make(
             "button@1",
             EventKind::Fact,
             json!({ "action": r#"{"raw":1}"# }),
@@ -7367,17 +7358,17 @@ mod tests {
 
         // button.press@1 (ESPHome)
         assert_eq!(
-            human_event_headline(&make("button.press@1", EventKind::Fact, json!({ "pressed": true }))),
+            human_event_headline(TempUnit::default(), &make("button.press@1", EventKind::Fact, json!({ "pressed": true }))),
             "Pressed"
         );
 
         // number@1 and select@1 facts & requests
         assert_eq!(
-            human_event_headline(&make("number@1", EventKind::Fact, json!({ "value": 42.0, "unit": "%" }))),
+            human_event_headline(TempUnit::default(), &make("number@1", EventKind::Fact, json!({ "value": 42.0, "unit": "%" }))),
             "42%"
         );
         assert_eq!(
-            human_event_headline(&make(
+            human_event_headline(TempUnit::default(), &make(
                 "select@1",
                 EventKind::Fact,
                 json!({ "option": "warm_white", "options": ["warm_white", "cool"] })
@@ -7385,11 +7376,11 @@ mod tests {
             "Warm white"
         );
         assert_eq!(
-            human_event_headline(&make("valve@1", EventKind::Fact, json!({ "active": true }))),
+            human_event_headline(TempUnit::default(), &make("valve@1", EventKind::Fact, json!({ "active": true }))),
             "Opened"
         );
         assert_eq!(
-            human_event_headline(&make("valve@1", EventKind::Fact, json!({ "active": false }))),
+            human_event_headline(TempUnit::default(), &make("valve@1", EventKind::Fact, json!({ "active": false }))),
             "Closed"
         );
     }
@@ -8661,8 +8652,8 @@ mod tests {
         assert!(inspector.is_open());
         assert_eq!(inspector.entries.len(), 2, "every entry must be inspectable");
         assert_eq!(inspector.entries[0].label(&s), "Living Ceiling");
-        assert_eq!(inspector.entries[0].state_label(), "20%");
-        assert_eq!(inspector.entries[1].state_label(), "Off");
+        assert_eq!(inspector.entries[0].state_label(TempUnit::default()), "20%");
+        assert_eq!(inspector.entries[1].state_label(TempUnit::default()), "Off");
 
         let _ = update(&mut s, Msg::ToggleSceneEntry(1));
         assert_eq!(s.scene_inspector.excluded.len(), 1);

@@ -463,7 +463,7 @@ fn scene_entry_row(
     updating: bool,
 ) -> El {
     let label = entry.label(s);
-    let state = entry.state_label();
+    let state = entry.state_label(s.devices.unit);
     let (title_color, detail_color, state_color) = if included {
         (k.c.text_base, k.c.text_muted, k.c.text_base)
     } else {

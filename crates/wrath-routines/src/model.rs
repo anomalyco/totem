@@ -532,7 +532,7 @@ pub fn request_summary(target: &str, request: &ActionRequest, unit: TempUnit) ->
             _ => format!("Set {target} to neutral white"),
         },
         schema => {
-            let state = crate::payload::summarize_payload(schema, payload);
+            let state = crate::payload::summarize_payload(schema, payload, unit);
             if state.trim().is_empty() {
                 format!("Change {target}")
             } else {
@@ -708,10 +708,10 @@ pub fn decompose_transform(transform: Option<&Value>) -> Option<(Option<Value>, 
 ///
 /// The hub describes each check in its own shorthand (`field_equals detected == true`,
 /// `time_of_day 22:00 until Some(6):Some(0)`); this reads the shapes a routine made here uses.
-pub fn plain_check(stage: &str, detail: &str) -> Option<String> {
+pub fn plain_check(unit: TempUnit, stage: &str, detail: &str) -> Option<String> {
     match stage {
-        "filter" | "script:condition" => plain_predicate(detail.trim()),
-        "condition" => plain_condition(detail.trim()),
+        "filter" | "script:condition" => plain_predicate(detail.trim(), unit),
+        "condition" => plain_condition(detail.trim(), unit),
         "script:activate_scene" => Some(if detail.starts_with("unknown scene") {
             "The scene wasn't found".to_owned()
         } else {
@@ -730,14 +730,14 @@ pub fn plain_check(stage: &str, detail: &str) -> Option<String> {
 }
 
 /// A condition the hub checked, from its dry-run description.
-fn plain_condition(detail: &str) -> Option<String> {
+fn plain_condition(detail: &str, unit: TempUnit) -> Option<String> {
     match detail {
         "sun is up" => return Some("It was daytime".to_owned()),
         "sun is down" => return Some("It was dark".to_owned()),
         _ => {}
     }
     if let Some(time) = detail.strip_prefix("time ") {
-        return plain_predicate(time);
+        return plain_predicate(time, unit);
     }
     detail
         .starts_with("state of ")
@@ -763,11 +763,11 @@ fn split_top_level(inner: &str) -> Vec<&str> {
     parts
 }
 
-fn plain_predicate(detail: &str) -> Option<String> {
+fn plain_predicate(detail: &str, unit: TempUnit) -> Option<String> {
     for (prefix, joiner) in [("all(", " and "), ("any(", " or ")] {
         if let Some(inner) = detail.strip_prefix(prefix).and_then(|d| d.strip_suffix(')')) {
             let parts: Option<Vec<String>> =
-                split_top_level(inner).into_iter().map(plain_predicate).collect();
+                split_top_level(inner).into_iter().map(|part| plain_predicate(part, unit)).collect();
             let mut parts: Vec<String> = parts?
                 .into_iter()
                 .map(|part| crate::names::lowercase_first(&part))
@@ -810,10 +810,10 @@ fn plain_predicate(detail: &str) -> Option<String> {
     }
     for (op, word) in [(" > ", "warmer"), (" < ", "cooler")] {
         if let Some((left, threshold)) = detail.split_once(op)
-            && left.ends_with(" celsius")
+            && (left.ends_with(" celsius") || left.ends_with(" temperature_c"))
         {
             let t: f64 = threshold.trim().parse().ok()?;
-            return Some(format!("It was {word} than {t:.0}°C"));
+            return Some(format!("It was {word} than {}", crate::format::temp(t, unit)));
         }
     }
     let rest = detail.strip_prefix("field_equals ")?;
@@ -952,27 +952,27 @@ mod tests {
     #[test]
     fn test_checks_read_in_plain_words() {
         assert_eq!(
-            plain_check("filter", "field_equals transition == \"sunset\"").as_deref(),
+            plain_check(Default::default(), "filter", "field_equals transition == \"sunset\"").as_deref(),
             Some("The sun set")
         );
         assert_eq!(
-            plain_check("filter", "time_of_day 22:00 until Some(6):Some(0)").as_deref(),
+            plain_check(Default::default(), "filter", "time_of_day 22:00 until Some(6):Some(0)").as_deref(),
             Some("The time was between 10:00 PM and 6:00 AM")
         );
         assert_eq!(
             plain_check(
-                "filter",
+                Default::default(), "filter",
                 "all(any(field_equals open == true, field_equals contact == false), time_of_day 19:00 until Some(6):Some(0))"
             )
             .as_deref(),
             Some("It was open and the time was between 7:00 PM and 6:00 AM")
         );
         assert_eq!(
-            plain_check("script:delay", "advanced virtual clock by 300000ms").as_deref(),
+            plain_check(Default::default(), "script:delay", "advanced virtual clock by 300000ms").as_deref(),
             Some("Waited 5 min")
         );
-        assert_eq!(plain_check("filter", "origin_is Human"), None);
-        assert_eq!(plain_check("mode", "restart cancelled in-flight run"), None);
+        assert_eq!(plain_check(Default::default(), "filter", "origin_is Human"), None);
+        assert_eq!(plain_check(Default::default(), "mode", "restart cancelled in-flight run"), None);
     }
 
     #[test]
@@ -1025,14 +1025,14 @@ mod tests {
 
     #[test]
     fn condition_checks_read_in_plain_words() {
-        assert_eq!(plain_check("condition", "sun is down").as_deref(), Some("It was dark"));
-        assert_eq!(plain_check("condition", "sun is up").as_deref(), Some("It was daytime"));
+        assert_eq!(plain_check(Default::default(), "condition", "sun is down").as_deref(), Some("It was dark"));
+        assert_eq!(plain_check(Default::default(), "condition", "sun is up").as_deref(), Some("It was daytime"));
         assert_eq!(
-            plain_check("filter", "day_of_week mon,tue").as_deref(),
+            plain_check(Default::default(), "filter", "day_of_week mon,tue").as_deref(),
             Some("It was one of the chosen days")
         );
         assert_eq!(
-            plain_check("filter", "timestamp_ahead next_setting in 1680001..1800001ms").as_deref(),
+            plain_check(Default::default(), "filter", "timestamp_ahead next_setting in 1680001..1800001ms").as_deref(),
             Some("Sunset was coming up")
         );
     }

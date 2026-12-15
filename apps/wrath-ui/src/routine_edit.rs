@@ -407,17 +407,19 @@ pub fn apply_rename_response(state: &mut State, payload: &Value) -> Vec<Effect> 
 
 /// Builds a proposal from the parser's outcome against the current draft.
 pub fn proposal_from(
-    draft: &RoutineSpec,
+    state: &State,
     sentence: String,
     outcome: crate::nl_parser::ParseOutcome,
 ) -> RoutineProposal {
-    let candidate = overlay_parsed_routine(draft, &outcome.routine);
+    let draft = &state.routine_builder.spec;
+    let mut candidate = overlay_parsed_routine(draft, &outcome.routine);
+    crate::state::resolve_parsed_colours(state, &mut candidate);
     let parsed_actions = outcome.routine.actions.len();
     let understood = outcome.routine.trigger.is_some()
         || !outcome.routine.conditions.is_empty()
         || !outcome.routine.actions.is_empty();
     RoutineProposal {
-        items: diff_routine(draft, &candidate, &Default::default()),
+        items: diff_routine(draft, &candidate, state.devices.unit),
         candidate,
         unresolved: outcome.unresolved,
         questions: outcome.questions.into_iter().map(ProposalQuestion::from).collect(),
@@ -477,14 +479,14 @@ fn answer_into(state: &State, proposal: &mut RoutineProposal, question: usize, c
                 proposal.candidate = next;
                 proposal.parsed_actions += 1;
                 proposal.understood = true;
-                proposal.items = diff_routine(&draft, &proposal.candidate, &Default::default());
+                proposal.items = diff_routine(&draft, &proposal.candidate, state.devices.unit);
                 return;
             }
         };
         proposal.candidate = overlay_parsed_routine(&proposal.candidate, &parsed);
         proposal.understood = true;
     }
-    proposal.items = diff_routine(&draft, &proposal.candidate, &Default::default());
+    proposal.items = diff_routine(&draft, &proposal.candidate, state.devices.unit);
 }
 
 /// Why the proposal can't be applied yet, in words; `None` when Apply is available.

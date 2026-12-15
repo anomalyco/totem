@@ -312,7 +312,7 @@ fn timeline_node_row(
         Some(name) if ev.schema == ROUTINE_RUN_SCHEMA => name.to_owned(),
         _ => crate::state::scene_run_subject(ev).unwrap_or_else(|| s.device_name(&ev.path)),
     };
-    let action = crate::state::scene_run_words(s, ev).unwrap_or_else(|| human_event_headline(ev));
+    let action = crate::state::scene_run_words(s, ev).unwrap_or_else(|| human_event_headline(s.devices.unit, ev));
     let context = human_event_context(s, ev);
 
     // Continuous hairline spine with subtle horizontal tick (no generic colored dots).
@@ -463,7 +463,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
     let chain = s.causal_chain(&ev.id);
     let subject = s.device_name(&ev.path);
     let room = s.room_label_of(&ev.path);
-    let headline = human_event_headline(ev);
+    let headline = human_event_headline(s.devices.unit, ev);
     let actor = human_actor_name(&ev.emitter);
     let time = s.clock_secs_at_home(&ev.timestamp);
 
@@ -579,7 +579,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         let is_current = hop.id == ev.id;
         let hop_id = hop.id.clone();
         let dot = node_color(k, dark, hop);
-        let hop_title = human_event_headline(hop);
+        let hop_title = human_event_headline(s.devices.unit, hop);
         let hop_sub = format!(
             "{}, by {}",
             human_thing_name(&hop.path),

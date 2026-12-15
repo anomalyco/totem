@@ -29,8 +29,8 @@ const CAPITAL_WORDS: [&str; 6] = ["am", "pm", "tv", "ac", "led", "usb"];
 ///
 /// It is in sentence case and short; when what starts it does not fit, the name says only what
 /// it does.
-pub fn routine_name(spec: &RoutineSpec) -> String {
-    let what = what_it_does(spec);
+pub fn routine_name(spec: &RoutineSpec, unit: TempUnit) -> String {
+    let what = what_it_does(spec, unit);
     let when = when_it_runs(spec, &what);
     let full = match (what.is_empty(), when.is_empty()) {
         (false, false) => format!("{what} {when}"),
@@ -158,15 +158,15 @@ fn join_times(words: Vec<String>) -> Vec<String> {
 }
 
 /// What the routine does, from its first action that is not a wait.
-fn what_it_does(spec: &RoutineSpec) -> String {
+fn what_it_does(spec: &RoutineSpec, unit: TempUnit) -> String {
     let actions = spec.actions();
     let Some(action) = actions.iter().find(|a| a.kind != ActionKind::Wait) else {
         return String::new();
     };
-    action_words(action)
+    action_words(action, unit)
 }
 
-fn action_words(action: &RoutineAction) -> String {
+fn action_words(action: &RoutineAction, unit: TempUnit) -> String {
     let target = action.target.trim();
     match action.kind {
         ActionKind::Light if target.is_empty() => "Lights".to_owned(),
@@ -177,7 +177,7 @@ fn action_words(action: &RoutineAction) -> String {
             // The summary is the verb and the device (`Lock Front Door`, `Start Robot Vacuum`).
             match (&action.request, action.kind) {
                 (None, ActionKind::Device) => target.to_owned(),
-                _ => action.summary_in(TempUnit::Celsius),
+                _ => action.summary_in(unit),
             }
         }
         ActionKind::Scene => target.to_owned(),
@@ -210,7 +210,7 @@ fn when_it_runs(spec: &RoutineSpec, what: &str) -> String {
                     DeviceChange::Motion => format!("on motion at {device}"),
                     DeviceChange::TempAbove(_) => format!("when {device} gets warm"),
                     DeviceChange::TempBelow(_) => format!("when {device} gets cold"),
-                    change => format!("when {}", change.sentence(device, TempUnit::Celsius)),
+                    change => format!("when {}", change.sentence(device, TempUnit::default())),
                 }
             }
             None => String::new(),
@@ -351,19 +351,19 @@ mod tests {
 
     /// Saving the name and reading it back from the id gives the same words.
     fn saved(spec: &RoutineSpec) -> String {
-        name_from_id(&routine_id(&routine_name(spec), &[]))
+        name_from_id(&routine_id(&routine_name(spec, Default::default()), &[]))
     }
 
     #[test]
     fn a_routine_is_named_from_what_it_does_and_when() {
         let sunset = light(TriggerKind::Sunset, "Porch Light", true);
-        assert_eq!(routine_name(&sunset), "Porch light at sunset");
+        assert_eq!(routine_name(&sunset, Default::default()), "Porch light at sunset");
         assert_eq!(saved(&sunset), "Porch light at sunset");
 
         let mut late = light(TriggerKind::TimeOfDay, "Den Lamp", false);
         late.time_hour = 22;
         late.time_minute = 30;
-        assert_eq!(routine_name(&late), "Den lamp off at 10:30 PM");
+        assert_eq!(routine_name(&late, Default::default()), "Den lamp off at 10:30 PM");
         assert_eq!(saved(&late), "Den lamp off at 10:30 PM");
 
         let mut morning = light(TriggerKind::TimeOfDay, "Kitchen", true);
@@ -384,7 +384,7 @@ mod tests {
             change: DeviceChange::EveryoneAway,
         });
         assert_eq!(
-            routine_name(&leaving),
+            routine_name(&leaving, Default::default()),
             "Lock front door when everyone has left"
         );
 
@@ -410,10 +410,10 @@ mod tests {
             }),
             ..RoutineSpec::default()
         };
-        assert_eq!(routine_name(&vacuum), "Start robot vacuum at sunrise");
+        assert_eq!(routine_name(&vacuum, Default::default()), "Start robot vacuum at sunrise");
 
         let tv = light(TriggerKind::Sunset, "Living TV", true);
-        assert_eq!(routine_name(&tv), "Living TV at sunset");
+        assert_eq!(routine_name(&tv, Default::default()), "Living TV at sunset");
         assert_eq!(saved(&tv), "Living TV at sunset");
     }
 
@@ -421,11 +421,11 @@ mod tests {
     fn a_name_the_person_gave_a_device_is_kept_as_written() {
         let mut spec = light(TriggerKind::Sunset, "Bed and Breakfast", true);
         spec.target_path = Some("/helpers/s1".to_owned());
-        assert_eq!(routine_name(&spec), "Bed and Breakfast at sunset");
+        assert_eq!(routine_name(&spec, Default::default()), "Bed and Breakfast at sunset");
         spec.target = "iPhone Dock".to_owned();
-        assert_eq!(routine_name(&spec), "iPhone Dock at sunset");
+        assert_eq!(routine_name(&spec, Default::default()), "iPhone Dock at sunset");
         spec.target = "Caf\u{e9}".to_owned();
-        assert_eq!(routine_name(&spec), "Caf\u{e9} at sunset");
+        assert_eq!(routine_name(&spec, Default::default()), "Caf\u{e9} at sunset");
     }
 
     #[test]
@@ -436,7 +436,7 @@ mod tests {
             label: "Back Garden Gate Contact Sensor".to_owned(),
             change: DeviceChange::Opens,
         });
-        let name = routine_name(&spec);
+        let name = routine_name(&spec, Default::default());
         assert_eq!(name, "Upstairs landing ceiling light");
         assert!(name.chars().count() <= MAX_NAME_CHARS);
         assert!(

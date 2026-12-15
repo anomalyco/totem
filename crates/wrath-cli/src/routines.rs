@@ -101,7 +101,7 @@ pub fn read_sentence(sentence: &str, home: &HomeSnapshot, scenes: &[(String, Str
         ));
     }
     let wire = wrath_routines::wire::compile(home, &spec, "draft", true)?;
-    let name = wrath_routines::routine_name::routine_name(&spec);
+    let name = spec.suggested_name(unit);
     // Worded with the home's names and rooms, like the actions, never from the path alone.
     let conditions = parsed
         .conditions

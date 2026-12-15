@@ -830,8 +830,8 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
                     })
             });
         return match (current, mode_label) {
-            (Some(c), Some(m)) => Some(format!("{m}, now {c:.1}°")),
-            (Some(c), None) => Some(format!("{c:.1}°")),
+            (Some(c), Some(m)) => Some(format!("{m}, now {}", crate::devices::format::temp(c, s.devices.unit))),
+            (Some(c), None) => Some(crate::devices::format::temp(c, s.devices.unit)),
             (None, Some(m)) => Some(m.to_owned()),
             (None, None) => Some("Standby".to_owned()),
         };
@@ -1055,7 +1055,7 @@ fn project_consumer_control(
             .latest_value(path, "thermostat@1")
             .and_then(|v| v.get("target_celsius").or_else(|| v.get("target_temp")))
             .and_then(Value::as_f64);
-        return thermostat_pill(k, dark, path, name, target);
+        return thermostat_pill(k, dark, path, name, target, s.devices.unit);
     }
 
     // 7. Read-only sensors: crisp tabular readout.
@@ -1067,7 +1067,7 @@ fn project_consumer_control(
             .and_then(|v| v.get("celsius"))
             .and_then(Value::as_f64)
     {
-        parts.push(format!("{c:.1}°"));
+        parts.push(crate::devices::format::temp(c, s.devices.unit));
     }
     if !weather_supplies(s, thing, "humidity_pct")
         && emits("humidity@1")
@@ -1107,7 +1107,7 @@ fn project_consumer_control(
         let fallback = thing
             .schemas_emitted
             .first()
-            .and_then(|sc| s.latest_value(path, sc).map(|v| summarize_payload(sc, v)))
+            .and_then(|sc| s.latest_value(path, sc).map(|v| summarize_payload(sc, v, s.devices.unit)))
             .unwrap_or_else(|| NO_DATA.to_owned());
         parts.push(fallback);
     }

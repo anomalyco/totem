@@ -107,6 +107,7 @@ mod tests {
     fn quick_thermostat_steps_arrive_in_the_order_they_were_pressed() {
         const HALL: &str = "/home/hall/thermostat";
         let mut s = connected();
+        s.devices.unit = crate::devices::format::TempUnit::Celsius;
         let mut sends = Vec::new();
         for _ in 0..3 {
             sends.extend(sent(&update(&mut s, Msg::StepThermostat { path: HALL.to_owned(), delta_c: 0.5 })));

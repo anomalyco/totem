@@ -641,8 +641,8 @@ impl RoutineSpec {
 
     /// The name a routine gets when the person leaves the name blank (see
     /// [`crate::routine_name::routine_name`]).
-    pub fn suggested_name(&self) -> String {
-        crate::routine_name::routine_name(self)
+    pub fn suggested_name(&self, unit: crate::format::TempUnit) -> String {
+        crate::routine_name::routine_name(self, unit)
     }
 }
 

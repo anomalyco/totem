@@ -76,6 +76,11 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
                 .wrap(),
         );
 
+    // On a phone the editor replaces the list, including its feedback for a checked run.
+    if k.narrow && let Some((id, message)) = &s.routine_ui.last_run && id == &flow.id {
+        pane = pane.child(quiet_note(k, "routine-checked-result", message));
+    }
+
     if s.dry_run.running {
         pane = pane.child(
             row()
@@ -163,7 +168,7 @@ fn report_view(s: &State, k: &Kit, report: &DryRunReport) -> El {
         return body;
     }
     body.child(actions_card(s, k, &report.actions))
-        .child(why_card(k, &report.traces))
+        .child(why_card(s, k, &report.traces))
         .child(skipped_card(k, &report.suppressed))
 }
 
@@ -187,7 +192,7 @@ fn actions_card(s: &State, k: &Kit, actions: &[DryRunAction]) -> El {
 
 fn action_row(s: &State, k: &Kit, index: usize, action: &DryRunAction) -> El {
     let target = s.device_label(&action.target_path);
-    let summary = summarize_payload(&action.schema, &action.payload);
+    let summary = summarize_payload(&action.schema, &action.payload, s.devices.unit);
     let when = match action.at_timestamp.as_deref() {
         Some(timestamp) => s.clock_at_home(timestamp),
         None => String::new(),
@@ -251,7 +256,7 @@ fn action_row(s: &State, k: &Kit, index: usize, action: &DryRunAction) -> El {
 }
 
 /// "Why": every condition and transform the replay evaluated.
-fn why_card(k: &Kit, traces: &[DryRunTrace]) -> El {
+fn why_card(s: &State, k: &Kit, traces: &[DryRunTrace]) -> El {
     let mut card = list_card(k, "dryrun-why-card", "WHY");
 
     if traces.is_empty() {
@@ -266,7 +271,7 @@ fn why_card(k: &Kit, traces: &[DryRunTrace]) -> El {
     let readable: Vec<(String, bool)> = traces
         .iter()
         .filter_map(|trace| {
-            crate::routine_model::plain_check(&trace.stage, &trace.detail)
+            crate::routine_model::plain_check(s.devices.unit, &trace.stage, &trace.detail)
                 .map(|words| (words, trace.outcome))
         })
         .collect();

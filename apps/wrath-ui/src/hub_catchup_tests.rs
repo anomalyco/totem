@@ -147,7 +147,7 @@ fn activity_says_a_number_choice_counter_timer_or_group_the_way_home_does() {
         emitter: "/adapters/helpers".to_owned(),
         idempotency_key: None,
     };
-    let said = |schema: &str, payload: Value| crate::state::human_event_headline(&fact(schema, payload));
+    let said = |schema: &str, payload: Value| crate::state::human_event_headline(Default::default(), &fact(schema, payload));
     assert_eq!(said("helper.number@1", json!({ "value": 43.0, "min": 0.0, "max": 100.0, "step": 1.0 })), "43");
     assert_eq!(said("helper.counter@1", json!({ "value": 1, "step": 1 })), "1");
     assert_eq!(said("helper.select@1", json!({ "option": "away", "options": ["home", "away", "night"] })), "Away");

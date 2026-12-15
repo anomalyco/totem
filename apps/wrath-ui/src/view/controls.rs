@@ -11,7 +11,7 @@ use rune_kit::Kit;
 use rune_theme_opencode::icons;
 
 use crate::protocol::NO_DATA;
-use crate::state::{Msg, State, THERMOSTAT_STEP_C, dispatch};
+use crate::state::{Msg, State, dispatch};
 
 pub const PILL_HEIGHT: f32 = 34.0;
 const PILL_RADIUS: f32 = PILL_HEIGHT / 2.0;
@@ -569,11 +569,11 @@ fn pill_action_button_sized(
 }
 
 /// Sleek unified thermostat pill stepper (`−  21.5°  +`).
-pub fn thermostat_pill(k: &Kit, dark: bool, path: &str, name: &str, target: Option<f64>) -> El {
+pub fn thermostat_pill(k: &Kit, dark: bool, path: &str, name: &str, target: Option<f64>, unit: crate::devices::format::TempUnit) -> El {
     let track_bg = if dark { k.c.layer_02 } else { k.c.layer_03 };
     let cap_bg = if dark { k.c.layer_03 } else { k.c.white };
     let label_text = match target {
-        Some(t) => format!("{t:.1}°"),
+        Some(t) => crate::devices::format::temp(t, unit),
         None => NO_DATA.to_owned(),
     };
     let path_dec = path.to_owned();
@@ -606,7 +606,7 @@ pub fn thermostat_pill(k: &Kit, dark: bool, path: &str, name: &str, target: Opti
                         s,
                         Msg::StepThermostat {
                             path: path_dec.clone(),
-                            delta_c: -THERMOSTAT_STEP_C,
+                            delta_c: -unit.step_celsius(),
                         },
                         tx,
                     );
@@ -637,7 +637,7 @@ pub fn thermostat_pill(k: &Kit, dark: bool, path: &str, name: &str, target: Opti
                         s,
                         Msg::StepThermostat {
                             path: path_inc.clone(),
-                            delta_c: THERMOSTAT_STEP_C,
+                            delta_c: unit.step_celsius(),
                         },
                         tx,
                     );

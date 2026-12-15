@@ -637,7 +637,7 @@ fn a_routine_from_a_sentence_is_named_from_what_it_does_and_keeps_that_name() {
     let _ = update(&mut s, Msg::ApplyRoutineProposal);
     // The name field is left for the person; what it will be called shows as its placeholder.
     assert_eq!(s.routine_builder.name.text, "");
-    assert_eq!(s.routine_builder.spec.suggested_name(), "Studio desk lamp at sunset");
+    assert_eq!(s.routine_builder.spec.suggested_name(s.devices.unit), "Studio desk lamp at sunset");
     let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
     assert_eq!(spec["id"], "flow-studio-desk-lamp-at-sunset");
     assert_eq!(s.flows.last().map(|f| f.name.as_str()), Some("Studio desk lamp at sunset"));
@@ -767,7 +767,7 @@ fn activity_reads_days_in_the_homes_time_zone_and_tells_a_routine_that_did_not_r
     let _ = update(&mut s, Msg::EventReceived(Box::new(missed)));
     let shown = s.filtered_events().into_iter().find(|ev| ev.schema == "routine.run@1").expect("in Activity");
     assert_eq!(
-        crate::state::human_event_headline(shown),
+        crate::state::human_event_headline(Default::default(), shown),
         "Didn't run at 7:00 AM: the hub was not running then. It runs at its next time."
     );
 }
@@ -797,7 +797,7 @@ fn activity_tells_why_a_scene_setting_was_refused_under_the_scenes_name() {
     );
     // Without the home's names, the hub's reasons alone.
     assert_eq!(
-        crate::state::human_event_headline(shown),
+        crate::state::human_event_headline(Default::default(), shown),
         "Not every setting changed: not allowed for the one who activated the scene"
     );
 }

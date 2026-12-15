@@ -512,7 +512,7 @@ fn builder_card(s: &State, k: &Kit, dark: bool) -> El {
 
     let name_input = TextInput::new(&s.routine_builder.name)
         .label("Routine name")
-        .placeholder(spec.suggested_name())
+        .placeholder(spec.suggested_name(s.devices.unit))
         .width(None)
         .on_edit(|s: &mut State| &mut s.routine_builder.name)
         .build(k)

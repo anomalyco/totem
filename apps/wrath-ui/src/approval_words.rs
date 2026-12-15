@@ -6,10 +6,11 @@
 //! same way. Pure: no state, no I/O. Raw JSON is never the answer; an unfamiliar request reads
 //! "Change settings".
 
+use crate::devices::format::{temp, TempUnit};
 use serde_json::Value;
 
 /// The requested change in words, for the approval card.
-pub fn change_words(schema: &str, payload: &Value) -> String {
+pub fn change_words(unit: TempUnit, schema: &str, payload: &Value) -> String {
     let family = schema.split_once('@').map_or(schema, |(family, _)| family);
     let base = [".request", ".command", ".set", ".control"]
         .iter()
@@ -48,7 +49,7 @@ pub fn change_words(schema: &str, payload: &Value) -> String {
                 parts.push(format!("Switch to {}", mode.replace('_', " ")));
             }
             if let Some(c) = field("target_celsius").or_else(|| field("target_temp")).and_then(Value::as_f64) {
-                let set = format!("set to {} °C", (c * 2.0).round() / 2.0);
+                let set = format!("set to {}", temp(c, unit));
                 parts.push(if parts.is_empty() { capitalised(&set) } else { set });
             }
             (!parts.is_empty()).then(|| parts.join(", "))
@@ -156,30 +157,30 @@ mod tests {
 
     #[test]
     fn common_changes_read_as_words() {
-        assert_eq!(change_words("lock@1", &json!({ "locked": false })), "Unlock");
-        assert_eq!(change_words("lock.request@1", &json!({ "locked": true })), "Lock");
-        assert_eq!(change_words("cover@1", &json!({ "position": 1.0 })), "Open");
-        assert_eq!(change_words("cover@1", &json!({ "position": 0.0 })), "Close");
-        assert_eq!(change_words("blind@1", &json!({ "position": 0.4 })), "Move to 40%");
-        assert_eq!(change_words("garage_door.request@1", &json!({ "action": "open" })), "Open");
-        assert_eq!(change_words("brightness@1", &json!({ "level": 0.4 })), "Set brightness to 40%");
-        assert_eq!(change_words("brightness.request@1", &json!({ "level": 40 })), "Set brightness to 40%");
-        assert_eq!(change_words("switch.request@1", &json!({ "on": false })), "Turn off");
-        assert_eq!(change_words("security_system@1", &json!({ "target_state": "disarmed" })), "Disarm");
+        assert_eq!(change_words(TempUnit::default(), "lock@1", &json!({ "locked": false })), "Unlock");
+        assert_eq!(change_words(TempUnit::default(), "lock.request@1", &json!({ "locked": true })), "Lock");
+        assert_eq!(change_words(TempUnit::default(), "cover@1", &json!({ "position": 1.0 })), "Open");
+        assert_eq!(change_words(TempUnit::default(), "cover@1", &json!({ "position": 0.0 })), "Close");
+        assert_eq!(change_words(TempUnit::default(), "blind@1", &json!({ "position": 0.4 })), "Move to 40%");
+        assert_eq!(change_words(TempUnit::default(), "garage_door.request@1", &json!({ "action": "open" })), "Open");
+        assert_eq!(change_words(TempUnit::default(), "brightness@1", &json!({ "level": 0.4 })), "Set brightness to 40%");
+        assert_eq!(change_words(TempUnit::default(), "brightness.request@1", &json!({ "level": 40 })), "Set brightness to 40%");
+        assert_eq!(change_words(TempUnit::default(), "switch.request@1", &json!({ "on": false })), "Turn off");
+        assert_eq!(change_words(TempUnit::default(), "security_system@1", &json!({ "target_state": "disarmed" })), "Disarm");
         assert_eq!(
-            change_words("thermostat.request@1", &json!({ "mode": "heat", "target_celsius": 21.5 })),
-            "Switch to heat, set to 21.5 °C"
+            change_words(TempUnit::Celsius, "thermostat.request@1", &json!({ "mode": "heat", "target_celsius": 21.5 })),
+            "Switch to heat, set to 21.5°C"
         );
-        assert_eq!(change_words("thermostat@1", &json!({ "target_celsius": 20 })), "Set to 20 °C");
-        assert_eq!(change_words("valve@1", &json!({ "active": true, "set_duration_secs": 600 })), "Open for 10 min");
-        assert_eq!(change_words("valve@1", &json!({ "active": false })), "Close");
-        assert_eq!(change_words("valve@1", &json!({ "action": "open" })), "Open");
+        assert_eq!(change_words(TempUnit::default(), "thermostat@1", &json!({ "target_celsius": 20 })), "Set to 68°F");
+        assert_eq!(change_words(TempUnit::default(), "valve@1", &json!({ "active": true, "set_duration_secs": 600 })), "Open for 10 min");
+        assert_eq!(change_words(TempUnit::default(), "valve@1", &json!({ "active": false })), "Close");
+        assert_eq!(change_words(TempUnit::default(), "valve@1", &json!({ "action": "open" })), "Open");
     }
 
     #[test]
     fn anything_else_never_shows_raw_json() {
-        let words = change_words("odd.thing@1", &json!({ "x": { "y": 1 } }));
+        let words = change_words(TempUnit::default(), "odd.thing@1", &json!({ "x": { "y": 1 } }));
         assert_eq!(words, "Change settings");
-        assert!(!change_words("lock@1", &json!({})).contains('{'));
+        assert!(!change_words(TempUnit::default(), "lock@1", &json!({})).contains('{'));
     }
 }

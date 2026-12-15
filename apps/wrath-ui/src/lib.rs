@@ -1069,14 +1069,14 @@ mod tests {
         ev.id = "0196a1ff-0001-7000-8000-00000000aaaa".to_owned();
         ev.schema = "brightness@1".to_owned();
         ev.payload = serde_json::json!({ "confirmed": true, "ha_result": { "ok": true } });
-        assert_eq!(crate::state::human_event_headline(&ev), "Confirmed");
+        assert_eq!(crate::state::human_event_headline(Default::default(), &ev), "Confirmed");
 
         ev.schema = "state@1".to_owned();
         ev.payload = serde_json::json!({
             "state": "on",
             "attributes": { "brightness": 255 }
         });
-        assert_eq!(crate::state::human_event_headline(&ev), "Dimmed to 100%");
+        assert_eq!(crate::state::human_event_headline(Default::default(), &ev), "Dimmed to 100%");
 
         let mut tick = ev.clone();
         tick.id = "0196a1ff-0002-7000-8000-00000000bbbb".to_owned();
@@ -1170,13 +1170,13 @@ mod tests {
             crate::protocol::human_fallback_value(&serde_json::json!({
                 "state": "closed",
                 "attributes": { "device_class": "garage" }
-            })),
+            }), Default::default()),
             "Closed"
         );
         assert_eq!(
             crate::protocol::human_fallback_value(&serde_json::json!({
                 "emitted_at": "2026-12-01T00:00:00Z"
-            })),
+            }), Default::default()),
             "No data"
         );
     }
