@@ -17,8 +17,24 @@ pub const MAX_ROUTINE_ACTIONS: usize = 64;
 /// Hard cap on `ONLY IF` conditions in one routine, matching the engine's predicate bound.
 pub const MAX_ROUTINE_CONDITIONS: usize = 64;
 
+pub const MAX_HOLD_MINUTES: u16 = 1440;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConditionMode {
+    #[default]
+    All,
+    Any,
+}
+
+impl ConditionMode {
+    pub fn is_all(&self) -> bool {
+        *self == Self::All
+    }
+}
+
 /// Trigger type supported by the visual Routine builder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TriggerKind {
     Sunset,
     Sunrise,
@@ -61,7 +77,7 @@ impl TriggerKind {
 }
 
 /// Action type supported by the visual Routine builder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ActionKind {
     Light,
     Lock,
@@ -105,7 +121,7 @@ impl ActionKind {
 }
 
 /// One `THEN` action in a routine's action cascade.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RoutineAction {
     pub kind: ActionKind,
     /// Display label of the target Thing (`"Living Ceiling"`), or `"Household"` for notifications.
@@ -243,7 +259,7 @@ impl RoutineAction {
 }
 
 /// One combinable `ONLY IF` condition on a routine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RoutineCondition {
     /// Local wall-clock window, `from` inclusive to `to` exclusive; `to` may wrap past midnight.
     TimeWindow {
@@ -398,7 +414,7 @@ impl RoutineCondition {
 /// The trigger and the first action are kept as flat fields for backwards compatibility with
 /// existing fixtures and tests; [`RoutineSpec::actions`] returns the whole cascade (the flat
 /// action first, then [`RoutineSpec::then_more`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RoutineSpec {
     pub trigger_kind: TriggerKind,
     pub sunset_offset_min: i16,
@@ -406,6 +422,9 @@ pub struct RoutineSpec {
     pub time_minute: u8,
     pub room: String,
     pub vacant_minutes: u16,
+    /// Zero fires on the edge. A positive duration requires a continuous device state.
+    #[serde(default)]
+    pub hold_minutes: u16,
     pub action_kind: ActionKind,
     pub target: String,
     /// Authoritative Thing path for the primary action, when known.
@@ -415,7 +434,9 @@ pub struct RoutineSpec {
     pub notify_message: String,
     /// Every `THEN` action after the first, in cascade order.
     pub then_more: Vec<RoutineAction>,
-    /// Every `ONLY IF` condition, all of which must hold.
+    /// Checks made when the routine acts.
+    #[serde(default, skip_serializing_if = "ConditionMode::is_all")]
+    pub condition_mode: ConditionMode,
     pub conditions: Vec<RoutineCondition>,
     /// The device or person a [`TriggerKind::Device`] / [`TriggerKind::Presence`] trigger
     /// listens to.
@@ -437,6 +458,8 @@ impl Default for RoutineSpec {
             time_minute: 0,
             room: "Garage".to_owned(),
             vacant_minutes: 5,
+            hold_minutes: 0,
+            condition_mode: ConditionMode::All,
             action_kind: ActionKind::Light,
             target: String::new(),
             target_path: None,
@@ -454,6 +477,14 @@ impl Default for RoutineSpec {
 }
 
 impl RoutineSpec {
+    pub fn device_hold_minutes(&self) -> u16 {
+        if self.trigger_kind == TriggerKind::Device {
+            self.hold_minutes.min(MAX_HOLD_MINUTES)
+        } else {
+            0
+        }
+    }
+
     /// The first `THEN` action, projected from the flat fields.
     pub fn primary_action(&self) -> RoutineAction {
         RoutineAction {
@@ -529,6 +560,9 @@ impl RoutineSpec {
             }
             TriggerKind::TimeOfDay => self.time_phrase(),
             TriggerKind::Device | TriggerKind::Presence => match &self.subject {
+                Some(subject) if self.device_hold_minutes() > 0 => {
+                    subject.change.held_sentence(&subject.label, unit, self.device_hold_minutes())
+                }
                 Some(subject) => subject.change.sentence(&subject.label, unit),
                 None if self.trigger_kind == TriggerKind::Device => "When a device changes".to_owned(),
                 None => "When someone comes or goes".to_owned(),
@@ -610,10 +644,7 @@ impl RoutineSpec {
             }
             TriggerKind::TimeOfDay => self.time_phrase(),
             TriggerKind::Device | TriggerKind::Presence => match &self.subject {
-                Some(subject) => format!(
-                    "When {}",
-                    lowercase_first_word(&subject.change.sentence(&subject.label, unit))
-                ),
+                Some(_) => format!("When {}", lowercase_first_word(&self.trigger_summary_in(unit))),
                 None => self.trigger_summary_in(unit),
             },
             TriggerKind::Motion => format!("When motion is detected in {}", self.room),
@@ -622,8 +653,12 @@ impl RoutineSpec {
             }
         };
         let mut sentence = when;
-        for condition in &self.conditions {
-            sentence.push_str(", only if ");
+        for (index, condition) in self.conditions.iter().enumerate() {
+            sentence.push_str(if index > 0 && self.condition_mode == ConditionMode::Any {
+                " or "
+            } else {
+                ", only if "
+            });
             sentence.push_str(&condition.clause(unit));
         }
         // "At sunset, turn on the porch light, then wait 5 min": "then" joins actions only.

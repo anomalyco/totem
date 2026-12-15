@@ -700,7 +700,7 @@ impl<'a> Sim<'a> {
     }
 
     /// Checks the flow's conditions at `now_ms`, recording each one. Returns `true` (and
-    /// records the suppression) when one does not hold, exactly as the live engine skips.
+    /// records the suppression) when the group fails, exactly as the live engine skips.
     fn conditions_block(&mut self, trigger: &Event, now_ms: u64) -> bool {
         if self.spec.conditions.is_empty() {
             return false;
@@ -711,7 +711,7 @@ impl<'a> Sim<'a> {
             .and_then(|delta| self.anchor.checked_add_signed(delta))
             .unwrap_or(self.anchor);
         let spec = self.spec;
-        for condition in &spec.conditions {
+        let checks = spec.conditions.iter().map(|condition| {
             let holds = evaluate_condition(condition, trigger, now, &self.world, self.zone);
             let detail = match condition {
                 StateCondition::Time { predicate } => {
@@ -732,12 +732,13 @@ impl<'a> Sim<'a> {
                 other => other.describe(),
             };
             self.trace(trigger, now_ms, "condition", detail, holds);
-            if !holds {
-                self.suppress(trigger, now_ms, "condition");
-                return true;
-            }
+            holds
+        });
+        let blocked = spec.condition_mode.first_unmet(checks).is_some();
+        if blocked {
+            self.suppress(trigger, now_ms, "condition");
         }
-        false
+        blocked
     }
 
     fn alloc_run_id(&mut self) -> u64 {
@@ -1086,7 +1087,10 @@ impl<'a> Sim<'a> {
                 }
                 if let Some(entry) = self.pending.remove(&key) {
                     progressed = true;
-                    self.resolve_pending(&key, entry, now_ms, at_end);
+                    // A hold expires at its deadline, even between reports or after
+                    // the final event. Evaluate time conditions at that instant.
+                    let at = if entry.hold.is_some() { entry.deadline_ms } else { now_ms };
+                    self.resolve_pending(&key, entry, at, at_end);
                 }
             }
             if !progressed {
@@ -1794,6 +1798,7 @@ mod tests {
             trigger_route: TriggerRoute::new(sensor_route()),
             filter_predicates: predicates,
             transform,
+            condition_mode: Default::default(),
             conditions: Vec::new(),
             emit_actions: vec![fact_action("/actuators/valve-1", "valve.state@1")],
         }
@@ -2285,6 +2290,7 @@ mod tests {
             trigger_route: TriggerRoute::new(route),
             filter_predicates: predicates,
             transform,
+            condition_mode: Default::default(),
             conditions,
             emit_actions: vec![EmitAction::EmitRequest {
                 target_path: path("/den/lamp"),
@@ -2387,6 +2393,79 @@ mod tests {
             Some("2026-01-01T16:15:00+00:00")
         );
         assert!(report.suppressed.iter().any(|s| s.reason == "transform_suppressed"));
+    }
+
+    #[test]
+    fn any_condition_needs_one_match_even_when_readings_are_missing() {
+        let mut raw = serde_json::to_value(routine(
+            exact("/hall/motion", "motion@1"),
+            Vec::new(),
+            TransformSpec::Identity,
+            vec![
+                StateCondition::State {
+                    path: path("/hall/lamp"),
+                    schema: schema("switch@1"),
+                    predicate: FilterPredicate::FieldEquals { pointer: "on".into(), value: json!(true) },
+                },
+                StateCondition::Sun { daytime: false },
+            ],
+        )).unwrap();
+        assert!(raw.get("condition_mode").is_none());
+        raw["condition_mode"] = json!("any");
+        let motion = ThingId::mint();
+        let events = [
+            event_at(motion, 0, "/hall/motion", "motion@1", json!({"detected":true})),
+            event_at(ThingId::mint(), MINUTE, "/astronomy/sun", "sun@1", json!({"above_horizon":false})),
+            event_at(motion, 2 * MINUTE, "/hall/motion", "motion@1", json!({"detected":true})),
+        ];
+        let replay = |raw: &Value| {
+            let spec = serde_json::from_value(raw.clone()).unwrap();
+            simulate(&spec, &events, &SimulationOptions::default(), &HomeZone::System)
+        };
+        let report = replay(&raw);
+        assert_eq!(report.actions.len(), 1);
+        assert_eq!(report.actions[0].at_ms, 2 * MINUTE as u64);
+        raw["conditions"] = json!([]);
+        assert_eq!(replay(&raw).actions.len(), 2);
+    }
+
+    #[test]
+    fn any_checks_the_home_at_the_end_of_an_uninterrupted_hold() {
+        let spec = routine(
+            exact("/hall/door", "contact@1"),
+            Vec::new(),
+            TransformSpec::Hold {
+                predicate: Box::new(FilterPredicate::FieldEquals {
+                    pointer: "open".into(),
+                    value: json!(true),
+                }),
+                duration_ms: 15 * MINUTE as u64,
+                key_pointer: None,
+                retrigger: false,
+            },
+            vec![StateCondition::Sun { daytime: true }, StateCondition::Sun { daytime: false }],
+        );
+        let mut raw = serde_json::to_value(&spec).unwrap();
+        assert!(raw.get("condition_mode").is_none());
+        raw["condition_mode"] = json!("any");
+        let any: FlowSpec = serde_json::from_value(raw.clone()).unwrap();
+        let door = ThingId::mint();
+        let report = |minute, open| event_at(door, minute * MINUTE, "/hall/door", "contact@1", json!({ "open": open }));
+        let events = [
+            report(0, true), report(14, false), report(16, true),
+            event_at(ThingId::mint(), 20 * MINUTE, "/sun", "sun@1", json!({ "above_horizon": false })),
+        ];
+        let run = |spec, events| simulate(spec, events, &SimulationOptions::default(), &HomeZone::System);
+        assert!(run(&spec, &events).actions.is_empty());
+        assert!(run(&any, &events[..3]).actions.is_empty());
+        let result = run(&any, &events);
+        assert_eq!(result.actions.len(), 1);
+        assert_eq!(result.actions[0].at_ms, 31 * MINUTE as u64);
+        assert!(!result.suppressed.iter().any(|s| s.reason == "condition"));
+        assert_eq!(serde_json::to_value(&any).unwrap(), raw);
+        raw["conditions"] = json!([]);
+        let empty: FlowSpec = serde_json::from_value(raw).unwrap();
+        assert_eq!(run(&empty, &events[..3]).actions.len(), 1);
     }
 
     #[test]

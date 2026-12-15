@@ -133,6 +133,7 @@ fn delay_script_flow(id: &str, mode: ExecutionMode, delay_ms: u64, out_path: &st
         transform: TransformSpec::Script {
             steps: vec![ScriptStep::Delay { ms: delay_ms }],
         },
+        condition_mode: Default::default(),
         conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p(out_path),
@@ -610,6 +611,7 @@ async fn e2e_script_delay_wait_for_event_and_condition_preserve_causality_and_pr
         )),
         filter_predicates: vec![],
         transform: TransformSpec::Script { steps },
+        condition_mode: Default::default(),
         conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/alerts/out"),
@@ -1258,6 +1260,7 @@ async fn e2e_scene_management_is_fail_closed_for_unauthorized_and_tainted_princi
         )),
         filter_predicates: vec![],
         transform: TransformSpec::Identity,
+        condition_mode: Default::default(),
         conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/sandbox/out"),
@@ -1440,6 +1443,7 @@ fn dry_run_script_spec() -> FlowSpec {
                 },
             ],
         },
+        condition_mode: Default::default(),
         conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p("/actuators/valve-1"),
@@ -1617,6 +1621,7 @@ async fn e2e_dry_run_matches_live_run_for_the_same_input() {
         transform: TransformSpec::Template {
             template: json!({ "status": "high", "value": "{{payload.value}}" }),
         },
+        condition_mode: Default::default(),
         conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/alerts/out"),
@@ -2041,6 +2046,7 @@ async fn e2e_a_removed_flow_never_fires_its_emit_actions_from_a_cancelled_script
                 timeout_ms: 3_600_000,
             }],
         },
+        condition_mode: Default::default(),
         conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: p("/alerts/out"),

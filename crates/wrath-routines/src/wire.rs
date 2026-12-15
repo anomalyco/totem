@@ -19,7 +19,7 @@ use crate::build::{resolve_action, routine_action_from_emit};
 use crate::names::{human_thing_name, room_clause, thing_label_for_path};
 use crate::spec::{
     ActionKind, DEFAULT_REQUEST_DEADLINE_MS, RoutineAction, RoutineCondition, RoutineSpec,
-    TriggerKind,
+    ConditionMode, MAX_HOLD_MINUTES, TriggerKind,
 };
 
 /// Where a routine listens and what it checks before running.
@@ -92,7 +92,7 @@ pub fn compile(home: &dyn Home, spec: &RoutineSpec, id: &str, enabled: bool) -> 
         None => (trigger.filter, trigger.guard),
     };
 
-    Ok(json!({
+    let mut raw = json!({
         "id": id,
         "enabled": enabled,
         "trigger_route": {
@@ -108,7 +108,11 @@ pub fn compile(home: &dyn Home, spec: &RoutineSpec, id: &str, enabled: bool) -> 
         "transform": compose_transform(hold, script),
         "conditions": conditions,
         "emit_actions": emit
-    }))
+    });
+    if !spec.condition_mode.is_all() {
+        raw["condition_mode"] = json!(spec.condition_mode);
+    }
+    Ok(raw)
 }
 
 /// What the hub lacks to run `spec`, and what to add, as one sentence: a sunrise or sunset
@@ -484,7 +488,10 @@ fn trigger(home: &dyn Home, spec: &RoutineSpec) -> Result<Trigger, String> {
                 schema: subject.change.schema().to_owned(),
                 include_retained: false,
                 filter: Vec::new(),
-                hold: Some((subject.change.predicate(), CHANGE_HOLD_MS)),
+                hold: Some((subject.change.predicate(), match spec.device_hold_minutes() {
+                    0 => CHANGE_HOLD_MS,
+                    minutes => u64::from(minutes) * 60_000,
+                })),
                 delay_ms: 0,
                 guard: None,
             })
@@ -759,7 +766,6 @@ pub fn read(raw: &Value) -> Option<RoutineSpec> {
         (_, Some(hold)) => {
             if target_kind != "exact_path"
                 || hold.get("kind").and_then(Value::as_str) != Some("hold")
-                || hold.get("duration_ms").and_then(Value::as_u64) != Some(CHANGE_HOLD_MS)
                 || hold.get("retrigger").and_then(Value::as_bool) == Some(true)
                 || !predicates.is_empty()
             {
@@ -774,6 +780,13 @@ pub fn read(raw: &Value) -> Option<RoutineSpec> {
                 TriggerKind::Presence
             } else {
                 TriggerKind::Device
+            };
+            spec.hold_minutes = match hold.get("duration_ms")?.as_u64()? {
+                CHANGE_HOLD_MS => 0,
+                ms if !change.is_presence()
+                    && (60_000..=u64::from(MAX_HOLD_MINUTES) * 60_000).contains(&ms)
+                    && ms.is_multiple_of(60_000) => (ms / 60_000) as u16,
+                _ => return None,
             };
             spec.subject = Some(TriggerSubject {
                 path: target_value.to_owned(),
@@ -793,6 +806,13 @@ pub fn read(raw: &Value) -> Option<RoutineSpec> {
     {
         spec.days = days;
         condition_values.remove(0);
+    }
+    if let Some(mode) = raw.get("condition_mode") {
+        spec.condition_mode = serde_json::from_value(mode.clone()).ok()?;
+        // An old trigger guard cannot become an alternative to an action-time check.
+        if spec.condition_mode == ConditionMode::Any && !condition_values.is_empty() {
+            return None;
+        }
     }
     // Older routines kept a time window among the trigger's own checks.
     for value in condition_values {

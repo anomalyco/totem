@@ -101,7 +101,7 @@ pub use simulate::{
 pub use spec::{
     collect_script_paths, collect_script_wait_targets, flow_has_script, flow_run_request_schema_name,
     flow_run_response_schema_name, flow_script_run_schema_name, flow_script_steps,
-    flow_list_request_schema_name, DayOfWeek, FlowNotRun, FlowRunRequest, FlowRunResponse,
+    flow_list_request_schema_name, ConditionMode, DayOfWeek, FlowNotRun, FlowRunRequest, FlowRunResponse,
     FLOW_RUN_REQUEST_SCHEMA, FLOW_RUN_RESPONSE_SCHEMA, MAX_FLOW_CONDITIONS, MAX_TIMESTAMP_AHEAD_MS,
     flow_list_response_schema_name, flow_management_schemas, flow_remove_request_schema_name,
     flow_remove_response_schema_name, flow_upsert_request_schema_name,
@@ -670,7 +670,7 @@ impl FlowHandle {
             session.as_ref().is_none_or(|s| s.resolve_path(path) == Some(thing))
         });
         let now = timing::time_of(trigger);
-        let condition = conditions::first_unmet_condition(&spec.conditions, trigger, now, &states, &self.zone)?;
+        let condition = conditions::first_unmet_condition(&spec.conditions, spec.condition_mode, trigger, now, &states, &self.zone)?;
         Some(if conditions::reading_missing_at(&spec.conditions[condition], &states, now) {
             FlowNotRun::ReadingMissing { condition }
         } else {
@@ -2494,7 +2494,7 @@ fn admit_or_queue_script_run(
     }
 }
 
-/// Returns `true` (and counts the skip) when one of `spec`'s conditions does not hold, so
+/// Returns `true` (and counts the skip) when `spec`'s conditions block the run, so
 /// the actions this trigger would start are skipped.
 async fn skipped_for_conditions(
     ctx: &AdapterContext,

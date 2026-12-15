@@ -545,6 +545,21 @@ impl EmitAction {
     }
 }
 
+/// How a flow combines its state checks. An empty list always passes.
+#[derive(utoipa::ToSchema, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConditionMode {
+    #[default]
+    All,
+    Any,
+}
+
+impl ConditionMode {
+    pub fn is_all(&self) -> bool {
+        *self == Self::All
+    }
+}
+
 /// Serializable declarative Flow definition.
 #[derive(utoipa::ToSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowSpec {
@@ -561,10 +576,12 @@ pub struct FlowSpec {
     #[serde(default)]
     pub transform: TransformSpec,
     /// Checks on the home's current state (the sun, other devices, the time) made when the
-    /// flow is about to run its actions, after the trigger and any hold have fired. All must
-    /// hold; a state that has not been observed yet never holds.
+    /// flow is about to run its actions, after the trigger and any hold have fired. A missing
+    /// reading cannot satisfy a condition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<StateCondition>,
+    #[serde(default, skip_serializing_if = "ConditionMode::is_all")]
+    pub condition_mode: ConditionMode,
     #[serde(default)]
     pub emit_actions: Vec<EmitAction>,
 }

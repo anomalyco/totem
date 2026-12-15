@@ -121,6 +121,7 @@ fn porch_at(hour: u8, minute: u8) -> FlowSpec {
         )),
         filter_predicates: vec![FilterPredicate::at_time_local(hour, minute)],
         transform: TransformSpec::Identity,
+        condition_mode: Default::default(),
         conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p(PORCH),

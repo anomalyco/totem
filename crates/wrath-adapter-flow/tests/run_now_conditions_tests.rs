@@ -292,6 +292,7 @@ fn manual_routine(id: &str, conditions: Vec<StateCondition>, transform: Transfor
         )),
         filter_predicates: vec![FilterPredicate::at_time_utc(3, 33)],
         transform,
+        condition_mode: Default::default(),
         conditions,
         emit_actions: emit,
     }
@@ -349,9 +350,16 @@ async fn run_now_runs_the_actions_and_checks_conditions_only_when_asked() {
         ],
     )
     .await;
+    let mut either = manual_routine(
+        "either",
+        vec![StateCondition::Sun { daytime: true }, StateCondition::Sun { daytime: false }],
+        TransformSpec::Identity,
+        vec![switch_on("/home/den/lamp")],
+    );
+    either.condition_mode = wrath_adapter_flow::ConditionMode::Any;
     let engine = start_engine(
         &supervisor,
-        vec![manual_routine(
+        vec![either, manual_routine(
             "evening-lamp",
             vec![StateCondition::Sun { daytime: false }],
             TransformSpec::Identity,
@@ -359,6 +367,9 @@ async fn run_now_runs_the_actions_and_checks_conditions_only_when_asked() {
         )],
     )
     .await;
+
+    let missing = run_now(&bus, "either", true).await;
+    assert_eq!(missing.not_run, Some(FlowNotRun::ReadingMissing { condition: 0 }));
 
     // The sun is up: a run that respects the conditions does nothing and says why.
     home.report("/home/sun", "sun@1", json!({ "above_horizon": true }));
@@ -397,6 +408,7 @@ async fn run_now_runs_the_actions_and_checks_conditions_only_when_asked() {
     })
     .await;
     assert!(engine.stats().manual_runs >= 3);
+    assert!(run_now(&bus, "either", true).await.ran, "the second alternative holds");
 
     // An unknown routine is refused with a reason.
     let unknown = run_now(&bus, "no-such-routine", false).await;
@@ -436,6 +448,7 @@ async fn a_triggered_routine_only_acts_when_another_devices_state_allows() {
             value: json!(true),
         }],
         transform: TransformSpec::Identity,
+        condition_mode: Default::default(),
         conditions: vec![StateCondition::State {
             path: p("/home/entry/front"),
             schema: schema("lock@1"),
@@ -631,6 +644,7 @@ async fn a_routine_cannot_unlock_without_approval_whichever_way_it_runs() {
         ),
         filter_predicates: Vec::new(),
         transform: TransformSpec::Identity,
+        condition_mode: Default::default(),
         conditions: Vec::new(),
         emit_actions: vec![unlock.clone()],
     };
@@ -896,6 +910,7 @@ async fn a_routines_lock_is_asked_while_an_unlock_is_still_on_its_way() {
         ),
         filter_predicates: Vec::new(),
         transform: TransformSpec::Identity,
+        condition_mode: Default::default(),
         conditions: Vec::new(),
         emit_actions: vec![lock],
     };
@@ -1044,6 +1059,7 @@ async fn assistant_triggered_routine_refuses_protected_step_and_routine_asks_pre
         ),
         filter_predicates: Vec::new(),
         transform: TransformSpec::Identity,
+        condition_mode: Default::default(),
         conditions: Vec::new(),
         emit_actions: vec![unlock],
     };

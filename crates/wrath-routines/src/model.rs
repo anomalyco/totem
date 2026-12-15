@@ -155,7 +155,7 @@ pub const DEFAULT_SUN_PATH: &str = "/astronomy/sun";
 pub const SUN_TRANSITION_SCHEMA: &str = "sun.transition@1";
 
 /// One change of a device (or a person) that can start a routine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DeviceChange {
     Motion,
     Opens,
@@ -355,6 +355,26 @@ impl DeviceChange {
         }
     }
 
+    /// The continuous state used by a timed device trigger.
+    pub(crate) fn held_sentence(self, device: &str, unit: TempUnit, minutes: u16) -> String {
+        let state = match self {
+            Self::Opens => "stays open".to_owned(),
+            Self::Closes => "stays closed".to_owned(),
+            Self::Locks => "stays locked".to_owned(),
+            Self::Unlocks => "stays unlocked".to_owned(),
+            Self::TurnsOn => "stays on".to_owned(),
+            Self::TurnsOff => "stays off".to_owned(),
+            Self::Motion => "detects motion".to_owned(),
+            Self::TempAbove(c) => format!("stays above {}", temp(f64::from(c), unit)),
+            Self::TempBelow(c) => format!("stays below {}", temp(f64::from(c), unit)),
+            Self::ValueAbove { threshold, .. } => format!("stays above {threshold}"),
+            Self::ValueBelow { threshold, .. } => format!("stays below {threshold}"),
+            Self::CountReaches(count) => format!("stays at or above {count}"),
+            _ => return format!("{} for {minutes} min", self.sentence(device, unit)),
+        };
+        format!("{device} {state} for {minutes} min")
+    }
+
     /// The threshold in whole degrees Celsius, for the temperature changes.
     pub fn threshold(self) -> Option<i16> {
         match self {
@@ -416,7 +436,7 @@ pub fn changes_for(emitted: &[String]) -> Vec<DeviceChange> {
 }
 
 /// The device (or person) a change trigger listens to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TriggerSubject {
     /// Authoritative Thing path.
     pub path: String,
@@ -426,7 +446,7 @@ pub struct TriggerSubject {
 }
 
 /// An exact request a routine sends to a device: the schema and payload Home would send.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ActionRequest {
     pub schema: String,
     pub payload: Value,

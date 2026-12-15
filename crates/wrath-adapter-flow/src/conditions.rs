@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use wrath_adapter_sdk::wrath_core::{Event, Path, SchemaName};
 
 use crate::scene::SceneStateCache;
-use crate::spec::{validate_predicate_public, FilterPredicate};
+use crate::spec::{validate_predicate_public, ConditionMode, FilterPredicate};
 
 /// Schema whose latest report says whether the sun is above the horizon.
 pub const SUN_STATE_SCHEMA: &str = "sun@1";
@@ -230,18 +230,30 @@ pub fn reading_missing_at(condition: &StateCondition, lookup: &dyn StateLookup, 
     }
 }
 
-/// The index of the first condition that does not hold, or `None` when they all do,
-/// reading local times in `zone`.
+impl ConditionMode {
+    /// Return the first failed check only if the whole group fails. Consume checks
+    /// lazily so replay traces end at the same deciding check as live runs.
+    pub(crate) fn first_unmet(self, mut checks: impl Iterator<Item = bool>) -> Option<usize> {
+        match self {
+            Self::All => checks.position(|holds| !holds),
+            Self::Any => match checks.next() {
+                Some(false) if !checks.any(|holds| holds) => Some(0),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// Index of the first failed check when the conditions block the run.
 pub fn first_unmet_condition(
     conditions: &[StateCondition],
+    mode: ConditionMode,
     trigger: &Event,
     now: DateTime<Utc>,
     lookup: &dyn StateLookup,
     zone: &crate::zone::HomeZone,
 ) -> Option<usize> {
-    conditions
-        .iter()
-        .position(|condition| !evaluate_condition(condition, trigger, now, lookup, zone))
+    mode.first_unmet(conditions.iter().map(|c| evaluate_condition(c, trigger, now, lookup, zone)))
 }
 
 #[cfg(test)]
@@ -391,10 +403,10 @@ mod tests {
         assert!(!evaluate_condition(&warm, &trigger(), at(8, 0), &states, &crate::zone::HomeZone::System));
         assert!(!evaluate_condition(&someone_home, &trigger(), at(8, 0), &states, &crate::zone::HomeZone::System));
         assert_eq!(
-            first_unmet_condition(&[locked.clone(), warm, someone_home], &trigger(), at(8, 0), &states, &crate::zone::HomeZone::System),
+            first_unmet_condition(&[locked.clone(), warm, someone_home], ConditionMode::All, &trigger(), at(8, 0), &states, &crate::zone::HomeZone::System),
             Some(1)
         );
-        assert_eq!(first_unmet_condition(&[locked], &trigger(), at(8, 0), &states, &crate::zone::HomeZone::System), None);
+        assert_eq!(first_unmet_condition(&[locked], ConditionMode::All, &trigger(), at(8, 0), &states, &crate::zone::HomeZone::System), None);
     }
 
     #[test]

@@ -358,6 +358,7 @@ fn follow_quick() -> wrath_adapter_flow::FlowSpec {
         ),
         filter_predicates: Vec::new(),
         transform: TransformSpec::Identity,
+        condition_mode: Default::default(),
         conditions: Vec::new(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p(SLOW),

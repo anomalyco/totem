@@ -441,6 +441,7 @@ mod tests {
             )),
             filter_predicates,
             transform: TransformSpec::Identity,
+            condition_mode: Default::default(),
             conditions: Vec::new(),
             emit_actions: vec![EmitAction::EmitFact {
                 target_path: Path::new("/helpers/porch").unwrap(),

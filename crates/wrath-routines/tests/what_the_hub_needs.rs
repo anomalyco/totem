@@ -88,3 +88,43 @@ fn a_condition_on_a_device_that_is_gone_is_refused() {
     let reason = compile(&home(true), &spec, "draft", true).expect_err("refused");
     assert!(reason.contains("isn't on your hub any more"), "{reason}");
 }
+
+#[test]
+fn device_holds_and_alternatives_round_trip_without_changing_edges() {
+    use wrath_routines::model::{CHANGE_HOLD_MS, DeviceChange, TriggerSubject};
+    use wrath_routines::wire::read;
+
+    let mut house = home(true);
+    house.things.push(thing("/garage/contact", &["contact@1"], &[]));
+    let mut spec = porch_light_at(TriggerKind::Device);
+    spec.subject = Some(TriggerSubject {
+        path: "/garage/contact".into(),
+        label: "Garage Door".into(),
+        change: DeviceChange::Opens,
+    });
+    spec.conditions = vec![RoutineCondition::AfterSunset, RoutineCondition::Daytime];
+    let mut raw = compile(&house, &spec, "door", true).unwrap();
+    assert_eq!(raw["transform"]["duration_ms"], CHANGE_HOLD_MS);
+    assert!(raw.get("condition_mode").is_none());
+    for minutes in [1, 15, 1440] {
+        raw["transform"]["duration_ms"] = json!(minutes * 60_000);
+        raw["condition_mode"] = json!("any");
+        let mut loaded = read(&raw).expect("a whole-minute hold");
+        loaded.subject.clone_from(&spec.subject);
+        let summary = format!("Garage Door stays open for {minutes} min");
+        assert_eq!(loaded.trigger_summary(), summary);
+        let preview = loaded.preview_sentence();
+        assert!(preview.starts_with(&format!("When {summary}, only if ")), "{preview}");
+        assert!(preview.contains(" or "), "{preview}");
+        assert_eq!(compile(&house, &loaded, "door", true).unwrap(), raw);
+    }
+    spec.hold_minutes = u16::MAX;
+    assert_eq!(compile(&house, &spec, "door", true).unwrap()["transform"]["duration_ms"], 86_400_000);
+    raw["condition_mode"] = json!("unknown");
+    assert!(read(&raw).is_none());
+    raw["condition_mode"] = json!("all");
+    for invalid in [0, 2, 59_999, 60_001, 86_460_000] {
+        raw["transform"]["duration_ms"] = json!(invalid);
+        assert!(read(&raw).is_none());
+    }
+}

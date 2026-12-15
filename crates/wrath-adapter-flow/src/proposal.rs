@@ -278,6 +278,7 @@ impl Shadow {
         };
         if first_unmet_condition(
             &spec.conditions,
+            spec.condition_mode,
             event,
             event.timestamp,
             &self.observed,
