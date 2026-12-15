@@ -69,23 +69,28 @@ static COPIES: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
 fn every_example_is_two_small_files_that_replay_their_recorded_replies() {
-    for id in [
-        "wiz",
-        "shelly",
-        "govee-cloud",
-        "kasa",
-        "nuki",
-        "ecobee",
-        "came-connect",
-        "ring",
-    ] {
-        let loaded = load_plugin(&example(id), None).unwrap_or_else(|e| panic!("{id}: {e}"));
+    use wrath_plugin_host::{load_integration, LoadedIntegration};
+    let mut packages: Vec<_> = std::fs::read_dir(example(""))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|dir| dir.is_dir())
+        .collect();
+    packages.sort();
+    assert!(packages.len() >= 14);
+    for dir in packages {
+        let id = dir.file_name().unwrap().to_str().unwrap();
+        let LoadedIntegration::Legacy(loaded) =
+            load_integration(&dir, None).unwrap_or_else(|e| panic!("{id}: {e}"))
+        else {
+            panic!("{id}: expected a manifest and codec");
+        };
         let codec_lines = loaded.files.codec_text.lines().count();
         let manifest_lines = loaded.files.manifest_text.lines().count();
         let (max_codec, max_manifest) = match id {
             "ecobee" => (75, 40),
             "came-connect" => (65, 55),
             "ring" => (65, 40),
+            _ if loaded.derived.http.oauth.is_some() => (65, 40),
             _ => (65, 32),
         };
         assert!(
