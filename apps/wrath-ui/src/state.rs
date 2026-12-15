@@ -39,7 +39,7 @@ pub use wrath_routines::names::{
 pub(crate) use wrath_routines::names::normalize_brightness_unit;
 use wrath_routines::names::{humanise_id, str_field};
 pub use wrath_routines::spec::{
-    ActionKind, DEFAULT_REQUEST_DEADLINE_MS, MAX_ROUTINE_ACTIONS, MAX_ROUTINE_CONDITIONS,
+    ActionKind, ConditionMode, DEFAULT_REQUEST_DEADLINE_MS, MAX_HOLD_MINUTES, MAX_ROUTINE_ACTIONS, MAX_ROUTINE_CONDITIONS,
     RoutineAction, RoutineCondition, RoutineSpec, TriggerKind,
 };
 use wrath_routines::spec::MAX_DESCRIBED_ACTIONS;
@@ -547,11 +547,21 @@ pub struct SceneSummary {
 }
 
 /// One captured `(path, schema, payload)` entry inside a Scene.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SceneEntryView {
     pub target_path: String,
     pub schema: String,
     pub payload: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneSetting {
+    Power(bool),
+    Brightness(u8),
+    KeepBrightness,
+    Exclude,
 }
 
 impl SceneEntryView {
@@ -581,6 +591,7 @@ pub struct RemovedScene {
 /// projected through.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SceneInspector {
+    pub creating: bool,
     /// Scene id being inspected; empty when the inspector is closed.
     pub id: String,
     /// Every entry the hub reported for this scene, in hub order.
@@ -592,6 +603,20 @@ pub struct SceneInspector {
 }
 
 impl SceneInspector {
+    fn exclude(&mut self, path: &str, all_settings: bool) {
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.target_path == path && (all_settings || entry.schema == "brightness@1") {
+                self.excluded.insert(index);
+            }
+        }
+    }
+
+    pub fn setting(&self, path: &str, schema: &str) -> Option<&Value> {
+        self.entries.iter().enumerate().find(|(i, entry)| {
+            entry.target_path == path && entry.schema == schema && !self.excluded.contains(i)
+        }).map(|(_, entry)| &entry.payload)
+    }
+
     /// `true` when the inspector is showing a scene.
     pub fn is_open(&self) -> bool {
         !self.id.is_empty()
@@ -599,16 +624,11 @@ impl SceneInspector {
 }
 
 /// The exact `scene.capture.request@1` payload an inspector edit would send.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SceneEditPlan {
-    pub id: String,
-    pub name: String,
-    /// Serialized `GrantTarget` scoping the re-capture.
-    pub target: Value,
-    /// Serialized `SchemaPattern` list scoping the re-capture.
-    pub schemas: Vec<Value>,
-    /// How many entries stay in the scene.
-    pub kept: usize,
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SceneEditPlan<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub entries: Vec<&'a SceneEntryView>,
 }
 
 /// One `(path, schemas)` row owned by an adapter.
@@ -981,6 +1001,8 @@ pub enum Msg {
     ActivateScene {
         id: String,
     },
+    PickSceneSettings,
+    SetSceneSetting(String, SceneSetting),
     /// Opens the Scene Inspector for one captured scene.
     InspectScene(String),
     /// Closes the Scene Inspector.
@@ -993,7 +1015,7 @@ pub enum Msg {
     CancelSceneDelete,
     /// Removes one scene, optimistically, with rollback if the hub rejects it.
     DeleteScene(String),
-    /// Re-captures the inspected scene under its edited name and kept devices.
+    /// Saves the chosen devices and settings.
     SaveSceneEdits,
     /// Expands or collapses one row in Settings › Developer › Running parts.
     ToggleAdapterExpanded(String),
@@ -1015,6 +1037,8 @@ pub enum Msg {
     },
     SetRoutineRoom(String),
     StepRoutineVacantMinutes(i16),
+    StepRoutineHoldMinutes(i16),
+    SetRoutineConditionMode(ConditionMode),
     SetRoutineActionKind(ActionKind),
     SetRoutineTarget(String),
     SetRoutineTurnOn(bool),
@@ -1823,117 +1847,78 @@ impl State {
         rows
     }
 
-    /// The exact capture request an inspector edit would send, or the reason it cannot.
-    ///
-    /// The hub scopes a capture to one `GrantTarget`, so leaving devices out is only possible
-    /// when every kept device shares a prefix that provably excludes every unchecked one. When
-    /// that does not hold this returns the reason instead of silently re-capturing a device the
-    /// person unchecked.
-    pub fn scene_edit_plan(&self) -> Result<SceneEditPlan, String> {
-        let inspector = &self.scene_inspector;
-        if !inspector.is_open() {
-            return Err("No scene is open".to_owned());
-        }
-        // Updating the settings keeps the scene's name; renaming is its own action.
-        let name = self
+    /// Scene choices are absolute settings. A protected capability rules out
+    /// the entire device even when it also accepts an ordinary switch command.
+    pub fn scene_setting_allowed(&self, thing: &ThingRecord, schema: &str) -> bool {
+        matches!(schema, "switch@1" | "brightness@1" | "color_temp@1" | "color@1")
+            && is_home_thing(thing)
+            && thing.schemas_accepted.iter().any(|s| s == schema)
+            && !self.schemas.get(schema).is_some_and(|desc| desc.ephemeral)
+            && !thing.schemas_accepted.iter().chain(&thing.schemas_emitted).any(|s| {
+                self.is_critical_schema(s) || matches!(
+                    s.split(['.', '@']).next().unwrap_or_default(),
+                    "lock" | "cover" | "blind" | "door" | "window" | "garage" | "garage_door"
+                    | "gate" | "valve" | "irrigation" | "alarm" | "security" | "security_system" | "printer3d"
+                )
+            })
+    }
+
+    fn next_scene_id(&mut self) -> String {
+        // Pick the first free `scene-<n>` id so a fresh session (or a second
+        // client) never silently overwrites a Scene that already exists on the hub.
+        let taken: HashSet<&str> = self
             .scenes
             .iter()
-            .find(|scene| scene.id == inspector.id)
-            .map(|scene| scene.name.trim().to_owned())
-            .unwrap_or_default();
-        if name.is_empty() {
-            return Err("Give the scene a name first".to_owned());
-        }
-
-        let kept: Vec<&SceneEntryView> = inspector
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !inspector.excluded.contains(index))
-            .map(|(_, entry)| entry)
+            .map(|scene| scene.id.as_str())
             .collect();
-        if kept.is_empty() {
-            return Err("Keep at least one device, or delete this scene instead".to_owned());
+        let mut seq = self.next_scene_seq.max(1);
+        let mut candidate = format!("scene-{seq}");
+        while taken.contains(candidate.as_str()) {
+            seq = seq.saturating_add(1);
+            candidate = format!("scene-{seq}");
         }
+        self.next_scene_seq = seq.saturating_add(1);
+        candidate
+    }
 
-        // The hub scopes a capture to exactly one GrantTarget, so one kept device can be named
-        // exactly and several can only share a glob. Either way the scope must provably exclude
-        // every unchecked device before anything is sent.
-        let kept_paths: Vec<&str> = kept.iter().map(|entry| entry.target_path.as_str()).collect();
-        let scope = capture_scope(&kept_paths);
-        let Some(target) = scope.to_grant_target() else {
-            return Err(
-                "These devices can't be updated together. Delete this scene and save a new \
-                 one instead."
-                    .to_owned(),
-            );
+    /// Preserve exact settings and their provenance, even across unrelated paths.
+    pub fn scene_edit_plan(&self) -> Result<SceneEditPlan<'_>, String> {
+        let inspector = &self.scene_inspector;
+        let name = if inspector.creating {
+            let name = self.scene_name.text.trim();
+            if self.scenes.iter().any(|s| s.id == inspector.id || wrath_routines::same_name::same(&s.name, name)) {
+                return Err("That scene already exists. Choose another name.".into());
+            }
+            name
+        } else {
+            // Renaming a saved scene is a separate action.
+            self.scenes.iter().find(|s| s.id == inspector.id)
+                .ok_or("No scene is open")?.name.trim()
         };
-        let covers = |path: &str| scope.covers(path);
-
+        if name.is_empty() {
+            return Err("Give the scene a name first".into());
+        }
+        if name.chars().count() > 96 {
+            return Err("Use up to 96 characters for the scene name.".into());
+        }
+        let mut entries = Vec::new();
         for (index, entry) in inspector.entries.iter().enumerate() {
-            if !inspector.excluded.contains(&index) {
+            if inspector.excluded.contains(&index) {
                 continue;
             }
-            if covers(&entry.target_path) {
-                return Err(format!(
-                    "{} is grouped with the devices you are keeping, so an update can't leave \
-                     it out. Delete this scene and save a new one instead.",
-                    entry.label(self)
-                ));
+            if !self.things.iter().any(|thing| thing.primary_path == entry.target_path
+                && self.scene_setting_allowed(thing, &entry.schema)) {
+                return Err(format!("Leave out the unavailable setting for {}.", entry.label(self)));
             }
+            entries.push(entry);
         }
-
-        let mut schema_names: Vec<String> = kept.iter().map(|entry| entry.schema.clone()).collect();
-        schema_names.sort();
-        schema_names.dedup();
-
-        // The hub snapshots *every* cached state matching the scope and schemas, not just the
-        // devices already in this scene. Refuse unless the scope would match exactly the kept
-        // set, so a re-capture can never quietly pull in a device the person never chose.
-        for thing in &self.things {
-            if !covers(&thing.primary_path) {
-                continue;
-            }
-            for schema in thing
-                .schemas_emitted
-                .iter()
-                .chain(thing.schemas_accepted.iter())
-            {
-                if !schema_names.contains(schema) {
-                    continue;
-                }
-                let already_kept = kept
-                    .iter()
-                    .any(|entry| entry.target_path == thing.primary_path && &entry.schema == schema);
-                if !already_kept {
-                    let in_scene = kept.iter().any(|entry| entry.target_path == thing.primary_path);
-                    return Err(if in_scene {
-                        format!(
-                            "An update would save more of {}'s settings than this scene has. \
-                             Delete this scene and save a new one instead.",
-                            self.device_label(&thing.primary_path)
-                        )
-                    } else {
-                        format!(
-                            "An update would also add {}. Delete this scene and save a new one \
-                             instead.",
-                            self.device_label(&thing.primary_path)
-                        )
-                    });
-                }
-            }
+        if entries.is_empty() {
+            return Err("Include at least one device.".into());
         }
-
-        Ok(SceneEditPlan {
-            id: inspector.id.clone(),
-            name,
-            target,
-            schemas: schema_names
-                .into_iter()
-                .map(|schema| json!({ "kind": "exact", "value": schema }))
-                .collect(),
-            kept: kept.len(),
-        })
+        if entries.len() > 64 {
+            return Err("Choose up to 64 settings for this scene.".into());
+        }
+        Ok(SceneEditPlan { id: &inspector.id, name, entries })
     }
 }
 
@@ -2764,21 +2749,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 return Vec::new();
             }
             let scene_id = if id.trim().is_empty() {
-                // Pick the first free `scene-<n>` id so a fresh session (or a second
-                // client) never silently overwrites a Scene that already exists on the hub.
-                let taken: std::collections::HashSet<&str> = state
-                    .scenes
-                    .iter()
-                    .map(|scene| scene.id.as_str())
-                    .collect();
-                let mut seq = state.next_scene_seq.max(1);
-                let mut candidate = format!("scene-{seq}");
-                while taken.contains(candidate.as_str()) {
-                    seq = seq.saturating_add(1);
-                    candidate = format!("scene-{seq}");
-                }
-                state.next_scene_seq = seq.saturating_add(1);
-                candidate
+                state.next_scene_id()
             } else {
                 id.trim().to_owned()
             };
@@ -2811,6 +2782,55 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 json!({ "id": scene_id }),
             )]
         }
+        Msg::PickSceneSettings => {
+            if let Some(refused) = owner_only(state) {
+                return refused;
+            }
+            state.routine_ui.recapture_armed = false;
+            state.scene_name = TextEdit::new("");
+            state.scene_inspector = SceneInspector {
+                creating: true,
+                id: state.next_scene_id(),
+                ..Default::default()
+            };
+            state.routines_status = None;
+            Vec::new()
+        }
+        Msg::SetSceneSetting(path, setting) => {
+            if !(state.may_manage_routines() && (state.scene_inspector.creating || state.routine_ui.recapture_armed)) {
+                return Vec::new();
+            }
+            let (schema, payload) = match setting {
+                SceneSetting::Power(on) => ("switch@1", json!({ "on": on })),
+                SceneSetting::Brightness(pct) => ("brightness@1", json!({ "level": f64::from(pct.min(100)) / 100.0 })),
+                SceneSetting::Exclude | SceneSetting::KeepBrightness => {
+                    state.scene_inspector.exclude(&path, setting == SceneSetting::Exclude);
+                    return Vec::new();
+                }
+            };
+            if !state.things.iter().any(|thing| thing.primary_path == path && state.scene_setting_allowed(thing, schema)) {
+                return Vec::new();
+            }
+            let inspector = &mut state.scene_inspector;
+            if inspector.creating && schema == "brightness@1" && inspector.setting(&path, "switch@1")
+                .is_none_or(|p| p["on"] != true) {
+                return Vec::new();
+            }
+            if let Some((index, entry)) = inspector.entries.iter_mut().enumerate()
+                .find(|(_, entry)| entry.target_path == path && entry.schema == schema)
+            {
+                entry.payload = payload;
+                inspector.excluded.remove(&index);
+            } else {
+                inspector.entries.push(SceneEntryView {
+                    target_path: path.clone(), schema: schema.to_owned(), payload, provenance: None,
+                });
+            }
+            if setting == SceneSetting::Power(false) {
+                inspector.exclude(&path, false);
+            }
+            Vec::new()
+        }
         Msg::InspectScene(id) => {
             let Some(scene) = state.scenes.iter().find(|scene| scene.id == id) else {
                 return Vec::new();
@@ -2822,6 +2842,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.routine_ui.recapture_armed = false;
             state.scene_inspector = SceneInspector {
                 id: scene.id.clone(),
+                creating: false,
                 entries: scene_entry_views(&scene.raw),
                 excluded: BTreeSet::new(),
                 delete_armed: false,
@@ -2887,9 +2908,10 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             )]
         }
         Msg::SaveSceneEdits => {
-            // Saving a scene again replaces its settings with the home's current state, so it is
-            // only ever the explicit, confirmed "Update from your home now".
-            if !state.routine_ui.recapture_armed {
+            if let Some(refused) = owner_only(state) {
+                return refused;
+            }
+            if !state.scene_inspector.creating && !state.routine_ui.recapture_armed {
                 state.routines_status =
                     Some("Confirm the update first. The scene was not changed.".to_owned());
                 return Vec::new();
@@ -2905,16 +2927,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 state.routines_status = Some("Connect to a hub to save this scene".to_owned());
                 return Vec::new();
             }
+            let payload = json!(plan);
             state.routines_status = None;
-            vec![management_effect(
-                SCENE_CAPTURE_REQUEST_SCHEMA,
-                json!({
-                    "id": plan.id,
-                    "name": plan.name,
-                    "target": plan.target,
-                    "schemas": plan.schemas,
-                }),
-            )]
+            vec![management_effect(SCENE_CAPTURE_REQUEST_SCHEMA, payload)]
         }
         Msg::ToggleAdapterExpanded(principal) => {
             if !state.expanded_adapters.remove(&principal) {
@@ -3014,27 +3029,13 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             // doesn't open on a refusal.
             let no_sun = wrath_routines::Home::lists_every_device(state)
                 && !state.things.iter().any(|t| t.schemas_emitted.iter().any(|s| s == "sun@1"));
-            let spec = RoutineSpec {
+            let mut spec = RoutineSpec {
                 trigger_kind: if no_sun { TriggerKind::TimeOfDay } else { TriggerKind::Sunset },
-                sunset_offset_min: 0,
-                time_hour: 22,
-                time_minute: 0,
                 room,
-                vacant_minutes: 5,
-                action_kind: ActionKind::Light,
                 target,
-                target_path: None,
                 turn_on: true,
-                brightness_pct: 80,
-                notify_message: String::new(),
-                then_more: Vec::new(),
-                conditions: Vec::new(),
-                subject: None,
-                request: None,
-                wait_seconds: 0,
-                days: crate::routine_model::EVERY_DAY,
+                ..RoutineSpec::default()
             };
-            let mut spec = spec;
             // Start from a real light, bound by its path, so the first action is saveable as is.
             let targets = crate::routine_choices::action_targets(state);
             if let Some(target) = targets
@@ -3120,6 +3121,19 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::SetRoutineRoom(room) => {
             state.routine_ui.expanded.remove("routine-room-list");
             state.routine_builder.spec.room = room;
+            mark_proposal_stale(state);
+            Vec::new()
+        }
+        Msg::StepRoutineHoldMinutes(delta) => {
+            let spec = &mut state.routine_builder.spec;
+            if spec.trigger_kind == TriggerKind::Device {
+                spec.hold_minutes = spec.hold_minutes.saturating_add_signed(delta).min(MAX_HOLD_MINUTES);
+                mark_proposal_stale(state);
+            }
+            Vec::new()
+        }
+        Msg::SetRoutineConditionMode(mode) => {
+            state.routine_builder.spec.condition_mode = mode;
             mark_proposal_stale(state);
             Vec::new()
         }
@@ -4875,7 +4889,7 @@ fn scene_touches_critical(state: &State, scene_id: &str) -> bool {
 }
 
 /// Reads the `(path, schema, payload)` entries out of a raw scene document.
-fn scene_entry_views(raw: &Value) -> Vec<SceneEntryView> {
+pub(crate) fn scene_entry_views(raw: &Value) -> Vec<SceneEntryView> {
     array_field(raw, "entries")
         .iter()
         .filter_map(|entry| {
@@ -4887,6 +4901,7 @@ fn scene_entry_views(raw: &Value) -> Vec<SceneEntryView> {
                 target_path,
                 schema: str_field(entry, "schema").unwrap_or_default().to_owned(),
                 payload: entry.get("payload").cloned().unwrap_or(Value::Null),
+                provenance: entry.get("provenance").cloned(),
             })
         })
         .collect()
@@ -5266,12 +5281,13 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
                 refresh_scene_labels(state);
                 // Rebuild the open inspector from the refreshed document, so a re-capture never
                 // leaves the panel showing payloads or exclusion indices the scene no longer has.
-                if state.scene_inspector.is_open() {
+                if state.scene_inspector.is_open() && !state.scene_inspector.creating {
                     let open_id = state.scene_inspector.id.clone();
                     match state.scenes.iter().find(|scene| scene.id == open_id) {
                         Some(scene) => {
                             state.scene_inspector = SceneInspector {
                                 id: scene.id.clone(),
+                                creating: false,
                                 entries: scene_entry_views(&scene.raw),
                                 excluded: BTreeSet::new(),
                                 delete_armed: false,
@@ -5307,8 +5323,11 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
         }
         SCENE_CAPTURE_RESPONSE_SCHEMA => {
             if ok {
-                let entries = count_field(payload, "entries");
-                state.routine_ui.recapture_armed = false;
+                let entries = count_field(payload, if payload.get("devices").is_some() { "devices" } else { "entries" });
+                if str_field(payload, "id") == Some(state.scene_inspector.id.as_str()) {
+                    state.scene_inspector.creating = false;
+                    state.routine_ui.recapture_armed = false;
+                }
                 state.routines_status = Some(format!(
                     "Saved the scene with {entries} {}.",
                     if entries == 1 { "device" } else { "devices" }
@@ -6095,6 +6114,8 @@ fn synthesise_flow_spec(
             && original.time_minute == spec.time_minute
             && original.room == spec.room
             && original.vacant_minutes == spec.vacant_minutes
+            && original.device_hold_minutes() == spec.device_hold_minutes()
+            && original.subject == spec.subject
     });
     let keep_base_trigger = base.is_some() && (base_spec.is_none() || trigger_unchanged);
     // Triggers and waits added after this merge was written are only ever compiled whole by
@@ -6117,6 +6138,10 @@ fn synthesise_flow_spec(
     }
 
     // ---- ONLY IF ----------------------------------------------------------------------
+    // This fallback merges legacy trigger predicates, which are always conjunctive.
+    if spec.condition_mode == ConditionMode::Any {
+        return None;
+    }
     // Conditions the person added become predicates; conditions that came from the hub are
     // already in `base_predicates` and are preserved verbatim.
     let mut predicates: Vec<Value> = Vec::new();
@@ -6767,15 +6792,6 @@ pub fn human_event_context(s: &State, ev: &Event) -> String {
     }
 }
 
-/// Checks if `path` is equal to `prefix` or nested beneath it.
-pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == "/" {
-        return true;
-    }
-    path == prefix
-        || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
-}
-
 /// Returns `true` when `path` sits under an adapter, system or utility namespace.
 ///
 /// Used to keep adapter namespaces (`Energy`, `Weather`, `Simulated`, …) out of routine rooms
@@ -6842,66 +6858,6 @@ pub fn is_namespace_noise_label(label: &str) -> bool {
         "automations",
     ];
     NOISE_LABELS.contains(&label.trim().to_ascii_lowercase().as_str())
-}
-
-/// The single `GrantTarget` a scene re-capture can be scoped to.
-enum CaptureScope {
-    /// One kept device: named exactly, so nothing else can be swept in.
-    Exact(String),
-    /// Several kept devices: the deepest shared prefix, as a glob.
-    Glob(String),
-}
-
-impl CaptureScope {
-    /// Serialized `GrantTarget` for `scene.capture.request@1`, or `None` when the scope would
-    /// be a root glob (`//**`), which the hub rejects.
-    fn to_grant_target(&self) -> Option<Value> {
-        match self {
-            Self::Exact(path) => Some(json!({ "kind": "exact_path", "value": path })),
-            Self::Glob(prefix) if prefix == "/" => None,
-            Self::Glob(prefix) => {
-                Some(json!({ "kind": "path_glob", "value": format!("{prefix}/**") }))
-            }
-        }
-    }
-
-    /// Whether a re-capture scoped to this target would also pick up `path`.
-    fn covers(&self, path: &str) -> bool {
-        match self {
-            Self::Exact(only) => path == only,
-            Self::Glob(prefix) => path_matches_prefix(path, prefix),
-        }
-    }
-}
-
-/// Chooses the tightest capture scope that still covers every kept path.
-fn capture_scope(kept_paths: &[&str]) -> CaptureScope {
-    match kept_paths {
-        [only] => CaptureScope::Exact((*only).to_owned()),
-        _ => CaptureScope::Glob(deepest_common_prefix(kept_paths)),
-    }
-}
-
-/// Deepest path prefix shared by every path in `paths` (`"/home"` when they all live under it).
-pub fn deepest_common_prefix(paths: &[&str]) -> String {
-    let Some(first) = paths.first() else {
-        return "/".to_owned();
-    };
-    let mut segments: Vec<&str> = first.split('/').filter(|s| !s.is_empty()).collect();
-    for path in &paths[1..] {
-        let other: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        let shared = segments
-            .iter()
-            .zip(other.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        segments.truncate(shared);
-    }
-    if segments.is_empty() {
-        "/".to_owned()
-    } else {
-        format!("/{}", segments.join("/"))
-    }
 }
 
 #[cfg(test)]
@@ -8698,7 +8654,7 @@ mod tests {
     }
 
     #[test]
-    fn scene_edit_plan_refuses_to_silently_recapture_an_unchecked_device() {
+    fn scene_edit_plan_keeps_exact_settings_across_rooms() {
         let mut s = connected_state();
         let _ = update(
             &mut s,
@@ -8733,33 +8689,14 @@ mod tests {
         );
         let _ = update(&mut s, Msg::InspectScene("scene-evening".to_owned()));
 
-        // A single kept device is named exactly, so every other device can be left out and the
-        // scope matches the kept set and nothing else.
-        let _ = update(&mut s, Msg::ToggleSceneEntry(0));
-        let _ = update(&mut s, Msg::ToggleSceneEntry(1));
+        update(&mut s, Msg::ToggleSceneEntry(1));
         let plan = s.scene_edit_plan().expect("an exact plan");
-        assert_eq!(plan.kept, 1);
-        assert_eq!(plan.target["kind"], json!("exact_path"));
-        assert_eq!(plan.target["value"], json!("/home/kitchen/pendants"));
-
-        // Keeping two devices in one room needs a glob. The hub snapshots every cached state
-        // matching that glob and the schema union, so a device that is not in the scene but
-        // matches both would be pulled in. That is refused, never silently re-captured.
-        let _ = update(&mut s, Msg::ToggleSceneEntry(0));
-        let _ = update(&mut s, Msg::ToggleSceneEntry(1));
-        let _ = update(&mut s, Msg::ToggleSceneEntry(2));
-        let err = s
-            .scene_edit_plan()
-            .expect_err("a scope that would add a device must be refused");
-        assert!(err.contains("Living Ceiling"), "{err}");
-
-        // Leaving out a device that shares the kept scope is equally refused.
-        let _ = update(&mut s, Msg::ToggleSceneEntry(2));
-        let _ = update(&mut s, Msg::ToggleSceneEntry(1));
-        let err = s
-            .scene_edit_plan()
-            .expect_err("an unexpressible exclusion must be refused");
-        assert!(err.contains("Living Ambient"), "{err}");
+        assert_eq!(plan.entries.len(), 2);
+        assert_eq!(plan.entries[0].target_path, "/home/living/ceiling");
+        assert_eq!(plan.entries[1].target_path, "/home/kitchen/pendants");
+        update(&mut s, Msg::ToggleSceneEntry(0));
+        update(&mut s, Msg::ToggleSceneEntry(2));
+        assert!(s.scene_edit_plan().is_err());
     }
 
     #[test]
@@ -8805,6 +8742,61 @@ mod tests {
         }
         assert!(s.routines_status.is_none());
         assert!(s.flows.last().expect("created routine").raw_spec.is_some());
+    }
+
+    #[test]
+    fn scene_choices_recheck_each_device_before_saving() {
+        let mut s = connected_state();
+        let path = "/home/living/ceiling";
+        update(&mut s, Msg::PickSceneSettings);
+        assert!(update(&mut s, Msg::SaveSceneEdits).is_empty());
+        s.scene_name = TextEdit::new("Evening");
+        let choose = |s: &mut State, setting| {
+            update(s, Msg::SetSceneSetting(path.to_owned(), setting));
+        };
+        choose(&mut s, SceneSetting::Power(true));
+        choose(&mut s, SceneSetting::Brightness(45));
+        choose(&mut s, SceneSetting::Power(false));
+        choose(&mut s, SceneSetting::Brightness(75));
+        let plan = s.scene_edit_plan().unwrap();
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(plan.entries[0].payload, json!({"on":false}));
+        choose(&mut s, SceneSetting::Exclude);
+        assert!(update(&mut s, Msg::SaveSceneEdits).is_empty());
+
+        let idx = s.things.iter().position(|thing| thing.primary_path == path).unwrap();
+        for schema in ["lock@1", "cover.request@1", "valve@1", "alarm@1", "security_system@1"] {
+            s.things[idx].schemas_emitted.push(schema.into());
+            choose(&mut s, SceneSetting::Power(true));
+            assert!(s.scene_edit_plan().is_err());
+            s.things[idx].schemas_emitted.pop();
+        }
+        choose(&mut s, SceneSetting::Power(true));
+        assert!(s.scene_edit_plan().is_ok());
+        s.schemas.get_mut("switch@1").unwrap().safety = SafetyClass::Critical;
+        assert!(update(&mut s, Msg::SaveSceneEdits).is_empty());
+    }
+
+    #[test]
+    fn a_picked_scene_sends_only_the_chosen_settings() {
+        let mut s = connected_state();
+        let path = "/home/living/ceiling";
+        update(&mut s, Msg::PickSceneSettings);
+        s.scene_name = TextEdit::new("Reading");
+        update(&mut s, Msg::SetSceneSetting(path.into(), SceneSetting::Power(true)));
+        update(&mut s, Msg::SetSceneSetting(path.into(), SceneSetting::Brightness(35)));
+        update(&mut s, Msg::SetSceneSetting("/home/entry/front-lock".into(), SceneSetting::Power(false)));
+        let effects = update(&mut s, Msg::SaveSceneEdits);
+        let [Effect::SendManagementRequest { body }] = effects.as_slice() else {
+            panic!("expected one capture: {:?}", s.routines_status);
+        };
+        assert_eq!(body.schema, "scene.capture.request@1");
+        assert_eq!(body.payload, json!({
+            "id":"scene-1", "name":"Reading", "entries":[
+                {"target_path":path, "schema":"switch@1", "payload":{"on":true}},
+                {"target_path":path, "schema":"brightness@1", "payload":{"level":0.35}}
+            ]
+        }));
     }
 
     #[test]

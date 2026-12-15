@@ -111,6 +111,9 @@ fn a_family_member_activates_scenes_but_never_saves_or_changes_one() {
             raw: json!({}),
         }];
         let owner = role == "owner";
-        assert_eq!(shown(s, &["scene-capture-btn", "scene-activate-scene-1"]), [owner, true], "{role}");
+        assert_eq!(
+            shown(s, &["scene-capture-btn", "scene-pick-btn", "scene-activate-scene-1"]),
+            [owner, owner, true], "{role}"
+        );
     }
 }

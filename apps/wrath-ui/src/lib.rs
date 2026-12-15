@@ -1634,6 +1634,30 @@ mod tests {
     }
 
     #[test]
+    fn scene_picker_shows_power_and_optional_brightness_only_for_included_lights() {
+        for size in [(390.0, 844.0), (1280.0, 800.0)] {
+            let mut s = connected();
+            s.section = Section::Routines;
+            s.routines_tab = crate::state::RoutinesTab::Scenes;
+            update(&mut s, Msg::PickSceneSettings);
+            let mut rt = rune::Runtime::new(s, view::view, size, rune::Env::new(true, 2.0));
+            settle(&mut rt);
+            assert!(rt.find("scene-name-input").is_some());
+            assert!(rt.find("scene-include-/home/entry/front-lock").is_none());
+            assert!(rt.find("scene-power-/home/living/ceiling-true").is_none());
+            let path = "/home/living/ceiling".to_owned();
+            update(&mut rt.state, Msg::SetSceneSetting(path.clone(), crate::state::SceneSetting::Power(true)));
+            settle(&mut rt);
+            assert!(rt.find("scene-power-/home/living/ceiling-false").is_some());
+            assert!(rt.find("scene-dim-/home/living/ceiling").is_some());
+            update(&mut rt.state, Msg::SetSceneSetting(path, crate::state::SceneSetting::Brightness(30)));
+            settle(&mut rt);
+            assert!(rt.find("scene-level-/home/living/ceiling").is_some());
+            assert!(rt.find("scene-save-btn").is_some());
+        }
+    }
+
+    #[test]
     fn empty_scenes_state_is_centred_in_its_card() {
         let s = State {
             section: Section::Routines,
@@ -2024,7 +2048,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scene_scope_spanning_two_roots_is_refused() {
+    fn a_scene_can_keep_settings_across_unrelated_roots() {
         let mut s = connected();
         let mut list = s.events.back().expect("event").clone();
         list.id = "0196a1ff-0070-7000-8000-00000000ee01".to_owned();
@@ -2042,7 +2066,7 @@ mod tests {
                         "payload": { "level": 0.3 }
                     },
                     {
-                        "target_path": "/net/webhook/relay",
+                        "target_path": "/studio/lamp",
                         "schema": "switch@1",
                         "payload": { "on": true }
                     }
@@ -2051,11 +2075,11 @@ mod tests {
         });
         let _ = update(&mut s, Msg::EventReceived(Box::new(list)));
         let _ = update(&mut s, Msg::InspectScene("scene-wide".to_owned()));
-        // Two top-level roots share no common path, so a root glob (`//**`) must never be built.
-        let err = s
-            .scene_edit_plan()
-            .expect_err("a root glob must be refused");
-        assert!(err.contains("can't be updated together"), "{err}");
+        let lamp = s.things.iter_mut().find(|thing| thing.primary_path == "/home/studio/desk-lamp").unwrap();
+        lamp.primary_path = "/studio/lamp".into();
+        let plan = s.scene_edit_plan().expect("an exact list across roots");
+        assert_eq!(plan.entries.len(), 2);
+        assert_eq!(plan.entries[1].target_path, "/studio/lamp");
     }
 
     /// A connected, non-preview state used by the state-machine tests below.

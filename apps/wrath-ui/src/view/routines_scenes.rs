@@ -1,17 +1,13 @@
-//! Scenes sub-view: save how the home is set right now, then bring it back in one tap.
-//!
-//! A new scene needs no form: the hub numbers each one, so the button only has to say "save
-//! what is true now". Each saved row opens the scene, which lists each device and the setting
-//! `Activate` restores, so nothing changes unseen. Opening a row never activates anything.
-//! Renaming and replacing a scene's settings are separate, labelled actions: a rename keeps the
-//! settings, and replacing them keeps the name.
+//! Scenes can capture current reports or store explicit settings. Activation is separate.
+//! Renaming a scene leaves its settings alone.
 
+use super::routines::{choice_chip, stepper};
 use rune::{Align, Color, El, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::routine_edit::RoutineMsg;
-use crate::state::{Msg, SceneEntryView, SceneInspector, SceneSummary, State, dispatch};
+use crate::state::{Msg, SceneEntryView, SceneInspector, SceneSetting, SceneSummary, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 use crate::view::{Kit, ty_device_title, ty_mono_strong, ty_overline, ty_section_title};
 
@@ -23,7 +19,10 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .gap(16.0)
         .child(scenes_header(s, k, dark));
 
-    if s.scene_inspector.is_open() {
+    if s.scene_inspector.creating && s.may_manage_routines() {
+        return pane.child(scene_picker(s, k, dark));
+    }
+    if s.scene_inspector.is_open() && !s.scene_inspector.creating {
         pane = pane.child(scene_inspector_card(s, k, dark, &s.scene_inspector));
     }
 
@@ -112,57 +111,106 @@ pub(super) fn integration_scenes(s: &State, k: &Kit, dark: bool, room: Option<&s
         .child(card))
 }
 
-/// Title, one-line explainer and the primary capture button.
+/// Two distinct ways to make a scene. Neither activates the devices.
 fn scenes_header(s: &State, k: &Kit, dark: bool) -> El {
-    // Saving a scene is for the hub's owner or an admin; anyone who sees scenes activates them.
     let allowed = !s.routines_not_allowed() && s.may_manage_routines();
-    col()
-        .key("scenes-header")
-        .w_full()
-        .gap(6.0)
-        .child(
-            row()
-                .key("scenes-header-row")
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(12.0)
-                .child(
-                    text("Scenes")
-                        .key("scenes-title")
-                        .font(ty_section_title())
-                        .color(k.c.text_base),
-                )
-                .children(allowed.then(|| pill_action_button_compact(
-                    k,
-                    dark,
-                    "scene-capture-btn".to_owned(),
-                    "New scene",
-                    Some(&icons::PLUS),
-                    true,
-                    false,
-                    // An empty id lets the state layer pick the first free scene id, so repeated captures never collide.
+    let mut header = col().key("scenes-header").w_full().gap(10.0)
+        .child(text("Scenes").key("scenes-title").font(ty_section_title()).color(k.c.text_base));
+    if allowed && !s.scene_inspector.creating {
+        header = header.child(
+            row().key("scenes-header-row").w_full().flex_wrap().gap(8.0)
+                .child(pill_action_button_compact(
+                    k, dark, "scene-capture-btn".to_owned(), "Capture current state",
+                    Some(&icons::PLUS), true, false,
                     |s: &mut State, tx| {
-                        let seq = s.next_scene_seq;
-                        dispatch(
-                            s,
-                            Msg::CaptureScene {
-                                id: String::new(),
-                                name: format!("Scene {seq}"),
-                            },
-                            tx,
-                        );
+                        let name = format!("Scene {}", s.next_scene_seq);
+                        dispatch(s, Msg::CaptureScene { id: String::new(), name }, tx);
                     },
-                ))),
-        )
-        .child(
-            text("A new scene saves how your devices are set right now. Activate brings it back in one tap.")
-                .key("scenes-explainer")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted)
-                .w_full()
-                .wrap(),
-        )
+                ))
+                .child(pill_action_button_compact(
+                    k, dark, "scene-pick-btn".to_owned(), "Pick devices & settings",
+                    None, false, false,
+                    |s: &mut State, tx| dispatch(s, Msg::PickSceneSettings, tx),
+                )),
+        );
+    }
+    header
+}
+
+fn scene_name_input(s: &State, k: &Kit) -> El {
+    TextInput::new(&s.scene_name)
+        .label("Scene name")
+        .placeholder("Name this scene")
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.scene_name)
+        .build(k)
+        .key("scene-name-input")
+}
+
+fn power_choices(k: &Kit, dark: bool, path: &str, label: &str, on: bool) -> El {
+    let mut choices = row().role("radiogroup").label(format!("{label} power")).gap(4.0);
+    for (value, word) in [(true, "On"), (false, "Off")] {
+        choices = choices.child(choice_chip(
+            k, dark, format!("scene-power-{path}-{value}"), word, on == value,
+            Msg::SetSceneSetting(path.to_owned(), SceneSetting::Power(value)),
+        ));
+    }
+    choices
+}
+
+fn brightness(k: &Kit, path: &str, level: f64) -> El {
+    let pct = (level * 100.0).round().clamp(0.0, 100.0) as u8;
+    let set = |pct| Msg::SetSceneSetting(path.to_owned(), SceneSetting::Brightness(pct));
+    stepper(
+        k, &format!("scene-level-{path}"), &format!("{pct}%"),
+        set(pct.saturating_sub(5).max(1)), set((pct + 5).min(100)),
+        "Dim by 5%", "Brighten by 5%",
+    )
+}
+
+fn scene_picker(s: &State, k: &Kit, dark: bool) -> El {
+    let mut card = col().key("scene-picker").w_full().gap(12.0).padding(16.0)
+        .fill(k.c.layer_01).radius(14.0).border(1.0, k.c.border_base)
+        .child(scene_name_input(s, k))
+        .child(text("Lights and switches").font(ty_section_title()).color(k.c.text_base));
+    let mut choices = s.things.iter()
+        .filter(|thing| s.scene_setting_allowed(thing, "switch@1"))
+        .map(|thing| (s.device_label(&thing.primary_path), thing)).collect::<Vec<_>>();
+    choices.sort_by_cached_key(|(label, _)| label.to_lowercase());
+    if choices.is_empty() {
+        card = card.child(text("No lights or switches available.").font(k.ty.text_xsmall)
+            .color(k.c.text_muted).w_full().wrap());
+    }
+    for (label, thing) in choices {
+        let path = &thing.primary_path;
+        let power = s.scene_inspector.setting(path, "switch@1").and_then(|p| p["on"].as_bool());
+        let toggle = if power.is_some() { SceneSetting::Exclude } else { SceneSetting::Power(true) };
+        let mut device = scene_layout(k, 12.0).key(format!("scene-pick-{path}")).w_full()
+            .child(row().center_y().gap(8.0).min_w(0.0).shrink()
+                .child(include_toggle(
+                    k, format!("scene-include-{path}"), &label, power.is_some(),
+                    Msg::SetSceneSetting(path.clone(), toggle),
+                ))
+                .child(text(&label).font(ty_device_title()).color(k.c.text_base).shrink().wrap()));
+        if let Some(on) = power {
+            device = device.child(power_choices(k, dark, path, &label, on));
+        }
+        card = card.child(device);
+        if power == Some(true) && s.scene_setting_allowed(thing, "brightness@1") {
+            let level = s.scene_inspector.setting(path, "brightness@1").and_then(|p| p["level"].as_f64());
+            let change = if level.is_some() { SceneSetting::KeepBrightness } else { SceneSetting::Brightness(50) };
+            card = card.child(
+                row().w_full().center_y().gap(8.0).flex_wrap()
+                    .child(include_toggle(
+                        k, format!("scene-dim-{path}"), &format!("{label} brightness"), level.is_some(),
+                        Msg::SetSceneSetting(path.clone(), change),
+                    ))
+                    .child(text("Set brightness").font(k.ty.text_xsmall).color(k.c.text_muted))
+                    .children(level.map(|value| brightness(k, path, value))),
+            );
+        }
+    }
+    card.child(update_block(s, k, dark))
 }
 
 /// Captured scenes list, or a calm empty state.
@@ -228,7 +276,7 @@ fn empty_state(k: &Kit) -> El {
                 .align(Align::Center),
         )
         .child(
-            text("Set the lights, locks and covers the way you like them, then save them as a scene.")
+            text("Save a group of settings to use together in one tap.")
                 .key("scenes-empty-note")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_faint)
@@ -244,9 +292,9 @@ fn scene_row(s: &State, k: &Kit, dark: bool, scene: &SceneSummary, open: bool, a
     let inspect_id = scene.id.clone();
     let activate_id = scene.id.clone();
     let things = if scene.entries == 1 {
-        "1 device".to_owned()
+        "1 setting".to_owned()
     } else {
-        format!("{} devices", scene.entries)
+        format!("{} settings", scene.entries)
     };
     let meta = match scene.captured_at.as_deref().map(|ts| s.clock_at_home(ts)) {
         Some(captured) => format!("{things}, saved at {captured}"),
@@ -322,7 +370,7 @@ fn scene_row(s: &State, k: &Kit, dark: bool, scene: &SceneSummary, open: bool, a
 }
 
 /// The open scene: every device and the setting it restores, a two-step Delete, the confirmed
-/// Update from your home now, and Activate.
+/// Edit settings, and Activate.
 fn scene_inspector_card(s: &State, k: &Kit, dark: bool, inspector: &SceneInspector) -> El {
     let total = inspector.entries.len();
     let left_out = inspector.excluded.len();
@@ -369,17 +417,17 @@ fn scene_inspector_card(s: &State, k: &Kit, dark: bool, inspector: &SceneInspect
     card
 }
 
-/// Scene name, how many devices it sets, and a quiet close control.
+/// Scene name, how many settings it includes, and a quiet close control.
 fn inspector_header(k: &Kit, name: &str, left_out: usize, total: usize, updating: bool) -> El {
-    let devices = if total == 1 {
-        "1 device".to_owned()
+    let settings = if total == 1 {
+        "1 setting".to_owned()
     } else {
-        format!("{total} devices")
+        format!("{total} settings")
     };
     let summary = if updating && left_out > 0 {
-        format!("{devices}, {left_out} left out of the update")
+        format!("{settings}, {left_out} left out of the update")
     } else {
-        devices
+        settings
     };
     row()
         .key("scene-inspector-header")
@@ -456,6 +504,17 @@ fn inspector_entries(s: &State, k: &Kit, dark: bool, inspector: &SceneInspector,
         }
         let included = !inspector.excluded.contains(&index);
         list = list.child(scene_entry_row(s, k, index, entry, included, updating));
+        if updating && included && s.things.iter().any(|thing| {
+            thing.primary_path == entry.target_path && s.scene_setting_allowed(thing, &entry.schema)
+        }) {
+            let path = &entry.target_path;
+            let control = match entry.schema.as_str() {
+                "switch@1" => entry.payload["on"].as_bool().map(|on| power_choices(k, dark, path, &entry.label(s), on)),
+                "brightness@1" => entry.payload["level"].as_f64().map(|level| brightness(k, path, level)),
+                _ => None,
+            };
+            list = list.children(control.map(|el| row().px(14.0).py(6.0).child(el)));
+        }
     }
 
     list
@@ -487,7 +546,9 @@ fn scene_entry_row(
         .center_y()
         .justify_between()
         .gap(12.0)
-        .children(updating.then(|| include_toggle(k, index, label.as_str(), included)))
+        .children(updating.then(|| include_toggle(
+            k, format!("scene-entry-toggle-{index}"), &label, included, Msg::ToggleSceneEntry(index),
+        )))
         .child(
             col()
                 .key(format!("scene-entry-text-{index}"))
@@ -533,7 +594,7 @@ fn scene_entry_row(
 }
 
 /// Checkbox-like include/exclude control for one entry.
-fn include_toggle(k: &Kit, index: usize, label: &str, included: bool) -> El {
+fn include_toggle(k: &Kit, key: String, label: &str, included: bool, msg: Msg) -> El {
     let size = k.target_size(20.0);
     let check = el().size(20.0, 20.0)
         .center()
@@ -552,7 +613,7 @@ fn include_toggle(k: &Kit, index: usize, label: &str, included: bool) -> El {
             },
         )
         .children(included.then(|| icon(&icons::CHECK, 12.0).color(k.c.icon_base).a11y_hidden()));
-    el().key(format!("scene-entry-toggle-{index}"))
+    el().key(key)
         .role("checkbox")
         .label(format!("Include {label} in this scene"))
         .checked(included)
@@ -562,11 +623,11 @@ fn include_toggle(k: &Kit, index: usize, label: &str, included: bool) -> El {
         .radius(5.0)
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::ToggleSceneEntry(index), tx))
+        .on_press_tx(move |s: &mut State, tx| dispatch(s, msg.clone(), tx))
         .child(check)
 }
 
-/// Delete behind a two-step confirm, Update from your home now, and Activate.
+/// Delete behind a two-step confirm, Edit settings, and Activate.
 fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneInspector, armed: bool) -> El {
     let delete_id = inspector.id.clone();
     let activate_id = inspector.id.clone();
@@ -637,7 +698,7 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneInspector, armed: boo
                 .center_y()
                 .gap(8.0)
                 .child(
-                    Button::new("Update from your home now")
+                    Button::new("Edit settings")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Regular)
                         .on_press_tx(|s: &mut State, tx| {
@@ -678,13 +739,7 @@ fn rename_block(s: &State, k: &Kit, name: &str) -> El {
         .gap(8.0)
         .child(
             col().key("scene-rename-field").grow(1.0).min_w(0.0).child(
-                TextInput::new(&s.scene_name)
-                    .label("Scene name")
-                    .placeholder("Name this scene")
-                    .width(None)
-                    .on_edit(|s: &mut State| &mut s.scene_name)
-                    .build(k)
-                    .key("scene-name-input"),
+                scene_name_input(s, k),
             ),
         )
         .child(
@@ -705,13 +760,14 @@ fn rename_block(s: &State, k: &Kit, name: &str) -> El {
 
 /// The explicit update: what it replaces, and a confirming press. The name stays as it is.
 fn update_block(s: &State, k: &Kit, dark: bool) -> El {
+    let creating = s.scene_inspector.creating;
     let reason = s.scene_edit_plan().err();
     col()
         .key("scene-update-block")
         .w_full()
         .gap(8.0)
         .child(
-            text("Replaces the saved settings with how these devices are set right now. The name stays the same.")
+            text("These settings take effect when you activate the scene.")
                 .key("scene-update-note")
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)
@@ -737,8 +793,9 @@ fn update_block(s: &State, k: &Kit, dark: bool) -> El {
                     Button::new("Cancel")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| {
-                            dispatch(s, Msg::Routine(RoutineMsg::CancelRecapture), tx);
+                        .on_press_tx(move |s: &mut State, tx| {
+                            let msg = if creating { Msg::CloseSceneInspector } else { Msg::Routine(RoutineMsg::CancelRecapture) };
+                            dispatch(s, msg, tx);
                         })
                         .build(k)
                         .key("scene-update-cancel"),
@@ -747,7 +804,7 @@ fn update_block(s: &State, k: &Kit, dark: bool) -> El {
                     k,
                     dark,
                     "scene-save-btn".to_owned(),
-                    "Update scene",
+                    if creating { "Save scene" } else { "Update scene" },
                     None,
                     true,
                     reason.is_some(),

@@ -17,7 +17,7 @@ use rune_theme_opencode::icons;
 use crate::routine_edit::RoutineMsg;
 use crate::routine_model::TriggerSubject;
 use crate::state::{
-    ActionKind, FlowSummary, MAX_ROUTINE_ACTIONS, MAX_ROUTINE_CONDITIONS, Msg, ProposalChange,
+    ActionKind, ConditionMode, FlowSummary, MAX_ROUTINE_ACTIONS, MAX_ROUTINE_CONDITIONS, Msg, ProposalChange,
     ProposalClauseKind, ProposalItem, RoutineAction, RoutineCondition, RoutineProposal,
     RoutineSpec, RoutinesTab, State, TriggerKind, dispatch, format_time_12h,
 };
@@ -1139,6 +1139,19 @@ fn subject_controls(s: &State, k: &Kit, dark: bool, spec: &RoutineSpec, people: 
                 "1 degree higher",
             ));
         }
+        if !people {
+            let minutes = spec.device_hold_minutes();
+            let value = if minutes == 0 { "Right away".to_owned() } else { format!("{minutes} min") };
+            controls = controls.child(
+                row().center_y().gap(8.0).flex_wrap()
+                    .child(text("Hold for").font(k.ty.text_xsmall).color(k.c.text_muted))
+                    .child(stepper(
+                        k, "routine-hold", &value,
+                        Msg::StepRoutineHoldMinutes(-1), Msg::StepRoutineHoldMinutes(1),
+                        "Hold for one minute less", "Hold for one minute more",
+                    )),
+            );
+        }
         controls = controls.child(faint_note(
             k,
             "routine-subject-note",
@@ -1183,6 +1196,19 @@ fn only_if_card(s: &State, k: &Kit, spec: &RoutineSpec, dark: bool) -> El {
                 .w_full()
                 .wrap(),
         );
+    }
+
+    if spec.conditions.len() >= 2 {
+        let mut modes = row().key("routine-condition-mode").role("radiogroup")
+            .label("Match conditions").center_y().gap(4.0)
+            .child(text("Match").font(k.ty.text_xsmall).color(k.c.text_muted));
+        for (mode, label) in [(ConditionMode::All, "All"), (ConditionMode::Any, "Any")] {
+            modes = modes.child(choice_chip(
+                k, dark, format!("routine-match-{}", label.to_lowercase()), label,
+                spec.condition_mode == mode, Msg::SetRoutineConditionMode(mode),
+            ));
+        }
+        card = card.child(modes);
     }
 
     for (index, condition) in spec.conditions.iter().enumerate() {
@@ -2155,7 +2181,7 @@ pub(super) fn choice_chip(
 }
 
 /// Pill stepper sized to its content: `−  value  +` with a monospaced readout.
-fn stepper(
+pub(super) fn stepper(
     k: &Kit,
     key: &str,
     value: &str,

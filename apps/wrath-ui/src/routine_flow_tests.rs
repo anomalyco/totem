@@ -273,6 +273,8 @@ fn saving_a_renamed_scene_never_recaptures_without_the_explicit_update() {
         panic!("expected a capture");
     };
     assert_eq!(body.payload["name"], json!("Evening"), "an update keeps the scene's name");
+    assert_eq!(body.payload["entries"], s.scenes[0].raw["entries"]);
+    assert!(body.payload.get("target").is_none());
 }
 
 #[test]
@@ -800,4 +802,45 @@ fn activity_tells_why_a_scene_setting_was_refused_under_the_scenes_name() {
         crate::state::human_event_headline(Default::default(), shown),
         "Not every setting changed: not allowed for the one who activated the scene"
     );
+}
+
+#[test]
+fn editing_a_held_device_change_saves_the_selected_condition_mode() {
+    use wrath_routines::spec::ConditionMode;
+
+    let mut s = connected();
+    update(&mut s, Msg::OpenNewRoutine);
+    update(&mut s, Msg::Routine(RoutineMsg::SetSubject(TriggerSubject {
+        path: "/home/entry/front-door".into(),
+        label: "Front Door".into(),
+        change: DeviceChange::Opens,
+    })));
+    for (delta, minutes) in [(-1, 0), (1, 1), (1500, 1440), (-1425, 15)] {
+        update(&mut s, Msg::StepRoutineHoldMinutes(delta));
+        assert_eq!(s.routine_builder.spec.hold_minutes, minutes);
+    }
+    for from_hour in [7, 17] {
+        update(&mut s, Msg::AddRoutineCondition(RoutineCondition::TimeWindow {
+            from_hour, from_minute: 0, to_hour: from_hour + 1, to_minute: 0,
+        }));
+    }
+    for mode in [ConditionMode::Any, ConditionMode::All, ConditionMode::Any] {
+        update(&mut s, Msg::SetRoutineConditionMode(mode));
+        let preview = s.routine_builder.spec.preview_sentence();
+        assert!(preview.contains("stays open for 15 min"), "{preview}");
+        assert_eq!(preview.contains(" or "), mode == ConditionMode::Any, "{preview}");
+    }
+    let saved = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    assert_eq!(saved["condition_mode"], "any");
+    assert_eq!(saved["transform"]["duration_ms"], 900_000);
+    let reopened = crate::routine_wire::read(&saved).unwrap();
+    assert_eq!(reopened.hold_minutes, 15);
+    assert_eq!(reopened.condition_mode, ConditionMode::Any);
+    let id = saved["id"].as_str().unwrap().to_owned();
+    update(&mut s, Msg::Routine(RoutineMsg::RunNowIfConditions(id.clone())));
+    update(&mut s, hub_answer(crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA, json!({
+        "ok": true, "id": id, "ran": false,
+        "not_run": { "reason": "condition_not_met", "condition": 0 }
+    })));
+    assert!(s.routine_ui.last_run.as_ref().unwrap().1.contains("any condition"));
 }

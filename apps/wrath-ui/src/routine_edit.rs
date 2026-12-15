@@ -39,7 +39,7 @@ pub struct RoutineUi {
     pub last_run: Option<(String, String)>,
     /// Option lists showing every entry instead of the first few.
     pub expanded: BTreeSet<String>,
-    /// `true` once "Update from your home now" has been pressed in the scene panel.
+    /// `true` while the saved settings are being edited.
     pub recapture_armed: bool,
     /// Routines asked to run and not answered yet: id, and whether conditions were checked.
     pub running: Vec<(String, bool)>,
@@ -219,6 +219,8 @@ pub fn update(state: &mut State, msg: RoutineMsg) -> Vec<Effect> {
                 .iter()
                 .find(|scene| scene.id == state.scene_inspector.id)
             {
+                state.scene_inspector.entries = crate::state::scene_entry_views(&scene.raw);
+                state.scene_inspector.excluded.clear();
                 state.scene_name = TextEdit::new(&scene.name);
             }
             Vec::new()
@@ -332,7 +334,14 @@ pub fn apply_run_response(state: &mut State, payload: &Value) {
         state.routine_ui.last_run = None;
         return;
     }
+    let alternatives = spec.as_ref().is_some_and(|spec| {
+        spec.condition_mode == crate::state::ConditionMode::Any && spec.conditions.len() > 1
+    });
     let message = match unmet.as_deref() {
+        Some(condition) if alternatives && missing && !ran => format!(
+            "Didn't run: the hub couldn't confirm any condition. It has no reading to tell whether {condition}."
+        ),
+        Some(_) if alternatives && !ran => "Didn't run: the hub couldn't confirm any condition.".to_owned(),
         // The hub has no reading to tell: never say the condition is false.
         Some(condition) if missing && !ran => format!(
             "Didn't run: it only runs when {condition}, and the hub has no reading to tell whether it is."
