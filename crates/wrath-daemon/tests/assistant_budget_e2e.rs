@@ -996,7 +996,7 @@ async fn scoped_statistics_expose_only_numeric_rollups_to_an_agent() {
             thing,
             path.clone(),
             schema("energy@1"),
-            json!({"kwh":1}),
+            json!({"kwh":1,"cumulative":false}),
             owner.clone(),
             Origin::Adapter,
         );
@@ -1016,6 +1016,7 @@ async fn scoped_statistics_expose_only_numeric_rollups_to_an_agent() {
         .unwrap();
     assert_eq!(body["series"][0]["buckets"].as_array().unwrap().len(), 200);
     assert_eq!(body["truncated"], true);
+    assert!(body["series"][0]["buckets"][0].get("delta").is_none());
     bus.grants()
         .add_grant(Grant::new(
             PrincipalId::new("/principals/reader").unwrap(),

@@ -50,28 +50,12 @@ fn target(
             (Some(r.thing_id.id) == body.device_id || Some(&r.primary_path) == body.path.as_ref())
                 && devices::is_device(r)
                 && session.thing_safety(r.thing_id).is_some()
+                && !devices::hidden_protected_kind(r, |s| {
+                    session.may_receive_at(&r.primary_path, s)
+                })
                 && r.schemas_emitted.iter().any(|s| readable(session, r, s))
         })
         .ok_or_else(unavailable)
-}
-
-fn counter(schema: &str, metric: &str) -> bool {
-    matches!(
-        (schema, metric),
-        ("energy@1", "kwh")
-            | (
-                "energy.summary@1",
-                "grid_import_kwh"
-                    | "grid_export_kwh"
-                    | "solar_kwh"
-                    | "battery_charge_kwh"
-                    | "battery_discharge_kwh"
-                    | "ev_charge_kwh"
-                    | "self_consumed_solar_kwh"
-                    | "import_cost"
-                    | "export_credit"
-            )
-    )
 }
 
 pub(super) async fn handle(
@@ -180,7 +164,8 @@ pub(super) async fn handle(
         {
             continue;
         }
-        let delta = counter(row.schema.as_str(), &row.metric_key)
+        let delta = row
+            .is_counter
             .then_some(row.max - row.min)
             .filter(|d| d.is_finite());
         points.push(MetricBucket {

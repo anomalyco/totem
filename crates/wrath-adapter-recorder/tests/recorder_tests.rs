@@ -2250,3 +2250,56 @@ async fn capture_skips_inventory_chatter_and_keeps_device_history() {
         .map(|row| row.schema.to_string()).collect();
     assert_eq!(facts, ["switch@1", "clock.tick@1", "adapter.error@1"]);
 }
+
+#[test]
+fn old_and_mixed_energy_buckets_keep_their_readings_without_claiming_a_counter_delta() {
+    let dir = std::env::temp_dir().join(format!("wrath-meter-{}", Uuid::now_v7()));
+    let db = dir.join("events.sqlite3");
+    let storage = RecorderStorage::SqliteFile(db.clone());
+    let thing = ThingId::mint();
+    let write = |store: &RecorderStore, seconds, cumulative| {
+        let event = fact_at(
+            thing,
+            p("/meters/grid"),
+            schema("energy@1"),
+            json!({"kwh": 12, "cumulative": cumulative}),
+            stats_ts(seconds),
+            &principal("/adapters/meter"),
+            Origin::Adapter,
+        );
+        store
+            .record(&event, &no_purge_policy(), event.timestamp)
+            .unwrap();
+    };
+    write(&RecorderStore::open(&storage).unwrap(), 0, true);
+    // Simulate a pre-flag recorder without discarding the recorded aggregates.
+    let conn = rusqlite::Connection::open(db).unwrap();
+    for resolution in StatsResolution::ALL {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {} DROP COLUMN cumulative",
+            resolution.table_name()
+        ))
+        .unwrap();
+    }
+    drop(conn);
+    let store = RecorderStore::open(&storage).unwrap();
+    write(&store, 3600, false);
+    write(&store, 3610, true);
+    write(&store, 7200, true);
+    let rows = store
+        .query_stats(&RecorderStatsQueryRequest {
+            resolution: StatsResolution::Hourly,
+            order: QueryOrder::Asc,
+            ..Default::default()
+        })
+        .unwrap()
+        .buckets;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].mean, 12.0);
+    assert!(!rows[0].is_counter);
+    assert_eq!(rows[1].count, 2);
+    assert!(!rows[1].is_counter);
+    assert!(rows[2].is_counter);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

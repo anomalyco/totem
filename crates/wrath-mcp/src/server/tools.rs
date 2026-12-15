@@ -352,7 +352,12 @@ impl McpServer {
             detail["history"] = match self.client.device_statistics(&request).await {
                 Ok(mut history) => {
                     // Keep responses small even for meters with dozens of fields.
-                    let limit = (800 / history.series.len().max(1)).max(1);
+                    const MAX_POINTS: usize = 800;
+                    if history.series.len() > MAX_POINTS {
+                        history.series.truncate(MAX_POINTS);
+                        history.truncated = true;
+                    }
+                    let limit = MAX_POINTS / history.series.len().max(1);
                     for series in &mut history.series {
                         if series.buckets.len() > limit {
                             series.buckets.drain(..series.buckets.len() - limit);

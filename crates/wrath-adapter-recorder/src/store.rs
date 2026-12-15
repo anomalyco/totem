@@ -95,7 +95,7 @@ const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
 /// Column list shared by every statistics rollup table read.
 const STAT_COLUMNS: &str = "thing_id, path, schema_name, metric_key, bucket_start_ns, \
-     sample_count, \"sum\", \"min\", \"max\", mean, tainted_by_external, llm_derived";
+     sample_count, \"sum\", \"min\", \"max\", mean, tainted_by_external, llm_derived, cumulative";
 
 /// Storage location for [`RecorderStore`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -446,6 +446,9 @@ pub struct StatBucket {
     pub min: f64,
     pub max: f64,
     pub mean: f64,
+    /// Local projection metadata, not part of recorder.stats.query.response@1.
+    #[serde(skip)]
+    pub is_counter: bool,
 }
 
 /// Response payload for `recorder.stats.query.response@1`.
@@ -745,6 +748,7 @@ impl RecorderStore {
                     mean REAL NOT NULL,
                     tainted_by_external INTEGER NOT NULL DEFAULT 0,
                     llm_derived INTEGER NOT NULL DEFAULT 0,
+                    cumulative INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (thing_id, path, schema_name, metric_key, bucket_start_ns)
                 );
                 CREATE INDEX IF NOT EXISTS idx_{table}_recorded
@@ -762,6 +766,14 @@ impl RecorderStore {
                     "failed to initialize statistics table '{table}': {e}"
                 ))
             })?;
+            // Older energy@1 rows cannot distinguish counters from intervals.
+            // Keep those readings, but never infer a delta for them.
+            if !column_exists(conn, table, "cumulative")? {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN cumulative INTEGER NOT NULL DEFAULT 0"
+                ))
+                .map_err(|e| CoreError::Adapter(format!("failed to migrate '{table}': {e}")))?;
+            }
         }
         Ok(())
     }
@@ -852,6 +864,11 @@ impl RecorderStore {
         let schema_name = event.schema.as_str();
         let tainted_by_external = i64::from(event.provenance.tainted_by_external);
         let llm_derived = i64::from(event.provenance.llm_derived);
+        let cumulative = schema_name == "energy@1"
+            && event
+                .payload
+                .get("cumulative")
+                .is_none_or(|flag| flag == true);
 
         for (metric_key, value) in &metrics {
             if !admit_series(
@@ -879,9 +896,9 @@ impl RecorderStore {
                     INSERT INTO {table} (
                         thing_id, path, schema_name, metric_key, bucket_start_ns,
                         recorded_at_ns, sample_count, "sum", "min", "max", mean,
-                        tainted_by_external, llm_derived
+                        tainted_by_external, llm_derived, cumulative
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7, ?7, ?7, ?8, ?9)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7, ?7, ?7, ?8, ?9, ?10)
                     ON CONFLICT (thing_id, path, schema_name, metric_key, bucket_start_ns)
                     DO UPDATE SET
                         sample_count = sample_count + 1,
@@ -891,7 +908,8 @@ impl RecorderStore {
                         mean = ("sum" + excluded."sum") / (sample_count + 1),
                         recorded_at_ns = MAX(recorded_at_ns, excluded.recorded_at_ns),
                         tainted_by_external = MAX(tainted_by_external, excluded.tainted_by_external),
-                        llm_derived = MAX(llm_derived, excluded.llm_derived)
+                        llm_derived = MAX(llm_derived, excluded.llm_derived),
+                        cumulative = MIN(cumulative, excluded.cumulative)
                     "#
                 );
                 let mut stmt = conn.prepare_cached(&sql).map_err(|e| {
@@ -907,6 +925,7 @@ impl RecorderStore {
                     value,
                     tainted_by_external,
                     llm_derived,
+                    cumulative,
                 ])
                 .map_err(|e| {
                     CoreError::Adapter(format!("failed to upsert statistics bucket: {e}"))
@@ -1438,6 +1457,30 @@ struct StoredStatRow {
     mean: f64,
     tainted_by_external: bool,
     llm_derived: bool,
+    cumulative: bool,
+}
+
+fn counter(schema: &str, metric: &str, cumulative: bool) -> bool {
+    if schema == "energy@1" {
+        return metric == "kwh" && cumulative;
+    }
+    matches!(
+        (schema, metric),
+        ("energy.kwh@1", "kwh")
+            | ("utility.meter@1", "total")
+            | (
+                "energy.summary@1",
+                "grid_import_kwh"
+                    | "grid_export_kwh"
+                    | "solar_kwh"
+                    | "battery_charge_kwh"
+                    | "battery_discharge_kwh"
+                    | "ev_charge_kwh"
+                    | "self_consumed_solar_kwh"
+                    | "import_cost"
+                    | "export_credit"
+            )
+    )
 }
 
 impl StoredStatRow {
@@ -1455,6 +1498,7 @@ impl StoredStatRow {
             mean: row.get(9)?,
             tainted_by_external: row.get::<_, i64>(10)? != 0,
             llm_derived: row.get::<_, i64>(11)? != 0,
+            cumulative: row.get(12)?,
         })
     }
 
@@ -1477,6 +1521,7 @@ impl StoredStatRow {
             thing_id,
             path,
             schema,
+            is_counter: counter(&self.schema_name, &self.metric_key, self.cumulative),
             metric_key: self.metric_key,
             bucket_start,
             bucket_end: DateTime::from_timestamp_nanos(
