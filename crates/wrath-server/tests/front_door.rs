@@ -572,12 +572,19 @@ async fn a_client_that_stops_reading_is_dropped() {
         .write_all(b"GET /big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .expect("write");
+    // The hub reads and hashes the file before sending headers. Start the stall
+    // interval only once the response has begun, without consuming any bytes.
+    let first = tokio::time::timeout(Duration::from_secs(10), reader.peek(&mut [0]))
+        .await
+        .expect("response started")
+        .expect("peek");
+    assert_eq!(first, 1);
     // Never read until well past the stall limit, then drain what was in flight.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let mut received = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), reader.read_to_end(&mut received))
         .await
-        .expect("the hub closed the stalled connection");
+        .unwrap_or_else(|_| panic!("connection still open after {} bytes", received.len()));
     assert!(
         received.len() < 24 * 1024 * 1024,
         "the whole file was buffered for a client that never read ({} bytes)",
