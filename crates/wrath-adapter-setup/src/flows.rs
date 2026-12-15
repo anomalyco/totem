@@ -269,6 +269,14 @@ impl LutronPairer for RealLutronPairer {
 /// third-party catalog entry for the same hardware still lands in the right setup flow.
 pub fn classify_candidate(payload: &DiscoveryFoundPayload) -> Option<DiscoveredFlowCandidate> {
     let service = normalize_service(&payload.service_type);
+    // The bridge advertises this model even after a rename. Never offer to pair it back.
+    if service_has(&service, "_hap._tcp")
+        && payload.properties.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("md") && value.trim().eq_ignore_ascii_case("Wrath-Bridge")
+        })
+    {
+        return None;
+    }
 
     let (kind, matched_adapter, default_adapter, display, suggested) =
         classify_flow(payload, &service)?;
@@ -3992,6 +4000,20 @@ mod tests {
             Arc::new(RealHuePairer),
             Arc::new(RealLutronPairer),
         )
+    }
+
+    #[test]
+    fn skips_our_homekit_bridge_but_not_a_namesake_accessory() {
+        let mut found = payload("_hap._tcp.local.", "wrath-adapter-homekit-controller");
+        found.instance_name = "Wrath Home".into();
+        found.properties.insert("md".into(), "Other-Bridge".into());
+        assert!(classify_candidate(&found).is_some());
+        found.properties.insert("md".into(), "Wrath-Bridge".into());
+        assert!(classify_candidate(&found).is_none());
+        found.instance_name = "Renamed".into();
+        found.properties.clear();
+        found.properties.insert("MD".into(), "wrath-bridge".into());
+        assert!(classify_candidate(&found).is_none());
     }
 
     #[test]
