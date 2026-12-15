@@ -1529,13 +1529,15 @@ async fn a_ring_refresh_answered_after_its_token_was_replaced_keeps_the_new_one(
     let (status, body) = changing.await.unwrap();
     assert!(status.is_success(), "{body}");
 
+    // The service counts a sign-in before it sends the reply, and the doorbell may
+    // already be listed. Reading history requires the freshly sealed access token.
     tokio::time::timeout(Duration::from_secs(20), async {
-        while cloud.second_sign_ins.load(SeqCst) == 0 {
+        while cloud.ring_reads.load(SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the new token was never used");
+    .expect("the doorbell history was never read with the new token");
     api.device("/ring/d-7001").await;
     let kept = || sealed_grant(&daemon, "ring").as_deref() == Some("ring-second-rotated");
     stays("the replaced token's late answer was sealed over the new one", kept).await;
