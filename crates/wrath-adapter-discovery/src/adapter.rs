@@ -3,21 +3,20 @@
 //! declarative catalog matching, bounded global/per-IP candidate caps, TTL clamping,
 //! and `ExternalUntrusted` provenance.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{Duration as ChronoDuration, Utc};
-use parking_lot::RwLock;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
+use tracing::warn;
 use wrath_adapter_sdk::wrath_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, EgressRule, Event, Grant,
     GrantEffect, GrantTarget, Origin, Path, PrincipalId, PrincipalKind, SandboxCapability,
     SchemaName, SchemaPattern, SubscriberClass, ThingId,
 };
-use tracing::warn;
 
 use crate::catalog::DiscoveryCatalog;
 use crate::listener::{DiscoveryListener, DiscoveryObservation, RawCandidate};
@@ -70,12 +69,29 @@ impl Default for DiscoveryAdapterConfig {
     }
 }
 
+#[derive(Clone)]
 struct ActiveEntry {
     source_key: String,
     payload: DiscoveryFoundPayload,
+    // A and AAAA records have independent leases, even for the same SRV target.
+    address_expiries: BTreeMap<String, DateTime<Utc>>,
 }
 
-#[derive(Default)]
+impl ActiveEntry {
+    fn prune_addresses(&mut self, now: DateTime<Utc>) -> bool {
+        let before = self.address_expiries.len();
+        self.address_expiries.retain(|_, expiry| *expiry > now);
+        if before == self.address_expiries.len() {
+            return false;
+        }
+        self.payload
+            .addresses
+            .retain(|ip| self.address_expiries.contains_key(ip));
+        true
+    }
+}
+
+#[derive(Clone, Default)]
 struct ActiveState {
     entries: HashMap<String, ActiveEntry>,
     per_source_counts: HashMap<String, usize>,
@@ -93,16 +109,28 @@ impl ActiveState {
         Some(removed.payload)
     }
 
-    fn oldest_unmatched(&self, only_source: Option<&str>) -> Option<String> {
-        self.entries
+    fn evict_unmatched(
+        &mut self,
+        recognized: bool,
+        only_source: Option<&str>,
+    ) -> Option<DiscoveryFoundPayload> {
+        if !recognized {
+            return None;
+        }
+        let victim = self
+            .entries
             .iter()
             .filter(|(_, entry)| entry.payload.matched_adapters.is_empty())
             .filter(|(_, entry)| only_source.is_none_or(|src| entry.source_key == src))
             .min_by(|(fp_a, a), (fp_b, b)| {
-                (a.payload.last_seen, a.payload.first_seen, *fp_a)
-                    .cmp(&(b.payload.last_seen, b.payload.first_seen, *fp_b))
+                (a.payload.last_seen, a.payload.first_seen, *fp_a).cmp(&(
+                    b.payload.last_seen,
+                    b.payload.first_seen,
+                    *fp_b,
+                ))
             })
-            .map(|(fp, _)| fp.clone())
+            .map(|(fp, _)| fp.clone())?;
+        self.remove_entry(&victim)
     }
 }
 
@@ -111,14 +139,11 @@ pub struct DiscoveryAdapter {
     config: DiscoveryAdapterConfig,
     manifest: AdapterManifest,
     listeners: Vec<Arc<dyn DiscoveryListener>>,
-    active: Arc<RwLock<ActiveState>>,
+    active: watch::Sender<Arc<ActiveState>>,
 }
 
 impl DiscoveryAdapter {
-    pub fn new(
-        config: DiscoveryAdapterConfig,
-        listeners: Vec<Arc<dyn DiscoveryListener>>,
-    ) -> Self {
+    pub fn new(config: DiscoveryAdapterConfig, listeners: Vec<Arc<dyn DiscoveryListener>>) -> Self {
         let mut schemas_emitted: Vec<SchemaName> = schemas::all_discovery_schemas()
             .into_iter()
             .map(|s| s.name)
@@ -175,70 +200,48 @@ impl DiscoveryAdapter {
             config,
             manifest,
             listeners,
-            active: Arc::new(RwLock::new(ActiveState::default())),
+            active: watch::Sender::new(Arc::default()),
         }
     }
 
     /// Returns a snapshot of all currently active (non-expired) discovered LAN candidates.
     pub fn active_candidates(&self) -> Vec<DiscoveryFoundPayload> {
-        self.active
-            .read()
+        let snapshot = self.active.borrow().clone();
+        snapshot
             .entries
             .values()
             .map(|e| e.payload.clone())
             .collect()
     }
+}
 
-    fn handle_observation(
-        &self,
-        ctx: &AdapterContext,
-        observer_thing_id: ThingId,
-        obs: DiscoveryObservation,
-    ) {
-        match obs {
-            DiscoveryObservation::Announce(cand) => {
-                self.handle_announce(ctx, observer_thing_id, cand);
-            }
-            DiscoveryObservation::Withdraw {
-                transport,
-                scope,
-                service_type,
-                instance_name,
-                reason,
-            } => {
-                self.handle_withdraw(
-                    ctx,
-                    observer_thing_id,
-                    transport,
-                    &scope,
-                    &service_type,
-                    &instance_name,
-                    reason,
-                );
-            }
-        }
-    }
+#[derive(Debug)]
+enum Capacity {
+    Source(String),
+    Global,
+}
 
-    fn handle_announce(
-        &self,
-        ctx: &AdapterContext,
-        observer_thing_id: ThingId,
+impl ActiveState {
+    fn announce(
+        &mut self,
+        config: &DiscoveryAdapterConfig,
         mut cand: RawCandidate,
-    ) {
-        let now = Utc::now();
+        now: DateTime<Utc>,
+        lost_on_cap: &mut Vec<(DiscoveryFoundPayload, LostReason)>,
+    ) -> Result<Option<DiscoveryFoundPayload>, Capacity> {
         let fp = compute_fingerprint(
             cand.transport,
             &cand.scope,
             &cand.service_type,
             &cand.instance_name,
         );
-        let matched_adapters = self.config.catalog.match_service(
+        let matched_adapters = config.catalog.match_service(
             cand.transport,
             &cand.service_type,
             &cand.instance_name,
             &cand.properties,
         );
-        let max_ttl = self.config.max_ttl_secs.max(1);
+        let max_ttl = config.max_ttl_secs.max(1);
         let floor = match cand.transport {
             DiscoveryTransport::Ssdp => MIN_SSDP_TTL_SECS,
             DiscoveryTransport::Mdns => 1,
@@ -251,200 +254,137 @@ impl DiscoveryAdapter {
             .or_else(|| cand.addresses.first().cloned())
             .unwrap_or_else(|| "unknown".to_string());
 
-        let mut lost_on_cap: Vec<(DiscoveryFoundPayload, LostReason)> = Vec::new();
-        let should_emit = {
-            let mut active = self.active.write();
-            // A and AAAA answers can arrive separately. Keep the union for this host
-            // until withdrawal or expiry, with a stable order even at the cap.
-            if cand.transport == DiscoveryTransport::Mdns {
-                if let Some(entry) = active.entries.get(&fp) {
-                    let previous = &entry.payload;
-                    if previous.host == cand.host && previous.expires_at > now {
-                        cand.addresses.extend(previous.addresses.iter().cloned());
-                    }
-                }
-                cand.addresses.sort_unstable();
-                cand.addresses.dedup();
-                cand.addresses.truncate(MAX_ADDRESSES);
+        let mut entry = self.entries.get_mut(&fp);
+        let mut address_expiries = BTreeMap::new();
+        if cand.transport == DiscoveryTransport::Mdns {
+            // Only renew addresses in this packet. A change of host drops the old set.
+            if let Some(previous) = entry.as_deref_mut().filter(|e| e.payload.host == cand.host) {
+                address_expiries = std::mem::take(&mut previous.address_expiries);
+                address_expiries.retain(|_, expiry| *expiry > now);
             }
-            if let Some(entry) = active.entries.get_mut(&fp) {
-                let existing = &mut entry.payload;
-                let material_change = existing.host != cand.host
-                    || existing.addresses != cand.addresses
-                    || existing.port != cand.port
-                    || existing.location != cand.location
-                    || existing.properties != cand.properties
-                    || existing.matched_adapters != matched_adapters;
-
-                existing.host = cand.host;
-                existing.addresses = cand.addresses;
-                existing.port = cand.port;
-                existing.location = cand.location;
-                existing.properties = cand.properties;
-                existing.ttl_secs = ttl;
-                existing.last_seen = now;
-                // Do not let a short-TTL refresh (for example a 120s SRV packet) shorten an
-                // active candidate's longer deadline from an earlier PTR announcement.
-                existing.expires_at = existing.expires_at.max(expires_at);
-                existing.matched_adapters = matched_adapters;
-
-                if material_change {
-                    Some(existing.clone())
-                } else {
-                    None
+            for address in cand.addresses.drain(..) {
+                address_expiries.insert(address, expires_at);
+                if address_expiries.len() > MAX_ADDRESSES {
+                    address_expiries.pop_last();
                 }
-            } else {
-                // Reclaim already-expired entries before checking caps.
-                let expired_keys: Vec<String> = active
-                    .entries
-                    .iter()
-                    .filter(|(_, entry)| now >= entry.payload.expires_at)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for k in expired_keys {
-                    if let Some(prev) = active.remove_entry(&k) {
-                        lost_on_cap.push((prev, LostReason::TtlExpired));
-                    }
-                }
-
-                let is_recognized = !matched_adapters.is_empty();
-
-                // Enforce per-source-IP cap, preferring recognized candidates over unmatched noise.
-                let per_src = active
-                    .per_source_counts
-                    .get(&source_key)
-                    .copied()
-                    .unwrap_or(0);
-                if per_src >= self.config.max_candidates_per_source_ip {
-                    let evicted = is_recognized
-                        .then(|| active.oldest_unmatched(Some(&source_key)))
-                        .flatten()
-                        .and_then(|victim| active.remove_entry(&victim));
-                    if let Some(prev) = evicted {
-                        lost_on_cap.push((prev, LostReason::Evicted));
-                        Some(())
-                    } else {
-                        warn!(
-                            source = %source_key,
-                            limit = self.config.max_candidates_per_source_ip,
-                            "dropping discovery candidate: per-source-IP cap reached"
-                        );
-                        None
-                    }
-                } else {
-                    Some(())
-                }
-                .and_then(|()| {
-                    // Enforce global cap, evicting the oldest unmatched chatter when a recognized
-                    // newcomer arrives so unknown devices cannot starve known integrations.
-                    if active.entries.len() >= self.config.max_active_candidates {
-                        let evicted = is_recognized
-                            .then(|| active.oldest_unmatched(None))
-                            .flatten()
-                            .and_then(|victim| active.remove_entry(&victim));
-                        if let Some(prev) = evicted {
-                            lost_on_cap.push((prev, LostReason::Evicted));
-                        } else {
-                            warn!(
-                                limit = self.config.max_active_candidates,
-                                "dropping discovery candidate: global active cap reached"
-                            );
-                            return None;
-                        }
-                    }
-
-                    let payload = DiscoveryFoundPayload {
-                        fingerprint: fp.clone(),
-                        transport: cand.transport,
-                        scope: cand.scope,
-                        service_type: cand.service_type,
-                        instance_name: cand.instance_name,
-                        host: cand.host,
-                        addresses: cand.addresses,
-                        port: cand.port,
-                        location: cand.location,
-                        properties: cand.properties,
-                        ttl_secs: ttl,
-                        first_seen: now,
-                        last_seen: now,
-                        expires_at,
-                        matched_adapters,
-                    };
-                    *active
-                        .per_source_counts
-                        .entry(source_key.clone())
-                        .or_insert(0) += 1;
-                    active.entries.insert(
-                        fp,
-                        ActiveEntry {
-                            source_key,
-                            payload: payload.clone(),
-                        },
-                    );
-                    Some(payload)
-                })
             }
-        };
+            cand.addresses.extend(address_expiries.keys().cloned());
+        }
+        if let Some(entry) = entry {
+            entry.address_expiries = address_expiries;
+            let existing = &mut entry.payload;
+            let material_change = existing.host != cand.host
+                || existing.addresses != cand.addresses
+                || existing.port != cand.port
+                || existing.location != cand.location
+                || existing.properties != cand.properties
+                || existing.matched_adapters != matched_adapters;
 
-        for (prev, reason) in lost_on_cap {
-            self.emit_lost(ctx, observer_thing_id, prev, reason);
+            existing.host = cand.host;
+            existing.addresses = cand.addresses;
+            existing.port = cand.port;
+            existing.location = cand.location;
+            existing.properties = cand.properties;
+            existing.ttl_secs = ttl;
+            existing.last_seen = now;
+            // Do not let a short-TTL refresh (for example a 120s SRV packet) shorten an
+            // active candidate's longer deadline from an earlier PTR announcement.
+            existing.expires_at = existing.expires_at.max(expires_at);
+            existing.matched_adapters = matched_adapters;
+
+            return Ok(material_change.then(|| existing.clone()));
         }
 
-        if let Some(payload) = should_emit {
-            let json_payload = serde_json::to_value(&payload).unwrap_or_default();
-            // Always mark passive LAN discovery events as ExternalUntrusted (Invariant 9).
-            let event = Event::fact(
-                observer_thing_id,
-                self.config.owned_prefix.clone(),
-                schemas::discovery_found(),
-                json_payload,
-                ctx.principal().clone(),
-                Origin::ExternalUntrusted,
-            );
-            if let Err(err) = ctx.emit(event) {
-                warn!(error = %err, "Could not announce a device that was found");
+        self.remove_expired(now, lost_on_cap);
+        // A recognized service can displace unmatched noise at either cap.
+        let recognized = !matched_adapters.is_empty();
+        if self
+            .per_source_counts
+            .get(&source_key)
+            .copied()
+            .unwrap_or(0)
+            >= config.max_candidates_per_source_ip
+        {
+            let Some(prev) = self.evict_unmatched(recognized, Some(&source_key)) else {
+                return Err(Capacity::Source(source_key));
+            };
+            lost_on_cap.push((prev, LostReason::Evicted));
+        }
+        if self.entries.len() >= config.max_active_candidates {
+            let Some(prev) = self.evict_unmatched(recognized, None) else {
+                return Err(Capacity::Global);
+            };
+            lost_on_cap.push((prev, LostReason::Evicted));
+        }
+
+        let payload = DiscoveryFoundPayload {
+            fingerprint: fp.clone(),
+            transport: cand.transport,
+            scope: cand.scope,
+            service_type: cand.service_type,
+            instance_name: cand.instance_name,
+            host: cand.host,
+            addresses: cand.addresses,
+            port: cand.port,
+            location: cand.location,
+            properties: cand.properties,
+            ttl_secs: ttl,
+            first_seen: now,
+            last_seen: now,
+            expires_at,
+            matched_adapters,
+        };
+        *self
+            .per_source_counts
+            .entry(source_key.clone())
+            .or_insert(0) += 1;
+        self.entries.insert(
+            fp,
+            ActiveEntry {
+                source_key,
+                address_expiries,
+                payload: payload.clone(),
+            },
+        );
+        Ok(Some(payload))
+    }
+
+    fn remove_expired(
+        &mut self,
+        now: DateTime<Utc>,
+        lost: &mut Vec<(DiscoveryFoundPayload, LostReason)>,
+    ) {
+        let expired: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| now >= entry.payload.expires_at)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            if let Some(prev) = self.remove_entry(&key) {
+                lost.push((prev, LostReason::TtlExpired));
             }
         }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn handle_withdraw(
+impl DiscoveryAdapter {
+    fn emit_found(
         &self,
         ctx: &AdapterContext,
         observer_thing_id: ThingId,
-        transport: DiscoveryTransport,
-        scope: &str,
-        service_type: &str,
-        instance_name: &str,
-        reason: LostReason,
+        payload: DiscoveryFoundPayload,
     ) {
-        let fp = compute_fingerprint(transport, scope, service_type, instance_name);
-        let removed = self.active.write().remove_entry(&fp);
-        let Some(prev) = removed else {
-            return;
-        };
-
-        self.emit_lost(ctx, observer_thing_id, prev, reason);
-    }
-
-    fn sweep_expired(&self, ctx: &AdapterContext, observer_thing_id: ThingId) {
-        let now = Utc::now();
-        let expired: Vec<DiscoveryFoundPayload> = {
-            let mut active = self.active.write();
-            let expired_keys: Vec<String> = active
-                .entries
-                .iter()
-                .filter(|(_, entry)| now >= entry.payload.expires_at)
-                .map(|(k, _)| k.clone())
-                .collect();
-            expired_keys
-                .into_iter()
-                .filter_map(|k| active.remove_entry(&k))
-                .collect()
-        };
-
-        for prev in expired {
-            self.emit_lost(ctx, observer_thing_id, prev, LostReason::TtlExpired);
+        let event = Event::fact(
+            observer_thing_id,
+            self.config.owned_prefix.clone(),
+            schemas::discovery_found(),
+            serde_json::to_value(payload).unwrap_or_default(),
+            ctx.principal().clone(),
+            Origin::ExternalUntrusted,
+        );
+        if let Err(err) = ctx.emit(event) {
+            warn!(error = %err, "Could not announce a device that was found");
         }
     }
 
@@ -536,22 +476,77 @@ impl Adapter for DiscoveryAdapter {
         let mut ticker = tokio::time::interval(sweep_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        let mut found = Vec::new();
+        let mut lost = Vec::new();
         loop {
-            tokio::select! {
+            let observation = tokio::select! {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         break;
                     }
+                    continue;
                 }
-                _ = ticker.tick() => {
-                    self.sweep_expired(&ctx, observer_thing_id);
-                }
+                _ = ticker.tick() => None,
                 maybe_obs = obs_rx.recv() => {
                     let Some(obs) = maybe_obs else {
                         break;
                     };
-                    self.handle_observation(&ctx, observer_thing_id, obs);
+                    Some(obs)
                 }
+            };
+
+            let now = Utc::now();
+            let mut dropped = None;
+            self.active.send_modify(|snapshot| {
+                let active = Arc::make_mut(snapshot);
+                match observation {
+                    Some(DiscoveryObservation::Announce(cand)) => {
+                        match active.announce(&self.config, cand, now, &mut lost) {
+                            Ok(Some(payload)) => found.push(payload),
+                            Ok(None) => {}
+                            Err(cap) => dropped = Some(cap),
+                        }
+                    }
+                    Some(DiscoveryObservation::Withdraw {
+                        transport,
+                        scope,
+                        service_type,
+                        instance_name,
+                        reason,
+                    }) => {
+                        let fp =
+                            compute_fingerprint(transport, &scope, &service_type, &instance_name);
+                        if let Some(prev) = active.remove_entry(&fp) {
+                            lost.push((prev, reason));
+                        }
+                    }
+                    None => {
+                        active.remove_expired(now, &mut lost);
+                        for entry in active.entries.values_mut() {
+                            if entry.prune_addresses(now) {
+                                found.push(entry.payload.clone());
+                            }
+                        }
+                    }
+                }
+            });
+            match dropped {
+                Some(Capacity::Source(source)) => warn!(
+                    %source,
+                    limit = self.config.max_candidates_per_source_ip,
+                    "dropping discovery candidate: per-source-IP cap reached"
+                ),
+                Some(Capacity::Global) => warn!(
+                    limit = self.config.max_active_candidates,
+                    "dropping discovery candidate: global active cap reached"
+                ),
+                None => {}
+            }
+            for (prev, reason) in lost.drain(..) {
+                self.emit_lost(&ctx, observer_thing_id, prev, reason);
+            }
+            for payload in found.drain(..) {
+                self.emit_found(&ctx, observer_thing_id, payload);
             }
         }
 
@@ -602,4 +597,43 @@ pub fn compute_fingerprint(
         let _ = write!(&mut hex, "{b:02x}");
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mdns_renews_only_addresses_in_the_packet() {
+        let config = DiscoveryAdapterConfig::default();
+        let mut state = ActiveState::default();
+        let start = Utc::now();
+        let mut announce = |seconds, address: &str| {
+            let candidate = RawCandidate {
+                transport: DiscoveryTransport::Mdns,
+                scope: "lan".into(),
+                source_ip: None,
+                service_type: "_hap._tcp.local".into(),
+                instance_name: "light".into(),
+                host: Some("light.local".into()),
+                addresses: vec![address.into(), address.into()],
+                port: Some(80),
+                location: None,
+                properties: Default::default(),
+                ttl_secs: 10,
+            };
+            let now = start + ChronoDuration::seconds(seconds);
+            state
+                .announce(&config, candidate, now, &mut Vec::new())
+                .unwrap()
+                .map(|p| p.addresses)
+        };
+        let old = "192.0.2.1";
+        let new = "192.0.2.2";
+        assert_eq!(announce(0, old).unwrap(), [old]);
+        assert_eq!(announce(3, new).unwrap(), [old, new]);
+        assert!(announce(9, new).is_none());
+        assert_eq!(announce(10, new).unwrap(), [new]);
+        assert!(announce(11, new).is_none());
+    }
 }

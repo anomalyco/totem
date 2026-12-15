@@ -334,7 +334,7 @@ async fn third_party_catalog_matching_coalescing_and_ttl_expiry() {
     // An additional address is news, but a later partial answer is not a removal.
     let mut dual = found.addresses.clone();
     dual.push(std::net::Ipv6Addr::LOCALHOST.to_string());
-    let announce = |addresses, port| wrath_adapter_discovery::DiscoveryObservation::from_mdns_record(
+    let announce = |addresses, port, ttl_secs| wrath_adapter_discovery::DiscoveryObservation::from_mdns_record(
         "eth0",
         MdnsServiceRecord {
             service_type: found.service_type.clone(),
@@ -343,14 +343,14 @@ async fn third_party_catalog_matching_coalescing_and_ttl_expiry() {
             port,
             addresses,
             txt: found.properties.clone(),
-            ttl_secs: 1,
+            ttl_secs,
         },
     );
-    mock_listener.push(announce(dual.clone(), found.port));
+    mock_listener.push(announce(dual.clone(), found.port, 1));
     let added = recv_event(&sub, Duration::from_secs(2)).await;
     assert_eq!(added.payload["addresses"], serde_json::json!(dual));
-    mock_listener.push(announce(found.addresses.clone(), found.port));
-    mock_listener.push(announce(dual.clone(), Some(8081)));
+    mock_listener.push(announce(found.addresses.clone(), found.port, 1));
+    mock_listener.push(announce(dual.clone(), Some(8081), 1));
     let changed = recv_event(&sub, Duration::from_secs(2)).await;
     assert_eq!(changed.payload["port"], 8081, "partial answer must be silent");
     assert_eq!(changed.payload["addresses"], serde_json::json!(dual));
@@ -359,7 +359,17 @@ async fn third_party_catalog_matching_coalescing_and_ttl_expiry() {
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(sub.try_recv().is_none(), "duplicate announcement should be coalesced");
 
-    // Wait for 1-second TTL to expire -> discovery.lost@1 with reason TtlExpired!
+    // Only the IPv6 address is renewed. The old IPv4 lease must expire independently.
+    let renewed = vec![std::net::Ipv6Addr::LOCALHOST.to_string()];
+    for _ in 0..2 {
+        mock_listener.push(announce(renewed.clone(), Some(8081), 2));
+    }
+    let pruned = recv_event(&sub, Duration::from_secs(2)).await;
+    assert_eq!(pruned.schema, schemas::discovery_found());
+    assert_eq!(pruned.payload["addresses"], serde_json::json!(renewed));
+    assert_eq!(adapter.active_candidates()[0].addresses, renewed);
+
+    // The remaining lease expiring removes the whole candidate.
     let ev_lost = recv_event(&sub, Duration::from_secs(3)).await;
     assert_eq!(ev_lost.schema, schemas::discovery_lost());
     let lost: DiscoveryLostPayload = serde_json::from_value(ev_lost.payload).unwrap();
