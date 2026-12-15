@@ -593,6 +593,7 @@ async fn ambiguous_and_unknown_names_and_every_failure_have_their_exit_code() {
     assert_eq!(unreachable.status.code(), Some(3));
     let said = text(&unreachable.stderr);
     assert!(said.starts_with(&format!("Can't reach the hub at {dead}. Is wrathd running?")), "{said}");
+    assert!(said.contains("Connection refused"), "{said}");
     let unreachable_json = run(home.bare(), &["--json", "--url", &dead, "--token", "x", "devices"]).await;
     assert_eq!(json_of(&unreachable_json)["error"]["code"], json!("hub_unreachable"));
 

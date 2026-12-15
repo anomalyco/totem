@@ -118,7 +118,7 @@ impl TransportCause {
                 format!("The operating system reported no route to host{code} for {origin}. {advice}")
             }
             Self::ConnectionRefused => format!(
-                "Connection refused: nothing is listening at {origin}. Check that wrathd is running on that port."
+                "Can't reach the hub at {origin}. Is wrathd running? Connection refused: nothing is listening on that port."
             ),
             Self::DnsFailed => format!(
                 "Could not resolve the hostname for {origin}. Check the spelling and DNS settings."
