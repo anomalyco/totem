@@ -26,7 +26,7 @@ Give your devices a fixed address in your router, so the hub can always find the
 
 *Pairing a Philips Hue bridge.*
 
-The app shows **Starting**, then **Working**. The devices appear on Home as the hub finds them.
+The app shows **Starting**, then **Connected**. The devices appear on Home as the hub finds them.
 
 Passwords and keys you type go into the hub's vault, an encrypted file. The app never shows them
 again. The hub only accepts addresses on your home network, and the integration may contact only

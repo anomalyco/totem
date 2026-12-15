@@ -1474,9 +1474,7 @@ mod tests {
 
     #[test]
     fn sun_and_forecast_are_home_context_and_still_available_to_routines() {
-        let mut s = State::default();
-        s.utc_offset_minutes = 60;
-        s.home_zone = None;
+        let mut s = State { utc_offset_minutes: 60, home_zone: None, ..State::default() };
         let mut weather = s.things.iter().find(|t| t.primary_path == "/astronomy/sun").unwrap().clone();
         assert!(!crate::state::is_home_thing(&weather));
         s.values.insert((weather.primary_path.clone(), "sun@1".into()), serde_json::json!({

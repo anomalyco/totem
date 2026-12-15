@@ -53,12 +53,12 @@ Routines and scenes on your hub. See [Routines and scenes](routines-and-scenes.m
 
 ## Settings
 
-- **Integrations** lists every integration with its state (**Working**, **Partly working**, or
+- **Integrations** lists every integration with its state (**Connected**, **Partly working**, or
   **Not working** with the reason). **Add an integration** and **Found on your network** add new
   ones; select one to change its settings, turn it off or remove it. See
   [Add your first devices](adding-devices.md#add-one-from-the-app) and
   [Troubleshooting](troubleshooting.md#what-the-integration-states-mean).
-- **General** has the temperature unit (°C or °F), saved on this device.
+- **General** has the temperature unit (°F by default, or °C), saved on this device.
 - **About** shows which hub you are connected to.
 - **Developer** shows technical details for people writing their own tools.
 
