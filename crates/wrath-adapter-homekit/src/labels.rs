@@ -174,12 +174,10 @@ fn clip(text: &str, max: usize) -> String {
 pub fn hap_name(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '\'' {
-                c
-            } else {
-                ' '
-            }
+        .map(|c| match c {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{02BC}' | '\u{FF07}' => '\'',
+            c if c.is_alphanumeric() => c,
+            _ => ' ',
         })
         .collect();
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -286,6 +284,25 @@ mod tests {
         assert_eq!(hap_name("  -- Desk --  ").as_deref(), Some("Desk"));
         assert_eq!(hap_name("!!!"), None);
         assert_eq!(hap_name(&"a".repeat(100)).map(|n| n.chars().count()), Some(64));
+    }
+
+    #[test]
+    fn hap_name_normalizes_internal_apostrophes() {
+        for name in [
+            "Alex\u{2019}s Lamp",
+            "Alex\u{2018}s Lamp",
+            "Alex\u{02BC}s Lamp",
+            "Alex\u{FF07}s Lamp",
+            "Alex's Lamp",
+        ] {
+            assert_eq!(hap_name(name).as_deref(), Some("Alex's Lamp"), "{name}");
+        }
+    }
+
+    #[test]
+    fn hap_name_trims_surrounding_quotes() {
+        assert_eq!(hap_name("\u{2018}Lamp\u{2019}").as_deref(), Some("Lamp"));
+        assert_eq!(hap_name("\u{02BC}Lamp\u{02BC}").as_deref(), Some("Lamp"));
     }
 
     #[test]
