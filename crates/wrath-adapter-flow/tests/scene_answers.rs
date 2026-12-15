@@ -171,7 +171,7 @@ async fn activate_answering(
     deadline_ms: u64,
     slow_answer: serde_json::Value,
 ) -> (SceneActivateResponse, Vec<String>) {
-    let (response, received, _) = activate_told(evening(), config, slow, deadline_ms, slow_answer).await;
+    let (response, received, _) = activate_told(evening(), config, slow, deadline_ms, slow_answer, None).await;
     (response, received)
 }
 
@@ -182,6 +182,7 @@ async fn activate_told(
     slow: Duration,
     deadline_ms: u64,
     slow_answer: serde_json::Value,
+    ask_for: Option<&str>,
 ) -> (SceneActivateResponse, Vec<String>, Vec<serde_json::Value>) {
     let bus = EventBus::new("bus-scene-answers");
     let supervisor = Supervisor::new(Arc::clone(&bus));
@@ -204,6 +205,17 @@ async fn activate_told(
     let mut ready = lights.ready.subscribe();
     while !*ready.borrow() {
         ready.changed().await.unwrap();
+    }
+    if let Some(path) = ask_for {
+        bus.grants().set_policy_active(true);
+        bus.grants().add_grant(Grant::new(
+            admin.clone(),
+            BusAction::Request,
+            GrantTarget::Thing(bus.paths().resolve(&p(path)).unwrap()),
+            SchemaPattern::Exact(switch()),
+            GrantEffect::Ask,
+            PrincipalId::root(),
+        )).unwrap();
     }
     let engine = Arc::new(
         FlowEngineAdapter::new(
@@ -256,11 +268,26 @@ async fn activate_told(
 }
 
 #[tokio::test]
+async fn scene_activation_waiting_for_approval_is_not_a_failure() {
+    let mut scene = evening();
+    scene.entries.retain(|entry| entry.target_path == p(QUICK));
+    let (response, received, _) = activate_told(
+        scene, FlowEngineConfig::new(), Duration::ZERO, 5_000, json!({}), Some(QUICK),
+    ).await;
+    assert_eq!(response.waiting_approval, 1, "{response:?}");
+    assert_eq!(response.waiting_approval_paths, [QUICK]);
+    assert_eq!(response.confirmed, 0);
+    assert!(received.is_empty());
+    assert!(response.ok, "{response:?}");
+    assert!(response.error.is_none());
+}
+
+#[tokio::test]
 async fn total_timeout_fails_the_scene_and_tells_activity_which_device_did_not_answer() {
     let mut scene = evening();
     scene.entries.retain(|entry| entry.target_path == p(SLOW));
     let (response, received, activity) = activate_told(
-        scene, FlowEngineConfig::new(), Duration::from_secs(2), 100, json!({ "on": true }),
+        scene, FlowEngineConfig::new(), Duration::from_secs(2), 100, json!({ "on": true }), None,
     ).await;
     assert_eq!(received, [SLOW]);
     assert_eq!(response.no_answer, 1);
@@ -396,7 +423,7 @@ async fn one_change_of_a_device_sets_a_routine_off_once() {
 #[tokio::test]
 async fn a_refused_setting_says_why_in_the_scenes_answer() {
     let refused = json!({ "ok": false, "code": "out_of_range", "message": "Slow light did not take its swing: the device does not take that value." });
-    let (response, _, activity) = activate_told(evening(), FlowEngineConfig::new(), Duration::ZERO, 5_000, refused).await;
+    let (response, _, activity) = activate_told(evening(), FlowEngineConfig::new(), Duration::ZERO, 5_000, refused, None).await;
     assert_eq!(response.refused_paths, vec![SLOW.to_owned()], "{response:?}");
     assert_eq!(
         activity,

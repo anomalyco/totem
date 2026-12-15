@@ -74,6 +74,7 @@ impl McpServer {
         // No visible routines engine means no stored scenes. Integration scenes
         // still have their own directory and independent activation grants.
         let listing_scenes = schema.as_str() == SCENE_LIST && payload.get("preview_activation").is_none();
+        let activating_scene = schema.as_str() == SCENE_ACTIVATE;
         let unavailable = || {
             if listing_scenes {
                 return Ok(json!({"scenes":[]}));
@@ -100,6 +101,9 @@ impl McpServer {
                         if let Some(undo) = outcomes::undo(reply.change) {
                             fields.insert("undo".into(), undo);
                         }
+                    }
+                    if activating_scene && wrath_protocol::answer::has_scene_results(&reply.outcome) {
+                        return Ok(payload);
                     }
                     if payload.get("ok").and_then(Value::as_bool) == Some(false) {
                         return Err(tool_error(&json!({
@@ -657,8 +661,11 @@ pub(super) fn scene_result(scene: &Value, result: &Value, name_of: &dyn Fn(&str)
         .map(|(path, reasons)| format!("{} ({})", name_of(path), reasons.join("; ")))
         .collect::<Vec<_>>()
         .join(", ");
-    let waiting_words = if waiting.is_empty() {
+    let waiting_count = count("waiting_approval").max(waiting.len() as u64);
+    let waiting_words = if waiting_count == 0 {
         String::new()
+    } else if waiting.is_empty() {
+        " Waiting for a person's approval. Do not ask again; only a person can allow it.".to_owned()
     } else {
         format!(
             " Waiting for a person's approval: {}. Do not ask again; only a person can allow it.",
@@ -666,7 +673,8 @@ pub(super) fn scene_result(scene: &Value, result: &Value, name_of: &dyn Fn(&str)
         )
     };
     // Settings were left out even when no device is named for them.
-    let unnamed = left_out.is_empty() && confirmed + waiting.len() as u64 > 0 && confirmed + (waiting.len() as u64) < requested;
+    let accounted = confirmed.saturating_add(waiting_count);
+    let unnamed = left_out.is_empty() && accounted > 0 && accounted < requested;
     let not_confirmed = if unnamed { 1 } else { left_out.len() }.min(devices);
     let plural = |n: usize| if n == 1 { "device" } else { "devices" };
     let (status, message) = if requested == 0 && left_out.is_empty() {
@@ -674,16 +682,17 @@ pub(super) fn scene_result(scene: &Value, result: &Value, name_of: &dyn Fn(&str)
             "nothing_changed",
             format!("Nothing was changed: none of the devices in {name} could be reached."),
         )
-    } else if confirmed == 0 && waiting.is_empty() {
+    } else if confirmed == 0 && waiting_count == 0 {
         let why = if left_out_words.is_empty() {
             "no device in it confirmed the change".to_owned()
         } else {
             format!("every device was left out: {left_out_words}")
         };
         ("nothing_changed", format!("Nothing was changed by {name}: {why}."))
+    } else if left_out.is_empty() && !unnamed && waiting_count > 0 {
+        ("pending_approval", format!("{name}:{waiting_words}"))
     } else if left_out.is_empty() && !unnamed {
-        let status = if waiting.is_empty() { "ok" } else { "pending_approval" };
-        (status, format!("Activated {name}: {devices} {} set.{waiting_words}", plural(devices)))
+        ("ok", format!("Activated {name}: {devices} {} set.", plural(devices)))
     } else {
         let which = if left_out_words.is_empty() {
             "did not confirm every setting".to_owned()
@@ -702,7 +711,7 @@ pub(super) fn scene_result(scene: &Value, result: &Value, name_of: &dyn Fn(&str)
         "status": status,
         "message": message,
         "devices": devices,
-        "devices_not_confirmed": not_confirmed,
+        "devices_not_confirmed": (not_confirmed + waiting.len()).min(devices),
         "outcome":match status {
             "ok" => ActionOutcome::Applied,
             "pending_approval" => ActionOutcome::ApprovalRequired,
@@ -714,6 +723,7 @@ pub(super) fn scene_result(scene: &Value, result: &Value, name_of: &dyn Fn(&str)
         "settings": {
             "requested": requested,
             "confirmed": confirmed,
+            "waiting_approval": waiting_count,
             "rejected": count("rejected"),
             "no_answer": count("no_answer"),
             "not_sent": count("not_sent"),
@@ -728,7 +738,7 @@ pub(super) fn scene_result(scene: &Value, result: &Value, name_of: &dyn Fn(&str)
     if !waiting.is_empty() {
         body["waiting_for_approval"] = json!(waiting);
     }
-    if confirmed == 0 && waiting.is_empty() {
+    if confirmed == 0 && waiting_count == 0 {
         tool_error(&body)
     } else {
         tool_ok(&body)

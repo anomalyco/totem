@@ -786,6 +786,29 @@ async fn declarative_scene_sets_devices_and_rooms_only_on_activation() {
 }
 
 #[tokio::test]
+async fn scene_activation_without_an_answer_names_the_device_and_exits_unsuccessfully() {
+    let home = start_home().await;
+    let save = run(home.wrath(), &["scenes", "save", "Warm up", "--set", "Heater=on"]).await;
+    assert!(save.status.success(), "{}", text(&save.stderr));
+
+    let plain = run(home.wrath(), &["scenes", "activate", "Warm up"]).await;
+    assert_eq!(plain.status.code(), Some(1));
+    let message = text(&plain.stderr);
+    assert!(message.contains("0 of 1 settings applied"), "{message}");
+    assert!(message.contains("1 sent with no answer in time (Heater)"), "{message}");
+
+    let json = run(home.wrath(), &["--json", "scenes", "activate", "Warm up"]).await;
+    assert_eq!(json.status.code(), Some(1));
+    let body = json_of(&json);
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["confirmed"], 0);
+    assert_eq!(body["rejected"], 0);
+    assert_eq!(body["no_answer"], 1);
+    assert_eq!(body["no_answer_devices"], json!(["Heater"]));
+    assert!(body["error"]["message"].as_str().unwrap().contains("Heater"));
+}
+
+#[tokio::test]
 async fn scene_room_capture_only_restores_the_named_rooms() {
     let home = start_home().await;
     for device in ["Bedroom/Lamp", "Patio/Lamp", "Ceiling Lamp"] {

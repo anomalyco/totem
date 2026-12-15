@@ -1145,6 +1145,9 @@ pub(crate) async fn manage(hub: &Hub, schema: &str, payload: Value, what: &str) 
         )),
         _ => {
             let payload = reply.outcome.payload.clone();
+            if schema == SCENE_ACTIVATE && wrath_protocol::answer::has_scene_results(&reply.outcome) {
+                return Ok(payload);
+            }
             if payload.get("ok").and_then(Value::as_bool) == Some(false) {
                 let message = payload
                     .get("error")
@@ -1649,11 +1652,12 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
         waiting: count("waiting_approval"),
         waiting_names: names("waiting_approval_paths"),
     };
+    let ok = result["ok"] != false;
     if hub.json {
-        return json_out(
+        json_out(
             out,
             &json!({
-                "ok": true,
+                "ok": ok,
                 "scene": { "id": id, "name": name },
                 "devices": device_count,
                 "requested": requested,
@@ -1680,9 +1684,16 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
                 "waiting_approval": outcome.waiting,
                 "waiting_approval_devices": outcome.waiting_names,
             }),
-        );
+        )?;
+        if ok {
+            return Ok(());
+        }
     }
-    print(out, &activated_line(&name, device_count, &outcome))
+    let line = activated_line(&name, device_count, &outcome);
+    if !ok {
+        return Err(Problem::failed("scene_not_confirmed", line.trim_end()));
+    }
+    print(out, &line)
 }
 
 /// The first device a routine changes that the hub no longer has, by its path, or `None`
@@ -1837,7 +1848,8 @@ fn activated_line(name: &str, devices: usize, outcome: &SceneOutcome) -> String 
         return format!("Activated {name}: {} set\n", text::count(devices, "device", "devices"));
     }
     let total = requested.saturating_add(unresolved);
-    let mut line = format!("Activated {name}: {confirmed} of {total} settings applied");
+    let prefix = if confirmed == 0 { "" } else { "Activated " };
+    let mut line = format!("{prefix}{name}: {confirmed} of {total} settings applied");
     if rejected > 0 {
         let refused = if refused_names.iter().any(|name| name.contains(':')) {
             format!(" ({})", refused_names.join("; "))

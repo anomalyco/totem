@@ -8,10 +8,11 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use wrath_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, SceneEntry, SceneSpec};
 use wrath_client::WrathClient;
 use wrath_core::{
     BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin,
-    Path, PathGlob, PrincipalId, Route, RouteFilter, SafetyClass, Schema,
+    Path, PathGlob, PrincipalId, Provenance, Route, RouteFilter, SafetyClass, Schema,
     SchemaName, SchemaPattern, SubscriberClass, Supervisor, ThingId,
 };
 use wrath_mcp::McpServer;
@@ -200,6 +201,85 @@ async fn next_request(home: &mut Home) -> (String, Value, Origin) {
         .await
         .expect("the integration receives the request")
         .unwrap()
+}
+
+#[tokio::test]
+async fn scene_activation_reports_each_timeout_and_refusal_when_nothing_changed() {
+    let home = start_home().await;
+    let assistant = home.assistant(GrantEffect::Deny);
+    let heater = "/garage/heater";
+    let owner = PrincipalId::new("/adapters/demo").unwrap();
+    let switch = vec![schema("switch@1")];
+    let thing = home.bus.paths().register_owned(p(heater), switch.clone(), switch, owner.clone()).unwrap();
+    let target = GrantTarget::Thing(thing);
+    home.bus.grants().add_grant(grant(&owner, BusAction::Receive, target.clone(), GrantEffect::Allow)).unwrap();
+    // Keep a route open without answering the heater's request.
+    let _silent = home.bus.subscribe(Route::new(
+        owner, SubscriberClass::Standard, RouteFilter::new(target.clone(), SchemaPattern::Any),
+        DeliveryClass::Latest { capacity: 4 },
+    ));
+    let agent = PrincipalId::new("/principals/assistant").unwrap();
+    home.bus.grants().add_grant(grant(&agent, BusAction::Request, target, GrantEffect::Allow)).unwrap();
+    install_scene(&home, &[(DOOR, "lock@1", json!({"locked":false})), (heater, "switch@1", json!({"on":true}))]).await;
+    let (failed, body) = call(&assistant, "activate_scene", json!({"scene":"Evening"})).await;
+    assert!(failed, "{body}");
+    assert_eq!(body["status"], "nothing_changed", "{body}");
+    assert_eq!(body["settings"]["no_answer"], 1, "{body}");
+    assert_eq!(body["settings"]["rejected"], 1);
+    let excluded = body["excluded"].as_array().unwrap();
+    assert!(excluded.iter().any(|e| e["device"] == "Front Door" && e["reason"].as_str().is_some_and(|r| !r.is_empty())), "{body}");
+    assert!(excluded.iter().any(|e| e["device"] == "Heater" && e["reason"].as_str().unwrap().contains("did not answer in time")), "{body}");
+}
+
+#[tokio::test]
+async fn scene_activation_waiting_for_approval_does_not_claim_the_lamp_was_set() {
+    let home = start_home().await;
+    let assistant = home.assistant(GrantEffect::Deny);
+    home.bus.grants().add_grant(grant(
+        &PrincipalId::new("/principals/assistant").unwrap(), BusAction::Request,
+        GrantTarget::Thing(home.lamp), GrantEffect::Ask,
+    )).unwrap();
+    install_scene(&home, &[(LAMP, "switch@1", json!({"on":true}))]).await;
+    let (failed, body) = call(&assistant, "activate_scene", json!({"scene":"Evening"})).await;
+    assert!(!failed, "{body}");
+    assert_eq!(body["status"], "pending_approval", "{body}");
+    assert_eq!(body["outcome"], "approval_required");
+    assert_eq!(body["waiting_for_approval"], json!(["Ceiling Lamp"]));
+    assert_eq!(body["settings"]["waiting_approval"], 1);
+    assert_eq!(body["devices_not_confirmed"], 1);
+    assert_eq!(body["settings"]["confirmed"], 0);
+    assert_eq!(body["applied"], json!([]));
+    assert!(!body["message"].as_str().unwrap().contains("device set"), "{body}");
+}
+
+async fn install_scene(home: &Home, settings: &[(&str, &str, Value)]) {
+    let scene = SceneSpec {
+        id: "scene-evening".into(),
+        name: "Evening".into(),
+        entries: settings.iter().map(|(path, kind, payload)| SceneEntry {
+            target_path: p(path),
+            schema: schema(kind),
+            payload: payload.clone(),
+            provenance: Provenance::from_origin(Origin::Human),
+        }).collect(),
+        captured_at: None,
+        captured_by: None,
+        capture_provenance: Provenance::from_origin(Origin::Human),
+    };
+    let config = FlowEngineConfig::new()
+        .with_household(Arc::clone(home.bus.grants()))
+        .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
+        .with_scene_activate_total_ms(500)
+        .with_initial_scenes(vec![scene]);
+    let engine = Arc::new(FlowEngineAdapter::new(config).unwrap());
+    let grants = home.bus.grants();
+    grants.allow_acting_for_callers(PrincipalId::new("/adapters/flow").unwrap());
+    home.supervisor.start_root_adapter(engine.clone()).unwrap();
+    engine.wait_ready().await.unwrap();
+    grants.add_grant(grant(
+        &PrincipalId::new("/principals/assistant").unwrap(), BusAction::Request,
+        GrantTarget::ExactPath(p("/adapters/flow")), GrantEffect::Allow,
+    )).unwrap();
 }
 
 #[tokio::test]

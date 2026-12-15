@@ -4314,7 +4314,7 @@ fn spawn_scene_activation(
             &mut shutdown,
         )
         .await;
-        let ok = outcome.confirmed > 0 || requested + plan.unresolved == 0;
+        let ok = outcome.confirmed > 0 || outcome.waiting_approval > 0 || requested + plan.unresolved == 0;
         let error = (!ok).then(|| outcome.failure_summary(plan.unresolved));
         let response = SceneActivateResponse {
             ok,
@@ -4467,7 +4467,6 @@ impl SceneOutcome {
             (self.refused, "refused"),
             (unresolved, "could not be found"),
             (self.not_sent, "were not sent"),
-            (self.waiting_approval, "awaiting approval"),
         ];
         let details = reasons.into_iter()
             .filter(|(count, _)| *count > 0)

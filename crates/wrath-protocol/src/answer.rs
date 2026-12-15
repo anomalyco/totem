@@ -11,6 +11,16 @@ use crate::DeviceKind;
 /// Why a device did not do what was asked: the one definition every reader of answers uses.
 pub use wrath_core::answer::Refusal;
 
+/// A scene can report individual settings even when none succeeded. Lookup and
+/// authorization errors use the same response schema but both counts are zero.
+#[must_use]
+pub fn has_scene_results(answer: &crate::Event) -> bool {
+    answer.schema.as_str() == "scene.activate.response@1"
+        && ["requested", "unresolved"].into_iter().any(|key| {
+            answer.payload.get(key).and_then(Value::as_u64).is_some_and(|n| n > 0)
+        })
+}
+
 /// Codes an adapter answers with when a change may have been sent and its end was not seen.
 ///
 /// Includes `not_confirmed` (command sent, device did not yet show the new state) and
