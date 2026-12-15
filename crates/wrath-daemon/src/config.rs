@@ -5394,11 +5394,10 @@ pub struct HomeKitSection {
     /// Which devices Apple Home sees and may control, as a path glob. The default, `/**`,
     /// offers every device of the home the bridge knows how to show.
     ///
-    /// A path glob never authorizes a Critical capability (locks, garage doors, alarm
-    /// panels): the core still turns each such Apple Home write into an approval unless a
-    /// Thing-pinned grant exists (Genie Aladdin Connect pins its doors for the bridge when
-    /// Apple Home is on), exactly as with a narrower scope.
+    /// Protected requests need approval by default, regardless of scope.
     pub scope: String,
+    /// Let paired Apple Home controllers operate protected devices without a second approval.
+    pub allow_critical_control: bool,
     /// Primary paths to leave out of Apple Home, even within the bridge scope.
     #[serde(default)]
     pub exclude: Vec<String>,
@@ -5419,6 +5418,7 @@ impl Default for HomeKitSection {
             setup_code: String::new(),
             pairing_store_path: PathBuf::from("wrath-data/homekit-pairings.json"),
             scope: DEFAULT_HOMEKIT_SCOPE.to_string(),
+            allow_critical_control: false,
             exclude: Vec::new(),
             include_groups: false,
             advertise_mdns: true,
@@ -5438,6 +5438,7 @@ impl fmt::Debug for HomeKitSection {
             .field("scope", &self.scope)
             .field("exclude", &self.exclude)
             .field("include_groups", &self.include_groups)
+            .field("allow_critical_control", &self.allow_critical_control)
             .field("advertise_mdns", &self.advertise_mdns)
             .finish()
     }

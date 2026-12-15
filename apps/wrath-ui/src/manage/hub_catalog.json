@@ -199,6 +199,14 @@
      "add_label": "Add another exclusion"
     },
     {
+     "key": "allow_critical_control",
+     "label": "Allow direct control",
+     "kind": "toggle",
+     "required": false,
+     "help": "Allow Apple Home to operate garage doors, locks, alarms and valves directly without a second approval in Wrath.",
+     "default": false
+    },
+    {
      "key": "include_groups",
      "label": "Include groups",
      "kind": "toggle",

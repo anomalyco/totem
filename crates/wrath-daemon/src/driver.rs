@@ -7,8 +7,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tokio::sync::watch;
+use wrath_adapter_homekit::HomeKitBridgeConfig;
 use wrath_adapter_vault::VaultStore;
-use wrath_core::Adapter;
+use wrath_core::{
+    Adapter, BusAction, EventBus, Grant, GrantEffect, GrantTarget, MountHook, PrincipalId,
+    SafetyClass, SchemaPattern, ThingRecord,
+};
 use wrath_protocol::{CatalogEntry, CatalogState};
 
 use crate::config::DaemonConfig;
@@ -190,22 +195,75 @@ impl IntegrationRegistry {
     }
 }
 
-/// Pin only the Critical device schemas on this particular mount. A path grant
-/// predates a new Thing, so it cannot authorize the first fact or request.
-pub(crate) fn critical_pins(bus: Arc<wrath_core::EventBus>) -> wrath_core::MountHook {
-    use wrath_core::{
-        BusAction, Grant, GrantEffect, GrantTarget, PrincipalId, SafetyClass, SchemaPattern,
-    };
-    let root = PrincipalId::root();
-    let homekit = PrincipalId::new("/adapters/homekit").expect("valid bridge principal");
-    Arc::new(move |ctx, thing, path| {
-        let Some(record) = bus.paths().get(thing) else {
-            return;
-        };
-        if record.owner.as_ref() != Some(ctx.principal()) {
-            return;
+/// The bridge can start before or after a device and can be edited while it stays mounted.
+/// Hold the same policy snapshot through each mount so a restart cannot race an old pin.
+#[derive(Clone)]
+pub(crate) struct CriticalPins {
+    bus: Arc<EventBus>,
+    bridge: watch::Sender<Option<HomeKitBridgeConfig>>,
+}
+
+impl CriticalPins {
+    pub(crate) fn new(bus: Arc<EventBus>) -> Self {
+        Self {
+            bus,
+            bridge: watch::Sender::new(None),
         }
-        let grants = bus.grants();
+    }
+
+    pub(crate) fn clear_bridge(&self) {
+        self.bridge.send_replace(None);
+    }
+
+    /// Stopping the bridge revokes its grants. Restore pins for existing devices before
+    /// accepting writes, excluding concurrent mounts until the new policy is in place.
+    pub(crate) fn set_bridge(&self, config: HomeKitBridgeConfig) {
+        self.bridge.send_modify(|bridge| {
+            *bridge = Some(config);
+            for record in self.bus.paths().list() {
+                if record.owner.is_some() {
+                    self.pin(&record, bridge.as_ref(), None);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn hook(&self) -> MountHook {
+        let pins = self.clone();
+        Arc::new(move |ctx, thing, _| {
+            let Some(record) = pins.bus.paths().get(thing) else {
+                return;
+            };
+            if record.owner.as_ref() == Some(ctx.principal()) {
+                pins.pin(
+                    &record,
+                    pins.bridge.borrow().as_ref(),
+                    Some(ctx.principal()),
+                );
+            }
+        })
+    }
+
+    /// A path grant predates a new Thing, so it cannot authorize the first fact or request.
+    /// Only a mount by the owner can grant access to the adapter and root.
+    fn pin(
+        &self,
+        record: &ThingRecord,
+        bridge: Option<&HomeKitBridgeConfig>,
+        owner: Option<&PrincipalId>,
+    ) {
+        let root = PrincipalId::root();
+        let homekit = PrincipalId::new("/adapters/homekit").expect("valid bridge principal");
+        let grants = self.bus.grants();
+        let path = &record.primary_path;
+        let request = bridge
+            .filter(|hk| {
+                hk.scope.matches(path) && !hk.exclude.iter().any(|glob| glob.matches(path))
+            })
+            .map_or(
+                GrantEffect::Ask,
+                HomeKitBridgeConfig::critical_request_effect,
+            );
         let schemas = record
             .schemas_emitted
             .iter()
@@ -214,41 +272,36 @@ pub(crate) fn critical_pins(bus: Arc<wrath_core::EventBus>) -> wrath_core::Mount
                 wrath_adapter_sdk::schemas::PROTECTED_DEVICE_KINDS.contains(&name.family())
             })
             .filter(|name| {
-                bus.schemas()
+                self.bus
+                    .schemas()
                     .get(name)
                     .is_some_and(|s| s.safety == SafetyClass::Critical)
             })
             .collect::<std::collections::BTreeSet<_>>();
         for schema in schemas {
-            let target = GrantTarget::Thing(thing);
-            // Never let an older pinned Allow outrank the bridge's approval rule.
+            let target = GrantTarget::Thing(record.thing_id);
+            let exact = SchemaPattern::Exact(schema.clone());
+            // Retire obsolete policy pins in either direction, preserving explicit denials.
             for grant in grants.list_for_principal(&homekit) {
                 if grant.target == target
                     && grant.action == BusAction::Request
-                    && grant.effect == GrantEffect::Allow
+                    && grant.effect != GrantEffect::Deny
                     && grant.schema.matches(schema)
+                    && (grant.effect != request || grant.schema != exact)
                 {
                     if let Err(error) = grants.revoke_grant(grant.id, &root) {
                         tracing::warn!(%error, %path, "Could not revoke an earlier device grant");
                     }
                 }
             }
-            let exact = SchemaPattern::Exact(schema.clone());
-            for (principal, action, effect) in [
-                (&homekit, BusAction::Request, GrantEffect::Ask),
-                (&homekit, BusAction::Receive, GrantEffect::Allow),
-                (ctx.principal(), BusAction::Emit, GrantEffect::Allow),
-                (ctx.principal(), BusAction::Receive, GrantEffect::Allow),
-                (&root, BusAction::Request, GrantEffect::Allow),
-                (&root, BusAction::Receive, GrantEffect::Allow),
-            ] {
+            let pin = |principal: &PrincipalId, action, effect| {
                 if grants.list_for_principal(principal).iter().any(|g| {
                     g.target == target
                         && g.action == action
                         && g.schema == exact
                         && g.effect == effect
                 }) {
-                    continue;
+                    return;
                 }
                 let grant = Grant::new(
                     principal.clone(),
@@ -261,7 +314,76 @@ pub(crate) fn critical_pins(bus: Arc<wrath_core::EventBus>) -> wrath_core::Mount
                 if let Err(error) = grants.add_grant(grant) {
                     tracing::warn!(%error, %path, "Could not pin access to a Critical device");
                 }
+            };
+            pin(&homekit, BusAction::Request, request);
+            pin(&homekit, BusAction::Receive, GrantEffect::Allow);
+            if let Some(owner) = owner {
+                pin(owner, BusAction::Emit, GrantEffect::Allow);
+                pin(owner, BusAction::Receive, GrantEffect::Allow);
+                pin(&root, BusAction::Request, GrantEffect::Allow);
+                pin(&root, BusAction::Receive, GrantEffect::Allow);
             }
         }
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wrath_core::{Path as ThingPath, PathGlob};
+
+    #[test]
+    fn changing_bridge_policy_replaces_pins_for_every_critical_plugin_trait() {
+        let bus = EventBus::new("bridge-pins");
+        crate::plugins::schemas::register(&bus).unwrap();
+        let pins = CriticalPins::new(bus.clone());
+        let bridge = PrincipalId::new("/adapters/homekit").unwrap();
+        let device = ThingPath::new("/rooms/entry/device").unwrap();
+        let schemas = crate::plugins::schemas::hub_schemas()
+            .into_iter()
+            .filter(|schema| schema.safety == SafetyClass::Critical)
+            .map(|schema| schema.name)
+            .collect::<Vec<_>>();
+        assert!(!schemas.is_empty());
+        let thing = bus
+            .paths()
+            .register_owned(
+                device.clone(),
+                schemas.clone(),
+                schemas.clone(),
+                PrincipalId::new("/adapters/plugin").unwrap(),
+            )
+            .unwrap();
+
+        for (direct, excluded, expected) in [
+            (false, false, GrantEffect::Ask),
+            (true, false, GrantEffect::Allow),
+            (true, true, GrantEffect::Ask),
+            (true, false, GrantEffect::Allow),
+            (false, false, GrantEffect::Ask),
+        ] {
+            pins.set_bridge(HomeKitBridgeConfig {
+                allow_critical_control: direct,
+                exclude: if excluded {
+                    vec![PathGlob::new(device.as_str()).unwrap()]
+                } else {
+                    vec![]
+                },
+                ..HomeKitBridgeConfig::default()
+            });
+            let grants = bus.grants().list_for_principal(&bridge);
+            for schema in &schemas {
+                let effects = grants
+                    .iter()
+                    .filter(|grant| {
+                        grant.target == GrantTarget::Thing(thing)
+                            && grant.action == BusAction::Request
+                            && grant.schema.matches(schema)
+                    })
+                    .map(|grant| grant.effect)
+                    .collect::<Vec<_>>();
+                assert_eq!(effects, [expected], "{schema}");
+            }
+        }
+    }
 }

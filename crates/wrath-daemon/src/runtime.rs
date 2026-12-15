@@ -421,7 +421,9 @@ impl RunningDaemon {
                     .to_string(),
             ));
         }
-        start_guarded_root_adapter(&self.supervisor, self.bus.grants().as_ref(), adapter)
+        CRITICAL_PINS.sync_scope(self.integration_runtime.context.pins.hook(), || {
+            start_guarded_root_adapter(&self.supervisor, self.bus.grants().as_ref(), adapter)
+        })
     }
 
     /// Stops an Adapter cleanly, revoking its Grants. Returns `false` when it was unknown.
@@ -552,6 +554,8 @@ tokio::task_local! {
     /// The names the devices of the integration being started were given, as typed: each of
     /// its Adapters publishes them for the Things it mounts ([`crate::typed_names`]).
     static TYPED_NAMES: Arc<wrath_adapter_sdk::names::TypedNames>;
+    /// All device adapters share the same live Apple Home policy, including plugins.
+    static CRITICAL_PINS: wrath_core::MountHook;
 }
 
 /// Everything an integration start needs, shared by its retry task.
@@ -565,6 +569,7 @@ struct IntegrationContext {
     bus: Arc<EventBus>,
     grants: Arc<GrantTable>,
     config: watch::Sender<Arc<DaemonConfig>>,
+    pins: crate::driver::CriticalPins,
     vault_store: Option<Arc<VaultStore>>,
     ha_bridge: watch::Sender<Option<Arc<HaBridgeStartup>>>,
     /// The one store for the home's configuration tree, shared with the rooms routes.
@@ -740,6 +745,9 @@ impl IntegrationRuntime {
 
     /// Stops supervising `id`: its Adapters are stopped and its status becomes `stopped`.
     pub(crate) async fn stop(&self, id: &str) {
+        if id == "homekit" {
+            self.context.pins.clear_bridge();
+        }
         let task = self.tasks.lock().ok().and_then(|mut tasks| tasks.remove(id));
         if let Some((stop_tx, handle)) = task {
             let _ = stop_tx.send(true);
@@ -1175,7 +1183,7 @@ async fn start_integration(
                 "/adapters/homekit",
                 &homekit.setup_code,
             )?;
-            start_homekit_adapter(supervisor, grants, &homekit, vault)
+            start_homekit_adapter(ctx, &homekit)
         }
         "homekit_controller" => {
             for controller in config.all_homekit_controllers() {
@@ -1809,6 +1817,7 @@ impl DaemonRuntime {
             bus: Arc::clone(&bus),
             grants: Arc::clone(&grants),
             config: watch::Sender::new(Arc::new(config.clone())),
+            pins: crate::driver::CriticalPins::new(Arc::clone(&bus)),
             vault_store: vault_store.clone(),
             ha_bridge: watch::Sender::new(None),
             config_store: config_store.clone(),
@@ -1841,7 +1850,10 @@ impl DaemonRuntime {
                     let result = STARTED_PRINCIPALS
                         .scope(
                             Arc::clone(&collected),
-                            TYPED_NAMES.scope(Arc::clone(&names), start_integration(id, &context, &config)),
+                            CRITICAL_PINS.scope(
+                                context.pins.hook(),
+                                TYPED_NAMES.scope(Arc::clone(&names), start_integration(id, &context, &config)),
+                            ),
                         )
                         .await;
                     let principals = collected
@@ -2377,7 +2389,8 @@ fn start_guarded_root_adapter(
     deny_setup_step_receive(grants, &principal)?;
     // One hook handles both pins and names. Installing a second one would replace the first.
     let names = TYPED_NAMES.try_with(Arc::clone).ok().filter(|names| !names.is_empty());
-    let pins = crate::driver::critical_pins(Arc::clone(supervisor.bus()));
+    let pins = CRITICAL_PINS.try_with(Arc::clone)
+        .unwrap_or_else(|_| crate::driver::CriticalPins::new(Arc::clone(supervisor.bus())).hook());
     let adapter = crate::typed_names::publishing(adapter, names, pins);
     // A panic in its task stops it as failed, so it is never left marked running.
     supervisor.start_root_adapter(crate::supervise::catch_panics(Arc::clone(&adapter)))?;
@@ -2738,11 +2751,10 @@ async fn start_insteon_adapter(
 }
 
 fn start_homekit_adapter(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
+    ctx: &IntegrationContext,
     homekit: &crate::config::HomeKitSection,
-    vault: Option<&Arc<VaultStore>>,
 ) -> Result<(), DaemonError> {
+    let vault = ctx.vault_store.as_ref();
     // Take the port before anything else, so a port another program holds is reported by this
     // start attempt (the integration shows it at once) instead of a moment after it was shown
     // as running, and nothing is created for a bridge that cannot listen.
@@ -2815,12 +2827,14 @@ fn start_homekit_adapter(
         exclude: homekit.exclude.iter()
             .map(|path| PathGlob::new(path.trim()))
             .collect::<Result<_, _>>()?,
+        allow_critical_control: homekit.allow_critical_control,
         include_groups: homekit.include_groups,
         ..HomeKitBridgeConfig::default()
     };
-    let adapter = HomeKitBridgeAdapter::with_listener(listener, config, pairing_store, advertiser)
+    let adapter = HomeKitBridgeAdapter::with_listener(listener, config.clone(), pairing_store, advertiser)
         .map_err(|err| adapter_failed("homekit", err))?;
-    start_guarded_root_adapter(supervisor, grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
+    ctx.pins.set_bridge(config);
+    start_guarded_root_adapter(&ctx.supervisor, &ctx.grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
     Ok(())
 }
 

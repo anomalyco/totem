@@ -1065,6 +1065,12 @@ const APPLE_HOME_FIELDS: &[FieldSpec] = &[
         field
     },
     toggle(
+        "allow_critical_control",
+        "Allow direct control",
+        "Allow Apple Home to operate garage doors, locks, alarms and valves directly without a second approval in Wrath.",
+        false,
+    ),
+    toggle(
         "include_groups",
         "Include groups",
         "Show groups, such as all the lights in a room, alongside individual devices.",
@@ -2407,7 +2413,9 @@ pub fn build_section(
                 exclude.push(item.get("path")?.as_str()?.to_string());
             }
             table.insert("exclude".into(), strings(exclude));
-            table.insert("include_groups".into(), toml::Value::Boolean(values.toggle("include_groups")?));
+            for key in ["include_groups", "allow_critical_control"] {
+                table.insert(key.into(), toml::Value::Boolean(values.toggle(key)?));
+            }
         }
         "unifi" => {
             put_str(&mut table, "name", "unifi".into());
@@ -3103,6 +3111,7 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             let paths = section.exclude.iter().map(|path| serde_json::json!({"path": path.trim()})).collect();
             put(values, "exclude", Value::Array(paths));
             put(values, "include_groups", Value::Bool(section.include_groups));
+            put(values, "allow_critical_control", Value::Bool(section.allow_critical_control));
             put(values, "port", Value::from(section.bind_addr.port()));
             if !section.bind_addr.ip().is_unspecified() {
                 put(values, "listen_address", Value::from(section.bind_addr.ip().to_string()));
@@ -3814,6 +3823,19 @@ mod tests {
         let saved = values_from_config("homekit", &config).expect("read back");
         assert_eq!(saved.values.get("port"), Some(&json!(51900)));
         assert_eq!(saved.values.get("listen_address"), Some(&json!("192.168.1.20")));
+    }
+
+    #[test]
+    fn homekit_direct_control_requires_an_explicit_opt_in() {
+        for (values, expected) in [
+            (json!({}), false),
+            (json!({"allow_critical_control": true}), true),
+            (json!({"allow_critical_control": false}), false),
+        ] {
+            let checked = check("homekit", values).unwrap();
+            let (saved, _) = saved_again("homekit", &checked);
+            assert_eq!(saved.values["allow_critical_control"], expected);
+        }
     }
 
     #[test]

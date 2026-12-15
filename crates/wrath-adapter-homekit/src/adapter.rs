@@ -36,6 +36,17 @@ pub struct HomeKitBridgeAdapter {
     bound_addr_rx: watch::Receiver<Option<SocketAddr>>,
 }
 
+impl HomeKitBridgeConfig {
+    /// Apply the same policy to scoped grants and the hub's per-device pins.
+    pub fn critical_request_effect(&self) -> GrantEffect {
+        if self.allow_critical_control {
+            GrantEffect::Allow
+        } else {
+            GrantEffect::Ask
+        }
+    }
+}
+
 impl HomeKitBridgeAdapter {
     /// Creates a new `HomeKitBridgeAdapter` using the provided pairing store and advertiser.
     pub fn new(
@@ -44,7 +55,7 @@ impl HomeKitBridgeAdapter {
         store: Arc<dyn PairingStore>,
         advertiser: Arc<dyn Advertiser>,
     ) -> Self {
-        let manifest = Self::default_manifest(&config.scope);
+        let manifest = Self::base_manifest(&config.scope);
         let (bound_addr_tx, bound_addr_rx) = watch::channel(None);
         Self {
             manifest,
@@ -53,10 +64,11 @@ impl HomeKitBridgeAdapter {
             prebound_listener: Mutex::new(None),
             store,
             advertiser,
-            registry: ProjectionRegistry::with_builtins(),
+            registry: ProjectionRegistry::empty(),
             bound_addr_tx,
             bound_addr_rx,
         }
+        .with_projection_registry(ProjectionRegistry::with_builtins())
     }
 
     /// Creates a `HomeKitBridgeAdapter` bound to a pre-bound `TcpListener` (ideal for port-0 tests).
@@ -91,10 +103,11 @@ impl HomeKitBridgeAdapter {
 
     /// Replaces the schema-to-HAP `ProjectionRegistry` with a custom or extended one.
     ///
-    /// Every protected capability the new registry projects gets the same `Ask` grant the
+    /// Every protected capability the new registry projects gets the same policy the
     /// built-in ones have (see [`HomeKitBridgeAdapter::protected_request_grants`]).
     pub fn with_projection_registry(mut self, registry: ProjectionRegistry) -> Self {
-        for grant in Self::protected_request_grants(&self.config.scope, &registry) {
+        for mut grant in Self::protected_request_grants(&self.config.scope, &registry) {
+            grant.effect = self.config.critical_request_effect();
             let present = self.manifest.bus_grants.iter().any(|existing| {
                 existing.action == grant.action
                     && existing.effect == grant.effect
@@ -116,9 +129,8 @@ impl HomeKitBridgeAdapter {
     /// already on the hub when Apple Home was turned on would match the glob's plain `Allow`. One
     /// `Ask` per schema family of every critical projection (state and request schema, since a
     /// device may accept either) outranks the `Any` allow on the same glob, so every lock, garage
-    /// door, alarm and valve command from Apple Home asks first, whatever the mount order. A grant
-    /// pinned to one device outranks it, so the hub never pins a request `Allow` for the bridge:
-    /// for a Genie Aladdin Connect door it pins this same `Ask` instead.
+    /// door, alarm and valve command asks first by default, whatever the mount order.
+    /// The bridge and the hub's device pins apply the owner's explicit opt-in together.
     pub fn protected_request_grants(scope: &PathGlob, registry: &ProjectionRegistry) -> Vec<Grant> {
         let principal =
             PrincipalId::new("/adapters/homekit").expect("static homekit principal valid");
@@ -172,6 +184,15 @@ impl HomeKitBridgeAdapter {
     /// - `SecretMode::DirectLocalOnly` + strictly RFC 1918/loopback `EgressRule::LocalOnly` + `mdns`
     /// - Explicit `BusAction::RegisterSchema` limited strictly to `homekit.identify@1`
     pub fn default_manifest(scope: &PathGlob) -> AdapterManifest {
+        let mut manifest = Self::base_manifest(scope);
+        manifest.bus_grants.extend(Self::protected_request_grants(
+            scope,
+            &ProjectionRegistry::with_builtins(),
+        ));
+        manifest
+    }
+
+    fn base_manifest(scope: &PathGlob) -> AdapterManifest {
         let principal =
             PrincipalId::new("/adapters/homekit").expect("static homekit principal valid");
         let owned_prefix = Path::new("/adapters/homekit").expect("static homekit prefix valid");
@@ -237,13 +258,7 @@ impl HomeKitBridgeAdapter {
                     GrantEffect::Allow,
                     PrincipalId::root(),
                 ),
-            ]
-            .into_iter()
-            .chain(Self::protected_request_grants(
-                scope,
-                &ProjectionRegistry::with_builtins(),
-            ))
-            .collect(),
+            ],
             sandbox: vec![
                 SandboxCapability::Egress(EgressRule::LocalOnly {
                     cidrs: vec![

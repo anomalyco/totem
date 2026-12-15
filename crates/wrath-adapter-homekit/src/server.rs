@@ -181,7 +181,8 @@ pub const MAX_PLAINTEXT_REQUESTS_PER_CONNECTION: usize = 32;
 ///
 /// Without it, a 256-item body bounded only by `request_deadline_ms` per item could keep
 /// dispatching Wrath Requests for ~21 minutes after the controller was removed.
-pub const DEFAULT_PUT_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Leave room for a garage door's 45 second confirmation window plus network time.
+pub const DEFAULT_PUT_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default Wrath request deadline, in milliseconds, for an Apple Home write to a protected
 /// device (a lock, garage door, security system or valve: every
@@ -402,6 +403,8 @@ pub struct HomeKitBridgeConfig {
     pub exclude: Vec<PathGlob>,
     /// Also expose virtual groups as accessories alongside individual devices.
     pub include_groups: bool,
+    /// Allow paired controllers to operate protected devices without a Wrath approval.
+    pub allow_critical_control: bool,
     /// Request deadline in milliseconds when translating Apple Home writes to Wrath Requests.
     pub request_deadline_ms: u64,
     /// Request deadline in milliseconds for a write to a protected device (see
@@ -463,6 +466,7 @@ impl Default for HomeKitBridgeConfig {
             scope: PathGlob::new("/rooms/**").expect("static default scope valid"),
             exclude: Vec::new(),
             include_groups: false,
+            allow_critical_control: false,
             request_deadline_ms: 5_000,
             critical_request_deadline_ms: DEFAULT_CRITICAL_REQUEST_DEADLINE_MS,
             put_total_timeout: DEFAULT_PUT_TOTAL_TIMEOUT,
@@ -2425,19 +2429,22 @@ struct PrepareBody {
 /// presence, so every way of weakening it fails closed.
 async fn handle_prepare(req: &HapHttpRequest, conn_id: Uuid, state: &BridgeState) -> HapHttpResponse {
     if req.body.len() > MAX_CHARACTERISTICS_BODY_BYTES {
-        return invalid_value_response();
+        return invalid_write_response();
     }
     let Ok(body) = serde_json::from_slice::<PrepareBody>(&req.body) else {
-        return invalid_value_response();
+        return invalid_write_response();
     };
     if !(MIN_TIMED_WRITE_TTL_MS..=MAX_TIMED_WRITE_TTL_MS).contains(&body.ttl) {
-        return invalid_value_response();
+        return invalid_write_response();
     }
     // Queueing behind a refresh must never extend proof of presence.
     let expiry = tokio::time::Instant::now() + Duration::from_millis(body.ttl);
     match state.submit(Command::Prepare(conn_id, body.pid, expiry)).await {
         Ok(()) => HapHttpResponse::ok_json(&json!({ "status": HapStatus::Success.as_i32() })),
-        Err(status) => HapHttpResponse::bad_request_json(&json!({ "status": status.as_i32() })),
+        Err(status) => {
+            warn!(?status, code = status.as_i32(), "Apple Home timed write preparation failed: {status:?} ({})", status.as_i32());
+            HapHttpResponse::bad_request_json(&json!({ "status": status.as_i32() }))
+        }
     }
 }
 
@@ -2506,6 +2513,12 @@ fn handle_resource(req: &HapHttpRequest, state: &BridgeState) -> HapHttpResponse
     }
 }
 
+fn invalid_write_response() -> HapHttpResponse {
+    let status = HapStatus::InvalidValueInRequest;
+    warn!(?status, code = status.as_i32(), "Invalid Apple Home write request: {status:?} ({})", status.as_i32());
+    invalid_value_response()
+}
+
 /// Handles one `PUT /characteristics` request.
 ///
 /// Three bounds keep a single request from outliving the controller's authorisation:
@@ -2532,16 +2545,16 @@ async fn handle_put_characteristics(
     // Bound the body before parsing: a controller cannot force an unbounded JSON parse or
     // an unbounded number of per-item Wrath Requests from one message.
     if req.body.len() > MAX_CHARACTERISTICS_BODY_BYTES {
-        return invalid_value_response();
+        return invalid_write_response();
     }
 
     let Ok(body) = serde_json::from_slice::<PutCharacteristicsBody>(&req.body) else {
-        return invalid_value_response();
+        return invalid_write_response();
     };
 
     if body.characteristics.is_empty() || body.characteristics.len() > MAX_PUT_CHARACTERISTICS_ITEMS
     {
-        return invalid_value_response();
+        return invalid_write_response();
     }
 
     let mut statuses = Vec::with_capacity(body.characteristics.len());
@@ -2563,9 +2576,13 @@ async fn handle_put_characteristics(
             };
         if let Some(status) = abort_status {
             any_error = true;
-            push_item_status(&mut statuses, item.aid, item.iid, status, None);
-            for rest in items {
-                push_item_status(&mut statuses, rest.aid, rest.iid, status, None);
+            for skipped in std::iter::once(item).chain(items) {
+                warn!(
+                    aid = skipped.aid, iid = skipped.iid, ?status, code = status.as_i32(),
+                    "Apple Home write to {}.{} stopped before dispatch: {status:?} ({})",
+                    skipped.aid, skipped.iid, status.as_i32()
+                );
+                push_item_status(&mut statuses, skipped.aid, skipped.iid, status, None);
             }
             break;
         }
@@ -2574,6 +2591,8 @@ async fn handle_put_characteristics(
         let mut response_val: Option<Value> = None;
         let snapshot = state.snapshot.borrow().clone();
         let mut protected = false;
+        let mut mapped = None;
+        let mut rejected = false;
 
         // 1. Handle EVENT/1.0 notification subscription toggle (`ev`).
         if let Some(ev_enabled) = item.ev {
@@ -2617,6 +2636,13 @@ async fn handle_put_characteristics(
                         item_status = status;
                     }
                     WriteResolution::WrathRequest(target) => {
+                        tracing::info!(
+                            path = %target.path, schema = %target.request_schema, protected,
+                            aid = item.aid, iid = item.iid,
+                            "Apple Home write to {} ({}, protected={protected})",
+                            target.path, target.request_schema
+                        );
+                        mapped = Some((target.path.clone(), target.request_schema.clone()));
                         // Never stamp arbitrary LAN controller writes as Origin::Human;
                         // Wrath's bus stamps Origin from this adapter's PrincipalKind::Adapter.
                         let deadline_ms = if protected {
@@ -2691,6 +2717,7 @@ async fn handle_put_characteristics(
                                     }
                                 }
                                 EventKind::Rejection { reason, .. } => {
+                                    rejected = true;
                                     item_status = map_rejection_to_hap_status(&reason);
                                 }
                                 _ => {
@@ -2716,6 +2743,23 @@ async fn handle_put_characteristics(
         }
 
         if item_status != HapStatus::Success {
+            let message = match item_status {
+                HapStatus::OperationTimedOut if protected && !state.config.allow_critical_control => {
+                    "Protected Apple Home write timed out and may be waiting in Wrath Approvals"
+                }
+                HapStatus::OperationTimedOut if protected => "Protected Apple Home write timed out",
+                _ if rejected => "Wrath rejected an Apple Home write",
+                _ => "Apple Home write failed",
+            };
+            let (path, schema) = mapped.as_ref()
+                .map(|(path, schema)| (path.as_str(), schema.as_str()))
+                .unzip();
+            warn!(
+                path, schema, protected, rejected, aid = item.aid, iid = item.iid,
+                status = ?item_status, code = item_status.as_i32(),
+                "{message} on {} ({}.{}): {item_status:?} ({})",
+                path.unwrap_or("characteristic"), item.aid, item.iid, item_status.as_i32()
+            );
             any_error = true;
         }
         push_item_status(&mut statuses, item.aid, item.iid, item_status, response_val);
@@ -5139,6 +5183,7 @@ mod tests {
             "the door's integration gets the protected budget, not the 5 s everyday one"
         );
         const { assert!(DEFAULT_CRITICAL_REQUEST_DEADLINE_MS >= 90_000) };
+        assert!(HomeKitBridgeConfig::default().put_total_timeout >= Duration::from_secs(45));
     }
 
     #[tokio::test]

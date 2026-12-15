@@ -882,8 +882,10 @@ In **Settings > Integrations > Apple Home**, use **Exclusions** to skip one devi
 (`/home/insteon/hall-switch`) or a whole branch (`/home/hue/**`) already paired with Apple Home.
 Turn on **Include groups** (`include_groups = true`) to show room and zone lights as separate accessories.
 
-Unlocking a door, moving a garage door or changing the alarm from Apple Home waits for your
-approval in the Wrath app; see [Apple Home](apple-home.md).
+By default, Apple Home needs your approval in Wrath to operate garage doors, locks, alarms and
+valves. To let paired controllers operate these devices directly, turn on **Allow direct control**
+or set `allow_critical_control = true` under `[homekit]`. This applies to everyone who can operate
+them in Apple Home. See [Apple Home](apple-home.md).
 
 When `[vault]` is enabled, bridge keys and paired controllers are sealed in the vault and any
 existing `homekit-pairings.json` file is moved into the vault automatically.

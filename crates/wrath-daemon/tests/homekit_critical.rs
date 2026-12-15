@@ -4,12 +4,13 @@
 //! the owner, and nothing a person did not decide moves it. Apple Home is not a person: it is the
 //! `/adapters/homekit` bridge, and it has no household role. So:
 //!
-//! - the hub never gives Apple Home a grant pinned to an Aladdin door that lets it send a
+//! - by default the hub never gives Apple Home a grant pinned to an Aladdin door that lets it send a
 //!   `cover@1` request (a pinned `Allow` would outrank the approval Apple Home's writes need):
 //!   the only request grant pinned to a door for Apple Home is an `Ask`. It may still read the
 //!   door, so the Home app shows it;
-//! - an Apple Home write to an Aladdin door waits for the owner's approval, and the door's cloud
+//! - by default an Apple Home write to an Aladdin door waits for the owner's approval, and the door's cloud
 //!   gets no command until the owner says yes (here they say no, and it never does);
+//! - with direct control enabled, a paired controller can close a door in scope;
 //! - a door the hub found in the account, not one named in `initial_doors`, gets exactly the
 //!   access a configured door has: the owner opens it directly, a family member asks first.
 //!
@@ -29,6 +30,9 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use uuid::Uuid;
+use wrath_adapter_homekit::mapper::{hap_uuid, HapAccessoryJson};
+use wrath_adapter_homekit::{ControllerIdentity, HapControllerClient};
 use wrath_adapter_state::PrincipalRole;
 use wrath_adapter_vault::{SecretEntry, SecretKind, SecretValue, VaultStore};
 use wrath_core::{
@@ -37,7 +41,6 @@ use wrath_core::{
 };
 use wrath_daemon::config::DaemonConfig;
 use wrath_daemon::runtime::{DaemonRuntime, RunningDaemon};
-use uuid::Uuid;
 
 const ROOT_TOKEN: &str = "wrath_e2e_root_token_homekit_critical_0123";
 const VAULT_PASSPHRASE: &str = "wrath-e2e-homekit-critical-vault";
@@ -188,7 +191,7 @@ fn env(name: &str) -> Option<String> {
     }
 }
 
-fn hub_config(dir: &FsPath, cloud_url: &str) -> DaemonConfig {
+fn hub_config(dir: &FsPath, cloud_url: &str, bridge: &str) -> DaemonConfig {
     let dir = dir.display();
     let toml = format!(
         r#"
@@ -209,6 +212,7 @@ passphrase = "${{WRATH_VAULT_KEY}}"
 enabled = true
 bind_addr = "127.0.0.1:0"
 advertise_mdns = false
+{bridge}
 
 [aladdin]
 enabled = true
@@ -237,10 +241,21 @@ fn seal_cloud_token(dir: &FsPath) {
         .expect("the cloud token is sealed");
 }
 
-async fn start_hub(dir: &FsPath) -> (RunningDaemon, Cloud) {
+async fn start_hub(dir: &FsPath, direct: Option<(SocketAddr, String)>) -> (RunningDaemon, Cloud) {
     let (cloud_url, cloud) = start_cloud().await;
     seal_cloud_token(dir);
-    let daemon = DaemonRuntime::start(hub_config(dir, &cloud_url))
+    let config = match direct {
+        Some((addr, code)) => {
+            let settings = format!("allow_critical_control = true\nscope = \"{CONFIGURED}\"");
+            let mut config = hub_config(dir, &cloud_url, &settings);
+            let bridge = config.homekit.as_mut().unwrap();
+            bridge.bind_addr = addr;
+            bridge.setup_code = code;
+            config
+        }
+        None => hub_config(dir, &cloud_url, ""),
+    };
+    let daemon = DaemonRuntime::start(config)
         .await
         .expect("the hub starts with Apple Home and Aladdin on");
     for adapter in ["homekit", "aladdin"] {
@@ -420,7 +435,7 @@ fn is_denied(event: &Event) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn apple_home_never_opens_an_aladdin_door_without_the_owner() {
     let dir = TempDir::new();
-    let (daemon, cloud) = start_hub(&dir.0).await;
+    let (daemon, cloud) = start_hub(&dir.0, None).await;
     let client = reqwest::Client::new();
     let addr = daemon.http_addr();
 
@@ -508,9 +523,96 @@ async fn apple_home_never_opens_an_aladdin_door_without_the_owner() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apple_home_closes_a_door_directly_only_after_opt_in() {
+    let dir = TempDir::new();
+    let addr = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let code = wrath_daemon::homekit_setup::generate_setup_code().unwrap();
+    let (daemon, cloud) = start_hub(&dir.0, Some((addr, code.clone()))).await;
+    let client = reqwest::Client::new();
+    let http = daemon.http_addr();
+    let door = door_ready(&daemon, CONFIGURED).await;
+    let other = door_ready(&daemon, DISCOVERED).await;
+    assert_eq!(
+        pins(&daemon, HOMEKIT, door, BusAction::Request),
+        vec![GrantEffect::Allow]
+    );
+    let grants = daemon
+        .bus()
+        .grants()
+        .list_for_principal(&principal(HOMEKIT));
+    assert!(grants.iter().any(|grant| {
+        grant.action == BusAction::Request
+            && grant.schema == SchemaPattern::Family(cover().family().to_string())
+            && matches!(&grant.target, GrantTarget::PathGlob(scope) if scope.as_str() == CONFIGURED)
+            && grant.effect == GrantEffect::Allow
+    }), "the scoped manifest also permits direct control");
+    assert!(
+        !grants.iter().any(|grant| {
+            grant.target == GrantTarget::Thing(other)
+                && grant.action == BusAction::Request
+                && grant.effect == GrantEffect::Allow
+        }),
+        "a door outside the bridge scope stays protected"
+    );
+    assert_eq!(
+        request(&client, http, ROOT_TOKEN, CONFIGURED, "open")
+            .await
+            .0,
+        "response"
+    );
+    assert_eq!(
+        daemon.bus().retained_event(door, &cover()).unwrap().payload["state"],
+        "open"
+    );
+
+    let identity = ControllerIdentity::generate(b"controller");
+    let mut home = HapControllerClient::connect(addr, identity).await.unwrap();
+    home.pair_setup(&code).await.unwrap();
+    home.pair_verify().await.unwrap();
+    let (status, mut body) = home.get_accessories().await.unwrap();
+    assert_eq!(status, 200);
+    let accessories: Vec<HapAccessoryJson> =
+        serde_json::from_value(body["accessories"].take()).unwrap();
+    let target = hap_uuid::full_uuid(hap_uuid::TARGET_DOOR_STATE);
+    let (aid, iid) = accessories
+        .iter()
+        .find_map(|accessory| {
+            accessory
+                .services
+                .iter()
+                .flat_map(|service| &service.characteristics)
+                .find(|ch| ch.hap_type == target)
+                .map(|ch| (accessory.aid, ch.iid))
+        })
+        .expect("TargetDoorState is visible");
+
+    let (status, _) = home.prepare_timed_write(5_000, 1).await.unwrap();
+    assert_eq!(status, 200);
+    let close = json!({"characteristics": [{"aid": aid, "iid": iid, "value": 1, "pid": 1}]});
+    let (status, body) =
+        tokio::time::timeout(Duration::from_secs(5), home.put_characteristics(&close))
+            .await
+            .expect("the write does not wait for approval")
+            .unwrap();
+    assert_eq!(status, 204, "{body:?}");
+    assert!(approvals(&client, http).await.is_empty());
+    assert_eq!(cloud.commands_for("bay-1"), 2);
+    let fact = daemon
+        .bus()
+        .retained_event(door, &cover())
+        .expect("door reported its state");
+    assert_eq!(fact.payload["state"], "closed");
+    daemon.shutdown().await.expect("the hub stops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_door_found_in_the_account_is_protected_like_a_configured_one() {
     let dir = TempDir::new();
-    let (daemon, cloud) = start_hub(&dir.0).await;
+    let (daemon, cloud) = start_hub(&dir.0, None).await;
     let client = reqwest::Client::new();
     let addr = daemon.http_addr();
 
