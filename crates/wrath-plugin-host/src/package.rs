@@ -1,4 +1,4 @@
-//! A plugin as it lies on disk: a folder with `plugin.toml` and `codec.js`.
+//! A plain folder with `index.js` or `plugin.toml` and `codec.js`.
 //!
 //! `wrath plugins test`, `wrath plugins install` and the hub's loader all read a plugin through
 //! [`load_plugin`], so what one accepts the others accept, and what one refuses the others
@@ -45,6 +45,31 @@ pub struct LoadedPlugin {
     pub files: PluginFiles,
     pub derived: Derived,
     pub codec: Arc<PsychoScriptCodec>,
+}
+
+/// Both supported formats. A folder with a manifest keeps its original meaning.
+#[derive(Debug, Clone)]
+pub enum LoadedIntegration {
+    Legacy(Box<LoadedPlugin>),
+    Script(Box<crate::ScriptPackage>),
+}
+
+pub fn load_integration(
+    dir: &Path,
+    lan_ranges: Option<&[&str]>,
+) -> Result<LoadedIntegration, PluginProblem> {
+    plain_dir(dir)?;
+    match std::fs::symlink_metadata(dir.join(MANIFEST_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let source = read_plain_file(dir, "index.js", MAX_CODEC_BYTES)?;
+            crate::ScriptPackage::compile(&source, lan_ranges)
+                .map(Box::new)
+                .map(LoadedIntegration::Script)
+        }
+        _ => load_plugin(dir, lan_ranges)
+            .map(Box::new)
+            .map(LoadedIntegration::Legacy),
+    }
 }
 
 /// Checks that `path` is a plain folder, not a symbolic link.

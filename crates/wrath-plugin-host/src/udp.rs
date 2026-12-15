@@ -124,7 +124,7 @@ impl UdpLanPolicy {
     }
 
     /// Whether a datagram from `source` may be handed to the plugin.
-    fn accepts_source(&self, source: SocketAddr) -> Option<Ipv4Addr> {
+    pub(crate) fn accepts_source(&self, source: SocketAddr) -> Option<Ipv4Addr> {
         let ip = match source.ip() {
             IpAddr::V4(ip) => ip,
             IpAddr::V6(v6) => v6.to_ipv4_mapped()?,

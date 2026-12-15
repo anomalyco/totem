@@ -95,7 +95,12 @@ pub const CODEC_FAILURE_THRESHOLD: u32 = 2;
 const MAX_MESSAGE_CHARS: usize = 120;
 
 /// The hub's time and chance, as a codec sees them.
+#[async_trait]
 pub trait Clock: Send + Sync {
+    /// Wait for a script timer. Replay clocks can advance without a real delay.
+    async fn sleep(&self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
     /// Milliseconds since the Unix epoch.
     fn now_ms(&self) -> i64;
     /// A fresh seed.
@@ -145,7 +150,13 @@ impl ManualClock {
     }
 }
 
+#[async_trait]
 impl Clock for ManualClock {
+    async fn sleep(&self, duration: Duration) {
+        self.advance(duration.as_millis() as i64);
+        tokio::task::yield_now().await;
+    }
+
     fn now_ms(&self) -> i64 {
         self.now_ms.load(Ordering::Relaxed)
     }

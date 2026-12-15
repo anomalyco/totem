@@ -699,19 +699,22 @@ impl PluginManifest {
 
     /// Everything the hub enforces, from the file alone.
     pub fn derive(&self) -> Result<Derived, ManifestProblem> {
-        self.derive_inner(None)
+        self.derive_inner(None, None)
     }
 
     /// [`PluginManifest::derive`], with the LAN ranges replaced by `cidrs` (private IPv4,
     /// loopback allowed). For test rigs that reach a fake device on `127.0.0.1`: no
     /// `plugin.toml` can name loopback, and nothing that loads a plugin calls this.
     pub fn derive_with_lan_ranges(&self, cidrs: &[&str]) -> Result<Derived, ManifestProblem> {
-        for cidr in cidrs {
-            if !is_private_ipv4_cidr(cidr) {
-                return problem(format!("'{cidr}' is not a private IPv4 range"));
-            }
-        }
-        self.derive_inner(Some(cidrs.iter().map(|c| (*c).to_string()).collect()))
+        self.derive_inner(Some(cidrs), None)
+    }
+
+    pub(crate) fn derive_script(
+        &self,
+        ranges: Option<&[&str]>,
+        tls: bool,
+    ) -> Result<Derived, ManifestProblem> {
+        self.derive_inner(ranges, Some(tls))
     }
 
     fn check_identity(&self) -> Result<(), ManifestProblem> {
@@ -740,7 +743,18 @@ impl PluginManifest {
         Ok(())
     }
 
-    fn derive_inner(&self, lan_override: Option<Vec<String>>) -> Result<Derived, ManifestProblem> {
+    fn derive_inner(
+        &self,
+        ranges: Option<&[&str]>,
+        script_tls: Option<bool>,
+    ) -> Result<Derived, ManifestProblem> {
+        for cidr in ranges.unwrap_or_default() {
+            if !is_private_ipv4_cidr(cidr) {
+                return problem(format!("'{cidr}' is not a private IPv4 range"));
+            }
+        }
+        let lan_override =
+            ranges.map(|cidrs| cidrs.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>());
         self.check_identity()?;
 
         // Fields first: the transport checks name them.
@@ -809,8 +823,12 @@ impl PluginManifest {
                 )
             }
             (None, None, Some(section)) => {
-                let (transport, cidrs, http) =
-                    http_transport(section, lan_override.as_ref(), &fields)?;
+                let (transport, cidrs, http) = http_transport(
+                    section,
+                    lan_override.as_ref(),
+                    &fields,
+                    script_tls.unwrap_or(false),
+                )?;
                 (transport, None, cidrs, http)
             }
         };
@@ -835,7 +853,7 @@ impl PluginManifest {
             }
         }
 
-        self.check_discovery(is_udp, is_tcp, is_cloud)?;
+        self.check_discovery(is_udp, is_tcp, is_cloud, script_tls.is_some())?;
         let has_auto_discovery = self.discovery.broadcast
             || self.discovery.mdns.is_some()
             || self.discovery.ssdp_st.is_some();
@@ -959,6 +977,7 @@ impl PluginManifest {
         is_udp: bool,
         is_tcp: bool,
         is_cloud: bool,
+        script: bool,
     ) -> Result<(), ManifestProblem> {
         let discovery = &self.discovery;
         if discovery.broadcast && !is_udp {
@@ -984,7 +1003,7 @@ impl PluginManifest {
                 ));
             }
         }
-        if !is_udp && !is_tcp {
+        if !script && !is_udp && !is_tcp {
             match &discovery.probe {
                 Some(path) if path.starts_with('/') => {}
                 Some(path) => {
@@ -1012,7 +1031,7 @@ impl PluginManifest {
             Some(targets) if !is_field_key(targets) => {
                 problem(format!("[discovery] targets '{targets}' is not a field key"))
             }
-            None if !is_cloud && !has_auto => problem(
+            None if !script && !is_cloud && !has_auto => problem(
                 "without [discovery] broadcast, mdns or ssdp_st, name a [discovery] targets field so people can type their devices' addresses",
             ),
             _ => Ok(()),
@@ -1158,6 +1177,7 @@ fn http_transport(
     section: &HttpSection,
     lan_override: Option<&Vec<String>>,
     fields: &[FieldSpec],
+    tls: bool,
 ) -> Result<(Transport, Vec<String>, HttpPlan), ManifestProblem> {
     let is_secret = |name: &str| {
         fields
@@ -1319,7 +1339,7 @@ fn http_transport(
             auth,
             Some(HttpAuth::Basic { .. }) | Some(HttpAuth::Bearer { .. })
         );
-    if secret_as_is && !section.cleartext {
+    if secret_as_is && !tls && !section.cleartext {
         return problem("on the local network a secret in a header, a query or basic/bearer auth crosses the LAN unencrypted; use digest, or add [http] cleartext = true if the device offers nothing better (the setup screen will say so)");
     }
     Ok((Transport::LanHttp { port }, cidrs, plan(section.cleartext)))

@@ -121,6 +121,16 @@ impl KvStore {
         }
     }
 
+    /// A first-use key must survive a restart before we can rely on the pin.
+    pub(crate) fn persisted(&self, key: &str) -> bool {
+        self.get(key).is_some_and(|value| {
+            self.backend
+                .load()
+                .get(key)
+                .is_some_and(|saved| saved == value)
+        })
+    }
+
     /// Bytes held, keys and values together.
     pub fn used_bytes(&self) -> usize {
         self.used

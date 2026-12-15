@@ -111,8 +111,8 @@ pub struct Exports {
 const PRELUDE_SETUP: &str = concat!(
     r#"const __HEAP = {}, __s = (() => { "#,
     r#"let __used = 0; "#,
-    r#"const __MAX = 4194304; "#,
-    r#"const __charge = (n) => { if (typeof n === "number" && n > 0) { if (!Number.isFinite(n) || __used + n > __MAX) { const e = new RangeError("heap"); e.__wrathHeap = __HEAP; throw e; } __used += n; } }; "#,
+    r#"const __MAX = __wrathMax; "#,
+    r#"const __charge = (n) => { if (typeof n === "number" && n > 0) { if (!Number.isFinite(n) || __used + n > __MAX) { const e = new RangeError("MemoryLimitExceeded"); e.__wrathHeap = __HEAP; throw e; } if (__wrathAccumulate) __used += n; } }; "#,
     r#"const __toInt = (v, d) => { if (v === undefined) return d; const n = +v; return n !== n ? 0 : Math.trunc(n); }; "#,
     r#"const __clamp = (i, len) => i < 0 ? Math.max(len + i, 0) : Math.min(i, len); "#,
     r#"const __defProp = Object.defineProperty, __getDesc = Object.getOwnPropertyDescriptor, __objKeys = Object.keys, __isArr = Array.isArray; "#,
@@ -260,8 +260,27 @@ try {
 
 fn prelude_for(helper: &str) -> String {
     format!(
-        "{PRELUDE_SETUP}{helper} = __s.__new; const __codec = (function (refuse, __s, __HEAP) {{"
+        "const __wrathMax = {MAX_HEAP_BYTES}, __wrathAccumulate = true; {PRELUDE_SETUP}{helper} = __s.__new; const __codec = (function (refuse, __s, __HEAP) {{"
     )
+}
+
+// The VM meters reachable storage at safe points. Also reject a single oversized
+// allocation before it is made, even if the expression discards it immediately.
+// A long-lived script must be able to reuse memory collected between wakeups.
+pub(crate) fn guard_script(source: &str, heap: u64, inspection: bool) -> Result<String, String> {
+    let helper = pick_new_helper(source);
+    let rewritten = rewrite_codec(source, &helper)?;
+    let prelude = format!(
+        "const __wrathMax = {heap}, __wrathAccumulate = false; {PRELUDE_SETUP}{helper} = __s.__new;"
+    );
+    let body = if inspection {
+        format!("return {rewritten};")
+    } else {
+        format!("{rewritten}\n;await run(ctx); return null;")
+    };
+    Ok(format!(
+        "{prelude} {{ const __s = undefined, __HEAP = undefined; {body} }} }}"
+    ))
 }
 
 fn dispatch_for(helper: &str) -> String {
@@ -455,7 +474,7 @@ fn message_for(kind: &DiagnosticKind, message: String) -> String {
     }
 }
 
-fn hex_of(bytes: &[u8]) -> String {
+pub(crate) fn hex_of(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         out.push_str(&format!("{b:02x}"));
@@ -463,7 +482,7 @@ fn hex_of(bytes: &[u8]) -> String {
     out
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }

@@ -380,3 +380,159 @@ fn wrappers_preserve_instanceof_and_date_without_new() {
         json!({ "lock": { "locked": true, "state": "2023-11-14T22:13:20.000Z" } })
     );
 }
+
+const SCRIPT: &str = r#"
+export const spec = {
+    id: "sample", name: "Sample", category: "security", summary: "A test lock",
+    capabilities: { lanHttp: { port: 80 } },
+    profiles: { entry: ["lock"] },
+};
+throw new Error("must not run during inspection");
+export async function run(ctx) {}
+"#;
+
+#[test]
+fn script_spec_is_isolated_and_uses_the_manifest_checks() {
+    use wrath_plugin_host::ScriptPackage;
+    let script = ScriptPackage::compile(SCRIPT, None).unwrap();
+    assert_eq!(script.derived().id, "sample");
+    for replacement in [
+        "udp:{port: 5000}, egressHosts:['api.example.org']",
+        "lanHttp:{port:0}",
+        "lanHttp:{cidrs:['127.0.0.0/8']}",
+        "lanHttp:{cidrs:['8.8.8.0/24']}",
+        "lanHttp:{auth:{scheme:'digest',user:'admin',secret:'unknown'}}",
+        "tcp:{port:22}",
+        "egressHosts:['bad.example/path']",
+        "egressHosts:['*.example.org']",
+        "lanHttp:{port:80}, cloudHttp:{baseUrl:'https://example.org'}",
+    ] {
+        let source = SCRIPT.replace("lanHttp: { port: 80 }", replacement);
+        assert!(
+            ScriptPackage::compile(&source, None).is_err(),
+            "{replacement}"
+        );
+    }
+    for value in [
+        "['invented']",
+        "['name']",
+        "[{name:'lock',safety:'standard'}]",
+    ] {
+        assert!(ScriptPackage::compile(&SCRIPT.replace("[\"lock\"]", value), None).is_err());
+    }
+    let clock = SCRIPT.replace("\"Sample\"", "String(Date.now())");
+    assert_eq!(
+        ScriptPackage::compile(&clock, None).unwrap().derived().name,
+        "0"
+    );
+    for expr in [
+        "ctx.bus.mount({})",
+        "fetch('http://127.0.0.1')",
+        "wrath.backoff(1)",
+    ] {
+        assert!(ScriptPackage::compile(&SCRIPT.replace("\"Sample\"", expr), None).is_err());
+    }
+}
+
+#[test]
+fn script_spec_loop_is_bounded() {
+    let source = SCRIPT.replace("\"Sample\"", "(() => { while (true) {} })()");
+    let start = std::time::Instant::now();
+    let error = wrath_plugin_host::ScriptPackage::compile(&source, None).unwrap_err();
+    assert!(
+        error.0.contains("TimeoutExceeded") || error.0.contains("SliceExceeded"),
+        "{error}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn script_spin_after_an_await_fails_the_adapter() {
+    use std::sync::Arc;
+    use wrath_adapter_sdk::TestHarness;
+    use wrath_adapter_vault::{EgressBroker, VaultStore};
+    use wrath_plugin_host::{MemoryKv, ScriptAdapter, ScriptPackage};
+    let source = SCRIPT
+        .replace("throw new Error(\"must not run during inspection\");", "")
+        .replace(
+            "run(ctx) {}",
+            "run(ctx) { await ctx.clock.sleep(1); for (;;) {} }",
+        );
+    let script = ScriptPackage::compile(&source, None).unwrap();
+    let harness = TestHarness::new();
+    let adapter = ScriptAdapter::new(
+        script,
+        Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory()))),
+        Arc::new(MemoryKv::new()),
+        json!({}),
+    );
+    let handle = harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Some(wrath_core::AdapterStatus::Failed { message }) =
+                harness.supervisor().status(&handle.principal)
+            {
+                assert!(message.contains("SliceExceeded"), "{message}");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn script_package_loads_the_file_and_rejects_an_oversized_spec_heap() {
+    use wrath_plugin_host::{load_integration, LoadedIntegration, ScriptPackage};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("script-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.js"), SCRIPT).unwrap();
+    let loaded = load_integration(&dir, None).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(matches!(loaded, LoadedIntegration::Script(_)));
+    let source = SCRIPT.replace(
+        "\"Sample\"",
+        "String(new Uint8Array(2 * 1024 * 1024).length)",
+    );
+    let error = ScriptPackage::compile(&source, None).unwrap_err();
+    assert!(error.0.contains("MemoryLimitExceeded"), "{error}");
+}
+
+#[test]
+fn script_cloud_hosts_and_oauth_handles_are_exact() {
+    use wrath_adapter_vault::manifest_allows_host;
+    use wrath_plugin_host::ScriptPackage;
+    let source = SCRIPT
+        .replace(
+            "lanHttp: { port: 80 }",
+            r#"
+        egressHosts:["one.example.org","two.example.org"],
+        cloudHttp:{baseUrl:"https://one.example.org",auth:{
+            scheme:"oauth2",tokenUrl:"https://auth.example.org/token",
+            secret:"secret://refresh",clientId:"sample"
+        }}
+    "#,
+        )
+        .replace(
+            "profiles:",
+            r#"fields:[{key:"refresh",kind:"secret",label:"Refresh"}],profiles:"#,
+        );
+    let package = ScriptPackage::compile(&source, None).unwrap();
+    let caps = &package.derived().capabilities;
+    assert!(manifest_allows_host(caps, "one.example.org"));
+    assert!(manifest_allows_host(caps, "two.example.org"));
+    assert!(!manifest_allows_host(caps, "other.example.org"));
+    assert!(!manifest_allows_host(caps, "auth.example.org"));
+    assert_eq!(
+        package.derived().http.auth.as_ref().unwrap().secret(),
+        "__oauth_access"
+    );
+    assert!(ScriptPackage::compile(
+        &source.replace("https://one.example.org", "https://other.example.org"),
+        None
+    )
+    .is_err());
+}

@@ -4,13 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Runs Wrath plugins: one host engine owns every socket, loop and secret, and a plugin is a manifest and a pure codec."
+description = "Host for sandboxed async integrations and manifest-based device codecs."
 
 [dependencies]
 wrath-core = { path = "../wrath-core" }
 wrath-adapter-vault = { path = "../wrath-adapter-vault" }
 wrath-adapter-sdk = { path = "../wrath-adapter-sdk" }
 async-trait.workspace = true
+base64.workspace = true
+crc32fast = "1"
+md5.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+sha2.workspace = true
+x509-parser = "0.16"
 oxc_allocator = "0.159"
 oxc_ast = "0.159"
 oxc_ast_visit = "0.159"
@@ -29,6 +37,7 @@ url.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 axum.workspace = true
+rcgen.workspace = true
 
 [lints]
 workspace = true
