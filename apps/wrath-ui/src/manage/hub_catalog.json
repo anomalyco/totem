@@ -2982,7 +2982,7 @@
      "label": "Developer token",
      "kind": "secret",
      "required": true,
-     "help": "Developer token crosses your network unencrypted. Turn on Developer Mode in your Somfy account, then create a local API token for your hub.",
+     "help": "Turn on Developer Mode in your Somfy account, then create a local API token for your hub.",
      "default": null
     }
    ],
@@ -3011,8 +3011,30 @@
      "label": "Fleet API refresh token",
      "kind": "secret",
      "required": true,
-     "help": "Authorize your North American Fleet API app with offline access. The vault keeps the rotated refresh token.",
+     "help": "Authorize your Fleet API app with offline access. The vault keeps the rotated refresh token.",
      "default": null
+    },
+    {
+     "key": "region",
+     "label": "Fleet API region",
+     "kind": "select",
+     "required": false,
+     "help": "Choose the Fleet API region for your account.",
+     "default": null,
+     "options": [
+      {
+       "value": "na",
+       "label": "na"
+      },
+      {
+       "value": "eu",
+       "label": "eu"
+      },
+      {
+       "value": "apac",
+       "label": "apac"
+      }
+     ]
     }
    ],
    "steps": []
@@ -3031,7 +3053,7 @@
      "key": "lights",
      "label": "Lights",
      "kind": "group",
-     "required": true,
+     "required": false,
      "help": "",
      "default": null,
      "fields": [
