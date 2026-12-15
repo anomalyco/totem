@@ -14,12 +14,9 @@
 //! out. The bridge pushes every change it makes, so its push is the newer word and the
 //! confirmation only fills the gap until it arrives. Nothing changes on the wire.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use parking_lot::{Mutex, RwLock};
 use tokio::sync::{mpsc, watch};
 use wrath_adapter_sdk::schemas::{self, BrightnessState, OccupancyState, SwitchState, TypedSchema};
 use wrath_adapter_sdk::tcp_json::{
@@ -144,36 +141,6 @@ pub fn leap_tls_config(
         .with_client_auth_pem(client_cert_pem, client_key_pem)
 }
 
-/// Thin `StreamConnector` wrapper notifying a watch channel on every fresh connection
-/// so the adapter re-runs discovery and re-subscribes automatically after reconnects.
-struct ObservingConnector<C> {
-    inner: C,
-    connect_tx: watch::Sender<u64>,
-    generation: AtomicU64,
-}
-
-impl<C> ObservingConnector<C> {
-    fn new(inner: C, connect_tx: watch::Sender<u64>) -> Self {
-        Self {
-            inner,
-            connect_tx,
-            generation: AtomicU64::new(0),
-        }
-    }
-}
-
-#[async_trait]
-impl<C: StreamConnector> StreamConnector for ObservingConnector<C> {
-    type Stream = C::Stream;
-
-    async fn connect(&self) -> SdkResult<Self::Stream> {
-        let stream = self.inner.connect().await?;
-        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.connect_tx.send(next_gen);
-        Ok(stream)
-    }
-}
-
 /// Builds the mutual-TLS [`TlsConnector`] used by [`build_lutron_tls_adapter`].
 ///
 /// The manifest's declared `egress_cidrs` are attached to the TLS config as an [`EgressPolicy`],
@@ -214,23 +181,16 @@ pub fn build_lutron_adapter<C: StreamConnector + Clone>(
         format!("{prefix}/zone/*")
     };
 
-    // The reducer owns the whole topology model; the runtime resolves Things by path.
-    let reducer = Arc::new(RwLock::new(LutronReducer::new(
+    let (topology, switches) = watch::channel(Arc::new(LutronReducer::new(
         config.owned_prefix.clone(),
         config.friendly_paths,
     )));
-    let client_slot: Arc<Mutex<Option<TcpJsonClient>>> = Arc::new(Mutex::new(None));
+    let brightness = switches.clone();
+    let (client_slot, sw_client) = watch::channel(None);
+    let br_client = sw_client.clone();
     let words = Arc::new(LastWord::new());
-
-    let sw_reducer = Arc::clone(&reducer);
-    let sw_client = Arc::clone(&client_slot);
     let sw_words = Arc::clone(&words);
-    let br_reducer = Arc::clone(&reducer);
-    let br_client = Arc::clone(&client_slot);
     let br_words = Arc::clone(&words);
-    let run_reducer = Arc::clone(&reducer);
-    let run_client = Arc::clone(&client_slot);
-    let run_words = Arc::clone(&words);
     let run_cfg = config.clone();
 
     let app = AdapterApp::builder(&config.adapter_name, &config.owned_prefix)?
@@ -239,62 +199,37 @@ pub fn build_lutron_adapter<C: StreamConnector + Clone>(
         .bidirectional_typed_schema::<BrightnessState>()
         .emit_typed_schema::<OccupancyState>()
         .on_request_typed::<SwitchState, _, _>(&zone_glob, move |req, desired| {
-            let reducer = Arc::clone(&sw_reducer);
-            let client_slot = Arc::clone(&sw_client);
-            let words = Arc::clone(&sw_words);
-            async move {
-                let effects = {
-                    let mut guard = reducer.write();
-                    guard.reduce(LutronInput::SwitchRequest {
-                        path: req.path().as_str().to_string(),
-                        on: desired.on,
-                    })
-                };
-                let (message, command) = send_plan(effects)?;
-                let tcp = active_client(&client_slot)?;
-                let sent = words.command_started(req.path().as_str());
-                let raw = tcp.request(message.to_value()?).await?;
-                let reply = pure_codec::decode_leap_frame(&raw)?;
-                let effects = {
-                    let mut guard = reducer.write();
-                    guard.reduce(LutronInput::CommandReply { command, reply })
-                };
-                respond(&req, &words, sent, effects)
-            }
+            let snapshot = switches.borrow().clone();
+            let effects =
+                pure_codec::plan_switch(snapshot.state(), req.path().as_str(), desired.on);
+            execute_command(
+                req,
+                sw_client.borrow().clone(),
+                Arc::clone(&sw_words),
+                effects,
+            )
         })?
         .on_request_typed::<BrightnessState, _, _>(&zone_glob, move |req, desired| {
-            let reducer = Arc::clone(&br_reducer);
-            let client_slot = Arc::clone(&br_client);
-            let words = Arc::clone(&br_words);
-            async move {
-                let effects = {
-                    let mut guard = reducer.write();
-                    guard.reduce(LutronInput::BrightnessRequest {
-                        path: req.path().as_str().to_string(),
-                        level: desired.level,
-                    })
-                };
-                let (message, command) = send_plan(effects)?;
-                let tcp = active_client(&client_slot)?;
-                let sent = words.command_started(req.path().as_str());
-                let raw = tcp.request(message.to_value()?).await?;
-                let reply = pure_codec::decode_leap_frame(&raw)?;
-                let effects = {
-                    let mut guard = reducer.write();
-                    guard.reduce(LutronInput::CommandReply { command, reply })
-                };
-                respond(&req, &words, sent, effects)
-            }
+            let snapshot = brightness.borrow().clone();
+            let effects =
+                pure_codec::plan_brightness(snapshot.state(), req.path().as_str(), desired.level);
+            execute_command(
+                req,
+                br_client.borrow().clone(),
+                Arc::clone(&br_words),
+                effects,
+            )
         })?
         .on_run(move |rt| {
             let connector = connector.clone();
-            let reducer = Arc::clone(&run_reducer);
-            let client_slot = Arc::clone(&run_client);
-            let words = Arc::clone(&run_words);
+            let topology = topology.clone();
+            let client_slot = client_slot.clone();
+            let words = Arc::clone(&words);
             let cfg = run_cfg.clone();
             async move {
-                let (connect_tx, connect_rx) = watch::channel(0u64);
-                let observing = ObservingConnector::new(connector, connect_tx);
+                let snapshots = topology.subscribe();
+                let sync_rt = rt.clone();
+                let sync_words = Arc::clone(&words);
                 let tcp_cfg = TcpJsonConfig::default()
                     .with_tag_field("Header.ClientTag")
                     .with_max_line_bytes(cfg.max_line_bytes)
@@ -304,27 +239,48 @@ pub fn build_lutron_adapter<C: StreamConnector + Clone>(
                         LeapMessage::ping_request().to_value()?,
                     )
                     .with_backoff(cfg.initial_backoff, cfg.max_backoff)
-                    .with_connection_report(rt.connection_report());
+                    .with_connection_report(rt.connection_report())
+                    .on_connect(move |client, generation| {
+                        run_sync_loop(
+                            client,
+                            generation,
+                            sync_rt.clone(),
+                            topology.clone(),
+                            Arc::clone(&sync_words),
+                        )
+                    });
 
-                let (client, notifs) = TcpJsonClient::spawn(observing, tcp_cfg, rt.shutdown());
-                *client_slot.lock() = Some(client.clone());
-
-                let sync_fut = run_sync_loop(
-                    client,
-                    connect_rx,
-                    rt.clone(),
-                    Arc::clone(&reducer),
-                    Arc::clone(&words),
-                );
-                let notif_fut =
-                    run_notification_loop(notifs, reducer, rt.clone(), rt.shutdown(), words);
-                tokio::join!(sync_fut, notif_fut);
+                let (client, notifs) = TcpJsonClient::spawn(connector, tcp_cfg, rt.shutdown());
+                client_slot.send_replace(Some(client));
+                run_notification_loop(notifs, snapshots, rt.clone(), rt.shutdown(), words).await;
+                client_slot.send_replace(None);
                 Ok(())
             }
         })
         .build()?;
 
     Ok(Arc::new(app))
+}
+
+async fn execute_command(
+    req: RequestContext,
+    client: Option<TcpJsonClient>,
+    words: Arc<LastWord>,
+    effects: Vec<LutronEffect>,
+) -> SdkResult<HandlerResponse> {
+    let (message, command) = send_plan(effects)?;
+    let client = client.filter(TcpJsonClient::is_connected).ok_or_else(|| {
+        SdkError::Disconnected("LEAP bridge is currently disconnected".to_owned())
+    })?;
+    let sent = words.command_started(req.path().as_str());
+    let raw = client.request(message.to_value()?).await?;
+    let reply = pure_codec::decode_leap_frame(&raw)?;
+    respond(
+        &req,
+        &words,
+        sent,
+        pure_codec::project_reply(&command, &reply),
+    )
 }
 
 /// Turns a request's effects into the single LEAP frame to send, or the rejection to answer with.
@@ -423,11 +379,7 @@ fn schema_name(schema: LutronSchema) -> SchemaName {
 /// A mount the core refuses (an invalid path, a path owned by another adapter, a rejected
 /// schema set) is reported and the offending entry is forgotten, so discovery continues and the
 /// status subscriptions are still made: one bad Thing must never silence the whole bridge.
-fn perform_mounts(
-    rt: &AdapterRuntime,
-    reducer: &RwLock<LutronReducer>,
-    effects: Vec<LutronEffect>,
-) {
+fn perform_mounts(rt: &AdapterRuntime, reducer: &mut LutronReducer, effects: Vec<LutronEffect>) {
     for effect in effects {
         match effect {
             LutronEffect::MountThing {
@@ -448,8 +400,7 @@ fn perform_mounts(
                         error = %err,
                         "Could not add a Lutron device it found; looking for the rest"
                     );
-                    let mut guard = reducer.write();
-                    guard.reduce(LutronInput::Forget { path });
+                    reducer.reduce(LutronInput::Forget { path });
                 }
             }
             other => {
@@ -513,65 +464,33 @@ fn emit_fact(handle: &ThingHandle, fact: &LutronFact) {
     }
 }
 
-fn active_client(slot: &Mutex<Option<TcpJsonClient>>) -> SdkResult<TcpJsonClient> {
-    let client = slot
-        .lock()
-        .clone()
-        .ok_or_else(|| SdkError::Disconnected("LEAP client not started".to_string()))?;
-    if !client.is_connected() {
-        return Err(SdkError::Disconnected(
-            "LEAP bridge is currently disconnected".to_string(),
-        ));
-    }
-    Ok(client)
-}
-
+/// The SDK binds the client to this generation and cancels the whole hook on
+/// disconnect or shutdown, including any request or backoff sleep in progress.
 async fn run_sync_loop(
     client: TcpJsonClient,
-    mut connect_rx: watch::Receiver<u64>,
+    generation: u64,
     rt: AdapterRuntime,
-    reducer: Arc<RwLock<LutronReducer>>,
+    topology: watch::Sender<Arc<LutronReducer>>,
     words: Arc<LastWord>,
-) {
-    let mut shutdown = rt.shutdown();
-    let mut last_gen = 0u64;
-
-    loop {
-        let current_gen = *connect_rx.borrow_and_update();
-        if current_gen > last_gen {
-            last_gen = current_gen;
-            if client.wait_connected().await.is_err() {
-                break;
-            }
-            if let Err(err) = sync_bridge(&client, &rt, &reducer, &words).await {
-                tracing::warn!(
-                    generation = current_gen,
-                    error = %err,
-                    "LEAP discovery/subscription sync failed; waiting for next connection"
-                );
-            }
-            continue;
-        }
-
-        tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-            }
-            changed = connect_rx.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-            }
-        }
+) -> SdkResult<()> {
+    let mut delay = Duration::from_secs(2);
+    while let Err(err) = sync_bridge(&client, &rt, &topology, &words).await {
+        tracing::warn!(
+            generation,
+            error = %err,
+            retry_secs = delay.as_secs(),
+            "LEAP discovery/subscription sync failed; retrying"
+        );
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
     }
+    Ok(())
 }
 
 async fn sync_bridge(
     client: &TcpJsonClient,
     rt: &AdapterRuntime,
-    reducer: &RwLock<LutronReducer>,
+    topology: &watch::Sender<Arc<LutronReducer>>,
     words: &LastWord,
 ) -> SdkResult<()> {
     let areas_msg = leap_read(client, AREA_URL).await?;
@@ -599,31 +518,25 @@ async fn sync_bridge(
         "LEAP discovery completed"
     );
 
-    let effects = {
-        let mut guard = reducer.write();
-        guard.reduce(LutronInput::Topology {
-            areas,
-            devices,
-            zones,
-            occupancy_groups,
-        })
-    };
-    perform_mounts(rt, reducer, effects);
+    // Only discovery mutates the topology. Publish it after failed mounts have
+    // been forgotten, before projecting any initial statuses or push frames.
+    let mut reducer = topology.borrow().as_ref().clone();
+    let effects = reducer.reduce(LutronInput::Topology {
+        areas,
+        devices,
+        zones,
+        occupancy_groups,
+    });
+    perform_mounts(rt, &mut reducer, effects);
+    let snapshot = Arc::new(reducer);
+    topology.send_replace(Arc::clone(&snapshot));
 
     let zone_sub = leap_subscribe(client, ZONE_STATUS_URL).await?;
-    let effects = {
-        let mut guard = reducer.write();
-        guard.reduce(LutronInput::ZoneStatusBody {
-            body: zone_sub.body,
-        })
-    };
+    let effects = pure_codec::project_zone_statuses(snapshot.state(), zone_sub.body.as_ref());
     perform_facts(rt, words, effects);
 
     let occ_sub = leap_subscribe(client, OCCUPANCY_GROUP_STATUS_URL).await?;
-    let effects = {
-        let mut guard = reducer.write();
-        guard.reduce(LutronInput::OccupancyStatusBody { body: occ_sub.body })
-    };
+    let effects = pure_codec::project_occupancy_statuses(snapshot.state(), occ_sub.body.as_ref());
     perform_facts(rt, words, effects);
 
     Ok(())
@@ -660,7 +573,7 @@ async fn leap_subscribe(client: &TcpJsonClient, url: &str) -> SdkResult<LeapMess
 
 async fn run_notification_loop(
     mut notifs: mpsc::Receiver<serde_json::Value>,
-    reducer: Arc<RwLock<LutronReducer>>,
+    snapshots: watch::Receiver<Arc<LutronReducer>>,
     rt: AdapterRuntime,
     mut shutdown: watch::Receiver<bool>,
     words: Arc<LastWord>,
@@ -678,10 +591,8 @@ async fn run_notification_loop(
                 };
                 match pure_codec::decode_leap_frame(&val) {
                     Ok(message) => {
-                        let effects = {
-                            let mut guard = reducer.write();
-                            guard.reduce(LutronInput::PushMessage { message })
-                        };
+                        let snapshot = snapshots.borrow().clone();
+                        let effects = pure_codec::project_push(snapshot.state(), &message);
                         perform_facts(&rt, &words, effects);
                     }
                     Err(err) => {

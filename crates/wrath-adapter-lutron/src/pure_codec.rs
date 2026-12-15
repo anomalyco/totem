@@ -628,7 +628,7 @@ fn project_statuses(state: &LutronState, body: Option<&serde_json::Value>) -> Ve
     effects
 }
 
-fn project_zone_statuses(
+pub(crate) fn project_zone_statuses(
     state: &LutronState,
     body: Option<&serde_json::Value>,
 ) -> Vec<LutronEffect> {
@@ -668,7 +668,7 @@ fn project_zone_statuses(
     effects
 }
 
-fn project_occupancy_statuses(
+pub(crate) fn project_occupancy_statuses(
     state: &LutronState,
     body: Option<&serde_json::Value>,
 ) -> Vec<LutronEffect> {
@@ -695,7 +695,7 @@ fn project_occupancy_statuses(
     effects
 }
 
-fn project_push(state: &LutronState, message: &LeapMessage) -> Vec<LutronEffect> {
+pub(crate) fn project_push(state: &LutronState, message: &LeapMessage) -> Vec<LutronEffect> {
     if message.header.url == PING_URL {
         return Vec::new();
     }
@@ -708,7 +708,7 @@ fn project_push(state: &LutronState, message: &LeapMessage) -> Vec<LutronEffect>
     project_statuses(state, message.body.as_ref())
 }
 
-fn plan_switch(state: &LutronState, path: &str, on: bool) -> Vec<LutronEffect> {
+pub(crate) fn plan_switch(state: &LutronState, path: &str, on: bool) -> Vec<LutronEffect> {
     let Some(zone_id) = state.zone_ids_by_path.get(path) else {
         return vec![unknown_zone_path(path)];
     };
@@ -726,7 +726,7 @@ fn plan_switch(state: &LutronState, path: &str, on: bool) -> Vec<LutronEffect> {
     }]
 }
 
-fn plan_brightness(state: &LutronState, path: &str, level: f64) -> Vec<LutronEffect> {
+pub(crate) fn plan_brightness(state: &LutronState, path: &str, level: f64) -> Vec<LutronEffect> {
     // The range check runs before the zone lookup, so a bad level on an unknown path still
     // reports invalid_level rather than unknown_zone.
     if !level.is_finite() || !(0.0..=1.0).contains(&level) {
@@ -760,7 +760,7 @@ fn plan_brightness(state: &LutronState, path: &str, level: f64) -> Vec<LutronEff
     }]
 }
 
-fn project_reply(command: &LutronCommand, reply: &LeapMessage) -> Vec<LutronEffect> {
+pub(crate) fn project_reply(command: &LutronCommand, reply: &LeapMessage) -> Vec<LutronEffect> {
     if reply.check_status().is_err() {
         return vec![leap_error(reply)];
     }

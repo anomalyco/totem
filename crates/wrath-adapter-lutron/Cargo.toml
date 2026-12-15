@@ -19,6 +19,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 wrath-core = { path = "../wrath-core" }
 # `x509-parser` lets the mock LAP server parse the Adapter's real CSR during pairing tests.
 rcgen = { version = "0.13", features = ["x509-parser"] }

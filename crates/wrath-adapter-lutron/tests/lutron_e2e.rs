@@ -11,7 +11,7 @@
 //!    and zone/occupancy subscriptions cleanly while preserving immutable `ThingId`s.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +36,7 @@ struct MockLeapBridge {
 
 struct MockBridgeState {
     connections: AtomicUsize,
+    refuse_area_once: AtomicBool,
     pings: AtomicUsize,
     read_urls: Mutex<Vec<(usize, String)>>,
     subscriptions: Mutex<Vec<(usize, String)>>,
@@ -56,6 +57,7 @@ impl MockLeapBridge {
         let (synced_tx, synced_rx) = watch::channel(0usize);
         let state = Arc::new(MockBridgeState {
             connections: AtomicUsize::new(0),
+            refuse_area_once: AtomicBool::new(false),
             pings: AtomicUsize::new(0),
             read_urls: Mutex::new(Vec::new()),
             subscriptions: Mutex::new(Vec::new()),
@@ -242,6 +244,10 @@ fn handle_mock_leap_request(
         }
         ("ReadRequest", "/area") => {
             state.read_urls.lock().push((conn_id, url.to_string()));
+            if state.refuse_area_once.swap(false, Ordering::SeqCst) {
+                header["StatusCode"] = json!("503 Service Unavailable");
+                return Some(json!({ "CommuniqueType": "ExceptionResponse", "Header": header }));
+            }
             Some(json!({
                 "CommuniqueType": "ReadResponse",
                 "Header": header,
@@ -386,6 +392,32 @@ fn handle_mock_leap_request(
             }))
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_discovery_failure_retries_on_the_same_connection() {
+    let harness = TestHarness::new();
+    let (bridge, connector) = MockLeapBridge::spawn();
+    bridge.state.refuse_area_once.store(true, Ordering::SeqCst);
+    let app = build_lutron_adapter(LutronConfig::default(), connector).unwrap();
+    let started = tokio::time::Instant::now();
+    harness.mount_app(app).await.unwrap();
+    bridge.wait_synced(1).await;
+
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert_eq!(bridge.state.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        bridge
+            .read_urls_for(1)
+            .iter()
+            .filter(|u| *u == "/area")
+            .count(),
+        2
+    );
+    assert_eq!(
+        bridge.subscriptions_for(1),
+        ["/zone/status", "/occupancygroup/status"]
+    );
 }
 
 #[tokio::test]
