@@ -1890,6 +1890,10 @@ impl DaemonRuntime {
             .with_host_policy(config.daemon.host_policy()?)
             .with_integration_admin(admin.clone())
             .with_rooms(hub_rooms)
+            .with_snapshots(CameraStills {
+                config: integration_runtime.context.config.subscribe(),
+                vault: vault_store.clone(),
+            })
             .with_statistics(recorder_handle.as_ref().map(RecorderHandle::grant_statistics))
             .with_error_log_store(Arc::clone(&error_log_store)),
         );
@@ -6040,6 +6044,7 @@ pub struct DaemonHttpAdapter {
     ui: UiAssets,
     integration_admin: Option<Arc<dyn wrath_server::IntegrationAdmin>>,
     rooms: Option<Arc<wrath_server::RoomsActor>>,
+    snapshots: Option<Arc<dyn wrath_server::SnapshotFetcher>>,
     statistics: Option<wrath_adapter_recorder::StatisticsGrant>,
     error_log_store: Option<Arc<crate::error_log::LocalErrorLogStore>>,
     host_policy: wrath_server::HostPolicy,
@@ -6048,6 +6053,11 @@ pub struct DaemonHttpAdapter {
 }
 
 impl DaemonHttpAdapter {
+    fn with_snapshots(mut self, source: CameraStills) -> Self {
+        self.snapshots = Some(Arc::new(source));
+        self
+    }
+
     fn with_statistics(mut self, grant: Option<wrath_adapter_recorder::StatisticsGrant>) -> Self {
         self.statistics = grant;
         self
@@ -6093,6 +6103,7 @@ impl DaemonHttpAdapter {
             ui: UiAssets::None,
             integration_admin: None,
             rooms: None,
+            snapshots: None,
             statistics: None,
             error_log_store: None,
             host_policy: wrath_server::HostPolicy::loopback_only(),
@@ -6180,6 +6191,10 @@ impl Adapter for DaemonHttpAdapter {
             self.rooms.clone(),
             error_logs,
         );
+        let router = match &self.snapshots {
+            Some(fetcher) => router.layer(axum::Extension(fetcher.clone())),
+            None => router,
+        };
         let router = match &self.statistics {
             Some(grant) => router.layer(axum::Extension(grant.clone())),
             None => router,
@@ -6468,6 +6483,149 @@ async fn start_tuya_adapters(
     Ok(())
 }
 
+/// Both polling and stills use the same source, egress policy and vault owner.
+fn camera_source(
+    source: &crate::config::FrigateSource,
+    vault_store: Option<&Arc<VaultStore>>,
+    event_history: wrath_adapter_sdk::schemas::CameraEventHistory,
+) -> Result<(FrigateAdapterConfig, DeviceCredential), DaemonError> {
+    let reolink = source.backend.trim() == "reolink";
+    let mut config = FrigateAdapterConfig::new()
+        .with_name(source.name.trim())
+        .with_owned_prefix(source.owned_prefix.trim());
+    config = if reolink {
+        config.with_reolink(source.host.trim(), source.channel)
+    } else {
+        config.with_frigate(source.host.trim(), wrath_adapter_frigate::FRIGATE_INTERNAL_PORT)
+    };
+    // Port `0` in configuration means "the backend's default port", which the constructors
+    // above have already applied.
+    if source.port != 0 {
+        config = config.with_host(source.host.trim(), source.port);
+    }
+    config = config
+        .with_camera_allowlist(
+            source
+                .camera_allowlist
+                .iter()
+                .map(|camera| camera.trim().to_string()),
+        )
+        .with_topic_prefix(source.topic_prefix.trim())
+        .with_lookback(Duration::from_secs(source.event_lookback_secs.max(1)))
+        .with_max_events_per_poll(source.max_events_per_poll.max(1))
+        .with_intervals(
+            Duration::from_secs(source.poll_interval_secs.max(1)),
+            Duration::from_secs(source.startup_wait_secs.max(1)),
+        )
+        .with_budgets(
+            Duration::from_secs(source.connect_timeout_secs.max(1)),
+            Duration::from_secs(source.request_timeout_secs.max(1)),
+            source.max_response_bytes.max(1),
+        )
+        .with_allowed_cidrs(
+            source
+                .allowed_cidrs
+                .iter()
+                .map(|cidr| cidr.trim().to_string()),
+        )
+        .with_event_history(event_history);
+
+    let credential = match source
+        .secret_handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|handle| !handle.is_empty())
+    {
+        Some(handle) => {
+            let vault = vault_store.ok_or_else(|| {
+                adapter_failed(
+                    "frigate",
+                    "frigate.sources[].secret_handle requires [vault] enabled = true",
+                )
+            })?;
+            let principal = PrincipalId::new(format!("/adapters/{}", source.name.trim()))
+                .map_err(|err| adapter_failed("frigate", err))?;
+            let kind = if reolink {
+                CredentialKind::UserPassword
+            } else {
+                CredentialKind::BearerToken
+            };
+            DeviceCredential::opaque(
+                handle,
+                kind,
+                Arc::new(VaultSecretResolver::new(Arc::clone(vault), principal)),
+            )
+            .map_err(|err| adapter_failed("frigate", err))?
+        }
+        None => DeviceCredential::none(),
+    };
+    Ok((config, credential))
+}
+
+struct CameraStills {
+    config: watch::Receiver<Arc<DaemonConfig>>,
+    vault: Option<Arc<VaultStore>>,
+}
+
+/// Reconstruct the adapter's exact request. A fact cannot supply a host, arbitrary path,
+/// extra query parameters or a credential.
+fn still_request(
+    config: &FrigateAdapterConfig,
+    fact: &wrath_core::Event,
+) -> Option<wrath_adapter_frigate::WireRequest> {
+    use wrath_adapter_frigate as camera;
+    let still: camera::CameraSnapshot = serde_json::from_value(fact.payload.clone()).ok()?;
+    still.validate().ok()?;
+    let policy = config.policy(still.requires_auth).ok()?;
+    if still.kind != "jpeg"
+        || fact.emitter.as_str() != format!("/adapters/{}", config.adapter_name)
+        || fact.path.as_str() != format!("{}/{}/{}", policy.owned_prefix, camera::CAMERA_SEGMENT, still.camera)
+    {
+        return None;
+    }
+    match config.backend {
+        camera::Backend::Frigate => {
+            let id = still.path.strip_prefix("/api/")?.strip_suffix("/latest.jpg")?;
+            let path = camera::latest_snapshot_path(id)?;
+            (path == still.path && still.query.is_empty() && policy.camera_allowed(id, &still.camera))
+                .then(|| camera::WireRequest::get(camera::RequestPurpose::FrigateStats, path))
+        }
+        camera::Backend::Reolink => {
+            let channel = config.channel;
+            (still.path == camera::CGI_PATH && still.query == camera::snapshot_query(channel)
+                && policy.camera_allowed(&format!("channel{channel}"), &still.camera))
+                .then(|| camera::snap_request(channel))
+        }
+    }
+}
+
+#[async_trait]
+impl wrath_server::SnapshotFetcher for CameraStills {
+    async fn fetch(&self, fact: &wrath_core::Event) -> Option<Vec<u8>> {
+        use wrath_adapter_frigate as camera;
+        let current = self.config.borrow().clone();
+        let owner = fact.emitter.as_str().strip_prefix("/adapters/")?;
+        let section = current.frigate.as_ref().filter(|section| section.enabled)?;
+        let source = section.sources.iter().find(|s| s.name.trim() == owner)?;
+        let (mut config, credential) = camera_source(
+            source, self.vault.as_ref(), current.daemon.camera_event_history(),
+        ).ok()?;
+        config.validate().ok()?;
+        let request = still_request(&config, fact)?;
+        config.max_response_bytes = config.max_response_bytes.min(wrath_server::MAX_SNAPSHOT_BYTES);
+        let link = config.link().ok()?;
+        let secret = credential.resolve().ok()?;
+        let frame = match config.backend {
+            camera::Backend::Frigate => camera::frigate_exchange(&link, &secret, &request).await,
+            camera::Backend::Reolink => camera::reolink_exchange(
+                &link, &secret, &request, &mut camera::ReolinkSession::new(),
+                chrono::Utc::now().timestamp_millis(),
+            ).await,
+        }.ok()?;
+        Arc::ptr_eq(&current, &self.config.borrow()).then_some(frame)
+    }
+}
+
 /// Starts one read-only Frigate / Reolink Adapter per declared source.
 ///
 /// A source with no declared handle is unauthenticated (Frigate's internal port, or a Reolink unit
@@ -6481,77 +6639,7 @@ async fn start_frigate_adapters(
 ) -> Result<(), DaemonError> {
     let mut started = Vec::new();
     for source in &section.sources {
-        let reolink = source.backend.trim() == "reolink";
-        let mut config = FrigateAdapterConfig::new()
-            .with_name(source.name.trim())
-            .with_owned_prefix(source.owned_prefix.trim());
-        config = if reolink {
-            config.with_reolink(source.host.trim(), source.channel)
-        } else {
-            config.with_frigate(source.host.trim(), wrath_adapter_frigate::FRIGATE_INTERNAL_PORT)
-        };
-        // Port `0` in configuration means "the backend's default port", which the constructors
-        // above have already applied.
-        if source.port != 0 {
-            config = config.with_host(source.host.trim(), source.port);
-        }
-        config = config
-            .with_camera_allowlist(
-                source
-                    .camera_allowlist
-                    .iter()
-                    .map(|camera| camera.trim().to_string()),
-            )
-            .with_topic_prefix(source.topic_prefix.trim())
-            .with_lookback(Duration::from_secs(source.event_lookback_secs.max(1)))
-            .with_max_events_per_poll(source.max_events_per_poll.max(1))
-            .with_intervals(
-                Duration::from_secs(source.poll_interval_secs.max(1)),
-                Duration::from_secs(source.startup_wait_secs.max(1)),
-            )
-            .with_budgets(
-                Duration::from_secs(source.connect_timeout_secs.max(1)),
-                Duration::from_secs(source.request_timeout_secs.max(1)),
-                source.max_response_bytes.max(1),
-            )
-            .with_allowed_cidrs(
-                source
-                    .allowed_cidrs
-                    .iter()
-                    .map(|cidr| cidr.trim().to_string()),
-            )
-            .with_event_history(event_history);
-
-        let credential = match source
-            .secret_handle
-            .as_deref()
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty())
-        {
-            Some(handle) => {
-                let vault = vault_store.ok_or_else(|| {
-                    adapter_failed(
-                        "frigate",
-                        "frigate.sources[].secret_handle requires [vault] enabled = true",
-                    )
-                })?;
-                let principal = PrincipalId::new(format!("/adapters/{}", source.name.trim()))
-                    .map_err(|err| adapter_failed("frigate", err))?;
-                let kind = if reolink {
-                    CredentialKind::UserPassword
-                } else {
-                    CredentialKind::BearerToken
-                };
-                DeviceCredential::opaque(
-                    handle,
-                    kind,
-                    Arc::new(VaultSecretResolver::new(Arc::clone(vault), principal)),
-                )
-                .map_err(|err| adapter_failed("frigate", err))?
-            }
-            None => DeviceCredential::none(),
-        };
-
+        let (config, credential) = camera_source(source, vault_store, event_history)?;
         let adapter =
             FrigateAdapter::build(config, credential).map_err(|err| adapter_failed("frigate", err))?;
         let app = adapter.app();
@@ -8047,6 +8135,32 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stills_only_use_the_configured_camera_and_canonical_target() {
+        let config = FrigateAdapterConfig::new().with_name("video").with_owned_prefix("/video")
+            .with_frigate("192.0.2.1", 5000).with_camera_allowlist(["porch"]);
+        let mut fact = wrath_core::Event::fact(
+            wrath_core::ThingId::mint(), WrathPath::new("/video/cameras/porch").unwrap(),
+            wrath_adapter_frigate::camera_snapshot(),
+            serde_json::json!({"camera":"porch","path":"/api/porch/latest.jpg","kind":"jpeg",
+                "requires_auth":false,"observed_at":"2026-01-01T00:00:00Z"}),
+            PrincipalId::new("/adapters/video").unwrap(), wrath_core::Origin::Adapter,
+        );
+        assert_eq!(still_request(&config, &fact).unwrap().target(), "/api/porch/latest.jpg");
+        for path in ["https://example.invalid/frame", "/api/../latest.jpg", "/api/config"] {
+            fact.payload["path"] = serde_json::json!(path);
+            assert!(still_request(&config, &fact).is_none());
+        }
+        let config = config.with_reolink("192.0.2.1", 1);
+        fact.payload["path"] = serde_json::json!(wrath_adapter_frigate::CGI_PATH);
+        fact.payload["query"] = serde_json::json!(wrath_adapter_frigate::snapshot_query(0));
+        assert!(still_request(&config, &fact).is_none());
+        fact.payload["query"] = serde_json::json!(wrath_adapter_frigate::snapshot_query(1));
+        assert!(still_request(&config, &fact).is_some());
+        fact.emitter = PrincipalId::new("/adapters/other").unwrap();
+        assert!(still_request(&config, &fact).is_none());
+    }
 
     #[cfg(unix)]
     #[tokio::test]

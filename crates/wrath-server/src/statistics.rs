@@ -19,7 +19,7 @@ use wrath_protocol::{
 
 const SERIES_LIMIT: usize = 200;
 
-fn unavailable() -> ApiError {
+pub(super) fn unavailable() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         "device_unavailable",
@@ -31,23 +31,24 @@ fn invalid(message: &'static str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_statistics", message)
 }
 
-fn readable(session: &PrincipalSession, record: &ThingRecord, name: &SchemaName) -> bool {
+pub(super) fn readable(session: &PrincipalSession, record: &ThingRecord, name: &SchemaName) -> bool {
     record.schemas_emitted.contains(name)
         && session.resolve_path(&record.primary_path) == Some(record.thing_id)
         && session.may_receive_at(&record.primary_path, name)
 }
 
-fn target(
+pub(super) fn target(
     session: &PrincipalSession,
-    body: &DeviceStatisticsRequest,
+    device_id: Option<uuid::Uuid>,
+    path: Option<&wrath_core::Path>,
 ) -> Result<ThingRecord, ApiError> {
-    if body.device_id.is_some() == body.path.is_some() {
+    if device_id.is_some() == path.is_some() {
         return Err(invalid("Give either a device id or a path."));
     }
     visible_records(session)?
         .into_iter()
         .find(|r| {
-            (Some(r.thing_id.id) == body.device_id || Some(&r.primary_path) == body.path.as_ref())
+            (Some(r.thing_id.id) == device_id || Some(&r.primary_path) == path)
                 && devices::is_device(r)
                 && session.thing_safety(r.thing_id).is_some()
                 && !devices::hidden_protected_kind(r, |s| {
@@ -65,7 +66,7 @@ pub(super) async fn handle(
     ApiJson(body): ApiJson<DeviceStatisticsRequest>,
 ) -> Result<Json<DeviceStatisticsResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
-    let record = target(&session, &body)?;
+    let record = target(&session, body.device_id, body.path.as_ref())?;
     let (resolution, span) = match body.bucket {
         StatisticsBucket::FiveMinutes => (StatsResolution::ShortTerm, Duration::days(1)),
         StatisticsBucket::Hour => (StatsResolution::Hourly, Duration::days(7)),
@@ -180,7 +181,7 @@ pub(super) async fn handle(
     }
     // Storage is asynchronous. Recheck the live identity, protected kinds and
     // every emitted schema before handing the result to the caller.
-    let current = target(&session, &body)?;
+    let current = target(&session, body.device_id, body.path.as_ref())?;
     if current.thing_id != record.thing_id || current.primary_path != record.primary_path {
         return Err(unavailable());
     }

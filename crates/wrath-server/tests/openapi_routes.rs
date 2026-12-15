@@ -324,3 +324,9 @@ mod tests {
         ]
     );
 }
+
+#[test]
+fn snapshot_is_a_documented_jpeg() {
+    let spec: serde_json::Value = serde_json::from_str(include_str!("../../../docs/openapi/v1.json")).unwrap();
+    assert!(spec["paths"]["/v1/devices/{id}/snapshot"]["get"]["responses"]["200"]["content"]["image/jpeg"].is_object());
+}

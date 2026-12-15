@@ -4920,6 +4920,71 @@
         ]
       }
     },
+    "/v1/devices/{id}/snapshot": {
+      "get": {
+        "operationId": "camera_snapshot",
+        "parameters": [
+          {
+            "description": "Camera device id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Current JPEG still, at most 4 MiB",
+            "headers": {
+              "Cache-Control": {
+                "description": "no-store",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Camera or still unavailable to this caller"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "home"
+        ]
+      }
+    },
     "/v1/events": {
       "get": {
         "operationId": "stream_events",

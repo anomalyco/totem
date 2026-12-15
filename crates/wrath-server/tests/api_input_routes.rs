@@ -24,6 +24,7 @@ struct Reply {
     status: u16,
     head: String,
     body: Value,
+    bytes: Vec<u8>,
 }
 
 /// Sends raw bytes and reads the whole answer.
@@ -41,7 +42,8 @@ async fn raw(addr: SocketAddr, request: &[u8]) -> Reply {
     } else {
         rest
     };
-    Reply { status, head, body: serde_json::from_str(&body).unwrap_or(Value::Null) }
+    Reply { status, head, body: serde_json::from_str(&body).unwrap_or(Value::Null),
+        bytes: bytes.get(split + 4..).unwrap_or_default().to_vec() }
 }
 
 async fn send(addr: SocketAddr, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> Reply {
@@ -188,7 +190,8 @@ async fn start() -> Hub {
     let addr = listener.local_addr().unwrap();
     let server = ServerAdapter::with_listener(listener)
         .unwrap()
-        .with_rooms(store as Arc<dyn RoomsStore>);
+        .with_rooms(store as Arc<dyn RoomsStore>)
+        .with_snapshots(Arc::new(Frames));
     let supervisor = Supervisor::new(Arc::clone(&bus));
     supervisor.start_root_adapter(Arc::new(server)).unwrap();
     let hub = Hub { supervisor, addr, root: token_for(&bus, &root), guest: token_for(&bus, &guest),
@@ -417,4 +420,58 @@ async fn scoped_statistics_check_visibility_and_span_before_recorder_access() {
     assert!(!hidden.body.to_string().contains("/helpers/only"));
     let disabled = send(hub.addr, "POST", route, Some(&hub.root), Some(body)).await;
     assert_eq!(disabled.body["error"]["code"], "recorder_disabled");
+}
+
+#[tokio::test]
+async fn snapshots_check_tokens_and_hide_non_cameras() {
+    let hub = start().await;
+    let route = format!("/v1/devices/{}/snapshot", hub.id_of("/helpers/only"));
+    assert_eq!(send(hub.addr, "GET", &route, None, None).await.status, 401);
+    assert_eq!(send(hub.addr, "GET", &route, Some(&hub.root), None).await.status, 404);
+}
+
+struct Frames;
+
+#[async_trait]
+impl wrath_server::SnapshotFetcher for Frames {
+    async fn fetch(&self, fact: &Event) -> Option<Vec<u8>> {
+        assert_eq!(fact.emitter.as_str(), OWNER);
+        Some(match fact.payload["frame"].as_str()? {
+            "bad" => b"not a JPEG".to_vec(),
+            "large" => {
+                let mut bytes = vec![0; wrath_server::MAX_SNAPSHOT_BYTES + 1];
+                bytes[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
+                bytes[wrath_server::MAX_SNAPSHOT_BYTES - 1..].copy_from_slice(&[0xff, 0xd9]);
+                bytes
+            }
+            _ => vec![0xff, 0xd8, 0xff, 0xe0, 0, 2, 0xff, 0xd9],
+        })
+    }
+}
+
+#[tokio::test]
+async fn snapshots_require_receive_and_return_only_bounded_private_jpegs() {
+    let hub = start().await;
+    let schema = SchemaName::parse("camera.snapshot@1").unwrap();
+    hub.bus.schemas().register(Schema::new(schema.clone(), json!({})).with_retained(true)).unwrap();
+    let path = Path::new("/helpers/camera").unwrap();
+    let owner = PrincipalId::new(OWNER).unwrap();
+    let id = hub.bus.paths().register_owned(path.clone(), vec![schema.clone(), SchemaName::parse("switch@1").unwrap()], vec![], owner.clone()).unwrap();
+    let route = format!("/v1/devices/{}/snapshot", id.id);
+    let limited = hub.bus.grants().mint_stream_token(&PrincipalId::root(), GrantTarget::Thing(id),
+        SchemaPattern::Exact(SchemaName::parse("switch@1").unwrap()), 600).unwrap().encode_bearer().unwrap();
+    assert_eq!(send(hub.addr, "GET", &route, Some(&hub.root), None).await.status, 404);
+    for frame in ["bad", "large", "valid"] {
+        hub.bus.emit(Event::fact(id, path.clone(), schema.clone(), json!({"frame":frame}), owner.clone(), Origin::Adapter)).unwrap();
+        assert_eq!(send(hub.addr, "GET", &route, Some(&limited), None).await.status, 404);
+        let reply = send(hub.addr, "GET", &route, Some(&hub.root), None).await;
+        if frame == "valid" {
+            assert_eq!(reply.status, 200, "{}", reply.body);
+            assert!(reply.head.to_lowercase().contains("content-type: image/jpeg"));
+            assert!(reply.head.to_lowercase().contains("cache-control: no-store"));
+            assert_eq!(reply.bytes, [0xff, 0xd8, 0xff, 0xe0, 0, 2, 0xff, 0xd9]);
+        } else {
+            assert_eq!(reply.status, 404);
+        }
+    }
 }

@@ -11,7 +11,9 @@ pub mod integration_admin;
 pub mod integrations;
 pub mod listen;
 pub mod rooms;
+mod snapshot;
 mod statistics;
+pub use snapshot::{SnapshotFetcher, MAX_SNAPSHOT_BYTES};
 pub mod ui;
 
 use std::collections::BTreeMap;
@@ -429,6 +431,7 @@ fn build_router_inner(
         .route("/v1/grants", get(handle_list_grants))
         .route("/v1/integrations", get(handle_list_integrations))
         .route("/v1/devices", get(handle_list_devices))
+        .route("/v1/devices/{id}/snapshot", get(snapshot::handle))
         .route("/v1/statistics", post(statistics::handle))
         .route("/v1/rooms", get(handle_list_rooms))
         .route("/v1/approvals", get(handle_list_approvals).post(handle_request_approval))
@@ -461,6 +464,7 @@ pub struct ServerAdapter {
     integration_admin: Option<Arc<dyn IntegrationAdmin>>,
     rooms: Option<Arc<dyn RoomsStore>>,
     error_logs: Option<Arc<dyn ErrorLogAdmin>>,
+    snapshots: Option<Arc<dyn SnapshotFetcher>>,
     serve_limits: ServeLimits,
     host_policy: HostPolicy,
 }
@@ -480,6 +484,7 @@ impl ServerAdapter {
             integration_admin: None,
             rooms: None,
             error_logs: None,
+            snapshots: None,
             serve_limits: ServeLimits::default(),
             host_policy: HostPolicy::loopback_only(),
         }
@@ -500,6 +505,7 @@ impl ServerAdapter {
             integration_admin: None,
             rooms: None,
             error_logs: None,
+            snapshots: None,
             serve_limits: ServeLimits::default(),
             host_policy: HostPolicy::loopback_only(),
         })
@@ -528,6 +534,12 @@ impl ServerAdapter {
     /// Keeps rooms, where devices were put and their names in `rooms`.
     pub fn with_rooms(mut self, rooms: Arc<dyn RoomsStore>) -> Self {
         self.rooms = Some(rooms);
+        self
+    }
+
+    /// Connects the camera route to the hub's snapshot transport.
+    pub fn with_snapshots(mut self, fetcher: Arc<dyn SnapshotFetcher>) -> Self {
+        self.snapshots = Some(fetcher);
         self
     }
 
@@ -606,6 +618,10 @@ impl Adapter for ServerAdapter {
             self.error_logs.clone(),
         );
         let stopped = async move { let _ = shutdown.wait_for(|stop| *stop).await; };
+        let app = match &self.snapshots {
+            Some(fetcher) => app.layer(axum::Extension(fetcher.clone())),
+            None => app,
+        };
         let result = serve(listener, app, self.host_policy.clone(), self.serve_limits, stopped).await;
         approvals.await.map_err(|e| CoreError::Adapter(e.to_string()))?;
         if let Some(writer) = writer {

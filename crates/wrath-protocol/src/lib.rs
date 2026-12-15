@@ -627,6 +627,19 @@ mod openapi_paths {
     pub fn list_devices() {}
 
     #[utoipa::path(
+        get, path = "/v1/devices/{id}/snapshot", tag = "home",
+        params(("id" = Uuid, Path, description = "Camera device id")),
+        security(("bearer_capability" = [])),
+        responses(
+            (status = 200, description = "Current JPEG still, at most 4 MiB", body = inline(String),
+                content_type = "image/jpeg", headers(("Cache-Control" = String, description = "no-store"))),
+            (status = 401, description = "Missing, expired or revoked access token", body = ApiErrorEnvelope),
+            (status = 404, description = "Camera or still unavailable to this caller", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn camera_snapshot() {}
+
+    #[utoipa::path(
         post, path = "/v1/statistics", tag = "home",
         security(("bearer_capability" = [])),
         request_body = DeviceStatisticsRequest,
@@ -868,6 +881,7 @@ impl Modify for BearerSecurityAddon {
         openapi_paths::get_health,
         openapi_paths::list_integrations,
         openapi_paths::list_devices,
+        openapi_paths::camera_snapshot,
         openapi_paths::device_statistics,
         openapi_paths::list_rooms,
         rooms::paths::create_room,
