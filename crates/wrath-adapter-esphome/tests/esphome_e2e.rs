@@ -1210,20 +1210,14 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
         second.expect("the second command is answered");
         assert!(wait_for(|| node.command_count() >= before + 2).await);
         let device_now = last_switch_command(&node).state;
-        // The node's push after its last command is published at some point; nothing older may
-        // follow it.
-        let mut states = Vec::new();
-        loop {
-            let fact = harness
-                .next_fact_matching(SWITCH_PATH, schemas::switch(), Duration::from_secs(4))
-                .await
-                .unwrap_or_else(|_| panic!("round {round}: the node's word {device_now} was never published: {states:?}"));
-            states.push(fact.payload["on"].clone());
-            if fact.payload["on"] == json!(device_now) {
-                break;
-            }
-        }
-        states.extend(queued_switch_states(&harness, SWITCH_PATH).await);
+        // An optimistic confirmation can match the final state before either push arrives.
+        // The node sends this marker on the same stream after both switch replies.
+        assert!(node.push_binary_sensor(5, round % 2 == 0));
+        harness
+            .next_fact_matching(MOTION_PATH, schemas::occupancy(), Duration::from_secs(4))
+            .await
+            .expect("the reader passed both switch replies");
+        let states = queued_switch_states(&harness, SWITCH_PATH).await;
         assert_eq!(
             states.last(),
             Some(&json!(device_now)),
