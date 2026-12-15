@@ -13,7 +13,7 @@
 //! the problem is about one setting of an integration.
 
 use serde_json::{json, Value};
-use wrath_client::ClientError;
+use wrath_client::{error::TransportCause, ClientError};
 
 /// The exit codes `wrath` documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,26 +121,22 @@ pub fn one_document(printed: &[u8], problem: Option<&Problem>) -> Vec<u8> {
 pub const SIGN_IN_HINT: &str = "On the hub's machine, run `wrathd token` to see the access \
      token, then pass it with --token or set WRATH_TOKEN.";
 
+fn transport_problem(cause: TransportCause, url: &str) -> Problem {
+    let code = if cause == TransportCause::Timeout { "hub_timeout" } else { "hub_unreachable" };
+    let mut message = cause.message(url);
+    if cause == TransportCause::Other {
+        message.push_str(" Start it with `wrathd`, or pass --url if it runs somewhere else.");
+    }
+    Problem::new(Exit::Unreachable, code, message)
+}
+
 /// Turns a client error into a problem for the hub at `url`. `token_note` explains why the
 /// hub's own token could not be used, when that is known.
 pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Problem {
     match err {
-        ClientError::Transport(inner) if inner.is_timeout() => Problem::new(
-            Exit::Unreachable,
-            "hub_timeout",
-            format!(
-                "The hub at {url} did not answer in time. Check that wrathd is running and that \
-                 this machine can reach it."
-            ),
-        ),
-        ClientError::Transport(_) | ClientError::Timeout(_) => Problem::new(
-            Exit::Unreachable,
-            "hub_unreachable",
-            format!(
-                "Can't reach the hub at {url}. Is wrathd running? Start it with `wrathd`, or pass \
-                 --url if it runs somewhere else."
-            ),
-        ),
+        ClientError::Transport(_) | ClientError::Timeout(_) => {
+            transport_problem(err.transport_cause().unwrap_or(TransportCause::Other), url)
+        }
         ClientError::MissingToken => {
             let note = token_note.map(|n| format!("{n} ")).unwrap_or_default();
             Problem::new(
@@ -299,6 +295,27 @@ fn sentence(message: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_causes_point_to_the_right_next_step() {
+        let url = "http://hub.local:8787";
+        let cause = TransportCause::HostUnreachable { os_code: Some(65) };
+        let route = transport_problem(cause, url);
+        assert_eq!(route.exit_code(), 3);
+        assert_eq!(route.code, "hub_unreachable");
+        assert!(route.message.contains("no route to host"));
+        assert!(route.message.contains("errno 65"));
+        assert!(route.message.contains("System Settings > Privacy & Security > Local Network"));
+        for local in ["http://localhost", "http://127.0.0.1", "http://[::1]", "https://hub.example"] {
+            assert!(!transport_problem(cause, local).message.contains("Local Network"));
+        }
+        let refused = transport_problem(TransportCause::ConnectionRefused, url);
+        assert!(refused.message.contains("nothing is listening"));
+        assert!(refused.message.contains(url) && refused.message.contains("wrathd"));
+        let dns = transport_problem(TransportCause::DnsFailed, url);
+        assert!(dns.message.contains("resolve") && dns.message.contains("hostname"));
+        assert_eq!(transport_problem(TransportCause::Timeout, url).code, "hub_timeout");
+    }
 
     #[test]
     fn a_json_run_prints_one_document_whatever_happened() {
