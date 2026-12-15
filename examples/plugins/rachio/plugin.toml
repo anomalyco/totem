@@ -1,0 +1,25 @@
+id = "rachio"
+name = "Rachio"
+category = "other"
+summary = "Water a sprinkler zone for up to 30 minutes or stop all watering on its controller."
+
+[http]
+base_url = "https://api.rach.io/1/public"
+auth = { scheme = "bearer", secret = "secret://api_key" }
+
+[discovery]
+probe = "/person/info"
+every_secs = 900
+
+[poll]
+every_secs = 90
+
+[profiles]
+zone = ["valve"]
+
+[[fields]]
+key = "api_key"
+label = "Rachio API key"
+kind = "secret"
+required = true
+help = "In the Rachio app, open Profile and copy your API key."

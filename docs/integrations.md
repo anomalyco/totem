@@ -938,6 +938,35 @@ minute after Ring records it. Battery level and whether the doorbell is online a
 motion from it, and a press is passed on either way. There is no video, and nothing on the
 doorbell can be changed from the hub.
 
+### Wi-Fi locks, sprinklers and vehicles
+
+Enable the hub's vault, run `wrath plugins install examples/plugins/<id>` from the repository
+with one of the IDs below, then add the integration in **Settings > Integrations**. These
+plugins have been tested against simulated services only. The hub treats locks and irrigation
+valves as **Critical**. Family members need approval to operate them.
+
+- [August and Yale Access](../examples/plugins/august-yale/) (`august-yale`): enter the
+  access token and API key for the [US August service](https://nolanbrown.medium.com/august-lock-rest-apis-the-basics-7ec7f31e7874).
+  Lock or unlock a door and check its battery. DoorSense reports open or closed separately
+  from the bolt.
+- [Schlage Encode](../examples/plugins/schlage/) (`schlage`): enter an Allegion access token
+  and API key for [Encode Wi-Fi locks](https://community.home-assistant.io/t/schlage-encode-wifi/108826?page=3).
+  Lock or unlock a door and check its battery. Both lock plugins use unofficial interfaces
+  that can change. Replace expired access tokens in Settings.
+- [Rachio](../examples/plugins/rachio/) (`rachio`): enter your [Rachio API key](https://rachio.readme.io/reference/authentication).
+  Each zone has a valve. A run defaults to 10 minutes. Set `set_duration_secs` to a positive
+  number of whole seconds, capped at 1,800. Disabled zones cannot start.
+  **Stopping any zone stops all watering on its controller.**
+- [Tesla](../examples/plugins/tesla/) (`tesla`): enter your North American Fleet API client ID
+  and a refresh token from [Tesla's browser authorization flow](https://developer.tesla.com/docs/fleet-api/authentication/third-party-tokens).
+  Tesla requires a browser redirect, which the vault's direct PKCE S256 sign-in cannot handle.
+  Authorize your app once. The vault rotates the token. Request `openid`,
+  `offline_access`, `vehicle_device_data`, `vehicle_cmds` and `vehicle_charging_cmds`.
+  Check the locks, charge level and cabin temperature. The switch starts or stops charging.
+  Lock and charging commands work only on vehicles that accept direct REST commands.
+  The plugin cannot [sign vehicle commands](https://developer.tesla.com/docs/fleet-api/endpoints/vehicle-commands).
+  Fleet API calls can incur charges. The plugin polls every five minutes and never sends a wake command.
+
 ### Genie Aladdin Connect
 
 `[aladdin]`. Connects to Genie garage door openers through the Aladdin Connect cloud service.

@@ -1,0 +1,37 @@
+id = "tesla"
+name = "Tesla"
+category = "energy"
+summary = "Read charge and cabin temperature, control charging and lock or unlock the vehicle."
+
+[http]
+base_url = "https://fleet-api.prd.na.vn.cloud.tesla.com"
+
+[http.auth]
+scheme = "oauth2"
+token_url = "https://fleet-auth.prd.vn.cloud.tesla.com/oauth2/v3/token"
+token_auth = "body"
+client_id = "field://client_id"
+secret = "secret://refresh_token"
+
+[discovery]
+probe = "/api/1/vehicles"
+every_secs = 1800
+
+[poll]
+every_secs = 300
+
+[profiles]
+vehicle = ["lock", "switch", "battery", "temperature"]
+
+[[fields]]
+key = "client_id"
+label = "Fleet API client ID"
+kind = "text"
+required = true
+
+[[fields]]
+key = "refresh_token"
+label = "Fleet API refresh token"
+kind = "secret"
+required = true
+help = "Authorize your North American Fleet API app with offline access. The vault keeps the rotated refresh token."

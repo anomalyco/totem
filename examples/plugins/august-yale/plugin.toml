@@ -1,0 +1,30 @@
+id = "august-yale"
+name = "August and Yale Access"
+category = "security"
+summary = "Check Wi-Fi locks, DoorSense and battery level, and lock or unlock a door."
+
+[http]
+base_url = "https://api-production.august.com"
+headers = { x-august-access-token = "secret://access_token", x-august-api-key = "secret://api_key", Accept-Version = "0.0.1" }
+
+[discovery]
+probe = "/users/locks/mine"
+every_secs = 900
+
+[poll]
+every_secs = 60
+
+[profiles]
+lock = ["lock", "contact", "battery"]
+
+[[fields]]
+key = "access_token"
+label = "Access token"
+kind = "secret"
+required = true
+
+[[fields]]
+key = "api_key"
+label = "August API key"
+kind = "secret"
+required = true

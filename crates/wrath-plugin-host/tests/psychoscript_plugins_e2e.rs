@@ -502,18 +502,20 @@ async fn listen(router: Router) -> u16 {
     port
 }
 
-fn vault_broker(plugin: &str, secret: &str, value: &str) -> Arc<EgressBroker> {
+fn vault_broker(plugin: &str, secrets: &[(&str, &str)]) -> Arc<EgressBroker> {
     let store = Arc::new(VaultStore::in_memory());
-    store
-        .put(SecretEntry::new(
-            PrincipalId::new(format!("/adapters/{plugin}")).unwrap(),
-            secret,
-            vec!["127.0.0.1".to_string()],
-            SecretKind::StaticToken,
-            SecretValue::from_utf8(value),
-            None,
-        ))
-        .unwrap();
+    for &(secret, value) in secrets {
+        store
+            .put(SecretEntry::new(
+                PrincipalId::new(format!("/adapters/{plugin}")).unwrap(),
+                secret,
+                vec!["127.0.0.1".to_string()],
+                SecretKind::StaticToken,
+                SecretValue::from_utf8(value),
+                None,
+            ))
+            .unwrap();
+    }
     Arc::new(EgressBroker::new(store))
 }
 
@@ -586,7 +588,7 @@ async fn shelly_answers_digest_on_the_hub_reads_once_per_tick_and_its_shutter_wa
         &[("[http]\nauth", &format!("[http]\nport = {port}\nauth"))],
     );
     let transport = Arc::new(HostTransport::http(
-        vault_broker("shelly", "password", PASSWORD),
+        vault_broker("shelly", &[("password", PASSWORD)]),
         loaded.derived.adapter_manifest("0.1.0"),
         loaded.derived.egress_options(),
     ));
@@ -719,7 +721,7 @@ async fn nuki_gets_its_token_from_the_vault_on_a_non_80_port_and_a_lock_waits_fo
         Some("secret://token")
     );
     let transport = Arc::new(HostTransport::http(
-        vault_broker("nuki", "token", TOKEN),
+        vault_broker("nuki", &[("token", TOKEN)]),
         loaded.derived.adapter_manifest("0.1.0"),
         loaded.derived.egress_options(),
     ));
@@ -903,7 +905,7 @@ async fn govee_gets_its_api_key_header_from_the_vault_and_answers_from_the_comma
     }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let transport = Arc::new(ToFakeCloud {
-        broker: vault_broker("govee-cloud", "api_key", API_KEY),
+        broker: vault_broker("govee-cloud", &[("api_key", API_KEY)]),
         manifest,
         options: EgressOptions::plugin(None, true),
         port,
@@ -1543,4 +1545,513 @@ async fn a_ring_doorbell_that_came_back_is_heard_before_the_device_list_is_read_
         .expect("a press was held back by what the device list said earlier");
     assert_eq!(press.payload, json!({"action":"press"}));
     assert_eq!(next("motion@1").await.unwrap().payload["detected"], false);
+}
+
+// The test owns the next read reply. The server records what reached the wire after vault
+// injection. No command can pass on its acknowledgement alone: each needs a second GET.
+struct DeviceCloud {
+    harness: wrath_adapter_sdk::testing::TestHarness,
+    member: PrincipalId,
+    ticks: wrath_plugin_host::TickHandle,
+    reply: tokio::sync::watch::Sender<String>,
+    calls: tokio::sync::mpsc::Receiver<(String, Value)>,
+    path: &'static str,
+    poll: &'static str,
+}
+
+impl DeviceCloud {
+    async fn start(
+        id: &'static str,
+        host: &str,
+        path: &'static str,
+        poll: &'static str,
+        discovery: Value,
+    ) -> Self {
+        use axum::body::Bytes;
+        use axum::http::{Method, Uri};
+        use wrath_adapter_vault::OAuthCredential;
+        use wrath_plugin_host::manifest::OAUTH_ACCESS;
+
+        let production = load_plugin(&example(id), None).unwrap();
+        let rules: Vec<_> = production
+            .derived
+            .capabilities
+            .iter()
+            .filter_map(|cap| match cap {
+                SandboxCapability::Egress(rule) => Some(rule),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rules,
+            [&EgressRule::HostPattern {
+                hosts: vec![host.into()]
+            }]
+        );
+        let (reply, response) = tokio::sync::watch::channel(discovery.to_string());
+        let (record, calls) = tokio::sync::mpsc::channel(16);
+        let api = move |method: Method, uri: Uri, headers: HeaderMap, bytes: Bytes| {
+            let record = record.clone();
+            let response = response.clone();
+            async move {
+                match id {
+                    "august-yale" => {
+                        assert_eq!(headers["x-august-access-token"], "test-access");
+                        assert_eq!(headers["x-august-api-key"], "test-key");
+                        assert_eq!(headers["accept-version"], "0.0.1");
+                    }
+                    "rachio" => assert_eq!(headers["authorization"], "Bearer test-key"),
+                    "schlage" => {
+                        assert_eq!(headers["x-api-key"], "test-key");
+                        assert_eq!(headers["authorization"], "Bearer test-access");
+                    }
+                    "tesla" => assert_eq!(headers["authorization"], "Bearer test-access"),
+                    _ => unreachable!(),
+                }
+                let body = if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    assert_eq!(headers["content-type"], "application/json");
+                    serde_json::from_slice(&bytes).unwrap()
+                };
+                record
+                    .send((format!("{method} {uri}"), body))
+                    .await
+                    .unwrap();
+                match (method, uri.path()) {
+                    (Method::GET, "/1/public/person/info") => json!({"id":"account"}).to_string(),
+                    (Method::GET, _) => response.borrow().clone(),
+                    _ => "{}".into(),
+                }
+            }
+        };
+        async fn token(axum::Form(form): axum::Form<HashMap<String, String>>) -> Json<Value> {
+            assert_eq!(form["grant_type"], "refresh_token");
+            assert_eq!(form["client_id"], "test-client");
+            assert_eq!(form["refresh_token"], "test-initial");
+            Json(json!({
+                "access_token":"test-access", "refresh_token":"test-rotated", "expires_in":3600
+            }))
+        }
+        let router = Router::new()
+            .fallback(api)
+            .route("/oauth2/v3/token", post(token));
+        let origin = format!("http://127.0.0.1:{}", listen(router).await);
+        let base = format!("https://{host}");
+        let mut edits = vec![(base.as_str(), origin.as_str())];
+        if id == "tesla" {
+            edits.push(("https://fleet-auth.prd.vn.cloud.tesla.com", &origin));
+        }
+        let loaded = load_with(id, &edits);
+        let derived = &loaded.derived;
+        let broker = if let Some(plan) = &derived.http.oauth {
+            assert_eq!(plan.token_url, format!("{origin}/oauth2/v3/token"));
+            let broker = Arc::new(EgressBroker::with_http_oauth(Arc::new(
+                VaultStore::in_memory(),
+            )));
+            assert_eq!(plan.refresh_token.as_deref(), Some("refresh_token"));
+            broker
+                .oauth()
+                .store_credential(
+                    derived.principal(),
+                    OAUTH_ACCESS,
+                    OAuthCredential {
+                        token_url: plan.token_url.clone(),
+                        token_auth: plan.token_auth,
+                        client_id: "test-client".into(),
+                        client_secret: None,
+                        pkce_bootstrap: None,
+                        refresh_token: Some(SecretValue::from_utf8("test-initial")),
+                        access_token: SecretValue::new(Vec::new()),
+                        allowed_hosts: vec!["127.0.0.1".into()],
+                        expires_at: None,
+                        scopes: vec![],
+                    },
+                )
+                .unwrap();
+            broker
+        } else if id == "rachio" {
+            vault_broker(id, &[("api_key", "test-key")])
+        } else {
+            vault_broker(
+                id,
+                &[("api_key", "test-key"), ("access_token", "test-access")],
+            )
+        };
+        let transport = HostTransport::http(
+            broker.clone(),
+            derived.adapter_manifest("0.1.0"),
+            derived.egress_options(),
+        );
+        let (adapter, ticks) = PluginAdapter::new(
+            derived.clone(),
+            "0.1.0",
+            loaded.codec,
+            Arc::new(transport),
+            Arc::new(MemoryKv::new()),
+            vec![],
+        )
+        .unwrap()
+        .with_clock(hub::clock())
+        .with_manual_ticks();
+        let harness = hub::hub();
+        harness
+            .register_schema(wrath_adapter_sdk::schemas::contact_schema())
+            .unwrap();
+        harness
+            .register_schema(wrath_adapter_sdk::schemas::valve_schema())
+            .unwrap();
+        harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+        ticks.tick().await;
+        if id == "tesla" {
+            let stored = broker
+                .oauth()
+                .load_persisted_bundle(&derived.principal(), OAUTH_ACCESS)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.refresh_token.as_ref().unwrap().as_str().unwrap(),
+                "test-rotated"
+            );
+        }
+        let member = hub::family_member(&harness, &format!("/{id}"));
+        Self {
+            harness,
+            member,
+            ticks,
+            reply,
+            calls,
+            path,
+            poll,
+        }
+    }
+
+    fn expect(&mut self, request: &str, body: Value) {
+        assert_eq!(self.calls.try_recv().unwrap(), (request.to_owned(), body));
+    }
+
+    async fn read(&mut self, reply: Value) {
+        self.reply.send_replace(reply.to_string());
+        self.ticks.tick().await;
+        self.expect(self.poll, Value::Null);
+        assert!(self.calls.is_empty());
+    }
+
+    async fn fact(&self, schema: &str, expected: Value) {
+        let event = self
+            .harness
+            .next_fact_matching(self.path, hub::schema(schema), WAIT)
+            .await
+            .unwrap();
+        assert_eq!(event.payload, expected);
+    }
+
+    async fn command(
+        &mut self,
+        schema: &str,
+        payload: Value,
+        request: &str,
+        body: Value,
+        read_back: Value,
+    ) -> Value {
+        self.reply.send_replace(read_back.to_string());
+        let schema = hub::schema(schema);
+        let answer = if schema == hub::schema("switch@1") {
+            self.harness
+                .request(self.path, schema.clone(), payload)
+                .await
+                .unwrap()
+        } else {
+            let pending = self
+                .harness
+                .assert_ask_required(&self.member, self.path, schema.clone(), payload)
+                .await;
+            assert!(self.calls.is_empty(), "no write until approved");
+            pending.approve().await.unwrap()
+        };
+        assert_eq!(answer.schema, schema, "{:?}", answer.payload);
+        self.expect(request, body);
+        self.expect(self.poll, Value::Null);
+        assert!(self.calls.is_empty());
+        answer.payload
+    }
+
+    async fn malformed_poll(&mut self) {
+        self.reply.send_replace("{".into());
+        self.ticks.tick().await;
+        self.expect(self.poll, Value::Null);
+        self.ticks.tick().await; // The host backs off for one tick after a parse error.
+        self.read(json!({"error":"missing data"})).await;
+    }
+}
+
+#[tokio::test]
+async fn august_yale_reports_doorsense_independently_of_the_bolt() {
+    let mut api = DeviceCloud::start(
+        "august-yale",
+        "api-production.august.com",
+        "/august-yale/front",
+        "GET /locks/front",
+        json!({"front":{"LockName":"Front"}, "../bad":{"LockName":"Invalid"}}),
+    )
+    .await;
+    api.expect("GET /users/locks/mine", Value::Null);
+    api.malformed_poll().await;
+    api.read(json!({"LockStatus":{"status":"jammed","doorState":"open"}, "battery":0.735}))
+        .await;
+    api.fact("lock@1", json!({"locked":false, "state":"jammed"}))
+        .await;
+    api.fact("contact@1", json!({"open":true})).await;
+    api.fact("battery@1", json!({"level":74})).await;
+    for (locked, state, action) in [(true, "locked", "lock"), (false, "unlocked", "unlock")] {
+        let answer = api
+            .command(
+                "lock@1",
+                json!({"locked":locked}),
+                &format!("PUT /remoteoperate/front/{action}"),
+                Value::Null,
+                json!({"LockStatus":{"status":state,"doorState":"closed"}}),
+            )
+            .await;
+        assert_eq!(answer, json!({"locked":locked,"state":state}));
+    }
+    api.fact("contact@1", json!({"open":false})).await;
+}
+
+#[tokio::test]
+async fn schlage_updates_only_the_requested_lock() {
+    let locks = |state| {
+        json!([
+            {"deviceId":"other","attributes":{"lockState":1}},
+            {"deviceId":"door:a","name":"Door","attributes":{"lockState":state,"batteryLevel":0}}
+        ])
+    };
+    let mut api = DeviceCloud::start(
+        "schlage",
+        "api.allegion.yonomi.cloud",
+        "/schlage/door-a",
+        "GET /v1/devices?archetype=lock",
+        locks(2),
+    )
+    .await;
+    api.expect(api.poll, Value::Null);
+    api.malformed_poll().await;
+    api.read(locks(2)).await;
+    api.fact("lock@1", json!({"locked":false,"state":"jammed"}))
+        .await;
+    api.fact("battery@1", json!({"level":0})).await;
+    for (locked, value) in [(true, 1), (false, 0)] {
+        let answer = api
+            .command(
+                "lock@1",
+                json!({"locked":locked}),
+                "PUT /v1/devices/door%3Aa",
+                json!({"attributes":{"lockState":value}}),
+                locks(value),
+            )
+            .await;
+        assert_eq!(answer["locked"], locked);
+    }
+}
+
+#[tokio::test]
+async fn rachio_shares_the_schedule_and_stops_the_controller() {
+    let mut api = DeviceCloud::start(
+        "rachio",
+        "api.rach.io",
+        "/rachio/lawn",
+        "GET /1/public/device/garden/current_schedule",
+        json!({"id":"account", "devices":[{"id":"garden","on":true,"zones":[
+            {"id":"lawn","enabled":true},{"id":"beds","enabled":false}
+        ]}]}),
+    )
+    .await;
+    api.expect("GET /1/public/person/info", Value::Null);
+    api.expect("GET /1/public/person/account", Value::Null);
+    api.malformed_poll().await;
+    api.read(json!({})).await;
+    api.fact(
+        "valve@1",
+        json!({
+            "active":false, "in_use":false, "on":false, "disabled":false, "valve_type":"irrigation"
+        }),
+    )
+    .await;
+    let disabled = api
+        .harness
+        .next_fact_matching("/rachio/beds", hub::schema("valve@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(disabled.payload["disabled"], true);
+    let refused = api
+        .harness
+        .assert_ask_required(
+            &api.member,
+            "/rachio/beds",
+            hub::schema("valve@1"),
+            json!({"active":true}),
+        )
+        .await
+        .approve()
+        .await
+        .unwrap();
+    assert_eq!(refused.payload["code"], "unsupported_capability");
+    assert!(api.calls.is_empty());
+    for (payload, seconds) in [
+        (json!({"active":true}), 600),
+        (json!({"active":true,"set_duration":45}), 45),
+        (json!({"on":true,"set_duration_secs":3600}), 1800),
+    ] {
+        let opening = api
+            .command(
+                "valve@1",
+                payload,
+                "PUT /1/public/zone/start",
+                json!({"id":"lawn","duration":seconds}),
+                json!({"deviceId":"garden","zoneId":"lawn"}),
+            )
+            .await;
+        assert_eq!(opening["in_use"], true);
+        let closing = api
+            .command(
+                "valve@1",
+                json!({"active":false}),
+                "PUT /1/public/device/stop_water",
+                json!({"id":"garden"}),
+                json!({}),
+            )
+            .await;
+        assert_eq!(closing["active"], false);
+    }
+}
+
+#[tokio::test]
+async fn tesla_uses_fleet_oauth_and_distinguishes_charging_from_door_commands() {
+    let poll = concat!(
+        "GET /api/1/vehicles/AAAAAAAAAAAAAAAAA/vehicle_data",
+        "?endpoints=vehicle_state%3Bcharge_state%3Bclimate_state"
+    );
+    let mut api = DeviceCloud::start(
+        "tesla",
+        "fleet-api.prd.na.vn.cloud.tesla.com",
+        "/tesla/d-101",
+        poll,
+        json!({"response":[{"id_s":"101","vin":"AAAAAAAAAAAAAAAAA","display_name":"Vehicle"}]}),
+    )
+    .await;
+    api.expect("GET /api/1/vehicles", Value::Null);
+    api.malformed_poll().await;
+    let state = |locked, charging| {
+        json!({"response":{
+            "vehicle_state":{"locked":locked},
+            "charge_state":{"charging_state":charging,"battery_level":100},
+            "climate_state":{"inside_temp":19.5}
+        }})
+    };
+    api.read(state(false, "Stopped")).await;
+    api.fact("lock@1", json!({"locked":false,"state":"unlocked"}))
+        .await;
+    api.fact("switch@1", json!({"on":false})).await;
+    api.fact("battery@1", json!({"level":100})).await;
+    api.fact("temperature@1", json!({"celsius":19.5})).await;
+    for (schema, key, value, action, after) in [
+        (
+            "lock@1",
+            "locked",
+            true,
+            "door_lock",
+            state(true, "Stopped"),
+        ),
+        (
+            "lock@1",
+            "locked",
+            false,
+            "door_unlock",
+            state(false, "Stopped"),
+        ),
+        (
+            "switch@1",
+            "on",
+            true,
+            "charge_start",
+            state(false, "Charging"),
+        ),
+        (
+            "switch@1",
+            "on",
+            false,
+            "charge_stop",
+            state(false, "Stopped"),
+        ),
+    ] {
+        let request = format!("POST /api/1/vehicles/AAAAAAAAAAAAAAAAA/command/{action}");
+        let answer = api
+            .command(schema, json!({key:value}), &request, json!({}), after)
+            .await;
+        assert_eq!(answer[key], value);
+    }
+}
+
+#[test]
+fn incomplete_readings_and_invalid_commands_never_imply_an_action() {
+    use wrath_plugin_host::codec::CodecError;
+
+    let ctx = CodecContext {
+        now_ms: 0,
+        random_seed: 0,
+    };
+    for (id, dev, reply, name, bad) in [
+        (
+            "august-yale",
+            sample_device("lock", "front", Value::Null),
+            json!({"LockStatus":{"status":"unknown","doorState":"ajar"},"battery":-1}),
+            "lock",
+            json!({"locked":"false"}),
+        ),
+        (
+            "schlage",
+            sample_device("lock", "front", Value::Null),
+            json!([null, {"deviceId":"front","attributes":{"lockState":3,"batteryLevel":101}}]),
+            "lock",
+            json!({}),
+        ),
+        (
+            "rachio",
+            sample_device(
+                "zone",
+                "lawn",
+                json!({"controller":"garden","enabled":true}),
+            ),
+            json!({"deviceId":"other","zoneId":"lawn"}),
+            "valve",
+            json!({"active":true,"set_duration_secs":0}),
+        ),
+        (
+            "tesla",
+            sample_device("vehicle", "101", json!({"vin":"AAAAAAAAAAAAAAAAA"})),
+            json!({"response":{"charge_state":{"charging_state":"Unknown","battery_level":-1},
+                "vehicle_state":{"locked":0},"climate_state":{"inside_temp":null}}}),
+            "switch",
+            json!({"on":1}),
+        ),
+    ] {
+        let codec = load_plugin(&example(id), None).unwrap().codec;
+        assert!(codec.identify(b"null", &ctx).unwrap().is_empty(), "{id}");
+        let facts = codec
+            .decode_state(&dev, reply.to_string().as_bytes(), &ctx)
+            .unwrap();
+        assert!(facts.is_empty(), "{id}: {facts:?}");
+        let command = Command {
+            current: None,
+            trait_name: name.into(),
+            payload: bad,
+        };
+        assert!(
+            matches!(
+                codec.encode_command(&dev, &command, &ctx),
+                Err(CodecError::Unsupported)
+            ),
+            "{id}"
+        );
+    }
 }
