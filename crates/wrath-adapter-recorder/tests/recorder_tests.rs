@@ -2196,3 +2196,57 @@ async fn m5_scoped_policy_with_empty_lists_returns_zero_events_and_zero_buckets(
 
     supervisor.shutdown_all();
 }
+
+#[tokio::test]
+async fn capture_skips_inventory_chatter_and_keeps_device_history() {
+    let bus = EventBus::new("recorder-inventory");
+    let supervisor = Supervisor::new(bus.clone());
+    let device = principal("/adapters/lights");
+    let caller = principal("/principals/operator");
+    allow_all(&bus, &device);
+    allow_all(&bus, &caller);
+    let names = [
+        "discovery.found@1", "discovery.lost@1", "flow.list.response@1",
+        "scene.list.response@1", "switch@1", "clock.tick@1", "adapter.error@1",
+    ];
+    register_schemas(&bus, &names);
+    let path = p("/lights/lamp");
+    let id = bus.paths().register(
+        path.clone(), names.iter().map(|name| schema(name)).collect(), vec![schema("switch@1")],
+    ).unwrap();
+    let handle = start_recorder(&supervisor, RecorderConfig::new()).unwrap();
+    handle.wait_ready().await.unwrap();
+    let request = || Event::request(
+        id, path.clone(), schema("switch@1"), json!({"on":true}), 1000, caller.clone(), Origin::Adapter,
+    );
+    let rejected = bus.request(request()).await.unwrap();
+    assert!(matches!(rejected.kind, EventKind::Rejection { .. }));
+    let sub = bus.subscribe(Route::new(
+        device.clone(), SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::Thing(id), SchemaPattern::Exact(schema("switch@1"))),
+        DeliveryClass::Latest { capacity: 4 },
+    ));
+    let command = request();
+    let command_id = command.id;
+    let (reply, ()) = tokio::join!(bus.request(command), async {
+        let delivery = sub.recv().await.unwrap();
+        bus.emit(Event::response_to(
+            &delivery.event, schema("switch@1"), json!({"on":true}), device.clone(), Origin::Adapter,
+        )).unwrap();
+    });
+    let reply = reply.unwrap();
+    assert!(matches!(reply.kind, EventKind::Response { .. }));
+    for name in names {
+        bus.emit(Event::fact(id, path.clone(), schema(name), json!({}), device.clone(), Origin::Adapter)).unwrap();
+    }
+    let stopped = handle.stop_watch();
+    supervisor.shutdown_all();
+    stopped.wait(Duration::from_secs(3)).await.unwrap();
+    let rows = handle.recorder().store().query(&RecorderQueryRequest::default()).unwrap().events;
+    for event in [command_id, reply.id, rejected.id] {
+        assert!(rows.iter().any(|row| row.id == event), "missing {event}");
+    }
+    let facts: Vec<_> = rows.iter().filter(|row| matches!(row.kind, EventKind::Fact))
+        .map(|row| row.schema.to_string()).collect();
+    assert_eq!(facts, ["switch@1", "clock.tick@1", "adapter.error@1"]);
+}

@@ -340,6 +340,25 @@ impl RecorderConfig {
         self
     }
 
+    // A schema-specific subscription opts in explicitly. Keep clock ticks for
+    // time-triggered replay and all command outcomes, including rejections.
+    fn should_record(&self, event: &Event) -> bool {
+        if self.exclude_self && event.path.is_under(&self.owned_prefix) {
+            return false;
+        }
+        !matches!(self.capture_schema, SchemaPattern::Any)
+            || !matches!(
+                event.schema.as_str(),
+                "discovery.found@1"
+                    | "discovery.lost@1"
+                    | "flow.list.request@1"
+                    | "flow.list.response@1"
+                    | "scene.list.request@1"
+                    | "scene.list.response@1"
+                    | "adapter.health@1"
+            )
+    }
+
     pub fn with_exclude_self(mut self, exclude_self: bool) -> Self {
         self.exclude_self = exclude_self;
         self
@@ -593,8 +612,7 @@ impl Adapter for RecorderAdapter {
                         break;
                     };
                     let ev = delivery.event;
-                    let skip = self.config.exclude_self && ev.path.is_under(&self.config.owned_prefix);
-                    if !skip {
+                    if self.config.should_record(&ev) {
                         let store = Arc::clone(&self.store);
                         let policy = self.config.retention.clone();
                         let ev_id = ev.id;
@@ -681,17 +699,15 @@ impl RecorderAdapter {
             }
             let batch_len = batch.len() as u64;
             let store = Arc::clone(&self.store);
-            let policy = self.config.retention.clone();
-            let exclude_self = self.config.exclude_self;
-            let owned_prefix = self.config.owned_prefix.clone();
+            let config = self.config.clone();
             let written = tokio::task::spawn_blocking(move || {
                 let mut outcomes = Vec::with_capacity(batch.len());
                 for delivery in batch {
                     let ev = &delivery.event;
-                    let outcome = if exclude_self && ev.path.is_under(&owned_prefix) {
-                        Ok(None)
+                    let outcome = if config.should_record(ev) {
+                        store.record(ev, &config.retention, Utc::now()).map(Some)
                     } else {
-                        store.record(ev, &policy, Utc::now()).map(Some)
+                        Ok(None)
                     };
                     outcomes.push((delivery, outcome));
                 }
