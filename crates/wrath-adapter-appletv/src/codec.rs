@@ -147,6 +147,8 @@ pub struct AppleTvState {
     pub last_poll_ok: Option<bool>,
     /// Poll rounds folded so far.
     pub polls: u64,
+    /// Last published summary. Device inputs can change it between poll outcomes.
+    pub last_status: Option<Value>,
 }
 
 /// One now-playing report, already decoded and sanitized.
@@ -392,7 +394,7 @@ impl PureReducer for AppleTvCodec {
             }
         }
         if poll_outcome {
-            if let Some(delta) = status_delta(&next) {
+            if let Some(delta) = status_delta(&mut next) {
                 deltas.push(delta);
             }
         }
@@ -414,11 +416,16 @@ fn device_delta(id: &str, device: &DeviceState) -> Option<ThingDelta> {
 }
 
 /// Builds the upsert for this adapter's own status.
-fn status_delta(state: &AppleTvState) -> Option<ThingDelta> {
+fn status_delta(state: &mut AppleTvState) -> Option<ThingDelta> {
+    let payload = status_payload(state);
+    if state.last_status.as_ref() == Some(&payload) {
+        return None;
+    }
+    state.last_status = Some(payload.clone());
     Some(ThingDelta::Upsert {
         key: status_key().ok()?,
         schemas: status_schemas().ok()?,
-        state: status_payload(state),
+        state: payload,
     })
 }
 
@@ -1162,6 +1169,30 @@ mod tests {
             },
         );
         assert_eq!(state.devices[DEVICE].power, PowerState::Asleep);
+    }
+
+    #[test]
+    fn unchanged_polls_do_not_repeat_status_but_device_changes_do() {
+        let codec = AppleTvCodec::new();
+        let (state, startup) = codec.step(&AppleTvState::default(), AppleTvInput::PollSucceeded);
+        assert_eq!(startup.len(), 1);
+        let (state, repeated) = codec.step(&state, AppleTvInput::PollSucceeded);
+        assert!(repeated.is_empty());
+        assert_eq!(state.polls, 2);
+
+        let (state, _) = codec.step(&state, AppleTvInput::Pairing {
+            device: DEVICE.to_owned(),
+            paired: true,
+        });
+        let (state, changed) = codec.step(&state, AppleTvInput::PollSucceeded);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].key().as_str(), "status");
+        let (state, repeated) = codec.step(&state, AppleTvInput::PollSucceeded);
+        assert!(repeated.is_empty());
+        let (state, failed) = codec.step(&state, AppleTvInput::PollFailed { device: None });
+        assert_eq!(failed.len(), 1);
+        let (_, recovered) = codec.step(&state, AppleTvInput::PollSucceeded);
+        assert_eq!(recovered.len(), 1);
     }
 
     #[test]
