@@ -1140,7 +1140,9 @@ async fn a_command_that_arrives_while_the_grant_rotates_does_not_lose_the_new_gr
     // its answer back, so the new grant exists only in a reply that has not arrived.
     cloud.rotate_slowly.store(true, Ordering::SeqCst);
     let poll = ticks.start();
-    cloud.held.notified().await;
+    tokio::time::timeout(WAIT, cloud.held.notified())
+        .await
+        .expect("the poll should refresh its rejected access token");
     // A request is served at once, which drops that poll. Only then does the service answer.
     let (answer, ()) = tokio::join!(
         harness.request(

@@ -1,5 +1,5 @@
-//! One loopback service shared by the plugin-host and daemon harnesses. Each first access
-//! token expires inside the broker's refresh window; the next call needs the rotated grant.
+//! One loopback service shared by the plugin-host and daemon harnesses. Discovery accepts
+//! the first access token, then a state read rejects it early and needs the rotated grant.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -111,14 +111,14 @@ async fn token(
         "refresh_token" if !gate => assert_eq!(fields["refresh_token"], "test-initial"),
         _ => panic!("unexpected token grant"),
     }
-    granted(json!({"access_token":"test-access","refresh_token":"test-rotated","expires_in":1}))
+    granted(json!({"access_token":"test-access","refresh_token":"test-rotated","expires_in":3600}))
 }
 
 async fn thermostat(
     State(cloud): State<Arc<Cloud>>,
     headers: HeaderMap,
     Query(query): Query<Fields>,
-) -> Json<Value> {
+) -> Result<Json<Value>, StatusCode> {
     assert_eq!(query["format"], "json");
     let body: Value = serde_json::from_str(&query["body"]).unwrap();
     let selection = &body["selection"];
@@ -129,16 +129,19 @@ async fn thermostat(
         let token = if first { "test-access" } else { "test-fresh" };
         assert_eq!(headers["authorization"], format!("Bearer {token}"));
     } else {
+        if headers["authorization"] == "Bearer test-access" {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
         assert_eq!(headers["authorization"], "Bearer test-fresh");
         assert_eq!(selection["selectionMatch"], "101");
     }
     // Deliberately echo the access token as the name: the codec must see only [REDACTED].
-    Json(json!({"thermostatList":[{
+    Ok(Json(json!({"thermostatList":[{
         "identifier":"101", "name":"test-access", "settings":{"hvacMode":"heat","heatCoolMinDelta":50},
         "runtime":{"actualTemperature":701,"actualHumidity":42,"desiredHeat":cloud.heat.load(SeqCst),"desiredCool":770},
         "remoteSensors":[{"type":"ecobee3_remote_sensor","id":"rs:1","name":"Study",
           "capability":[{"type":"temperature","value":"716"},{"type":"occupancy","value":"true"}]}]
-    }]}))
+    }]})))
 }
 
 async fn hold(
@@ -146,7 +149,9 @@ async fn hold(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    assert_eq!(headers["authorization"], "Bearer test-fresh");
+    // A command may arrive immediately after discovery. In that case its confirmation
+    // is the first state read, and the request that must rotate the grant.
+    assert!(matches!(headers["authorization"].to_str().unwrap(), "Bearer test-access" | "Bearer test-fresh"));
     let params = &body["functions"][0]["params"];
     assert_eq!(params["heatHoldTemp"], 707);
     assert_eq!(params["coolHoldTemp"], 770);
@@ -181,6 +186,9 @@ async fn commands(
     headers: HeaderMap,
     Path(id): Path<usize>,
 ) -> (StatusCode, Json<Value>) {
+    if headers["authorization"] == "Bearer test-access" {
+        return (StatusCode::UNAUTHORIZED, Json(json!({})));
+    }
     assert_eq!(headers["authorization"], "Bearer test-fresh");
     if id != 42 {
         return (StatusCode::NOT_FOUND, Json(json!({"Success":false})));
@@ -254,7 +262,7 @@ async fn ring_token(
     let granted = |body| (StatusCode::OK, Json(body));
     match fields["refresh_token"].as_str() {
         "ring-initial" => granted(
-            json!({"access_token":"ring-access","refresh_token":"ring-rotated","expires_in":1}),
+            json!({"access_token":"ring-access","refresh_token":"ring-rotated","expires_in":3600}),
         ),
         "ring-rotated" => {
             // With `rotate_slowly` the token is replaced the moment it is used, and the answer
@@ -307,8 +315,12 @@ async fn ring_history(
     headers: HeaderMap,
     Path(id): Path<u64>,
     Query(query): Query<Fields>,
-) -> Json<Value> {
-    assert_eq!(ring_caller(&headers), "ring-fresh");
+) -> Result<Json<Value>, StatusCode> {
+    let token = ring_caller(&headers);
+    if token == "ring-access" {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(token, "ring-fresh");
     assert_eq!(id, 7001);
     assert_eq!(query["limit"], "10");
     cloud.ring_reads.fetch_add(1, SeqCst);
@@ -324,7 +336,7 @@ async fn ring_history(
         .rev()
         .map(|n| json!({"id":9000 + n,"created_at":pressed,"kind":"ding","answered":false}))
         .collect();
-    Json(Value::Array(events))
+    Ok(Json(Value::Array(events)))
 }
 pub async fn start() -> (String, Arc<Cloud>) {
     let cloud = Arc::new(Cloud::default());
