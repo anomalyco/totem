@@ -446,7 +446,7 @@ async fn color_ct_sensors_buttons_and_scenes_end_to_end() {
         }
     );
     assert_eq!(puts[2].body, json!({ "on": { "on": true } }));
-    assert_eq!(puts[3].body, json!({ "dimming": { "brightness": 50.0 } }));
+    assert_eq!(puts[3].body, json!({ "on": { "on": true }, "dimming": { "brightness": 50.0 } }));
     assert_eq!(puts[4].collection, "grouped_light");
     assert_eq!(puts[4].id, GROUPED_LIVING);
     assert_unit_xy(&puts[4].body);

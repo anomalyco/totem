@@ -29,6 +29,14 @@ pub struct ClipResponse<T> {
 impl<T> ClipResponse<T> {
     /// Converts any non-empty CLIP v2 `errors` array into a structured [`SdkError`].
     pub fn into_data(self) -> SdkResult<Vec<T>> {
+        if self.errors.iter().any(|err| {
+            err.description.to_ascii_lowercase().contains("has communication issues")
+        }) {
+            return Err(SdkError::handler(
+                "hue_unreachable",
+                "This light is not answering the Hue bridge. Check that its wall switch is on.",
+            ));
+        }
         if !self.errors.is_empty() {
             let joined = self
                 .errors
@@ -206,7 +214,8 @@ impl ClipLightUpdate {
 
     pub fn brightness(hue_brightness: f64) -> Self {
         Self {
-            dimming: Some(ClipDimmingUpdate {
+            on: Some(ClipOn { on: hue_brightness > 0.0 }),
+            dimming: (hue_brightness > 0.0).then_some(ClipDimmingUpdate {
                 brightness: hue_brightness,
             }),
             ..Self::default()
@@ -343,9 +352,9 @@ pub struct ClipEventItem {
     /// `contact` service state.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub contact_report: Option<ClipContactReport>,
-    /// `scene` status.
+    /// Scene state or Zigbee connectivity.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
-    pub status: Option<ClipSceneStatus>,
+    pub status: Option<ClipStatus>,
     /// `scene` group (the room or zone the scene belongs to).
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub group: Option<ClipResourceRef>,
@@ -489,6 +498,14 @@ pub struct ClipContactReport {
     pub state: String,
 }
 
+/// CLIP uses an object for scene status and a string for Zigbee status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ClipStatus {
+    Scene(ClipSceneStatus),
+    Connectivity(String),
+}
+
 /// CLIP v2 scene `status`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ClipSceneStatus {
@@ -536,7 +553,8 @@ pub fn level_to_hue_brightness(level: f64) -> SdkResult<f64> {
             format!("brightness level {level} must be finite and within [0.0, 1.0]"),
         ));
     }
-    Ok((level * 10_000.0).round() / 100.0)
+    // Preserve the distinction between off and a tiny positive level after rounding.
+    Ok(if level == 0.0 { 0.0 } else { (level * 10_000.0).round().max(1.0) / 100.0 })
 }
 
 /// Converts Hue mirek (`1_000_000 / K`) to Kelvin clamped to Wrath's `color_temp@1` schema range.

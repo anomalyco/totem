@@ -22,6 +22,14 @@ pub const TEMPERATURE_MAX_CELSIUS: f64 = 150.0;
 /// Largest button number a `button@1` press may carry.
 pub const BUTTON_NUMBER_MAX: u32 = 255;
 
+/// Reachability of a device from its Hue bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum Availability {
+    Up,
+    Down,
+}
+
 /// `motion@1` payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MotionReading {

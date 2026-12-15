@@ -10,7 +10,7 @@ use wrath_adapter_sdk::schemas::{self, TypedSchema};
 use wrath_adapter_sdk::wrath_core::{Schema, SchemaName};
 
 use crate::readings::{
-    BatteryReading, ButtonPress, ColorReading, ContactReading, IlluminanceReading, MotionReading,
+    Availability, BatteryReading, ButtonPress, ColorReading, ContactReading, IlluminanceReading, MotionReading,
     TemperatureCelsius,
 };
 
@@ -28,6 +28,7 @@ macro_rules! standard_schema {
     };
 }
 
+standard_schema!(Availability, schemas::availability, schemas::availability_schema);
 standard_schema!(ColorReading, schemas::color, schemas::color_schema);
 standard_schema!(MotionReading, schemas::motion, schemas::motion_schema);
 standard_schema!(ContactReading, schemas::contact, schemas::contact_schema);
@@ -70,6 +71,7 @@ pub fn hue_schemas() -> Vec<Schema> {
         schemas::brightness_schema(),
         schemas::color_temp_schema(),
         schemas::color_schema(),
+        schemas::availability_schema(),
         schemas::motion_schema(),
         schemas::contact_schema(),
         schemas::temperature_schema(),

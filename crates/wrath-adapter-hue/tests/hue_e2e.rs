@@ -147,6 +147,16 @@ async fn start_mock_hue_bridge() -> (String, MockHueBridge) {
             }),
         )
         .route(
+            "/clip/v2/resource/zigbee_connectivity",
+            get(|| async {
+                Json(json!({"errors": [], "data": [{
+                    "id": "link", "type": "zigbee_connectivity",
+                    "owner": {"rid": DEV_DESK_ID, "rtype": "device"},
+                    "status": "connectivity_issue"
+                }]}))
+            }),
+        )
+        .route(
             "/clip/v2/resource/room",
             get(|State(st): State<MockHueBridge>, headers: HeaderMap| async move {
                 if let Err(code) = st.verify_key(&headers) {
@@ -240,6 +250,9 @@ async fn start_mock_hue_bridge() -> (String, MockHueBridge) {
                         resource_id: id.clone(),
                         body,
                     });
+                    if let Some((status, body)) = st.device_put_overrides.lock().get(&id).cloned() {
+                        return (status, Json(body)).into_response();
+                    }
                     if id == LIGHT_ACCENT_ID {
                         st.accent_put.notify_one();
                         tokio::time::timeout(Duration::from_secs(2), st.release_put.notified())
@@ -397,7 +410,7 @@ async fn hue_discovery_mounts_nested_rooms_and_lights_with_stable_thing_ids() {
     let solo_rec = paths.get(solo_id).unwrap();
     assert_eq!(
         solo_rec.schemas_emitted,
-        vec![schemas::switch(), wrath_adapter_sdk::names::name()]
+        vec![schemas::switch(), wrath_adapter_sdk::names::name(), schemas::availability()]
     );
 
     // Verify initial discovery Facts arrived on the bus.
@@ -659,7 +672,7 @@ async fn hue_outbound_requests_send_exact_clip_v2_puts_and_return_correlated_res
     assert_eq!(sw_resp.payload, json!({ "on": false }));
     assert!(sw_resp.causality.caused_by.is_some());
 
-    // 2. brightness@1 Request -> exact PUT { "dimming": { "brightness": 65.0 } }
+    // 2. Brightness also turns the light back on.
     let br_resp = harness
         .request(
             "/hue/rooms/zone-alpha/desk-lamp",
@@ -721,7 +734,7 @@ async fn hue_outbound_requests_send_exact_clip_v2_puts_and_return_correlated_res
             RecordedPut {
                 resource_type: "light".to_string(),
                 resource_id: LIGHT_DESK_ID.to_string(),
-                body: json!({ "dimming": { "brightness": 65.0 } }),
+                body: json!({ "on": { "on": true }, "dimming": { "brightness": 65.0 } }),
             },
             RecordedPut {
                 resource_type: "light".to_string(),
@@ -731,7 +744,7 @@ async fn hue_outbound_requests_send_exact_clip_v2_puts_and_return_correlated_res
             RecordedPut {
                 resource_type: "grouped_light".to_string(),
                 resource_id: GROUPED_ALPHA_ID.to_string(),
-                body: json!({ "dimming": { "brightness": 40.0 } }),
+                body: json!({ "on": { "on": true }, "dimming": { "brightness": 40.0 } }),
             },
             RecordedPut {
                 resource_type: "light".to_string(),
@@ -850,7 +863,7 @@ async fn hue_unauthorized_principal_is_rejected_by_wrath_core_grants() {
         vec![RecordedPut {
             resource_type: "light".to_string(),
             resource_id: LIGHT_DESK_ID.to_string(),
-            body: json!({ "dimming": { "brightness": 25.0 } }),
+            body: json!({ "on": { "on": true }, "dimming": { "brightness": 25.0 } }),
         }]
     );
 
@@ -1102,5 +1115,69 @@ async fn hue_identify_falls_back_to_light_alert_when_bridge_rejects_device_ident
         ]
     );
 
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn zigbee_connectivity_reaches_the_light_at_discovery_and_on_ownerless_updates() {
+    let (base_url, bridge) = start_mock_hue_bridge().await;
+    let harness = TestHarness::new();
+    let hue = HueAdapter::build(HueAdapterConfig::new(base_url, TEST_APP_KEY)).unwrap();
+    harness.mount_app(hue.app()).await.unwrap();
+    hue.wait_discovered().await.unwrap();
+    bridge.wait_sse_connected().await;
+
+    let path = "/hue/rooms/zone-alpha/desk-lamp";
+    for (status, expected) in [(None, "down"), (Some("connected"), "up"), (Some("disconnected"), "down")] {
+        if let Some(status) = status {
+            bridge.push_sse(json!([{"type":"update","data":[{
+                "id":"link", "type":"zigbee_connectivity", "status":status
+            }]}]));
+        }
+        let event = harness.next_fact_matching(path, schemas::availability(), Duration::from_secs(2))
+            .await.unwrap();
+        assert_eq!(event.payload, json!({"status":expected}));
+    }
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn communication_issues_return_only_actionable_advice() {
+    let (base_url, bridge) = start_mock_hue_bridge().await;
+    let harness = TestHarness::new();
+    let hue = HueAdapter::build(HueAdapterConfig::new(base_url, TEST_APP_KEY)).unwrap();
+    harness.mount_app(hue.app()).await.unwrap();
+    hue.wait_discovered().await.unwrap();
+    bridge.reject_device_put(LIGHT_DESK_ID, StatusCode::OK, json!({
+        "errors":[{"description":format!(
+            "device (light) {LIGHT_DESK_ID} has communication issues, command (.on.on) may not have effect"
+        )}]
+    }));
+    let reply = harness.request("/hue/rooms/zone-alpha/desk-lamp", schemas::switch(), json!({"on":true}))
+        .await.unwrap();
+    assert_eq!(reply.schema, schemas::adapter_error());
+    assert_eq!(reply.payload["message"],
+        "This light is not answering the Hue bridge. Check that its wall switch is on.");
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn brightness_turns_an_off_room_on_and_zero_turns_it_off() {
+    let (base_url, bridge) = start_mock_hue_bridge().await;
+    let harness = TestHarness::new();
+    let hue = HueAdapter::build(HueAdapterConfig::new(base_url, TEST_APP_KEY)).unwrap();
+    harness.mount_app(hue.app()).await.unwrap();
+    hue.wait_discovered().await.unwrap();
+    let room = "/hue/rooms/zone-alpha";
+    harness.request(room, schemas::switch(), json!({"on":false})).await.unwrap();
+    for level in [0.1, 0.0] {
+        let reply = harness.request(room, schemas::brightness(), json!({"level":level})).await.unwrap();
+        assert_eq!(reply.payload["level"], level);
+    }
+    let puts = bridge.take_puts();
+    assert!(puts.iter().all(|put| put.resource_id == GROUPED_ALPHA_ID));
+    assert_eq!(puts[0].body, json!({"on":{"on":false}}));
+    assert_eq!(puts[1].body, json!({"on":{"on":true},"dimming":{"brightness":10.0}}));
+    assert_eq!(puts[2].body["on"]["on"], false);
     harness.shutdown();
 }

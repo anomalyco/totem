@@ -26,12 +26,12 @@ use crate::clip::{
     color_temp_to_mirek, extract_state_facts, hue_brightness_to_level, level_to_hue_brightness,
     mirek_to_color_temp_state, short_id_suffix, slugify_segment, ClipColor, ClipColorTemperature,
     ClipDevice, ClipDeviceIdentifyUpdate, ClipDimming, ClipEventContainer, ClipEventItem,
-    ClipLight, ClipLightUpdate, ClipMirekSchema, ClipOn, ClipRoom, ClipSceneUpdate,
+    ClipLight, ClipLightUpdate, ClipMirekSchema, ClipOn, ClipRoom, ClipSceneUpdate, ClipStatus,
 };
 use crate::color::{hs_to_xy, srgb_to_hs, xy_to_hs, ColorGamut, HueSaturation, Mirek};
 use crate::readings::{
     battery_reading, button_press, color_reading, contact_reading, illuminance_reading,
-    motion_reading, parse_gamut, parse_xy, scene_active, temperature_reading, BatteryReading,
+    motion_reading, parse_gamut, parse_xy, scene_active, temperature_reading, Availability, BatteryReading,
     ButtonNumber, ButtonPress, ColorReading, ContactReading, IlluminanceReading, MotionReading,
     TemperatureCelsius,
 };
@@ -42,6 +42,7 @@ const LIGHT_RTYPE: &str = "light";
 const GROUPED_LIGHT_RTYPE: &str = "grouped_light";
 /// Path segment used for a CLIP v2 `device` resource.
 const DEVICE_RTYPE: &str = "device";
+const CONNECTIVITY_RTYPE: &str = "zigbee_connectivity";
 /// Path segment used for a CLIP v2 `room` resource.
 const ROOM_RTYPE: &str = "room";
 /// Path segment used for a CLIP v2 `zone` resource.
@@ -100,7 +101,7 @@ pub const MAX_NAME_LEN: usize = 128;
 /// an id that already has a remembered path is still mounted.
 pub const MAX_TOTAL_ALLOCATED_PATHS: usize = 16_384;
 /// The CLIP v2 collections read after lights, in the order the shell fetches them.
-pub const SERVICE_COLLECTIONS: [&str; 9] = [
+pub const SERVICE_COLLECTIONS: [&str; 10] = [
     MOTION_RTYPE,
     CONTACT_RTYPE,
     TEMPERATURE_RTYPE,
@@ -110,6 +111,7 @@ pub const SERVICE_COLLECTIONS: [&str; 9] = [
     ZONE_RTYPE,
     SCENE_RTYPE,
     GROUPED_LIGHT_RTYPE,
+    CONNECTIVITY_RTYPE,
 ];
 
 /// Upper bound on how many sensor and button services one device may carry.
@@ -165,6 +167,8 @@ fn capped_valid<T>(items: Vec<T>, id_of: impl Fn(&T) -> &str) -> Vec<T> {
 /// Which Wrath schema a mounted Hue Thing publishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HueSchema {
+    /// `availability@1`.
+    Availability,
     /// `scene@1`.
     Scene,
     /// `switch@1`.
@@ -215,6 +219,8 @@ impl HueSchema {
 /// One normalized Wrath fact the shell should publish on a mounted Thing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HueFact {
+    /// `availability@1` payload.
+    Availability(Availability),
     /// `scene@1` payload.
     Scene(SceneState),
     /// `switch@1` payload.
@@ -690,6 +696,8 @@ pub struct HueState {
     sensor_devices: BTreeMap<String, HueSensorDevice>,
     /// Sensor and button services, by service id.
     services: BTreeMap<String, HueService>,
+    /// Connectivity service id to device and last report. SSE patches can omit the owner.
+    connectivity: BTreeMap<String, (String, Option<Availability>)>,
     /// Bridge scenes, by scene id.
     scenes: BTreeMap<String, HueScene>,
 }
@@ -713,6 +721,7 @@ impl HueState {
             allocations_revision: 0,
             sensor_devices: BTreeMap::new(),
             services: BTreeMap::new(),
+            connectivity: BTreeMap::new(),
             scenes: BTreeMap::new(),
         }
     }
@@ -1169,7 +1178,8 @@ impl HueState {
             .owner
             .as_ref()
             .filter(|owner| owner.rtype == DEVICE_RTYPE && is_valid_resource_id(&owner.rid))
-            .map(|owner| owner.rid.clone());
+            .map(|owner| owner.rid.clone())
+            .or_else(|| self.find_device_claiming_light(&light.id));
         let dimmable = light.dimming.is_some();
         let color_temp_bounds = light
             .color_temperature
@@ -1187,6 +1197,7 @@ impl HueState {
             schemas.push(HueSchema::Color);
         }
         schemas.push(HueSchema::Name);
+        schemas.push(HueSchema::Availability);
         schemas.push(HueSchema::Identify);
 
         effects.push(HueEffect::MountThing {
@@ -1195,6 +1206,9 @@ impl HueState {
         });
         self.targets_by_path
             .insert(path.clone(), HueTarget::Light(light.id.clone()));
+        if let Some(device) = &owner_device_id {
+            self.publish_known_connectivity(device, &path, effects);
+        }
         self.lights.insert(
             light.id.clone(),
             HueLight {
@@ -1374,6 +1388,7 @@ impl HueState {
         }
         let mut schemas: Vec<HueSchema> = kinds.into_iter().map(ServiceKind::schema).collect();
         schemas.push(HueSchema::Name);
+        schemas.push(HueSchema::Availability);
         schemas.push(HueSchema::Identify);
 
         let slug_source = self
@@ -1395,6 +1410,7 @@ impl HueState {
         });
         self.targets_by_path
             .insert(path.clone(), HueTarget::SensorDevice(device_id.to_string()));
+        self.publish_known_connectivity(device_id, &path, effects);
         self.sensor_devices.insert(
             device_id.to_string(),
             HueSensorDevice {
@@ -1564,6 +1580,9 @@ impl HueState {
             // A press is a moment: the last press a bridge remembers is not news at start-up.
             push_service_fact(&mut effects, &path, item, None, false);
         }
+        for item in resources.iter().filter(|item| item.rtype == CONNECTIVITY_RTYPE) {
+            self.update_connectivity(item, &mut effects);
+        }
         for item in resources.iter().filter(|item| item.rtype == ZONE_RTYPE) {
             if let Some((path, Some(name))) = self.mount_group(
                 GroupKind::Zone,
@@ -1606,6 +1625,57 @@ impl HueState {
             }
         }
         effects
+    }
+
+    // An SSE add can deliver connectivity before the device's light or sensor.
+    fn publish_known_connectivity(&self, device: &str, path: &str, effects: &mut Vec<HueEffect>) {
+        if let Some((_, Some(status))) = self.connectivity.values().find(|(id, _)| id == device) {
+            effects.push(HueEffect::EmitFact {
+                path: path.to_string(),
+                fact: HueFact::Availability(*status),
+            });
+        }
+    }
+
+    fn update_connectivity(&mut self, item: &ClipEventItem, effects: &mut Vec<HueEffect>) {
+        let known = self.connectivity.get(&item.id);
+        if !is_valid_resource_id(&item.id)
+            || (known.is_none() && self.connectivity.len() >= MAX_TRACKED_RESOURCES)
+        {
+            return;
+        }
+        let owner = match &item.owner {
+            Some(owner) if owner.rtype == DEVICE_RTYPE && is_valid_resource_id(&owner.rid) => {
+                owner.rid.clone()
+            }
+            None => match known {
+                Some((device, _)) => device.clone(),
+                None => return,
+            },
+            _ => return,
+        };
+        let status = match &item.status {
+            Some(ClipStatus::Connectivity(word)) => match word.as_str() {
+                "connected" => Some(Availability::Up),
+                "connectivity_issue" | "disconnected" => Some(Availability::Down),
+                _ => None,
+            },
+            _ => None,
+        };
+        if known.is_some_and(|(device, last)| device == &owner && (status.is_none() || *last == status)) {
+            return;
+        }
+        self.connectivity.insert(item.id.clone(), (owner.clone(), status));
+        let Some(status) = status else { return };
+        let lights = self.lights.values()
+            .filter(|light| light.owner_device_id.as_deref() == Some(&owner))
+            .map(|light| light.path.as_str());
+        for path in lights.chain(self.sensor_path(&owner)) {
+            effects.push(HueEffect::EmitFact {
+                path: path.to_string(),
+                fact: HueFact::Availability(status),
+            });
+        }
     }
 
     /// Publishes one SSE `update` for a sensor, button or scene resource.
@@ -1870,6 +1940,10 @@ impl HueState {
                                 }
                                 None
                             }
+                            CONNECTIVITY_RTYPE => {
+                                self.update_connectivity(&item, &mut effects);
+                                None
+                            }
                             GROUPED_LIGHT_RTYPE => self
                                 .group_for_grouped_light(&item.id)
                                 .map(|group| group.path.clone()),
@@ -1894,6 +1968,7 @@ impl HueState {
                     for item in container.data {
                         let rtype = item.rtype.clone();
                         match rtype.as_str() {
+                            CONNECTIVITY_RTYPE => self.update_connectivity(&item, &mut effects),
                             DEVICE_RTYPE => {
                                 let device = ClipDevice {
                                     id: item.id,
@@ -1983,7 +2058,13 @@ impl HueState {
                             ROOM_RTYPE => self.remove_group(GroupKind::Room, &item.id),
                             ZONE_RTYPE => self.remove_group(GroupKind::Zone, &item.id),
                             SCENE_RTYPE => self.remove_scene(&item.id),
-                            DEVICE_RTYPE => self.remove_sensor_device(&item.id),
+                            DEVICE_RTYPE => {
+                                self.remove_sensor_device(&item.id);
+                                self.connectivity.retain(|_, (device, _)| device != &item.id);
+                            }
+                            CONNECTIVITY_RTYPE => {
+                                self.connectivity.remove(&item.id);
+                            }
                             other if ServiceKind::from_rtype(other).is_some() => {
                                 self.remove_service(&item.id);
                             }
@@ -2160,7 +2241,8 @@ fn push_service_fact(
 
 /// Publishes a scene's active state as `scene@1`.
 fn push_scene_fact(effects: &mut Vec<HueEffect>, path: &str, item: &ClipEventItem) {
-    if let Some(active) = item.status.as_ref().and_then(scene_active) {
+    let Some(ClipStatus::Scene(status)) = &item.status else { return };
+    if let Some(active) = scene_active(status) {
         effects.push(HueEffect::EmitFact {
             path: path.to_string(),
             fact: HueFact::Scene(SceneState { active, group: None }),
@@ -3573,6 +3655,23 @@ mod tests {
     }
 
     #[test]
+    fn zigbee_reports_only_affect_the_owning_sensor() {
+        let (mut reducer, _) = sensor_reducer();
+        let link = clip_item(serde_json::json!({
+            "id":"radio","type":"zigbee_connectivity","status":"connected",
+            "owner":{"rid":"dev-motion","rtype":"device"}
+        }));
+        let effects = reducer.reduce(HueInput::DiscoveredServices { resources: vec![link.clone()] });
+        assert_eq!(effects.len(), 1);
+        assert_eq!(facts_at(&effects, "/hue/sensors/hall-sensor"),
+            [HueFact::Availability(Availability::Up)]);
+        let effects = reducer.reduce(HueInput::SseFrame {
+            containers: event_frame("update", vec![link]),
+        });
+        assert!(effects.is_empty());
+    }
+
+    #[test]
     fn sensors_mount_one_thing_per_device_with_standard_schemas() {
         let (reducer, effects) = sensor_reducer();
         assert_eq!(
@@ -3583,6 +3682,7 @@ mod tests {
                 HueSchema::Illuminance,
                 HueSchema::Battery,
                 HueSchema::Name,
+                HueSchema::Availability,
                 HueSchema::Identify
             ])
         );
@@ -3592,6 +3692,7 @@ mod tests {
                 HueSchema::Battery,
                 HueSchema::Button,
                 HueSchema::Name,
+                HueSchema::Availability,
                 HueSchema::Identify
             ])
         );
@@ -3797,7 +3898,7 @@ mod tests {
         });
         assert_eq!(
             schemas_at(&effects, "/hue/sensors/front-door"),
-            Some(vec![HueSchema::Contact, HueSchema::Name, HueSchema::Identify])
+            Some(vec![HueSchema::Contact, HueSchema::Name, HueSchema::Availability, HueSchema::Identify])
         );
         assert_eq!(
             facts_at(&effects, "/hue/sensors/front-door"),
@@ -3967,6 +4068,7 @@ mod tests {
                 HueSchema::Brightness,
                 HueSchema::Color,
                 HueSchema::Name,
+                HueSchema::Availability,
                 HueSchema::Identify
             ])
         );

@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::schemas::{
-    self, BrightnessState, ColorTempState, SwitchState, TemperatureReading,
+    self, AdapterErrorPayload, BrightnessState, ColorTempState, SwitchState, TemperatureReading,
 };
 use wrath_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, SseConfig,
@@ -284,6 +284,7 @@ impl HueAdapter {
         };
         // Every schema is a shared standard definition; sensor readings are emitted only.
         builder = builder.register_schemas(payloads::hue_schemas()).emit_schemas([
+            schemas::availability(),
             schemas::motion(),
             schemas::contact(),
             schemas::temperature(),
@@ -453,6 +454,7 @@ fn schema_name(schema: HueSchema) -> SchemaName {
         HueSchema::Brightness => schemas::brightness(),
         HueSchema::ColorTemp => schemas::color_temp(),
         HueSchema::Color => schemas::color(),
+        HueSchema::Availability => schemas::availability(),
         HueSchema::Motion => schemas::motion(),
         HueSchema::Contact => schemas::contact(),
         HueSchema::Temperature => schemas::temperature(),
@@ -471,6 +473,7 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &HueFact) {
         HueFact::Brightness(state) => handle.emit_typed(state).map(|_| ()),
         HueFact::ColorTemp(state) => handle.emit_typed(state).map(|_| ()),
         HueFact::Color(reading) => handle.emit_typed(reading).map(|_| ()),
+        HueFact::Availability(reading) => handle.emit_typed(reading).map(|_| ()),
         HueFact::Motion(reading) => handle.emit_typed(reading).map(|_| ()),
         HueFact::Contact(reading) => handle.emit_typed(reading).map(|_| ()),
         HueFact::Temperature(reading) => handle
@@ -614,45 +617,30 @@ async fn handle_request(
 ) -> SdkResult<HandlerResponse> {
     let inbox = shell.session.borrow().inbox.clone().ok_or_else(disconnected)?;
     for effect in submit(&inbox, input).await? {
-        match effect {
+        let result = match effect {
             HueEffect::PutClip {
                 resource_type,
                 resource_id,
                 update,
-            } => {
-                shell.put(resource_type, &resource_id, &update).await?;
-            }
+            } => shell.put(resource_type, &resource_id, &update).await,
             HueEffect::PutDeviceIdentify {
                 resource_id,
                 update,
                 fallback_light,
-            } => {
-                if let Err(err) =
-                    shell.put(HueResourceType::Device, &resource_id, &update).await
-                {
-                    match fallback_light {
-                        Some(fallback) if is_identify_bridge_rejection(&err) => {
-                            let (light_id, light_update) = *fallback;
-                            tracing::info!(
-                                device_id = %resource_id,
-                                light_id = %light_id,
-                                error = %err,
-                                "Hue bridge rejected device identify; falling back to light alert"
-                            );
-                            shell.put(HueResourceType::Light, &light_id, &light_update)
-                                .await?;
-                        }
-                        _ => return Err(err),
+            } => match shell.put(HueResourceType::Device, &resource_id, &update).await {
+                Err(err) if is_identify_bridge_rejection(&err) => match fallback_light {
+                    Some(fallback) => {
+                        let (light_id, light_update) = *fallback;
+                        shell.put(HueResourceType::Light, &light_id, &light_update).await
                     }
-                }
-            }
+                    None => Err(err),
+                },
+                result => result,
+            },
             HueEffect::PutScene {
                 resource_id,
                 update,
-            } => {
-                shell.put(HueResourceType::Scene, &resource_id, &update)
-                    .await?;
-            }
+            } => shell.put(HueResourceType::Scene, &resource_id, &update).await,
             HueEffect::Confirmed { fact } => return confirm(&req, &fact),
             HueEffect::Rejected { code, message } => {
                 return Err(SdkError::handler(code, message))
@@ -662,6 +650,15 @@ async fn handle_request(
                     "unexpected Hue projection effect".into(),
                 ));
             }
+        };
+        if let Err(err) = result {
+            tracing::warn!(path = %req.path(), code = err.error_code(), "Hue command failed");
+            if let SdkError::Handler { code, message } = &err {
+                if code == "hue_unreachable" {
+                    return HandlerResponse::typed(&AdapterErrorPayload::new(code, message));
+                }
+            }
+            return Err(err);
         }
     }
     Err(SdkError::Protocol(

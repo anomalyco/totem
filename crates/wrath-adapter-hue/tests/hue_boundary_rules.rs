@@ -1056,6 +1056,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     HueSchema::Brightness,
                     HueSchema::ColorTemp,
                     HueSchema::Name,
+                    HueSchema::Availability,
                     HueSchema::Identify,
                 ],
             },
@@ -1065,6 +1066,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     HueSchema::Switch,
                     HueSchema::Brightness,
                     HueSchema::Name,
+                    HueSchema::Availability,
                     HueSchema::Identify,
                 ],
             },
@@ -1074,6 +1076,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     HueSchema::Switch,
                     HueSchema::Brightness,
                     HueSchema::Name,
+                    HueSchema::Availability,
                     HueSchema::Identify,
                 ],
             },
@@ -1083,12 +1086,13 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     HueSchema::Switch,
                     HueSchema::Brightness,
                     HueSchema::Name,
+                    HueSchema::Availability,
                     HueSchema::Identify,
                 ],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-beta/sill-bulb".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Name, HueSchema::Identify],
+                schemas: vec![HueSchema::Switch, HueSchema::Name, HueSchema::Availability, HueSchema::Identify],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-alpha/shared-lamp".to_string(),
@@ -1096,12 +1100,13 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     HueSchema::Switch,
                     HueSchema::Brightness,
                     HueSchema::Name,
+                    HueSchema::Availability,
                     HueSchema::Identify,
                 ],
             },
             HueEffect::MountThing {
                 path: "/hue/lights/standalone-lamp".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Name, HueSchema::Identify],
+                schemas: vec![HueSchema::Switch, HueSchema::Name, HueSchema::Availability, HueSchema::Identify],
             },
             HueEffect::MountThing {
                 path: "/hue/lights/standalone-lamp-ghtdup".to_string(),
@@ -1109,6 +1114,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     HueSchema::Switch,
                     HueSchema::Brightness,
                     HueSchema::Name,
+                    HueSchema::Availability,
                     HueSchema::Identify,
                 ],
             },
@@ -1254,6 +1260,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     HueSchema::Switch,
                     HueSchema::Brightness,
                     HueSchema::Name,
+                    HueSchema::Availability,
                     HueSchema::Identify,
                 ],
             },
@@ -1337,7 +1344,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                 resource_type: HueResourceType::Light,
                 resource_id: "light-hall".to_string(),
                 update: ClipLightUpdate {
-                    on: None,
+                    on: Some(ClipOn { on: true }),
                     dimming: Some(ClipDimmingUpdate { brightness: 50.0 }),
                     color_temperature: None,
                     ..Default::default()
@@ -1347,7 +1354,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                 resource_type: HueResourceType::Light,
                 resource_id: "light-nook".to_string(),
                 update: ClipLightUpdate {
-                    on: None,
+                    on: Some(ClipOn { on: true }),
                     dimming: Some(ClipDimmingUpdate { brightness: 50.0 }),
                     color_temperature: None,
                     ..Default::default()
@@ -1930,12 +1937,13 @@ fn schema_and_fact_shapes_are_stable() {
             HueSchema::Brightness,
             HueSchema::ColorTemp,
             HueSchema::Name,
+            HueSchema::Availability,
             HueSchema::Identify
         ])
     );
     assert_eq!(
         schemas_for("/hue/lights/standalone-lamp"),
-        Some(vec![HueSchema::Switch, HueSchema::Name, HueSchema::Identify])
+        Some(vec![HueSchema::Switch, HueSchema::Name, HueSchema::Availability, HueSchema::Identify])
     );
 
     // Facts are emitted name, then switch, brightness, and colour temperature, per light.
