@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::schemas::{
     self, BrightnessState, ColorTempState, CoverState, IdentifyDuration, IdentifyRequest,
-    SwitchState, ThermostatState, TypedSchema,
+    SwitchState, TypedSchema,
 };
 use wrath_adapter_sdk::wrath_core::{SafetyClass, Schema, SchemaName};
 use wrath_adapter_sdk::{SdkError, SdkResult};
@@ -64,6 +64,9 @@ use wrath_matter::im::{AttributeId, ClusterId, ConcreteAttributePath, EndpointId
 use wrath_matter::tlv::TlvValue;
 
 use crate::schemas::LockState;
+
+mod setpoints;
+pub use setpoints::{thermostat_request_to_commands, SetpointLimits, ThermostatSettings};
 
 /// Matter device type id for an Aggregator endpoint (`0x000E`).
 pub const DEVICE_TYPE_AGGREGATOR: u32 = 0x000E;
@@ -205,6 +208,8 @@ pub struct EndpointProjection {
     pub cached_thermostat_heat_c: Option<f64>,
     /// Cached Thermostat cooling setpoint in C if known.
     pub cached_thermostat_cool_c: Option<f64>,
+    /// Occupied setpoint limits and the minimum separation in Auto.
+    pub setpoint_limits: SetpointLimits,
 }
 
 impl EndpointProjection {
@@ -614,21 +619,6 @@ impl NodeProjectionState {
             .and_then(TlvValue::as_u64)
             .and_then(|v| u8::try_from(v).ok());
 
-        let cached_thermostat_mode = raw
-            .attr(thermostat::ID, thermostat::SYSTEM_MODE)
-            .and_then(TlvValue::as_u64)
-            .and_then(|v| u8::try_from(v).ok())
-            .and_then(SystemMode::from_raw);
-        let cached_thermostat_local_c = raw
-            .attr(thermostat::ID, thermostat::LOCAL_TEMPERATURE)
-            .and_then(decode_temp_c);
-        let cached_thermostat_heat_c = raw
-            .attr(thermostat::ID, thermostat::OCCUPIED_HEATING_SETPOINT)
-            .and_then(decode_temp_c);
-        let cached_thermostat_cool_c = raw
-            .attr(thermostat::ID, thermostat::OCCUPIED_COOLING_SETPOINT)
-            .and_then(decode_temp_c);
-
         Some(EndpointProjection {
             endpoint_id,
             parent_endpoint,
@@ -642,10 +632,11 @@ impl NodeProjectionState {
             color_feature_map: raw.color_feature_map(),
             cached_hue,
             cached_saturation,
-            cached_thermostat_mode,
-            cached_thermostat_local_c,
-            cached_thermostat_heat_c,
-            cached_thermostat_cool_c,
+            cached_thermostat_mode: raw.thermostat_mode(),
+            cached_thermostat_local_c: raw.thermostat_temp(thermostat::LOCAL_TEMPERATURE),
+            cached_thermostat_heat_c: raw.thermostat_temp(thermostat::OCCUPIED_HEATING_SETPOINT),
+            cached_thermostat_cool_c: raw.thermostat_temp(thermostat::OCCUPIED_COOLING_SETPOINT),
+            setpoint_limits: SetpointLimits::read(raw),
         })
     }
 
@@ -1453,43 +1444,7 @@ fn project_window_covering(raw: &EndpointRawState) -> Option<Value> {
 }
 
 fn project_thermostat(raw: &EndpointRawState) -> Option<Value> {
-    let mut obj = Map::new();
-    if let Some(c) = raw
-        .attr(thermostat::ID, thermostat::LOCAL_TEMPERATURE)
-        .and_then(decode_temp_c)
-    {
-        obj.insert("current_celsius".to_string(), json!(c));
-    }
-
-    let mode = raw
-        .attr(thermostat::ID, thermostat::SYSTEM_MODE)
-        .and_then(|v| {
-            ThermostatAttribute::decode(thermostat::SYSTEM_MODE, v)
-                .ok()
-                .flatten()
-        })
-        .and_then(|a| match a {
-            ThermostatAttribute::SystemMode(m) => Some(m),
-            _ => None,
-        });
-
-    let heating = raw
-        .attr(thermostat::ID, thermostat::OCCUPIED_HEATING_SETPOINT)
-        .and_then(decode_temp_c);
-    let cooling = raw
-        .attr(thermostat::ID, thermostat::OCCUPIED_COOLING_SETPOINT)
-        .and_then(decode_temp_c);
-
-    let target = match mode {
-        Some(SystemMode::Cool | SystemMode::Precooling) => cooling.or(heating),
-        _ => heating.or(cooling),
-    };
-    if let Some(t) = target {
-        obj.insert("target_celsius".to_string(), json!(t));
-    }
-    if let Some(m) = mode {
-        obj.insert("mode".to_string(), json!(system_mode_name(m)));
-    }
+    let mut settings = ThermostatSettings::read(raw);
     if let Some(running) = raw
         .attr(thermostat::ID, thermostat::THERMOSTAT_RUNNING_MODE)
         .and_then(|v| {
@@ -1510,10 +1465,10 @@ fn project_thermostat(raw: &EndpointRawState) -> Option<Value> {
             SystemMode::Dry => "drying",
             SystemMode::Auto | SystemMode::Sleep => "idle",
         };
-        obj.insert("hvac_action".to_string(), json!(action));
+        settings.state.hvac_action = Some(action.to_owned());
     }
 
-    (!obj.is_empty()).then_some(Value::Object(obj))
+    (settings != ThermostatSettings::default()).then(|| json!(settings))
 }
 
 fn project_battery(raw: &EndpointRawState) -> Option<Value> {
@@ -2006,82 +1961,6 @@ pub fn cover_request_to_commands(
     Ok((commands, ack))
 }
 
-/// Validates and translates a `thermostat@1` Request into Matter `Write` attribute commands.
-pub fn thermostat_request_to_commands(
-    endpoint: EndpointId,
-    desired: &ThermostatState,
-    spec: &EndpointProjection,
-) -> SdkResult<(Vec<NodeCommand>, ThermostatState)> {
-    let requested_mode = match desired.mode.as_deref() {
-        Some(raw) => Some(parse_system_mode(raw).ok_or_else(|| {
-            SdkError::handler(
-                "invalid_mode",
-                format!("unsupported thermostat mode '{raw}'"),
-            )
-        })?),
-        None => None,
-    };
-
-    let requested_target = match desired.target_celsius {
-        Some(target) => {
-            if !target.is_finite() || !(-50.0..=100.0).contains(&target) {
-                return Err(SdkError::handler(
-                    "invalid_setpoint",
-                    format!("target_celsius must be finite and in -50.0..=100.0, got {target}"),
-                ));
-            }
-            let raw_hundredths = (target * 100.0).round() as i16;
-            let temp = Temperature::new(raw_hundredths).ok_or_else(|| {
-                SdkError::handler(
-                    "invalid_setpoint",
-                    "setpoint out of Matter temperature range",
-                )
-            })?;
-            Some((temp, target))
-        }
-        None => None,
-    };
-
-    if requested_mode.is_none() && requested_target.is_none() {
-        return Err(SdkError::handler(
-            "empty_request",
-            "thermostat@1 request must include mode and/or target_celsius",
-        ));
-    }
-
-    let effective_mode = requested_mode.or(spec.cached_thermostat_mode);
-    let mut commands = Vec::new();
-    if let Some(mode) = requested_mode {
-        commands.push(NodeCommand::write(
-            endpoint,
-            &ThermostatAttribute::SystemMode(mode),
-        ));
-    }
-    if let Some((temp, _)) = requested_target {
-        let attr = if matches!(
-            effective_mode,
-            Some(SystemMode::Cool | SystemMode::Precooling)
-        ) {
-            ThermostatAttribute::OccupiedCoolingSetpoint(temp)
-        } else {
-            ThermostatAttribute::OccupiedHeatingSetpoint(temp)
-        };
-        commands.push(NodeCommand::write(endpoint, &attr));
-    }
-
-    let state = ThermostatState {
-        mode: effective_mode.map(|m| system_mode_name(m).to_string()),
-        target_celsius: requested_target
-            .map(|(_, c)| c)
-            .or(spec.cached_thermostat_heat_c)
-            .or(spec.cached_thermostat_cool_c),
-        current_celsius: spec.cached_thermostat_local_c,
-        hvac_action: None,
-    };
-
-    Ok((commands, state))
-}
-
 // ---- Colour space helpers (CIE 1931 xy <-> HSV) -------------------------------------------
 
 fn cie_xy_to_hsv(x: f64, y: f64) -> Option<(f64, f64)> {
@@ -2176,7 +2055,7 @@ mod tests {
     use wrath_matter::clusters::ClusterCommand;
     use wrath_matter::tlv::TlvStructure;
 
-    fn at(ep: u16, cluster: ClusterId, attr: AttributeId) -> ConcreteAttributePath {
+    pub(super) fn at(ep: u16, cluster: ClusterId, attr: AttributeId) -> ConcreteAttributePath {
         ConcreteAttributePath {
             endpoint: EndpointId::new(ep),
             cluster,
@@ -2202,7 +2081,7 @@ mod tests {
         assert!(!is_critical_schema(&schemas::switch()));
     }
 
-    fn server_list_tlv(clusters: &[ClusterId]) -> TlvValue {
+    pub(super) fn server_list_tlv(clusters: &[ClusterId]) -> TlvValue {
         TlvValue::Array(
             clusters
                 .iter()
