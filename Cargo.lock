@@ -4543,11 +4543,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "toml",
  "tracing",
  "uuid",
  "webpki-roots 1.0.12",
+ "wrath-adapter-config",
  "wrath-adapter-sdk",
  "wrath-core",
+ "wrath-routines",
 ]
 
 [[package]]

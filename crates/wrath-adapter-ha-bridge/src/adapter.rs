@@ -13,7 +13,7 @@
 //!   reconnect resyncs while preserving every Thing's immutable [`ThingId`].
 
 use wrath_adapter_sdk::health::{publish_health_quietly, HealthReport, HealthTracker};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -540,7 +540,7 @@ struct ThingBinding {
 struct BridgeRegistryState {
     instance_temp_unit: TemperatureUnit,
     areas: HashMap<String, String>,
-    devices: HashMap<String, HaDeviceItem>,
+    devices: BTreeMap<String, HaDeviceItem>,
     registry: HashMap<String, HaRegistryItem>,
     key_to_binding: HashMap<String, ThingBinding>,
     ha_id_to_key: HashMap<String, String>,
@@ -555,6 +555,19 @@ fn non_empty_str(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
+impl HaRegistryItem {
+    pub(crate) fn effective_area_id<'a>(
+        &'a self,
+        devices: &'a BTreeMap<String, HaDeviceItem>,
+    ) -> Option<&'a str> {
+        non_empty_str(self.area_id.as_deref()).or_else(|| {
+            non_empty_str(self.device_id.as_deref())
+                .and_then(|id| devices.get(id))
+                .and_then(|device| non_empty_str(device.area_id.as_deref()))
+        })
+    }
+}
+
 impl BridgeRegistryState {
     fn device_for(&self, ha_id: &str) -> Option<&HaDeviceItem> {
         let reg = self.registry.get(ha_id)?;
@@ -564,11 +577,7 @@ impl BridgeRegistryState {
 
     fn area_for(&self, ha_id: &str) -> Option<&str> {
         let reg = self.registry.get(ha_id)?;
-        let area_id = non_empty_str(reg.area_id.as_deref()).or_else(|| {
-            non_empty_str(reg.device_id.as_deref())
-                .and_then(|dev_id| self.devices.get(dev_id))
-                .and_then(|dev| non_empty_str(dev.area_id.as_deref()))
-        })?;
+        let area_id = reg.effective_area_id(&self.devices)?;
         // Prefer the human-readable area display name when it yields a non-empty ASCII slug;
         // fall back to `area_id` (which HA keeps ASCII) so non-ASCII area names never collapse
         // into `unassigned`.
@@ -955,7 +964,7 @@ impl Adapter for HaBridgeAdapter {
             };
 
             self.set_status(BridgeStatus::Authenticating);
-            if let Err(err) = self.perform_handshake(&mut *conn, &mut shutdown).await {
+            if let Err(err) = self.config.perform_handshake(&mut *conn, &mut shutdown).await {
                 let _ = conn.close().await;
                 if matches!(err, BridgeError::AuthRejected(_)) {
                     let message = err.to_string();
@@ -1165,13 +1174,47 @@ impl Adapter for HaBridgeAdapter {
     }
 }
 
-impl HaBridgeAdapter {
+/// One point-in-time view of HA. An unavailable registry is distinct from an empty one:
+/// reconnecting bridges keep their last known bindings, while migration needs all three.
+#[derive(Default)]
+pub struct HaSnapshot {
+    pub config: Option<HaConfigRecord>,
+    pub areas: Option<Vec<HaAreaRecord>>,
+    pub devices: Option<Vec<HaDeviceItem>>,
+    pub entities: Option<Vec<HaRegistryItem>>,
+    pub states: Vec<HaStateObject>,
+}
+
+/// Read the initial snapshot and disconnect before the live subscription or request loop.
+/// The inspector always uses the bridge's local-only policy.
+pub async fn read_local_snapshot(
+    ws_url: &str,
+    token: SecretToken,
+) -> Result<HaSnapshot, BridgeError> {
+    let config = HaBridgeConfig::new(ws_url, token);
+    validate_ws_url_against_egress(ws_url, &config.egress)?;
+    tokio::time::timeout(config.sync_timeout * 7, async {
+        let mut conn = TungsteniteTransport.connect(ws_url).await?;
+        let (_keep_alive, mut shutdown) = watch::channel(false);
+        config.perform_handshake(&mut *conn, &mut shutdown).await?;
+        let mut next_id = 1;
+        let snapshot = config
+            .read_snapshot(&mut *conn, &mut next_id, &mut shutdown)
+            .await?;
+        conn.close().await?;
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|_| BridgeError::Transport("Home Assistant timed out".into()))?
+}
+
+impl HaBridgeConfig {
     async fn perform_handshake(
         &self,
         conn: &mut dyn WsConnection,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<(), BridgeError> {
-        let first = recv_message_with_timeout(conn, self.config.sync_timeout, shutdown).await?;
+        let first = recv_message_with_timeout(conn, self.sync_timeout, shutdown).await?;
         match first {
             HaServerMessage::AuthRequired { ha_version } => {
                 debug!(?ha_version, "received ha auth_required");
@@ -1183,10 +1226,10 @@ impl HaBridgeAdapter {
             }
         }
 
-        let access_token = self.config.token.resolve()?;
+        let access_token = self.token.resolve()?;
         send_message(conn, &HaClientMessage::Auth { access_token }).await?;
 
-        let second = recv_message_with_timeout(conn, self.config.sync_timeout, shutdown).await?;
+        let second = recv_message_with_timeout(conn, self.sync_timeout, shutdown).await?;
         match second {
             HaServerMessage::AuthOk { ha_version } => {
                 debug!(?ha_version, "ha websocket authentication succeeded");
@@ -1199,6 +1242,87 @@ impl HaBridgeAdapter {
         }
     }
 
+    async fn read_snapshot(
+        &self,
+        conn: &mut dyn WsConnection,
+        next_id: &mut u64,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<HaSnapshot, BridgeError> {
+        let mut read = SnapshotReader {
+            conn,
+            next_id,
+            shutdown,
+            timeout: self.sync_timeout,
+        };
+        let config = read
+            .optional(|id| HaClientMessage::GetConfig { id })
+            .await?;
+        let areas = read
+            .optional(|id| HaClientMessage::AreaRegistryList { id })
+            .await?;
+        let devices = read
+            .optional(|id| HaClientMessage::DeviceRegistryList { id })
+            .await?;
+        let entities = read
+            .optional(|id| HaClientMessage::RegistryList { id })
+            .await?;
+        let states = read
+            .request(|id| HaClientMessage::GetStates { id })
+            .await?
+            .map_err(|err| BridgeError::ServiceRejected {
+                code: err.code,
+                message: err.message,
+            })?
+            .ok_or_else(|| BridgeError::Protocol("Missing state list".into()))?;
+        Ok(HaSnapshot {
+            config,
+            areas,
+            devices,
+            entities,
+            states: serde_json::from_value(states)?,
+        })
+    }
+}
+
+struct SnapshotReader<'a> {
+    conn: &'a mut dyn WsConnection,
+    next_id: &'a mut u64,
+    shutdown: &'a mut watch::Receiver<bool>,
+    timeout: Duration,
+}
+
+impl SnapshotReader<'_> {
+    async fn request(
+        &mut self,
+        command: impl FnOnce(u64) -> HaClientMessage,
+    ) -> Result<Result<Option<Value>, HaApiError>, BridgeError> {
+        let id = alloc_id(self.next_id);
+        send_message(self.conn, &command(id)).await?;
+        await_result_for(self.conn, id, self.timeout, self.shutdown).await
+    }
+
+    async fn optional<T: serde::de::DeserializeOwned>(
+        &mut self,
+        command: impl FnOnce(u64) -> HaClientMessage,
+    ) -> Result<Option<T>, BridgeError> {
+        match self.request(command).await? {
+            Ok(Some(value)) => match serde_json::from_value(value) {
+                Ok(parsed) => Ok(Some(parsed)),
+                Err(err) => {
+                    warn!(error = %err, "Could not read a Home Assistant registry or setting");
+                    Ok(None)
+                }
+            },
+            Ok(None) => Ok(None),
+            Err(err) => {
+                debug!(code = %err.code, "Home Assistant registry or setting unavailable");
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl HaBridgeAdapter {
     async fn perform_initial_sync(
         &self,
         conn: &mut dyn WsConnection,
@@ -1207,119 +1331,24 @@ impl HaBridgeAdapter {
         next_id: &mut u64,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<u64, BridgeError> {
-        // 0. Instance configuration (`get_config`) for temperature unit system (°F vs °C).
-        let cfg_req_id = alloc_id(next_id);
-        send_message(conn, &HaClientMessage::GetConfig { id: cfg_req_id }).await?;
-        match await_result_for(conn, cfg_req_id, self.config.sync_timeout, shutdown).await? {
-            Ok(Some(val)) => {
-                if let Ok(cfg) = serde_json::from_value::<HaConfigRecord>(val) {
-                    if let Some(temp_unit) = cfg
-                        .unit_system
-                        .and_then(|u| u.temperature)
-                        .map(|s| TemperatureUnit::from_ha_str(&s))
-                    {
-                        state.instance_temp_unit = temp_unit;
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(api_err) => {
-                debug!(
-                    code = %api_err.code,
-                    message = %api_err.message,
-                    "get_config unavailable; defaulting temperature unit to Celsius"
-                );
-            }
+        let snapshot = self.config.read_snapshot(conn, next_id, shutdown).await?;
+        if let Some(unit) = snapshot
+            .config
+            .and_then(|c| c.unit_system)
+            .and_then(|u| u.temperature)
+        {
+            state.instance_temp_unit = TemperatureUnit::from_ha_str(&unit);
         }
-
-        // 1. Area registry (gracefully degrades if server omits or denies it).
-        let area_req_id = alloc_id(next_id);
-        send_message(conn, &HaClientMessage::AreaRegistryList { id: area_req_id }).await?;
-        match await_result_for(conn, area_req_id, self.config.sync_timeout, shutdown).await? {
-            Ok(Some(val)) => {
-                if let Ok(areas) = serde_json::from_value::<Vec<HaAreaRecord>>(val) {
-                    state.areas.clear();
-                    for area in areas {
-                        state.areas.insert(area.area_id, area.name);
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(api_err) => {
-                debug!(
-                    code = %api_err.code,
-                    message = %api_err.message,
-                    "area registry unavailable; defaulting to unassigned"
-                );
-            }
+        if let Some(areas) = snapshot.areas {
+            state.areas = areas.into_iter().map(|a| (a.area_id, a.name)).collect();
         }
-
-        // 1b. Device registry for device-level area_id and user-assigned device names
-        //     (gracefully degrades if server omits or denies it).
-        let dev_req_id = alloc_id(next_id);
-        send_message(conn, &HaClientMessage::DeviceRegistryList { id: dev_req_id }).await?;
-        match await_result_for(conn, dev_req_id, self.config.sync_timeout, shutdown).await? {
-            Ok(Some(val)) => match serde_json::from_value::<Vec<HaDeviceItem>>(val) {
-                Ok(devices) => {
-                    state.devices.clear();
-                    for device in devices {
-                        state.devices.insert(device.id.clone(), device);
-                    }
-                }
-                Err(err) => {
-                    warn!(error = %err, "failed to parse config/device_registry/list response");
-                }
-            },
-            Ok(None) => {}
-            Err(api_err) => {
-                debug!(
-                    code = %api_err.code,
-                    message = %api_err.message,
-                    "device registry unavailable; falling back to entity-level areas"
-                );
-            }
+        if let Some(devices) = snapshot.devices {
+            state.devices = devices.into_iter().map(|d| (d.id.clone(), d)).collect();
         }
-
-        // 2. Registry list for stable unique_id + area_id + device_id mapping (gracefully degrades).
-        let reg_req_id = alloc_id(next_id);
-        send_message(conn, &HaClientMessage::RegistryList { id: reg_req_id }).await?;
-        match await_result_for(conn, reg_req_id, self.config.sync_timeout, shutdown).await? {
-            Ok(Some(val)) => match serde_json::from_value::<Vec<HaRegistryItem>>(val) {
-                Ok(entries) => {
-                    state.registry.clear();
-                    for entry in entries {
-                        state.registry.insert(entry.ha_id.clone(), entry);
-                    }
-                }
-                Err(err) => {
-                    warn!(error = %err, "failed to parse config/entity_registry/list response");
-                }
-            },
-            Ok(None) => {}
-            Err(api_err) => {
-                debug!(
-                    code = %api_err.code,
-                    message = %api_err.message,
-                    "remote registry unavailable; falling back to wire identifiers"
-                );
-            }
+        if let Some(entities) = snapshot.entities {
+            state.registry = entities.into_iter().map(|e| (e.ha_id.clone(), e)).collect();
         }
-
-        // 3. Initial state snapshot (`get_states`).
-        let states_req_id = alloc_id(next_id);
-        send_message(conn, &HaClientMessage::GetStates { id: states_req_id }).await?;
-        let states_val =
-            match await_result_for(conn, states_req_id, self.config.sync_timeout, shutdown).await? {
-                Ok(Some(v)) => v,
-                Ok(None) => Value::Array(Vec::new()),
-                Err(api_err) => {
-                    return Err(BridgeError::ServiceRejected {
-                        code: api_err.code,
-                        message: api_err.message,
-                    });
-                }
-            };
-        let mut snapshots: Vec<HaStateObject> = serde_json::from_value(states_val)?;
+        let mut snapshots = snapshot.states;
         // Sort deterministically by stable key (pinned to immutable unique_id when present)
         // with wire identifier as tie-breaker so collision suffixes stay order-stable across
         // restarts and entity_id renames.

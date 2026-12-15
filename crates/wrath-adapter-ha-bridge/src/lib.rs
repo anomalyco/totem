@@ -8,6 +8,7 @@
 
 pub mod adapter;
 pub mod error;
+pub mod migration;
 pub mod mock;
 pub mod projection;
 pub mod protocol;
@@ -15,10 +16,12 @@ pub mod schemas;
 pub mod transport;
 
 pub use adapter::{
-    is_request_expired, validate_ws_url_against_egress, BridgeStatus, HaBridgeAdapter,
-    HaBridgeConfig, ReconnectPolicy, SecretResolver, SecretToken, StaticSecretResolver,
+    is_request_expired, read_local_snapshot, validate_ws_url_against_egress, BridgeStatus,
+    HaBridgeAdapter, HaBridgeConfig, HaSnapshot, ReconnectPolicy, SecretResolver, SecretToken,
+    StaticSecretResolver,
 };
 pub use error::BridgeError;
+pub use migration::{HaMigrationReport, WrathSupport};
 pub use projection::{
     build_thing_path, build_thing_path_with_leaf, celsius_to_ha_unit,
     detect_state_temperature_unit, is_controllable_domain, is_room_relevant_domain,
