@@ -585,6 +585,8 @@ impl InsteonPlmSession {
 
         let wait_fut = async {
             tokio::select! {
+                // Prefer the complete report if both arrived with the PLM echo.
+                biased;
                 res = ext_rx => {
                     let msg = res.map_err(|_| SdkError::Disconnected("extended waiter dropped".to_string()))?;
                     Ok(ThermostatStatusReply::Extended(msg))

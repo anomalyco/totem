@@ -372,7 +372,7 @@ struct Discovery {
 
 enum Status {
     Level(u8),
-    Thermostat(ThermostatStatusReply),
+    Thermostat(ThermostatReport),
 }
 
 impl Status {
@@ -381,7 +381,7 @@ impl Status {
             DeviceCategory::Dimmer | DeviceCategory::Switch => {
                 Ok(Self::Level(session.query_status(addr).await?.cmd2))
             }
-            DeviceCategory::Thermostat => session.query_thermostat_status(addr).await.map(Self::Thermostat),
+            DeviceCategory::Thermostat => ThermostatReport::query(session, addr).await.map(Self::Thermostat),
         }
     }
 
@@ -768,7 +768,7 @@ async fn handle_thermostat_request(
     }
 
     if !did_write {
-        let reply = session.query_thermostat_status(device.address).await?;
+        let reply = ThermostatReport::query(&session, device.address).await?;
         let confirmed =
             apply_thermostat_reply(&state, &device, reply, Reported::ForRequest(&req));
         return HandlerResponse::typed(&confirmed);
@@ -841,22 +841,13 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, posit
             }
         }
         DeviceCategory::Thermostat => match msg.cmd1 {
-            CMD_THERMOSTAT_STATUS | CMD_THERMOSTAT_TEMP_CHANGE => {
-                if msg.cmd2 > 0 {
-                    let celsius = insteon_half_f_to_celsius(msg.cmd2);
-                    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-                        entry.current_celsius = Some(celsius);
-                    }
-                    state.say(
-                        &device,
-                        position, false,
-                        &TemperatureReading {
-                            celsius,
-                            raw_value: Some(f64::from(msg.cmd2) / 2.0),
-                            unit: Some("F".to_string()),
-                        },
-                    );
-                }
+            CMD_THERMOSTAT_STATUS | CMD_THERMOSTAT_TEMP_CHANGE if msg.cmd2 > 0 => {
+                apply_thermostat_reply(
+                    state,
+                    &device,
+                    ThermostatReport { ambient: msg.cmd2, ..Default::default() },
+                    Reported::At(position),
+                );
             }
             CMD_THERMOSTAT_HUMIDITY_CHANGE => {
                 let percent = f64::from(msg.cmd2.min(100));
@@ -884,7 +875,7 @@ fn handle_unsolicited_extended(state: &AdapterState, msg: ExtendedMessage, posit
         apply_thermostat_reply(
             state,
             &device,
-            ThermostatStatusReply::Extended(msg),
+            ThermostatReport::extended(msg),
             Reported::At(position),
         );
     }
@@ -901,84 +892,90 @@ enum Reported<'a> {
     Polled,
 }
 
+/// Fields actually reported, whether in one extended message or separate zone replies.
+#[derive(Default)]
+struct ThermostatReport {
+    ambient: u8,
+    humidity: Option<u8>,
+    mode: Option<ThermostatMode>,
+    setpoint: Option<u8>,
+    action: Option<&'static str>,
+}
+
+impl ThermostatReport {
+    fn extended(msg: ExtendedMessage) -> Self {
+        let d = msg.user_data;
+        let mode = ThermostatMode::from_wire_byte(d[2]);
+        let setpoints = match mode {
+            Some(ThermostatMode::Cool) => [d[3], d[4]],
+            _ => [d[4], d[3]],
+        };
+        Self {
+            ambient: d[0],
+            humidity: Some(d[1].min(100)),
+            mode,
+            setpoint: setpoints.into_iter().find(|value| *value > 0),
+            action: Some(hvac_action_from_wire(d[5])),
+        }
+    }
+
+    async fn query(session: &InsteonPlmSession, addr: InsteonAddress) -> SdkResult<Self> {
+        let ambient = match session.query_thermostat_status(addr).await? {
+            ThermostatStatusReply::Extended(msg) => return Ok(Self::extended(msg)),
+            ThermostatStatusReply::Standard(msg) => msg.cmd2,
+        };
+
+        // Zone zero's standard ACK only has one byte. Optional fields may be
+        // unsupported; keep the readings that answered even if another did not.
+        // https://madreporite.com/insteon/commands.htm (Thermostat Get Zone Info)
+        // https://docest.com/doc/265518/insteon-command-tables (Thermostat Control)
+        let read = |command, selector| async move {
+            session.send_direct_standard(addr, command, selector).await.ok()
+                .filter(|ack| ack.cmd1 == command)
+                .map(|ack| ack.cmd2)
+        };
+        let mode = read(CMD_THERMOSTAT_CONTROL, 0x02).await
+            .filter(|value| *value <= 3)
+            .and_then(ThermostatMode::from_wire_byte);
+        let setpoint = read(CMD_THERMOSTAT_STATUS, 0x20).await.filter(|value| *value > 0);
+        let humidity = read(CMD_THERMOSTAT_STATUS, 0x60).await.filter(|value| *value <= 100);
+        Ok(Self { ambient, humidity, mode, setpoint, action: None })
+    }
+}
+
 fn apply_thermostat_reply(
     state: &AdapterState,
     device: &ManagedDevice,
-    reply: ThermostatStatusReply,
+    reply: ThermostatReport,
     req: Reported<'_>,
 ) -> ThermostatState {
-    match reply {
-        ThermostatStatusReply::Standard(msg) => {
-            if msg.cmd2 > 0 {
-                let celsius = insteon_half_f_to_celsius(msg.cmd2);
-                if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-                    entry.current_celsius = Some(celsius);
-                }
-                let reading = TemperatureReading {
-                    celsius,
-                    raw_value: Some(f64::from(msg.cmd2) / 2.0),
-                    unit: Some("F".to_string()),
-                };
-                emit_fact(state, device, req, &reading);
-            }
-            let snapshot = current_thermostat_state(state, device.address);
-            emit_fact(state, device, req, &snapshot);
-            snapshot
-        }
-        ThermostatStatusReply::Extended(msg) => {
-            // Extended 0x6A status payload:
-            // d[0]=ambient_temp(0.5F), d[1]=humidity(%), d[2]=mode,
-            // d[3]=cool_setpoint(0.5F), d[4]=heat_setpoint(0.5F), d[5]=hvac_action.
-            let d = msg.user_data;
-            let current_c = (d[0] > 0).then(|| insteon_half_f_to_celsius(d[0]));
-            let humidity_pct = f64::from(d[1].min(100));
-            let mode = ThermostatMode::from_wire_byte(d[2]);
-            let cool_c = (d[3] > 0).then(|| insteon_half_f_to_celsius(d[3]));
-            let heat_c = (d[4] > 0).then(|| insteon_half_f_to_celsius(d[4]));
-            let target_c = match mode {
-                Some(ThermostatMode::Cool) => cool_c.or(heat_c),
-                _ => heat_c.or(cool_c),
-            };
-            let hvac_action = hvac_action_from_wire(d[5]).to_string();
-
-            if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-                if let Some(c) = current_c {
-                    entry.current_celsius = Some(c);
-                }
-                if let Some(m) = mode {
-                    entry.thermostat_mode = Some(m);
-                }
-                if let Some(t) = target_c {
-                    entry.target_celsius = Some(t);
-                }
-                entry.hvac_action = Some(hvac_action);
-            }
-
-            if let Some(c) = current_c {
-                emit_fact(
-                    state,
-                    device,
-                    req,
-                    &TemperatureReading {
-                        celsius: c,
-                        raw_value: Some(f64::from(d[0]) / 2.0),
-                        unit: Some("F".to_string()),
-                    },
-                );
-            }
-            emit_fact(
-                state,
-                device,
-                req,
-                &HumidityReading {
-                    percent: humidity_pct,
-                },
-            );
-            let snapshot = current_thermostat_state(state, device.address);
-            emit_fact(state, device, req, &snapshot);
-            snapshot
+    let current = (reply.ambient > 0).then(|| insteon_half_f_to_celsius(reply.ambient));
+    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+        entry.current_celsius = current.or(entry.current_celsius);
+        entry.thermostat_mode = reply.mode.or(entry.thermostat_mode);
+        entry.target_celsius = reply.setpoint.map(insteon_half_f_to_celsius).or(entry.target_celsius);
+        if let Some(action) = reply.action {
+            entry.hvac_action = Some(action.to_string());
         }
     }
+    if let Some(celsius) = current {
+        emit_fact(
+            state,
+            device,
+            req,
+            &TemperatureReading {
+                celsius,
+                raw_value: Some(f64::from(reply.ambient) / 2.0),
+                unit: Some("F".to_string()),
+            },
+        );
+    }
+    if let Some(percent) = reply.humidity {
+        emit_fact(state, device, req, &HumidityReading { percent: f64::from(percent) });
+    }
+    let snapshot = current_thermostat_state(state, device.address);
+    emit_fact(state, device, req, &snapshot);
+    snapshot
 }
 
 fn emit_fact<T: wrath_adapter_sdk::TypedSchema>(

@@ -230,6 +230,11 @@ install, allow the hub to use the port as shown in
 **Devices that appear:** dimmers, on and off switches and modules, and thermostats linked to the
 modem. Pressing a paddle on a wall switch shows up right away.
 
+At startup the hub asks each thermostat for its temperature. If the reply contains only
+temperature, the hub also asks for mode, the active setpoint and humidity. A thermostat
+can answer only some of these questions. A battery-powered wireless thermostat that is
+asleep may show no data until it wakes and sends a reading.
+
 ```toml
 [insteon]
 enabled = true

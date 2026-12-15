@@ -53,6 +53,7 @@ struct MockPlmState {
     status_levels: Arc<Mutex<std::collections::HashMap<InsteonAddress, u8>>>,
     /// Simulated thermostat extended `0x6A` payload (`[temp_half_f, humidity, mode, cool, heat, action, ...]`).
     thermostat_ext_status: Arc<Mutex<[u8; 14]>>,
+    standard_status: bool,
     /// Simulated ID Request (`0x10`) broadcast response `(devcat, subcat, fw)`.
     id_responses: DeviceIdMap,
     /// Bytes written right after the Direct ACK of the next matching `(to, cmd1)` command:
@@ -130,6 +131,7 @@ impl MockPlmState {
             scripted_naks: Arc::new(Mutex::new(VecDeque::new())),
             status_levels: Arc::new(Mutex::new(status_levels)),
             thermostat_ext_status: Arc::new(Mutex::new(ext)),
+            standard_status: false,
             id_responses: Arc::new(Mutex::new(std::collections::HashMap::new())),
             follow_ups: Arc::new(Mutex::new(VecDeque::new())),
         }
@@ -311,6 +313,16 @@ fn build_mock_plm_responses(
                     if let Some(&level) = state.status_levels.lock().get(&to) {
                         out.push(encode_standard_rx(to, state.modem.address, 0x2F, 0x01, level));
                     }
+                }
+                CMD_THERMOSTAT_STATUS | CMD_THERMOSTAT_CONTROL if state.standard_status => {
+                    let value = match (cmd1, cmd2) {
+                        (CMD_THERMOSTAT_STATUS, 0x00) => 144,
+                        (CMD_THERMOSTAT_STATUS, 0x20) => 136,
+                        (CMD_THERMOSTAT_STATUS, 0x60) => 48,
+                        (CMD_THERMOSTAT_CONTROL, 0x02) => 1,
+                        _ => panic!("unexpected thermostat query"),
+                    };
+                    out.push(encode_standard_rx(to, state.modem.address, 0x2F, cmd1, value));
                 }
                 CMD_THERMOSTAT_STATUS => {
                     let ext_data = *state.thermostat_ext_status.lock();
@@ -1209,6 +1221,17 @@ async fn extended_0x62_send_nak_exhaustion_empty_aldb_and_standard_thermostat_re
         let t: TemperatureReading = serde_json::from_value(t_ev.payload).unwrap();
         assert!((t.celsius - 20.0).abs() < 1e-6);
 
+        let snapshot = harness
+            .next_fact_matching(
+                t_ev.path.as_str(),
+                schemas::thermostat(),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.payload["current_celsius"], 20.0);
+        assert!(snapshot.payload.get("mode").is_none());
+
         let h_ev = harness
             .next_fact_matching(
                 "/insteon/thermostat/33.44.55",
@@ -1417,4 +1440,30 @@ async fn a_push_after_a_command_is_never_overwritten_by_its_confirmation() {
             "round {round}: the switch was turned off at the wall, yet it was published as {states:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn startup_reads_the_remaining_fields_after_a_standard_temperature_ack() {
+    let harness = TestHarness::new();
+    let (transport, peer) = ByteChannel::pair(4096);
+    let mut fixture = MockPlmState::standard_fixture();
+    fixture.standard_status = true;
+    fixture.aldb.retain(|record| record.address == THERMOSTAT_ADDR);
+    let _mock = spawn_mock_2413s_plm(peer, fixture);
+    let mut config = fast_test_config();
+    config.poll_initial_status = true;
+    let adapter = InsteonAdapter::build(transport, config).unwrap();
+    harness.mount_app(adapter.app()).await.unwrap();
+    let summary = adapter.wait_discovered().await.unwrap();
+    let path = summary.devices[0].path.as_str();
+    let humidity = harness.next_fact_matching(path, schemas::humidity(), Duration::from_secs(2))
+        .await.unwrap();
+    assert_eq!(humidity.payload["percent"], 48.0);
+    let report = harness.next_fact_matching(path, schemas::thermostat(), Duration::from_secs(2))
+        .await.unwrap();
+    let state: ThermostatState = serde_json::from_value(report.payload).unwrap();
+    assert_eq!(state.mode.as_deref(), Some("heat"));
+    assert_eq!(state.target_celsius, Some(20.0));
+    assert!(state.current_celsius.is_some());
+    harness.shutdown();
 }
