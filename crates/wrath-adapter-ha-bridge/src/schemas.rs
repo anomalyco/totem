@@ -44,9 +44,7 @@ pub fn schema_cover() -> SchemaName {
 }
 
 /// Standard climate setpoint/mode schema (`thermostat@1`).
-pub fn schema_thermostat() -> SchemaName {
-    SchemaName::parse("thermostat@1").expect("static schema valid")
-}
+pub use wrath_adapter_sdk::schemas::thermostat as schema_thermostat;
 
 /// Generic normalized state schema (`state@1`) carrying domain, state string, and attributes.
 pub fn schema_state() -> SchemaName {
@@ -139,21 +137,7 @@ pub fn standard_schemas() -> Vec<Schema> {
         .with_description(
             "Normalized barrier/cover position and actuation (SafetyClass::Critical)",
         ),
-        Schema::new(
-            schema_thermostat(),
-            json!({
-                "type": "object",
-                "properties": {
-                    "mode": { "type": "string" },
-                    "target_celsius": { "type": "number" },
-                    "current_celsius": { "type": "number" },
-                    "hvac_action": { "type": "string" }
-                }
-            }),
-        )
-        .with_retained(true)
-        .with_safety(SafetyClass::Standard)
-        .with_description("Climate mode and Celsius setpoint state and control"),
+        wrath_adapter_sdk::schemas::thermostat_schema(),
         Schema::new(
             schema_state(),
             json!({
