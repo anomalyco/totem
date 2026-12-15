@@ -38,8 +38,11 @@ configuration, never to another `--url`. Give other computers their own token wi
 
 | Command | What it does |
 | --- | --- |
-| `wrath status` | The hub, its version, its integrations and anything that needs attention. |
+| `wrath status` | Hub health, integrations, up to five devices not answering and today's Energy summary when present. |
 | `wrath devices [--room <room>]` | Every device and its state. `--room "No room"` lists the devices in no room. |
+| `wrath devices show <device>` | Inspect a device's reading, availability, capabilities, path and integration. |
+| `wrath history <device>` | Recorded numeric readings, grouped by metric and UTC time bucket. |
+| `wrath logs` | Read recent local warnings and errors, or save a redacted text file with `--export <path>`. |
 | `wrath devices move <device> --to <room>`, `wrath devices move <device> --no-room` | Move a device to a room, or out of every room. |
 | `wrath devices rename <device> --to <name>`, `wrath devices rename <device> --own-name` | Give a device a name, or its own name back. |
 | `wrath devices identify <device> [--seconds <seconds>]` | Blink or flash a device so you can find it (1 to 60 seconds, default 10). |
@@ -51,6 +54,7 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `wrath open <device>`, `wrath close <device>` | A garage door, shade, blind or valve. |
 | `wrath arm home\|away\|night`, `wrath disarm` | The alarm. Name the alarm when you have more than one. |
 | `wrath routines`, `wrath routines run <routine>` | List routines, or run one now. |
+| `wrath routines show <routine>`, `wrath scenes show <scene>` | Inspect a routine's trigger, conditions, actions and last run, or a scene's settings or integration source. |
 | `wrath routines add "<sentence>"`, `wrath routines on`, `off`, `remove <routine>` | Make a routine from a sentence; turn one on or off, or delete it. |
 | `wrath scenes`, `wrath scenes save <name> [--room <room>] [--set <target>=<action>]`, `wrath scenes activate <scene>`, `wrath scenes rename <scene> --to <name>`, `wrath scenes remove <scene>` | List, save, activate, rename or remove scenes. |
 | `wrath approvals`, `wrath approvals allow <id>`, `wrath approvals deny <id>` | Changes waiting for your approval. |
@@ -77,11 +81,17 @@ Room     Device      State
 Office   Lamp        On
 Office   Desk strip  Not answering since 14:32
 No room  Guest Mode  Off
-No room  Sun         No data
+No room  Sun         Not answering
 ```
 
-A device its integration cannot reach reads "Not answering", with the time (by the home's
-clock) it stopped answering; the day comes first when that was before today.
+Offline devices read "Not answering", with the time on the home's clock when known.
+Combine filters to narrow the list. `--match` searches names, rooms and paths regardless of case.
+
+```sh
+wrath devices --unavailable
+wrath devices --room Office --kind light --match desk
+wrath devices show "Office/Desk strip"
+```
 
 Name a device the way the app does: by its name, or as `Room/Name`, in any case. A shorter name
 works when only one device matches it. A device in no room is named by its name alone. When
@@ -157,6 +167,25 @@ Allow or deny it from the app, or from another terminal:
 wrath approvals
 wrath approvals allow 3f9c2a1b
 ```
+
+### History and logs
+
+```sh
+wrath history Energy --bucket 1d --metric grid_import_kwh
+wrath history Bedroom --bucket 5m --from 2026-12-01T08:00:00Z --to 2026-12-01T10:00:00Z
+wrath logs --level warn --grep bridge --since 30m
+wrath logs --since 1d --level error --export errors.txt
+```
+
+History requires the recorder. Buckets of `5m`, `1h` (default) and `1d` cover up to 24 hours,
+7 days and 90 days respectively. By default the window ends at the current time. Use RFC 3339 timestamps
+for an inclusive `--from` and exclusive `--to`, or `--metric` for an exact property name.
+Delta is the observed range of a cumulative counter in that bucket. `--json` returns the hub's
+statistics response.
+
+Log filters apply locally to the latest `--tail` entries (default 200, maximum 500), including
+JSON and exports. `--level` matches an exact level. `--grep` searches targets, messages and
+fields regardless of case. `--since` accepts a duration such as `2h` or an RFC 3339 timestamp.
 
 ### Routines and scenes
 
@@ -501,7 +530,8 @@ Each option of `wrath` and `wrathd`, command by command. `wrath <command> --help
 - `wrath on`, `wrath off`, `wrath toggle`, `wrath set`, `wrath lock`, `wrath unlock`, `wrath open`, `wrath close`, `wrath arm`, `wrath disarm` take `--wait <seconds>`: how long to wait for the device to answer, or for someone to approve the change (60 unless you say).
 - A lock, garage door, cover, valve or the alarm takes a change at once and gets there later, so `wrath` says what is true: `Garage Door is opening` until the device says it is open. At a terminal it then waits, up to `--wait` seconds and never more than 60, and says `Garage Door is open`, or `Garage Door is still opening` (exit 0) when it has not got there yet. A script is not kept waiting. With `--json` the answer carries `asked` (the state asked for) and `now` (the state the device reports now).
 - `wrath on`, `wrath off`, `wrath toggle`, `wrath set`, `wrath lock`, `wrath unlock`, `wrath open`, `wrath close`, `wrath arm`, `wrath disarm` take `--yes`: send a change to a lock, garage door or the alarm without asking to confirm it first, for scripts.
-- `wrath devices --room <room>`: only the devices in that room.
+- `wrath devices [--room <room>] [--kind <kind>] [--match <text>] [--unavailable]`: combine filters to narrow the list.
+- `wrath history <device> [--bucket <size>] [--from <RFC3339>] [--to <RFC3339>] [--metric <name>]`: [recorded readings](#history-and-logs).
 - `wrath devices move <device> --to <room>`, or `--no-room`: where the device is.
 - `wrath devices rename <device> --to <name>`, or `--own-name` for its own name back.
 - `wrath devices identify <device> --seconds <seconds>`: how long to blink or flash the device (1 to 60, default 10).
@@ -515,7 +545,11 @@ Each option of `wrath` and `wrathd`, command by command. `wrath <command> --help
 - `wrath routines run <routine> --check-conditions`: run it only if its "only if" parts hold.
 - `wrath scenes rename <scene> --to <name>`.
 - `wrath watch --room <room>`: only activity in that room; `wrath watch --limit <N>` stops after that many lines.
-- `wrath logs --tail <N>`, `wrath logs --export <PATH>`, `wrath logs --clear`, `wrath logs --enable` and `wrath logs --disable`: inspect, export, clear or toggle the hub's local error logs (the same options work under `wrath logs errors --tail <N>`, `wrath logs errors --export <PATH>`, `wrath logs errors --clear`, `wrath logs errors --enable` and `wrath logs errors --disable`).
+
+**Local logs**
+
+- `wrath logs` and `wrath logs errors` accept `--tail <N>`, `--level <level>`, `--grep <text>`, `--since <duration|RFC3339>` and `--export <path>` for [reading and exporting logs](#history-and-logs).
+- Use `wrath logs` or `wrath logs errors` with `--clear`, `--enable` or `--disable` to clear saved entries or control collection.
 
 **Integrations**
 

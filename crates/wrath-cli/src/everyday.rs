@@ -5,6 +5,10 @@
 //! words with the pure helpers in [`crate::home`], and returns a [`Problem`] (a sentence with
 //! a next step and an exit code) when something goes wrong.
 
+mod inspect;
+
+pub use inspect::history;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 
@@ -185,6 +189,10 @@ fn devices_line(devices: &[Device]) -> String {
     }
 }
 
+fn unavailable(device: &Device) -> bool {
+    !device.available || device.not_answering_since_ms.is_some()
+}
+
 pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
     let info = hub.client.hub().await.map_err(|e| hub.problem(&e))?;
     let answer = hub
@@ -222,6 +230,11 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
     let problems: Vec<&IntegrationStatus> = integrations.iter().filter(|i| text::is_problem(i)).collect();
     let degraded = !problems.is_empty() || !file_notes.is_empty();
     let zone = crate::home_time::fetch(&hub.client).await;
+    let offline: Vec<_> = devices.iter().filter(|d| unavailable(d)).map(find::label).collect();
+    let energy = devices.iter()
+        .find(|d| d.capabilities.iter().any(|s| s.family() == "energy.summary"))
+        .or_else(|| devices.iter().find(|d| d.name.eq_ignore_ascii_case("Energy")))
+        .map(|d| if unavailable(d) { "Not answering".to_owned() } else { device_summary(d, hub.unit) });
 
     if hub.json {
         return json_out(
@@ -236,6 +249,8 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
                 "status": if degraded { "degraded" } else { "ok" },
                 "integrations": { "total": total, "running": running, "failed": failed, "hidden": integrations_hidden },
                 "devices": devices.len(),
+                "not_answering": offline,
+                "energy": energy,
                 "rooms": rooms.len(),
                 "rooms_with_devices": devices.iter().filter_map(|d| d.room.as_deref()).collect::<std::collections::BTreeSet<_>>().len(),
                 "devices_in_no_room": devices.iter().filter(|d| d.room.is_none()).count(),
@@ -286,6 +301,17 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
             },
         ),
     ];
+    if !offline.is_empty() {
+        let shown = offline.len().min(5);
+        let mut names = offline[..shown].join(", ");
+        if offline.len() > shown {
+            names.push_str(&format!(" +{} more", offline.len() - shown));
+        }
+        lines.push(("Not answering", names));
+    }
+    if let Some(summary) = energy {
+        lines.push(("Energy", summary));
+    }
     for p in &problems {
         let detail = text::integration_detail(p, now);
         let state = text::integration_state(p.state);
@@ -345,6 +371,21 @@ pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Do
             devices.retain(|d| d.room_id.as_deref() == Some(chosen.as_str()));
         }
     }
+    let needle = args.matching.as_ref().map(|s| s.to_lowercase());
+    devices.retain(|d| {
+        (!args.unavailable || unavailable(d))
+            && args.kind.is_none_or(|kind| kind == d.kind)
+            && needle.as_ref().is_none_or(|query| {
+                [d.name.as_str(), d.room.as_deref().unwrap_or_default(), d.path.as_str()]
+                    .iter().any(|field| field.to_lowercase().contains(query))
+            })
+    });
+    let detail = if let Some(crate::cli::DevicesCommand::Show { device }) = &args.command {
+        let query = device.join(" ");
+        Some(pick_device(find::find_device(&devices, &query), &query, "devices show")?)
+    } else {
+        None
+    };
     if hub.json {
         #[derive(serde::Serialize)]
         struct ListedDevice<'a> {
@@ -352,31 +393,41 @@ pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Do
             device: &'a Device,
             requires_confirmation: bool,
         }
-        let rows: Vec<_> = devices.iter().map(|device| ListedDevice {
+        let listed = |device| ListedDevice {
             device,
             requires_confirmation: needs_confirmation(device, hazards.get(&device.id)),
-        }).collect();
+        };
+        if let Some(device) = detail {
+            return write_json(out, &listed(device)).map_err(io);
+        }
+        let rows: Vec<_> = devices.iter().map(listed).collect();
         return json_out(out, &json!({ "devices": rows }));
     }
     if devices.is_empty() {
+        if args.unavailable || args.kind.is_some() || needle.is_some() {
+            return print(out, "No devices match these filters.\n");
+        }
         return print(out, &no_devices_message(room_name.as_deref()));
     }
     // Since when a device has not answered is told by the home's clock.
-    let home = match devices.iter().any(|d| d.not_answering_since_ms.is_some()) {
+    let shown = detail.map_or(devices.as_slice(), std::slice::from_ref);
+    let home = match shown.iter().any(|d| d.not_answering_since_ms.is_some()) {
         true => crate::home_time::fetch(&hub.client).await,
         false => None,
     };
     let now = Utc::now();
-    let rows: Vec<Vec<String>> = devices
-        .iter()
-        .map(|d| {
-            let state = match d.not_answering_since_ms.and_then(DateTime::from_timestamp_millis) {
-                Some(since) => format!("Not answering since {}", since_words(since, now, home.as_ref())),
-                None => device_summary(d, hub.unit),
-            };
-            vec![crate::rooms::room_label(d), d.name.clone(), state]
-        })
-        .collect();
+    let availability = |d: &Device| match d.not_answering_since_ms.and_then(DateTime::from_timestamp_millis) {
+        Some(since) => format!("Not answering since {}", since_words(since, now, home.as_ref())),
+        None if unavailable(d) => "Not answering".to_owned(),
+        None => "Available".to_owned(),
+    };
+    if let Some(d) = detail {
+        return print(out, &inspect::device_card(d, availability(d), hub.unit));
+    }
+    let rows = devices.iter().map(|d| {
+        let state = if unavailable(d) { availability(d) } else { device_summary(d, hub.unit) };
+        vec![crate::rooms::room_label(d), d.name.clone(), state]
+    }).collect::<Vec<_>>();
     print(out, &text::table(&["Room", "Device", "State"], &rows))
 }
 
@@ -1321,15 +1372,26 @@ fn value_words(value: &Value) -> String {
 
 pub async fn routines<W: Write>(hub: &Hub, command: Option<&RoutinesCommand>, out: &mut W) -> Done {
     let payload = manage(hub, ROUTINE_LIST, json!({}), "Routines").await?;
-    let flows = payload.get("flows").and_then(Value::as_array).cloned().unwrap_or_default();
+    let flows = payload["flows"].as_array().map(Vec::as_slice).unwrap_or_default();
     if let Some(RoutinesCommand::Run {
         routine,
         check_conditions,
     }) = command
     {
-        return run_routine(hub, &flows, &routine.join(" "), *check_conditions, out).await;
+        return run_routine(hub, flows, &routine.join(" "), *check_conditions, out).await;
     }
-    let runs = payload.get("runs").cloned().unwrap_or(Value::Null);
+    let runs = &payload["runs"];
+    if let Some(RoutinesCommand::Show { routine }) = command {
+        let mut detail = pick_named(flows, &routine.join(" "), "routine")?.clone();
+        detail["name"] = display_name(&detail).into();
+        detail["enabled"] = detail["enabled"].as_bool().unwrap_or(true).into();
+        detail["last_run"] = runs[detail["id"].as_str().unwrap_or_default()].clone();
+        if hub.json {
+            return json_out(out, &detail);
+        }
+        let devices = hub.devices().await?;
+        return print(out, &inspect::routine_card(&detail, &devices, hub.unit));
+    }
     let list: Vec<Value> = flows
         .iter()
         .map(|f| {
@@ -1474,12 +1536,19 @@ fn missing_reading_words(condition: &Value, devices: &[Device], unit: TempUnit) 
 pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &mut W) -> Done {
     let inventory = hub.client.device_policies().await.map_err(|e| hub.problem(&e))?;
     let integrations = inventory.integration_scenes;
+    let show = matches!(command, Some(ScenesCommand::Show { .. }));
     let mut scenes: Vec<Value> = match manage(hub, SCENE_LIST, json!({}), "Scenes").await {
-        Ok(payload) => payload.get("scenes").and_then(Value::as_array).into_iter().flatten()
-            .map(|scene| json!({
-                "id": scene.get("id"), "name": display_name(scene),
-                "source": "saved", "devices": scene_devices(scene),
-            }))
+        Ok(mut payload) => payload.get_mut("scenes").and_then(Value::as_array_mut).into_iter().flatten()
+            .map(|scene| {
+                let mut item = json!({
+                    "id": scene.get("id"), "name": display_name(scene),
+                    "source": "saved", "devices": scene_devices(scene),
+                });
+                if show {
+                    item["entries"] = scene["entries"].take();
+                }
+                item
+            })
             .collect(),
         Err(e) if e.code == "routines_unavailable" && !integrations.is_empty()
             && !matches!(command, Some(ScenesCommand::Save { .. })) => Vec::new(),
@@ -1494,7 +1563,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
         Some(ScenesCommand::Save { name, set, room }) => {
             return save_scene(hub, &scenes, inventory.devices, &name.join(" "), set, room, out).await;
         }
-        Some(ScenesCommand::Activate { scene } | ScenesCommand::Remove { scene }
+        Some(ScenesCommand::Show { scene } | ScenesCommand::Activate { scene } | ScenesCommand::Remove { scene }
             | ScenesCommand::Rename { scene, .. }) => scene.join(" "),
         None => {
             if hub.json {
@@ -1513,6 +1582,12 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
         }
     };
     let chosen = pick_named(&scenes, &query, "scene")?;
+    if show {
+        if hub.json {
+            return json_out(out, chosen);
+        }
+        return print(out, &inspect::scene_card(chosen, &inventory.devices, hub.unit));
+    }
     let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
     let name = display_name(chosen);
     if let Some(integration_id) = id.strip_prefix("integration:") {

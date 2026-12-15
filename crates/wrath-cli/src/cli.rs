@@ -65,8 +65,11 @@ pub enum Command {
     /// Show the hub, its version, its integrations and anything that needs attention
     Status,
 
-    /// List devices and their state; move, rename or identify one
+    /// List devices and their state; inspect, move, rename or identify one
     Devices(DevicesArgs),
+
+    /// Show recorded numeric readings for a device
+    History(HistoryArgs),
 
     /// List rooms; add, rename or remove one
     Rooms(RoomsArgs),
@@ -109,7 +112,7 @@ example: wrath set \"House mode\" option away"
     /// Disarm the alarm
     Disarm(OptionalDeviceArgs),
 
-    /// List routines, make one from a sentence, or run, turn off or remove one
+    /// List or inspect routines, make one from a sentence, or run, turn off or remove one
     Routines(RoutinesArgs),
 
     /// List, save, activate, rename or remove scenes
@@ -159,6 +162,38 @@ pub enum ImportCommand {
     },
 }
 
+/// Arguments for `wrath history`.
+#[derive(Debug, Args)]
+pub struct HistoryArgs {
+    /// The device: its name, Room/Name or path
+    #[arg(required = true, num_args = 1.., value_name = "DEVICE")]
+    pub device: Vec<String>,
+
+    /// Group readings into UTC buckets of 5m, 1h or 1d
+    #[arg(long, default_value = "1h", value_parser = parse_bucket)]
+    pub bucket: wrath_protocol::StatisticsBucket,
+
+    /// First bucket start to include
+    #[arg(long, value_name = "RFC3339")]
+    pub from: Option<DateTime<Utc>>,
+
+    /// Exclude buckets starting at or after this time (default: now)
+    #[arg(long, value_name = "RFC3339")]
+    pub to: Option<DateTime<Utc>>,
+
+    /// Only this numeric property, for example kwh
+    #[arg(long, value_name = "NAME")]
+    pub metric: Option<String>,
+}
+
+fn parse_bucket(raw: &str) -> Result<wrath_protocol::StatisticsBucket, serde_json::Error> {
+    serde_json::from_value(raw.into())
+}
+
+fn parse_kind(raw: &str) -> Result<wrath_protocol::DeviceKind, serde_json::Error> {
+    serde_json::from_value(raw.to_ascii_lowercase().replace('-', "_").into())
+}
+
 /// Arguments for `wrath devices`.
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -169,11 +204,28 @@ pub struct DevicesArgs {
     /// Only devices in this room ("No room" for devices in none)
     #[arg(long)]
     pub room: Option<String>,
+
+    /// Only devices that are offline or not answering
+    #[arg(long)]
+    pub unavailable: bool,
+
+    /// Only devices of this kind, such as light, thermostat, lock, cover or sensor
+    #[arg(long, value_parser = parse_kind)]
+    pub kind: Option<wrath_protocol::DeviceKind>,
+
+    /// Search device names, rooms and paths, ignoring case
+    #[arg(long = "match", value_name = "TEXT")]
+    pub matching: Option<String>,
 }
 
 /// `wrath devices` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum DevicesCommand {
+    /// Inspect a device and its current reading
+    Show {
+        #[arg(required = true, num_args = 1.., value_name = "DEVICE")]
+        device: Vec<String>,
+    },
     /// Move a device to a room, for example: wrath devices move Guest mode --to Office
     Move {
         /// The device: its name, or Room/Name
@@ -343,6 +395,11 @@ pub struct RoutinesArgs {
 /// `wrath routines` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum RoutinesCommand {
+    /// Inspect a routine, its steps and its last run
+    Show {
+        #[arg(required = true, num_args = 1.., value_name = "ROUTINE")]
+        routine: Vec<String>,
+    },
     /// Run a routine's actions now, without waiting for what starts it
     Run {
         /// The routine's name
@@ -412,6 +469,11 @@ pub struct ScenesArgs {
 /// `wrath scenes` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum ScenesCommand {
+    /// Inspect saved settings or the source of an integration scene
+    Show {
+        #[arg(required = true, num_args = 1.., value_name = "SCENE")]
+        scene: Vec<String>,
+    },
     /// Save current settings or specify what the scene should do
     Save {
         /// The new scene's name

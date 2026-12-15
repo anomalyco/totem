@@ -256,7 +256,7 @@ pub async fn device<W: Write>(hub: &Hub, command: &DevicesCommand, out: &mut W) 
             };
             print(out, &line)
         }
-        DevicesCommand::Identify { .. } => {
+        DevicesCommand::Show { .. } | DevicesCommand::Identify { .. } => {
             Err(Problem::failed("internal", "This command was handled earlier."))
         }
     }

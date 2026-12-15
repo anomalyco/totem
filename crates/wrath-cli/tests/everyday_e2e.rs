@@ -291,6 +291,115 @@ async fn run(mut command: Command, args: &[&str]) -> Output {
 }
 
 #[tokio::test]
+async fn history_resolves_a_device_and_prints_the_hubs_numeric_buckets() {
+    use axum::{routing::{get, post}, Json, Router};
+
+    let home = start_home().await;
+    let devices = json_of(&run(home.wrath(), &["devices", "--json"]).await);
+    let id = &devices["devices"].as_array().unwrap().iter()
+        .find(|d| d["room"] == "Bedroom").unwrap()["id"];
+    let from = "2026-11-01T00:00:00Z";
+    let to = "2026-11-02T00:00:00Z";
+    let request = json!({"device_id": id, "bucket": "1d", "from": from, "to": to, "metric": "kwh"});
+    let response = json!({
+        "device_id": id, "path": "/home/bedroom/lamp", "bucket": "1d", "from": from, "to": to,
+        "truncated": true, "series": [{"schema_name":"energy@1", "metric":"kwh", "buckets":[{
+            "start":from, "end":to, "count":3, "min":1.0, "max":3.5, "mean":2.25, "delta":2.5
+        }]}]
+    });
+    let reply = response.clone();
+    let app = Router::new()
+        .route("/v1/devices", get(move || async move { Json(devices) }))
+        .route("/v1/statistics", post(move |Json(body): Json<Value>| async move {
+            if body["bucket"] == "1h" {
+                assert_eq!(body, json!({"device_id": request["device_id"], "bucket": "1h"}));
+                return Json(json!({
+                    "device_id": request["device_id"], "path": reply["path"], "bucket": "1h",
+                    "from": from, "to": to, "series": [], "truncated": false
+                }));
+            }
+            assert_eq!(body, request);
+            Json(reply)
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut args = vec!["--url", &url, "--token", "fixture", "history", "bedroom/lamp",
+        "--bucket", "1d", "--from", from, "--to", to, "--metric", "kwh"];
+    let table = run(home.bare(), &args).await;
+    assert!(table.status.success(), "{}", text(&table.stderr));
+    let shown = text(&table.stdout);
+    for word in ["kwh", "2026-11-01", "Min", "Max", "Mean", "Delta", "2.25", "2.5", "older"] {
+        assert!(shown.contains(word), "{shown}");
+    }
+    args.push("--json");
+    assert_eq!(json_of(&run(home.bare(), &args).await), response);
+    let empty = run(home.bare(), &["--url", &url, "--token", "fixture", "history", "Bedroom"]).await;
+    assert!(text(&empty.stdout).contains("No recorded readings"), "{}", text(&empty.stderr));
+    let ambiguous = run(home.wrath(), &["history", "Lamp"]).await;
+    assert!(text(&ambiguous.stderr).contains("Bedroom/Lamp"));
+}
+
+#[tokio::test]
+async fn offline_devices_filter_and_show_up_in_status_alongside_energy() {
+    let home = start_home().await;
+    let owner = PrincipalId::new(OWNER).unwrap();
+    for family in ["availability@1", "brightness@1", "energy.summary@1"] {
+        home.bus.schemas().register(Schema::new(schema(family), json!({})).with_retained(true)).unwrap();
+    }
+    for name in ["Desk", "Floor", "Wall", "Mirror", "Pendant", "Table"] {
+        let path = p(&format!("/home/bedroom/{}", name.to_lowercase()));
+        let id = home.bus.paths().register_owned(path.clone(),
+            vec![schema("brightness@1"), schema("availability@1")], vec![schema("brightness@1")], owner.clone()).unwrap();
+        for (family, payload) in [("brightness@1", json!({"level": 0.7})), ("availability@1", json!({"status":"down"}))] {
+            home.bus.emit(Event::fact(id, path.clone(), schema(family), payload, owner.clone(), Origin::Adapter)).unwrap();
+        }
+    }
+    let path = p("/home/hall/energy");
+    let id = home.bus.paths().register_owned(path.clone(), vec![schema("energy.summary@1")], vec![], owner.clone()).unwrap();
+    home.bus.emit(Event::fact(id, path, schema("energy.summary@1"), json!({"grid_import_kwh": 12.3}), owner, Origin::Adapter)).unwrap();
+
+    let list = run(home.wrath(), &["devices", "--unavailable"]).await;
+    let shown = text(&list.stdout);
+    assert_eq!(shown.matches("Not answering").count(), 6, "{shown}");
+    assert!(!shown.contains("Lamp"));
+    let filtered = json_of(&run(home.wrath(), &["devices", "--room", "Bedroom",
+        "--kind", "light", "--match", "/BEDroom/de", "--unavailable", "--json"]).await);
+    assert_eq!(filtered["devices"].as_array().unwrap().len(), 1, "{filtered}");
+    let desk = &filtered["devices"][0];
+    assert_eq!(desk["name"], "Desk");
+    assert_eq!(desk["available"], false);
+    assert!(desk["not_answering_since_ms"].is_null());
+    let card = text(&run(home.wrath(), &["devices", "show", "Desk"]).await.stdout);
+    for word in ["Desk", "Bedroom", "light", "/home/bedroom/desk", "Not answering", "brightness@1", "demo"] {
+        assert!(card.contains(word), "{card}");
+    }
+    assert_eq!(json_of(&run(home.wrath(), &["devices", "show", "Bedroom/Desk", "--json"]).await), *desk);
+    let locks = text(&run(home.wrath(), &["devices", "--kind", "lock", "--match", "hALL"]).await.stdout);
+    assert!(locks.contains("Front Door") && !locks.contains("Energy"), "{locks}");
+    let status = text(&run(home.wrath(), &["status"]).await.stdout);
+    assert!(status.lines().any(|line| line.starts_with("Not answering") && line.contains("Desk") && line.contains("+1 more")), "{status}");
+    assert!(status.lines().any(|line| line.starts_with("Energy") && line.contains("12.3 kWh")), "{status}");
+}
+
+#[tokio::test]
+async fn routine_show_describes_the_saved_trigger_and_actions_without_running_them() {
+    let home = start_home().await;
+    let save = run(home.wrath(), &["routines", "add", "At 10:30 pm, turn on the ceiling lamp only if Front Door is locked",
+        "--name", "Late light", "--yes"]).await;
+    assert!(save.status.success(), "{}", text(&save.stderr));
+    let card = text(&run(home.wrath(), &["routines", "show", "late", "light"]).await.stdout);
+    for word in ["Late light", "Enabled", "Last run", "Trigger", "10:30", "Conditions", "Front Door is locked", "Actions", "Ceiling Lamp"] {
+        assert!(card.contains(word), "{card}");
+    }
+    let detail = json_of(&run(home.wrath(), &["routines", "show", "Late light", "--json"]).await);
+    assert_eq!(detail["enabled"], true);
+    assert_eq!(detail["emit_actions"][0]["target_path"], "/home/living-room/ceiling-lamp");
+    let id = home.bus.paths().resolve(&p("/home/living-room/ceiling-lamp")).unwrap();
+    assert_eq!(home.bus.retained_event(id, &schema("switch@1")).unwrap().payload["on"], false);
+}
+
+#[tokio::test]
 async fn devices_are_listed_and_controlled_by_the_names_the_app_uses() {
     let home = start_home().await;
 
@@ -658,6 +767,12 @@ async fn declarative_scene_sets_devices_and_rooms_only_on_activation() {
     ]).await;
     assert!(save.status.success(), "{}", text(&save.stderr));
     assert_eq!(json_of(&save)["devices"], 3);
+    let card = text(&run(home.wrath(), &["scenes", "show", "good", "night"]).await.stdout);
+    for word in ["Good Night", "Ceiling Lamp", "Desk", "10%"] {
+        assert!(card.contains(word), "{card}");
+    }
+    let detail = json_of(&run(home.wrath(), &["scenes", "show", "Good Night", "--json"]).await);
+    assert_eq!(detail["entries"].as_array().unwrap().len(), 3);
     assert!(home.bus.retained_event(lamps[0], &brightness).is_none());
     let activate = run(home.wrath(), &["scenes", "activate", "Good Night"]).await;
     assert!(activate.status.success(), "{}", text(&activate.stderr));
@@ -706,6 +821,11 @@ async fn integration_scene_is_listed_and_activated_but_managed_at_its_source() {
     assert_eq!(listed["scenes"][0]["id"], format!("integration:{}", id.id));
     let table = run(home.wrath(), &["scenes"]).await;
     assert!(text(&table.stdout).contains("Integration"));
+    let card = text(&run(home.wrath(), &["scenes", "show", "Sunset"]).await.stdout);
+    assert!(card.contains("Kitchen") && card.contains("Integration"), "{card}");
+    let detail = json_of(&run(home.wrath(), &["scenes", "show", "Sunset", "--json"]).await);
+    assert_eq!(detail["source"], "integration");
+    assert!(home.bus.retained_event(id, &scene).is_none());
     for args in [&["scenes", "rename", "Sunset", "--to", "Dinner"][..], &["scenes", "remove", "Sunset"]] {
         let edit = run(home.wrath(), args).await;
         assert!(!edit.status.success());

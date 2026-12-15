@@ -223,8 +223,9 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
     let confirm = &mut confirm;
     match &cli.command {
         Command::Status => everyday::status(&hub, out).await,
+        Command::History(args) => everyday::history(&hub, args, out).await,
         Command::Devices(args) => match &args.command {
-            None => everyday::devices(&hub, args, out).await,
+            None | Some(cli::DevicesCommand::Show { .. }) => everyday::devices(&hub, args, out).await,
             Some(cli::DevicesCommand::Identify { device, seconds }) => {
                 everyday::identify(&hub, device, *seconds, confirm, out, err).await
             }

@@ -269,7 +269,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         RoutinesCommand::On { routine } => switch(hub, &flows, &routine.join(" "), true, out).await,
         RoutinesCommand::Off { routine } => switch(hub, &flows, &routine.join(" "), false, out).await,
         RoutinesCommand::Rename { routine, to } => rename(hub, &flows, &routine.join(" "), to, out).await,
-        RoutinesCommand::Run { .. } => Err(Problem::failed("internal", "This command was handled earlier.")),
+        RoutinesCommand::Run { .. } | RoutinesCommand::Show { .. } => Err(Problem::failed("internal", "This command was handled earlier.")),
     }
 }
 
