@@ -917,3 +917,83 @@ function encodeCommand(dev, cmd) {
         recovered.payload
     );
 }
+
+#[tokio::test]
+async fn script_discovery_filters_the_source_and_service_and_deduplicates_state() {
+    use wrath_adapter_vault::{EgressBroker, VaultStore};
+    use wrath_core::{BusAction, PrincipalKind, Schema, SchemaPattern, SubscriberClass};
+    use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
+    let source = r#"
+        const spec={
+            id:"sensor",name:"Sensor",category:"sensors",summary:"Listens to sightings",
+            capabilities:{lanHttp:{port:8080}}, discovery:{mdns:["_sample._tcp"]},
+            profiles:{plug:["switch"]}
+        };
+        async function run(ctx) {
+            await ctx.bus.mount({id:"one",profile:"plug"});
+            await ctx.bus.emit("one","switch",{on:false});
+            await ctx.bus.emit("one","switch",{on:false});
+            const found=await ctx.discovery.nextEvent();
+            if (found.schema!=="discovery.found@1" || found.payload.fingerprint!=="right") throw Error("wrong sighting");
+            const lost=await ctx.discovery.nextEvent();
+            if (lost.schema!=="discovery.lost@1") throw Error("wrong loss");
+            await ctx.bus.emit("one","switch",{on:true});
+        }
+    "#;
+    let harness = hub::hub();
+    let principal = "/adapters/discovery";
+    let discovery = harness
+        .register_principal(principal, PrincipalKind::Adapter, SubscriberClass::Standard)
+        .unwrap();
+    let found = hub::schema("discovery.found@1");
+    let lost = hub::schema("discovery.lost@1");
+    for schema in [&found, &lost] {
+        harness
+            .register_schema(Schema::new(schema.clone(), json!({"type":"object"})))
+            .unwrap();
+    }
+    harness
+        .register_thing(principal, vec![found.clone(), lost.clone()], vec![])
+        .unwrap();
+    harness
+        .allow(&discovery, BusAction::Emit, principal, SchemaPattern::Any)
+        .unwrap();
+    let script = ScriptPackage::compile(source, None).unwrap();
+    let adapter = ScriptAdapter::new(
+        script,
+        Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory()))),
+        Arc::new(MemoryKv::new()),
+        json!({}),
+    );
+    let handle = harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    let state = || harness.next_fact_matching("/sensor/one", hub::schema("switch@1"), WAIT);
+    assert_eq!(state().await.unwrap().payload, json!({"on":false}));
+    let payload = json!({"fingerprint":"right","service_type":"_sample._tcp","transport":"mdns"});
+    harness
+        .emit(
+            principal,
+            found.clone(),
+            json!({"fingerprint":"fake","service_type":"_sample._tcp","transport":"mdns"}),
+        )
+        .unwrap();
+    harness
+        .emit_as(
+            &discovery,
+            principal,
+            found.clone(),
+            json!({"fingerprint":"wrong","service_type":"_another._tcp","transport":"mdns"}),
+        )
+        .unwrap();
+    harness
+        .emit_as(&discovery, principal, found, payload.clone())
+        .unwrap();
+    harness
+        .emit_as(&discovery, principal, lost, payload)
+        .unwrap();
+    assert_eq!(
+        state().await.ok().map(|event| event.payload),
+        Some(json!({"on":true})),
+        "{:?}",
+        harness.supervisor().status(&handle.principal)
+    );
+}

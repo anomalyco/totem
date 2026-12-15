@@ -208,3 +208,49 @@ async fn kasa_answers_its_binary_probe_and_is_switched_off() {
         "{unsupported:?}"
     );
 }
+
+#[tokio::test]
+async fn script_datagrams_and_frames_stay_on_the_declared_transport_and_port() {
+    let udp = serve(|payload| Some(payload.to_vec())).await;
+    hub::run_script(
+        &format!("udp:{{port:{udp}}}"),
+        r#"
+        check(!ctx.tcp && !ctx.http && !ctx.discovery && !ctx.udp.broadcast);
+        const req = {host:"127.0.0.1",bytes:new Uint8Array([0,255,8])};
+        await denied(() => ctx.udp.send({...req,port:22}));
+        await denied(() => ctx.udp.send({...req,host:"192.168.0.1"}));
+        await ctx.udp.send(req);
+        const response = await ctx.udp.recv();
+        check(response.host === req.host);
+        check(ctx.crypto.hexEncode(response.bytes) === "00ff08");
+    "#,
+        Arc::default(),
+    )
+    .await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut frame = [0; 7];
+        socket.read_exact(&mut frame).await.unwrap();
+        assert_eq!(frame, *b"hello\r\n");
+        socket.write_all(b"reply\r\n").await.unwrap();
+    });
+    hub::run_script(
+        &format!("tcp:{{port:{port}}}"),
+        r#"
+        check(!ctx.udp && !ctx.http);
+        await denied(() => ctx.tcp.connect({host:"127.0.0.1",port:22}));
+        await ctx.tcp.connect({host:"127.0.0.1"});
+        await ctx.tcp.send("hello");
+        check(ctx.crypto.hexEncode(await ctx.tcp.recv()) === "7265706c79");
+        await ctx.tcp.close();
+        await denied(() => ctx.tcp.send("closed"));
+    "#,
+        Arc::default(),
+    )
+    .await;
+    server.await.unwrap();
+}

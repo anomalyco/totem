@@ -488,3 +488,246 @@ async fn slow_http_write_that_stalls_returns_device_timeout_not_unreachable() {
         unreachable.payload
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn script_polling_lock_uses_digest_and_confirms_after_two_requests() {
+    use wrath_plugin_host::{Clock, ScriptAdapter, ScriptPackage};
+    let (calls, mut received) = tokio::sync::mpsc::channel(8);
+    let port = listen(
+        Router::new()
+            .route(
+                "/state",
+                get({
+                    let calls = calls.clone();
+                    move |headers: HeaderMap| async move {
+                        if !digest_ok(&headers) {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                [("www-authenticate", CHALLENGE)],
+                                "",
+                            )
+                                .into_response();
+                        }
+                        let locked = calls.capacity() < 8;
+                        calls.send("read").await.unwrap();
+                        Json(json!({"locked":locked,"echo": PASSWORD})).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/wake_up",
+                axum::routing::post({
+                    let calls = calls.clone();
+                    move |headers: HeaderMap| async move {
+                        assert_eq!(headers["x-mode"], "wake");
+                        calls.send("wake").await.unwrap();
+                    }
+                }),
+            )
+            .route(
+                "/command/door_lock",
+                axum::routing::post(move |Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(body, json!({"locked":true}));
+                    calls.send("lock").await.unwrap();
+                }),
+            ),
+    )
+    .await;
+    let source = r#"
+        const spec = {
+            id:"entry", name:"Entry", category:"security", summary:"Test lock",
+            capabilities:{lanHttp:{port:PORT,auth:{scheme:"digest",user:"admin",secret:"password"}}},
+            profiles:{entry:["lock"]}, discovery:{targetsField:"devices"},
+            fields:[{key:"password",kind:"secret",label:"Password"}]
+        };
+        const run = wrath.definePollingIntegration({
+            pollEveryMs: 60000,
+            discover: async (ctx, target) => {
+                if (ctx.settings.password || ctx.tcp || ctx.udp) throw Error("unexpected capability");
+                return [{id:"front", name:"Front", profile:"entry", host:target.host}];
+            },
+            poll: dev => ({host:dev.host,path:"/state"}),
+            decode: (dev, res) => {
+                if (res.json().echo !== "[REDACTED]") throw Error("leaked credential");
+                return {lock:{locked:res.json().locked}};
+            },
+            actuate: async (ctx, dev, cmd) => {
+                const start = ctx.clock.now();
+                await ctx.http.fetch({host:dev.host,path:"/wake_up",method:"POST",headers:{"x-mode":"wake"}});
+                await ctx.clock.sleep(100);
+                if (ctx.clock.now() !== start + 100) throw Error("wrong time");
+                await ctx.http.fetch({host:dev.host,path:"/command/door_lock",method:"POST",body:cmd.payload});
+            }
+        });
+    "#.replace("PORT",&port.to_string());
+    let script = ScriptPackage::compile(&source, Some(&["127.0.0.1/32"])).unwrap();
+    let clock = hub::clock();
+    let before = clock.now_ms();
+    let adapter = ScriptAdapter::new(
+        script,
+        vault_broker("entry", "password", PASSWORD),
+        Arc::new(MemoryKv::new()),
+        json!({"devices":[{"name":"Front","host":"127.0.0.1"}],"password":PASSWORD}),
+    )
+    .with_clock(clock.clone());
+    let harness = hub::hub();
+    let handle = harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    let state = harness
+        .next_fact_matching("/entry/front", hub::schema("lock@1"), WAIT)
+        .await;
+    assert_eq!(
+        state.ok().map(|e| e.payload),
+        Some(json!({"locked":false})),
+        "{:?}",
+        harness.supervisor().status(&handle.principal)
+    );
+    let member = hub::family_member(&harness, "/entry");
+    let pending = harness
+        .assert_ask_required(
+            &member,
+            "/entry/front",
+            hub::schema("lock@1"),
+            json!({"locked":true}),
+        )
+        .await;
+    assert_eq!(received.len(), 1);
+    let answer = tokio::time::timeout(WAIT, pending.approve())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer.payload, json!({"locked":true}));
+    assert_eq!(clock.now_ms(), before + 100);
+    for expected in ["read", "wake", "lock", "read"] {
+        assert_eq!(received.try_recv().unwrap(), expected);
+    }
+    harness.shutdown();
+}
+#[tokio::test]
+async fn script_crypto_kv_and_fact_validation() {
+    let store = Arc::new(MemoryKv::new());
+    hub::run_script("lanHttp:{}",r#"
+        await denied(() => new Uint8Array(9 * 1024 * 1024));
+        const crypto=ctx.crypto;
+        check(crypto.sha256("abc")==="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        check(crypto.md5("abc")==="900150983cd24fb0d6963f7d28e17f72");
+        check(crypto.crc32("123456789")===3421780262);
+        check(crypto.hexEncode(crypto.base64Decode("AP8="))==="00ff");
+        check(crypto.base64Encode(crypto.hexDecode("00ff"))==="AP8=");
+        check(globalThis.wrath.rgbToHs(0,255,0).hue===120);
+        check(wrath.hsToRgb(240,1).b===255);
+        check(wrath.kelvinToMireds(4000)===250);
+        check(wrath.backoff(2,500,1200)===1200);
+        await ctx.kv.set("state",{number:1});
+        await denied(() => ctx.kv.set("large","x".repeat(65536)));
+        await denied(() => ctx.kv.set("tls:origin","fake"));
+        await denied(() => ctx.bus.mount({id:"../other",profile:"lamp"}));
+        await ctx.bus.mount({id:"one",profile:"lamp"});
+        await denied(() => ctx.bus.emit("one","lock",{locked:true}));
+        await denied(() => ctx.bus.emit("one","switch",{on:"invalid"}));
+        await ctx.bus.emit("one","switch",{on:true});
+        await ctx.bus.unmount("one");
+        await denied(() => ctx.bus.emit("one","switch",{on:false}));
+    "#,store.clone()).await;
+    hub::run_script(
+        "lanHttp:{}",
+        r#"
+        check((await ctx.kv.get("state")).number===1);
+        await ctx.kv.delete("state");
+        check(await ctx.kv.get("state")===null);
+    "#,
+        store,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn script_fetch_methods_bodies_headers_and_origin_are_checked() {
+    use axum::http::Method;
+    let port = listen(Router::new().route(
+        "/echo",
+        axum::routing::any(
+            |method: Method, headers: HeaderMap, body: axum::body::Bytes| async move {
+                assert_eq!(headers["x-test"], "value");
+                ([("x-method", method.to_string())], body)
+            },
+        ),
+    ))
+    .await;
+    hub::run_script(
+        &format!("lanHttp:{{port:{port}}}"),
+        r#"
+        const req={host:"127.0.0.1",path:"/echo",headers:{"x-test":"value"}};
+        for (const method of ["GET","PUT","DELETE","PATCH","POST"]) {
+            const res=await ctx.http.fetch({...req,method,body:"test"});
+            check(res.status===200 && res.text==="test" && res.headers["x-method"]===method);
+        }
+        const binary=await ctx.http.fetch({...req,method:"POST",body:ctx.crypto.hexDecode("00ff")});
+        check(ctx.crypto.hexEncode(binary.bytes)==="00ff");
+        for (const patch of [
+            {path:"//other.test/echo"}, {path:"/echo?k=secret%3A%2F%2Ftoken"},
+            {method:"CONNECT"}, {port:81}, {host:"127.0.0.2"},
+            {headers:{"Host":"elsewhere"}}, {headers:{"x-test":"secret://unbound"}}
+        ]) await denied(() => ctx.http.fetch({...req,...patch}));
+    "#,
+        Arc::default(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn script_tofu_remembers_the_key_and_refuses_a_replacement() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        for key in 0..2 {
+            let cert = rcgen::generate_simple_self_signed(vec!["device.local".into()]).unwrap();
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+            )
+            .unwrap();
+            let acceptor = TlsAcceptor::from(Arc::new(config));
+            if key == 0 {
+                let (probe, _) = listener.accept().await.unwrap();
+                acceptor.accept(probe).await.unwrap();
+            }
+            let (peer, _) = listener.accept().await.unwrap();
+            let result = acceptor.accept(peer).await;
+            if key == 1 {
+                assert!(result.is_err(), "unexpected replacement key");
+                return;
+            }
+            let mut stream = result.unwrap();
+            let mut buf = [0; 1024];
+            assert!(stream.read(&mut buf).await.unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    let cap = format!("lanHttp:{{port:{port},tls:{{tofu:true}}}}");
+    let store = Arc::new(MemoryKv::new());
+    hub::run_script(
+        &cap,
+        r#"check((await ctx.http.fetch({host:"127.0.0.1",path:"/"})).text==="ok");"#,
+        store.clone(),
+    )
+    .await;
+    hub::run_script(
+        &cap,
+        r#"await denied(() => ctx.http.fetch({host:"127.0.0.1",path:"/"}));"#,
+        store,
+    )
+    .await;
+    tokio::time::timeout(WAIT, server).await.unwrap().unwrap();
+}
