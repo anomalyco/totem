@@ -21,7 +21,7 @@ use crate::integrations::display_name;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WontStart {
     /// Its id, for example `wled`.
-    pub id: &'static str,
+    pub id: String,
     /// What is wrong.
     pub problem: String,
     /// What to do.
@@ -256,7 +256,7 @@ pub fn definition_clashes(enabled: &[&'static str], config: &DaemonConfig) -> Ve
             Some((name, owner)) => {
                 let other = owner.map_or("the hub itself", display_name);
                 out.push(WontStart {
-                    id,
+                    id: id.to_string(),
                     problem: format!(
                         "{} and {other} report {} in different ways, and the hub accepts only \
                          the first, so {} would not start",
@@ -290,21 +290,19 @@ fn plain_kind(name: &str) -> String {
 /// Saved secrets `config` uses that `saved` (`(owner, name)` pairs in the vault) does not hold
 /// where the hub reads them, one entry per integration.
 pub fn missing_secrets(config: &DaemonConfig, saved: &[(String, String)]) -> Vec<WontStart> {
-    let uses = crate::secret_uses::secret_uses(config);
-    let mut out: Vec<WontStart> = Vec::new();
+    let (uses, invalid) = crate::secret_uses::inspect(config);
+    let mut out: Vec<WontStart> = invalid.into_iter().map(|(id, problem)| WontStart {
+        fix: format!("check the installation and the settings under [integrations.{id}]"),
+        id,
+        problem,
+    }).collect();
     for (wanted, why) in crate::secret_uses::not_found(&uses, saved) {
-        let Some(id) = crate::integrations::INTEGRATION_IDS
-            .iter()
-            .copied()
-            .find(|id| *id == wanted.section)
-        else {
-            continue;
-        };
+        let id = wanted.section.as_str();
         if out.iter().any(|known| known.id == id) {
             continue;
         }
         let (problem, fix) = crate::secret_uses::explain(wanted, &why);
-        out.push(WontStart { id, problem, fix });
+        out.push(WontStart { id: id.to_owned(), problem, fix });
     }
     out
 }
@@ -445,7 +443,7 @@ pub fn matter_trust_problems(config: &DaemonConfig) -> Vec<WontStart> {
     if let Some(dir) = matter.paa_trust_dir.as_deref() {
         if let Err(problem) = load_matter_paa_trust_dir(dir) {
             out.push(WontStart {
-                id: "matter",
+                id: "matter".into(),
                 problem,
                 fix: "point [matter] paa_trust_dir to a readable folder of valid Matter PAA .der or .pem certificates, or remove paa_trust_dir".to_string(),
             });
@@ -455,7 +453,7 @@ pub fn matter_trust_problems(config: &DaemonConfig) -> Vec<WontStart> {
     if let Some(dir) = matter.cd_trust_dir.as_deref() {
         if let Err(problem) = load_matter_cd_trust_dir(dir) {
             out.push(WontStart {
-                id: "matter",
+                id: "matter".into(),
                 problem,
                 fix: "point [matter] cd_trust_dir to a readable folder of valid Matter CD signing .der or .pem certificates, or remove cd_trust_dir".to_string(),
             });

@@ -77,7 +77,7 @@ pub type StartFuture = Pin<Box<dyn Future<Output = StartAttempt> + Send>>;
 pub type StartedPrincipals = Arc<StdMutex<Vec<PrincipalId>>>;
 
 /// Starts one integration by id, recording each principal it starts in the collector.
-pub type StartFn = Arc<dyn Fn(&'static str, StartedPrincipals) -> StartFuture + Send + Sync>;
+pub type StartFn = Arc<dyn Fn(&str, StartedPrincipals) -> StartFuture + Send + Sync>;
 
 /// How often a running integration's Adapters are checked.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
@@ -183,13 +183,14 @@ fn log_health(
 /// its grants) before the status turns `stopped`, so turning an integration off or
 /// removing it leaves nothing running.
 pub async fn supervise_integration(
-    id: &'static str,
+    id: impl AsRef<str>,
     start: StartFn,
     supervisor: Arc<Supervisor>,
     board: watch::Sender<StatusBoard>,
     health: HealthInbox,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let id = id.as_ref();
     let name = display_name(id);
     let mut backoff = Backoff::default();
     let mut last_logged: Option<String> = None;

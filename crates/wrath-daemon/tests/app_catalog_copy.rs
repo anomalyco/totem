@@ -94,7 +94,9 @@ async fn the_apps_copy_of_the_catalog_is_the_hubs_catalog() {
     let mut listed: CatalogResponse = response.json().await.expect("a catalog");
     daemon.shutdown().await.expect("the hub stops");
 
+    let mut names = std::collections::BTreeSet::new();
     for entry in &mut listed.integrations {
+        assert!(names.insert(entry.name.clone()), "duplicate picker label: {}", entry.name);
         // Plugin fields come from their manifests and have no serial port choices.
         if let Some(spec) = catalog::spec(&entry.id) {
             without_serial_ports(&mut entry.fields, spec.fields);

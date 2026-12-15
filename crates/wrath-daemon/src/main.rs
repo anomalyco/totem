@@ -843,12 +843,15 @@ fn run_check(flag: Option<&Path>) -> CliResult {
     if hub_is_running(&config.daemon.data_dir) {
         println!("  {:<11}a hub is running with this data folder", "Status");
     }
+    let enabled_drivers = config.integrations.iter()
+        .filter_map(|(id, settings)| settings.enabled.then_some(id.as_str()));
     let starting: Vec<&str> = integrations
         .iter()
         .copied()
+        .chain(enabled_drivers)
         .filter(|id| !wont_start.iter().any(|known| known.id == *id))
         .collect();
-    if integrations.is_empty() {
+    if starting.is_empty() && wont_start.is_empty() {
         println!("No integrations are turned on yet.");
     } else if !starting.is_empty() {
         println!("Integrations that will start ({}):", starting.len());
@@ -900,7 +903,7 @@ fn run_check(flag: Option<&Path>) -> CliResult {
     if !wont_start.is_empty() {
         println!("Integrations that will not start ({}):", wont_start.len());
         for problem in &wont_start {
-            println!("  {}: {}", display_name(problem.id), problem.problem);
+            println!("  {}: {}", display_name(&problem.id), problem.problem);
             println!("    Fix: {}", problem.fix);
         }
         return Err(CliError::Usage(format!(

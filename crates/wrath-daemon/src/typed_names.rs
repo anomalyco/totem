@@ -19,16 +19,31 @@ use wrath_core::{
 };
 
 /// `adapter`, publishing the name each of its Things' device was given in `names`.
-pub fn publishing(adapter: Arc<dyn Adapter>, names: Arc<TypedNames>) -> Arc<dyn Adapter> {
+pub(crate) fn publishing(
+    adapter: Arc<dyn Adapter>,
+    names: Option<Arc<TypedNames>>,
+    pins: MountHook,
+) -> Arc<dyn Adapter> {
     let mut manifest = adapter.manifest().clone();
+    if names.is_none() {
+        return Arc::new(Publishing {
+            inner: adapter,
+            manifest,
+            names,
+            pins,
+        });
+    }
     let schema = names::name();
     if !manifest.schemas_emitted.contains(&schema) {
         manifest.schemas_emitted.push(schema.clone());
     }
     let principal = manifest.principal.clone();
-    let own = PathGlob::new(format!("{}/**", manifest.owned_prefix.as_str().trim_end_matches('/')))
-        .map(GrantTarget::PathGlob)
-        .unwrap_or_else(|_| GrantTarget::ExactPath(manifest.owned_prefix.clone()));
+    let own = PathGlob::new(format!(
+        "{}/**",
+        manifest.owned_prefix.as_str().trim_end_matches('/')
+    ))
+    .map(GrantTarget::PathGlob)
+    .unwrap_or_else(|_| GrantTarget::ExactPath(manifest.owned_prefix.clone()));
     manifest.bus_grants.push(Grant::new(
         principal.clone(),
         BusAction::Emit,
@@ -48,13 +63,19 @@ pub fn publishing(adapter: Arc<dyn Adapter>, names: Arc<TypedNames>) -> Arc<dyn 
         )
         .with_follow_new(true),
     );
-    Arc::new(Publishing { inner: adapter, manifest, names })
+    Arc::new(Publishing {
+        inner: adapter,
+        manifest,
+        names,
+        pins,
+    })
 }
 
 struct Publishing {
     inner: Arc<dyn Adapter>,
     manifest: AdapterManifest,
-    names: Arc<TypedNames>,
+    names: Option<Arc<TypedNames>>,
+    pins: MountHook,
 }
 
 #[async_trait]
@@ -63,18 +84,32 @@ impl Adapter for Publishing {
         &self.manifest
     }
 
-    async fn run(&self, ctx: AdapterContext, shutdown: watch::Receiver<bool>) -> Result<(), CoreError> {
-        // The same definition everywhere, so registering it again changes nothing.
+    async fn run(
+        &self,
+        ctx: AdapterContext,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), CoreError> {
+        let pins = self.pins.clone();
+        let Some(names) = self.names.clone() else {
+            return self.inner.run(ctx.with_mount_hook(pins), shutdown).await;
+        };
         if let Err(err) = ctx.register_schema(names::name_schema()) {
             tracing::warn!(error = %err, "the names of an integration's devices could not be published");
-            return self.inner.run(ctx, shutdown).await;
+            return self.inner.run(ctx.with_mount_hook(pins), shutdown).await;
         }
-        let names = Arc::clone(&self.names);
         let hook: MountHook = Arc::new(move |ctx, thing, path| {
+            pins(ctx, thing, path);
             let Some(name) = names.name_for(path) else {
                 return;
             };
-            let fact = Event::fact(thing, path.clone(), names::name(), names::name_payload(&name), ctx.principal().clone(), Origin::Adapter);
+            let fact = Event::fact(
+                thing,
+                path.clone(),
+                names::name(),
+                names::name_payload(&name),
+                ctx.principal().clone(),
+                Origin::Adapter,
+            );
             if let Err(err) = ctx.emit(fact) {
                 tracing::warn!(path = %path, error = %err, "a device's name could not be published");
             }

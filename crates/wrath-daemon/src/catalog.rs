@@ -1079,6 +1079,14 @@ const APPLE_HOME_STEPS: &[StepSpec] = &[StepSpec {
     physical: false,
 }];
 
+/// Distinguish local and cloud offerings while respecting custom display names.
+pub(crate) fn picker_name<'a>(id: &str, name: &'a str) -> &'a str {
+    match (id, name) {
+        ("govee-cloud", "Govee") => "Govee Cloud",
+        _ => name,
+    }
+}
+
 /// Every integration id the catalog lists, in display order.
 ///
 /// The hub's own parts ([`hub_part_reason`]) are not integrations a person adds, so they are

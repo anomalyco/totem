@@ -21,7 +21,7 @@ use crate::config::DaemonConfig;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretUse {
     /// The integration's section, for example `tuya`.
-    pub section: &'static str,
+    pub section: String,
     /// The setting, in the words `check` prints, for example `devices "fan" secret_handle`.
     pub setting: String,
     /// The value as written, for example `secret://tuya_fan_key`.
@@ -132,7 +132,7 @@ impl Collector {
         };
         let name = handle.trim_start_matches("secret://").to_string();
         self.0.push(SecretUse {
-            section,
+            section: section.into(),
             setting,
             handle: handle.to_string(),
             owner: format!("/adapters/{}", adapter.trim()),
@@ -149,7 +149,7 @@ impl Collector {
         };
         let (owner, name) = hub_resolved(handle.trim_start_matches("secret://"), default_owner);
         self.0.push(SecretUse {
-            section,
+            section: section.into(),
             setting: setting.to_string(),
             handle: handle.to_string(),
             owner,
@@ -161,9 +161,29 @@ impl Collector {
 }
 
 /// Every `secret://` value in the enabled parts of `config`, with where the hub reads it.
-#[allow(clippy::too_many_lines)]
 pub fn secret_uses(config: &DaemonConfig) -> Vec<SecretUse> {
+    inspect(config).0
+}
+
+/// A single scan gives check both the validated vault uses and invalid driver sections.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn inspect(config: &DaemonConfig) -> (Vec<SecretUse>, Vec<(String, String)>) {
+    let registry = crate::driver::IntegrationRegistry::configured(config);
+    let mut errors = Vec::new();
     let mut c = Collector(Vec::new());
+    for (id, section) in &config.integrations {
+        if !section.enabled {
+            continue;
+        }
+        let Some(driver) = registry.get(id) else {
+            errors.push((id.clone(), format!("The integration {id} could not be loaded.")));
+            continue;
+        };
+        match driver.validate(section) {
+            Ok(settings) => c.0.extend(driver.secret_uses(&settings)),
+            Err(problem) => errors.push((id.clone(), problem)),
+        }
+    }
     macro_rules! on {
         ($field:ident) => {
             config.$field.as_ref().filter(|section| section.enabled)
@@ -237,7 +257,7 @@ pub fn secret_uses(config: &DaemonConfig) -> Vec<SecretUse> {
                 };
                 let (owner, name) = notify_owner(handle.trim_start_matches("secret://"));
                 c.0.push(SecretUse {
-                    section: "notify",
+                    section: "notify".into(),
                     setting: format!("{} {label}", quoted("channels", &channel.name)),
                     handle: handle.to_string(),
                     owner,
@@ -332,7 +352,7 @@ pub fn secret_uses(config: &DaemonConfig) -> Vec<SecretUse> {
             c.flat("http", format!("{} secret_handle", quoted("poll_targets", &target.name)), target.secret_handle.as_deref(), &s.name, None);
         }
     }
-    c.0
+    (c.0, errors)
 }
 
 /// Why a secret the configuration uses will not be found when its integration starts.
@@ -400,7 +420,7 @@ mod tests {
     #[test]
     fn the_fix_names_the_kind_of_secret_the_setting_holds() {
         let api_key = SecretUse {
-            section: "hue",
+            section: "hue".into(),
             setting: "application_key".to_string(),
             handle: "secret://hue-key".to_string(),
             owner: "/adapters/hue".to_string(),

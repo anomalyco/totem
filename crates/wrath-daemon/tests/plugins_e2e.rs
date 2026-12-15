@@ -305,7 +305,7 @@ async fn bundled_plugins_are_offered_before_install_and_start_on_add() {
     assert_eq!(entry(&retry, "yeelight"), entry(&catalog, "yeelight"));
 
     // A failure after validation must also leave the bundle available for a retry.
-    let blocked = dir.path().join("plugin-settings/yeelight.json.new");
+    let blocked = dir.path().join("integrations/yeelight.toml");
     std::fs::create_dir_all(&blocked).unwrap();
     let values = json!({"values":{"lights":[{"name":"Desk","host":"127.0.0.1"}]}});
     let (status, refused) = api.call(
@@ -326,13 +326,8 @@ async fn bundled_plugins_are_offered_before_install_and_start_on_add() {
         let (status, added) = api.call(ROOT_TOKEN, reqwest::Method::POST, &route, Some(body)).await;
         assert_eq!(status, reqwest::StatusCode::CREATED, "{id}: {added}");
         assert_eq!(added["integration"]["state"], "running", "{id}: {added}");
-        for file in ["plugin.toml", "codec.js"] {
-            assert_eq!(
-                std::fs::read(root.join(id).join(file)).unwrap(),
-                std::fs::read(example(id).join(file)).unwrap(),
-                "{id}/{file}"
-            );
-        }
+        assert!(!root.join(id).exists());
+        assert!(dir.path().join(format!("integrations/{id}.toml")).is_file());
         let settings = api.get(&format!("{route}/settings")).await;
         for field in entry(&catalog, id)["fields"].as_array().unwrap() {
             if field["kind"] == "secret" {
@@ -347,7 +342,7 @@ async fn bundled_plugins_are_offered_before_install_and_start_on_add() {
         assert_eq!(entry(&after, id)["state"], "added", "{id}");
         assert_eq!(entry(&after, id)["fields"], entry(&catalog, id)["fields"], "{id}");
     }
-    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 3);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     daemon.shutdown().await.unwrap();
 }
 
@@ -511,7 +506,7 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
         .unwrap()
         .expect("the token is in the vault");
     assert_eq!(sealed.value.as_str().unwrap(), TOKEN);
-    let kept = std::fs::read_to_string(dir.path().join("plugin-settings/nuki.json")).unwrap();
+    let kept = std::fs::read_to_string(dir.path().join("integrations/nuki.toml")).unwrap();
     assert!(
         !kept.contains(TOKEN),
         "the token is not kept beside the settings"
@@ -602,7 +597,7 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
         .get(&PrincipalId::new("/adapters/nuki").unwrap(), "token")
         .unwrap()
         .is_none());
-    assert!(!dir.path().join("plugin-settings/nuki.json").exists());
+    assert!(!dir.path().join("integrations/nuki.toml").exists());
     assert_eq!(
         entry(&api.get("/v1/integrations/catalog").await, "nuki")["state"],
         json!("not_added")
@@ -642,6 +637,152 @@ fn symlinked_plugins_root_is_refused_fail_closed() {
         plugins.all().is_empty(),
         "a symlinked plugins root must load no plugins"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_settings_migrate_once_and_inline_settings_take_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("plugin-settings/yeelight.json");
+    std::fs::create_dir(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, json!({
+        "enabled": false, "values": {"lights": [{"name": "Desk", "host": "192.168.1.17"}]}
+    }).to_string()).unwrap();
+    let config = hub_config(dir.path());
+    let merged = wrath_daemon::managed::merge_managed(&config);
+    assert!(!merged.config.integrations["yeelight"].enabled);
+    let hub = DaemonRuntime::start(config.clone()).await.unwrap();
+    let api = Api { client: reqwest::Client::new(), addr: hub.http_addr() };
+    let route = "/v1/integrations/yeelight/settings";
+    assert_eq!(api.get(route).await["values"]["lights"][0]["name"], "Desk");
+    let managed = dir.path().join("integrations/yeelight.toml");
+    let saved = std::fs::read_to_string(&managed).unwrap();
+    assert!(!legacy.exists());
+    assert!(saved.contains("[integrations.yeelight]"));
+    hub.shutdown().await.unwrap();
+
+    let inline = DaemonConfig::from_toml_str(r#"
+        [integrations.yeelight]
+        enabled = false
+        lights = [{ name = "Office", host = "192.168.1.18" }]
+    "#).unwrap();
+    let hub = DaemonRuntime::start(DaemonConfig { integrations: inline.integrations, ..config }).await.unwrap();
+    let api = Api { client: reqwest::Client::new(), addr: hub.http_addr() };
+    let settings = api.get(route).await;
+    assert_eq!(settings["values"]["lights"][0]["name"], "Office");
+    assert_eq!(settings["source"], "config_file");
+    let (status, _) = api.call(ROOT_TOKEN, reqwest::Method::DELETE, "/v1/integrations/yeelight", None).await;
+    assert_eq!(status, reqwest::StatusCode::CONFLICT);
+    assert_eq!(std::fs::read_to_string(&managed).unwrap(), saved);
+    hub.shutdown().await.unwrap();
+}
+
+#[test]
+fn check_inspects_handles_for_enabled_integrations_and_rejects_literal_keys() {
+    use wrath_daemon::start_check::missing_secrets;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = hub_config(dir.path());
+    config.integrations = DaemonConfig::from_toml_str(r#"
+        [vault]
+        enabled = true
+        [integrations.rachio]
+        api_key = "secret://api_key"
+        [integrations.nuki]
+        enabled = false
+    "#).unwrap().integrations;
+    let problems = missing_secrets(&config, &[]);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].id, "rachio");
+    assert!(problems[0].problem.contains("/adapters/rachio"));
+    assert!(missing_secrets(&config, &[("/adapters/rachio".into(), "api_key".into())]).is_empty());
+    config.integrations.get_mut("rachio").unwrap().fields["api_key"] = json!("literal-key");
+    let problems = missing_secrets(&config, &[]);
+    assert!(problems[0].problem.contains("secret://api_key"));
+    assert!(!problems[0].problem.contains("literal-key"));
+
+    config.integrations = DaemonConfig::from_toml_str(r#"
+        [vault]
+        enabled = true
+        [integrations.ring]
+        refresh_token = "secret://refresh_token"
+        hardware_id = "secret://hardware_id"
+    "#).unwrap().integrations;
+    let mut saved = vec![("/adapters/ring".into(), "hardware_id".into())];
+    let problems = missing_secrets(&config, &saved);
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].problem.contains("__oauth_access"));
+    saved.push(("/adapters/ring".into(), "__oauth_access".into()));
+    assert!(missing_secrets(&config, &saved).is_empty());
+
+    // A broken local override must never silently select different code.
+    std::fs::create_dir_all(dir.path().join("plugins/ring")).unwrap();
+    let problems = missing_secrets(&config, &saved);
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].problem.contains("could not be loaded"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_sightings_reach_matching_plugins_without_configured_addresses() {
+    use wrath_adapter_discovery::schemas::{all_discovery_schemas, discovery_found, discovery_lost};
+    use wrath_core::{Event, Origin, Path};
+
+    for (transport, service, port_from_service) in [
+        ("mdns", "_fixture._udp.local.", true),
+        ("ssdp", "urn:fixture:light:1", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        install(dir.path(), "wiz", "port = 38899", &format!("port = {port}"));
+        let manifest = dir.path().join("plugins/wiz/plugin.toml");
+        let raw = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, raw.replace("broadcast = true",
+            "mdns = \"_fixture._udp\"\nssdp_st = \"urn:fixture:light:1\"")).unwrap();
+        let options = DaemonOptions {
+            plugin_network: Some(PluginNetwork {
+                lan_ranges: vec!["127.0.0.0/8".into()],
+                bind: Ipv4Addr::LOCALHOST,
+                broadcast: Ipv4Addr::LOCALHOST,
+            }),
+            ..Default::default()
+        };
+        let hub = DaemonRuntime::start_with_options(hub_config(dir.path()), options).await.unwrap();
+        let api = Api { client: reqwest::Client::new(), addr: hub.http_addr() };
+        let (status, added) = api.call(ROOT_TOKEN, reqwest::Method::POST, "/v1/integrations/wiz",
+            Some(json!({"values": {}}))).await;
+        assert_eq!(status, reqwest::StatusCode::CREATED, "{added}");
+        for schema in all_discovery_schemas() {
+            hub.bus().schemas().register(schema).unwrap();
+        }
+        let path = Path::new("/adapters/discovery/fixture").unwrap();
+        let thing = hub.bus().paths().register(path.clone(), vec![discovery_found(), discovery_lost()], vec![]).unwrap();
+        let emit = |schema, payload| {
+            hub.bus().emit(Event::fact(thing, path.clone(), schema, payload,
+                PrincipalId::root(), Origin::Adapter)).unwrap();
+        };
+        let now = chrono::Utc::now();
+        let sighting = json!({
+            "transport": transport, "service_type": service, "fingerprint": "fixture",
+            "instance_name": "Desk", "scope": "lan", "addresses": ["127.0.0.1"],
+            "port": port_from_service.then_some(port), "ttl_secs": 300, "first_seen": now,
+            "last_seen": now, "expires_at": now + chrono::Duration::seconds(300)
+        });
+        let mut other = sighting.clone();
+        other["service_type"] = json!("other");
+        emit(discovery_found(), other);
+        let mut buf = [0; 1024];
+        assert!(tokio::time::timeout(Duration::from_millis(100), socket.recv_from(&mut buf)).await.is_err());
+        emit(discovery_found(), sighting.clone());
+        let (len, from) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf)).await.unwrap().unwrap();
+        let probe: Value = serde_json::from_slice(&buf[..len]).unwrap();
+        assert_eq!(probe["method"], "getSystemConfig");
+        socket.send_to(br#"{"method":"getSystemConfig","result":{"mac":"a8bb50000001","moduleName":"ESP10_SOCKET_06"}}"#, from).await.unwrap();
+        api.device("/wiz/a8bb50000001").await;
+        emit(discovery_lost(), json!({
+            "transport": transport, "service_type": service, "fingerprint": "fixture",
+            "instance_name": "Desk", "scope": "lan", "reason": "ttl_expired", "lost_at": now
+        }));
+        hub.shutdown().await.unwrap();
+    }
 }
 
 /// A mock newline-framed JSON-over-TCP device on loopback.
@@ -1037,7 +1178,8 @@ fn missing_folder_for_saved_plugin_logs_plain_warning_and_records_problem() {
         }
         let plugins = wrath_daemon::plugins::Plugins::new(dir.path(), None);
         let saved = PluginSettings { enabled: true, ..Default::default() };
-        plugins.keep_settings("wiz", &saved).unwrap();
+        std::fs::create_dir(dir.path().join("plugin-settings")).unwrap();
+        std::fs::write(dir.path().join("plugin-settings/wiz.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
         let log = dir.path().join("warnings");
         let subscriber = tracing_subscriber::fmt()
             .without_time()
@@ -1125,7 +1267,7 @@ async fn oauth_grants_stay_in_the_vault_and_only_the_owner_can_open_the_gate_dir
             );
         }
         let kept =
-            std::fs::read_to_string(dir.path().join(format!("plugin-settings/{id}.json"))).unwrap();
+            std::fs::read_to_string(dir.path().join(format!("integrations/{id}.toml"))).unwrap();
         let devices = api.get("/v1/devices").await.to_string();
         for secret in [
             "test-password",
@@ -1179,6 +1321,12 @@ async fn oauth_grants_stay_in_the_vault_and_only_the_owner_can_open_the_gate_dir
                 && g.target == GrantTarget::Thing(thing)
                 && g.schema == SchemaPattern::Exact(cover.clone())
                 && g.effect == GrantEffect::Allow));
+    }
+    let bridge = PrincipalId::new("/adapters/homekit").unwrap();
+    let pins = daemon.bus().grants().list_for_principal(&bridge);
+    for (action, effect) in [(BusAction::Receive, GrantEffect::Allow), (BusAction::Request, GrantEffect::Ask)] {
+        assert!(pins.iter().any(|g| g.target == GrantTarget::Thing(thing)
+            && g.schema.matches(&cover) && g.action == action && g.effect == effect));
     }
     let agent = mint(&daemon, "assistant", PrincipalRole::Agent);
     let (kind, body) = api
@@ -1313,7 +1461,7 @@ async fn a_ring_grant_and_hardware_id_stay_in_the_vault_and_leave_with_the_plugi
         assert_eq!(settings["secrets"][key]["saved"], true, "{settings}");
         assert!(settings["values"].get(key).is_none());
     }
-    let kept = std::fs::read_to_string(dir.path().join("plugin-settings/ring.json")).unwrap();
+    let kept = std::fs::read_to_string(dir.path().join("integrations/ring.toml")).unwrap();
     let devices = api.get("/v1/devices").await.to_string();
     for secret in [
         "ring-initial",

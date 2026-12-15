@@ -30,7 +30,7 @@ use wrath_adapter_backup::{
     BackupResult as AdapterBackupResult, PassphraseSource,
 };
 use wrath_adapter_bambu::{
-    build_bambu_adapter_with_vault, printer_slug, BambuConfig, BambuMessage, BambuTransport,
+    build_bambu_adapter_with_vault, BambuConfig, BambuMessage, BambuTransport,
     BambuTransportError,
 };
 use wrath_adapter_ble::{BleAdapter, BleAdapterConfig, BleAdvertisementSource, RawAdvertisement};
@@ -162,7 +162,7 @@ use wrath_core::{
     Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, DeliveryClass,
     EgressRule, EventBus, Grant, GrantEffect, GrantTable, GrantTarget, Path as WrathPath, PathGlob,
     PrincipalId, PrincipalKind, Route, SafetyClass, SandboxCapability, SchemaName,
-    SchemaPattern, SubscriberClass, Supervisor, ThingId,
+    SchemaPattern, SubscriberClass, Supervisor,
 };
 use wrath_protocol::ApiErrorResponse;
 use wrath_server::{hub_view_grants, UiAssets};
@@ -254,7 +254,7 @@ pub struct RunningDaemon {
     recorder_handle: Option<RecorderHandle>,
     vault_store: Option<Arc<VaultStore>>,
     critical_adapters: Vec<PrincipalId>,
-    enabled_adapters: Vec<&'static str>,
+    enabled_adapters: Vec<String>,
     safety_profile: SafetyProfile,
     integrations: watch::Receiver<StatusBoard>,
     integration_runtime: Arc<IntegrationRuntime>,
@@ -279,7 +279,7 @@ pub struct RunningDaemon {
     _routines_opener: Option<AbortOnDrop>,
     /// Validated local ESPHome nodes, keyed by discovery fingerprint.
     esphome_discovered_nodes: watch::Receiver<Arc<EsphomeNodes>>,
-    /// Dispatches mDNS sightings to HomeKit controllers and ESPHome until the hub stops.
+    /// Dispatches discovery sightings to HomeKit controllers, ESPHome and integration drivers.
     _mdns_bridge: AbortOnDrop,
     /// Strictly local-only redacted error log store shared with the HTTP admin API.
     error_log_store: Arc<crate::error_log::LocalErrorLogStore>,
@@ -370,8 +370,8 @@ impl RunningDaemon {
     }
 
     /// Returns the names of every Adapter that booted, in startup order.
-    pub fn enabled_adapters(&self) -> &[&'static str] {
-        &self.enabled_adapters
+    pub fn enabled_adapters(&self) -> Vec<&str> {
+        self.enabled_adapters.iter().map(String::as_str).collect()
     }
 
     /// Returns the house-safety profile the node started with.
@@ -574,10 +574,11 @@ struct IntegrationContext {
     clock_driver: Option<ClockDriver>,
     /// Every principal each integration has started (the same map as
     /// [`IntegrationRuntime::principals`]).
-    started: Arc<StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>>,
+    started: StartedByIntegration,
     /// The plugins installed in the data folder.
     plugins: Arc<crate::plugins::Plugins>,
     homekit_mdns: broadcast::Sender<MdnsObservation>,
+    sightings: watch::Receiver<Arc<crate::driver::Sightings>>,
 }
 
 impl IntegrationContext {
@@ -585,7 +586,7 @@ impl IntegrationContext {
     /// start (a device removed from the integration, or one that now runs under another
     /// name), so a removed device is gone and a renamed one can mount its path again.
     /// Adapters in `keep`, and any still running, are left alone.
-    fn retire_dropped_devices(&self, id: &'static str, keep: &[PrincipalId]) {
+    fn retire_dropped_devices(&self, id: &str, keep: &[PrincipalId]) {
         let Ok(mut started) = self.started.lock() else {
             return;
         };
@@ -630,19 +631,21 @@ fn integration_owns(id: &str, owner: &PrincipalId) -> bool {
         })
 }
 
+type StartedByIntegration = Arc<StdMutex<BTreeMap<String, std::collections::BTreeSet<PrincipalId>>>>;
+
 /// Adds the principals one start attempt started to the integration's known principals when
 /// the attempt ends, however it ends.
-struct RecordStarted {
-    id: &'static str,
+struct RecordStarted<'a> {
+    id: &'a str,
     collected: Arc<StdMutex<Vec<PrincipalId>>>,
-    known: Arc<StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>>,
+    known: StartedByIntegration,
 }
 
-impl Drop for RecordStarted {
+impl Drop for RecordStarted<'_> {
     fn drop(&mut self) {
         let principals = self.collected.lock().map(|list| list.clone()).unwrap_or_default();
         if let Ok(mut known) = self.known.lock() {
-            known.entry(self.id).or_default().extend(principals);
+            known.entry(self.id.to_owned()).or_default().extend(principals);
         }
     }
 }
@@ -661,10 +664,10 @@ pub(crate) struct IntegrationRuntime {
     board: watch::Sender<StatusBoard>,
     /// Latest connection health each Adapter reported.
     health: crate::supervise::HealthInbox,
-    tasks: StdMutex<BTreeMap<&'static str, IntegrationTask>>,
+    tasks: StdMutex<BTreeMap<String, IntegrationTask>>,
     mounted: watch::Receiver<std::collections::BTreeSet<String>>,
     /// Every principal each integration has started, to find the Things it mounted.
-    principals: Arc<StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>>,
+    principals: StartedByIntegration,
 }
 
 impl IntegrationRuntime {
@@ -701,7 +704,7 @@ impl IntegrationRuntime {
     /// Sets one integration's status without a task (turned off, or unusable settings).
     pub(crate) fn set_status(
         &self,
-        id: &'static str,
+        id: &str,
         state: IntegrationState,
         message: Option<String>,
     ) {
@@ -715,7 +718,7 @@ impl IntegrationRuntime {
     }
 
     /// Starts supervising `id`. Does nothing when it is already supervised.
-    pub(crate) fn spawn(&self, id: &'static str) {
+    pub(crate) fn spawn(&self, id: &str) {
         let Ok(mut tasks) = self.tasks.lock() else {
             return;
         };
@@ -725,14 +728,14 @@ impl IntegrationRuntime {
         self.set_status(id, IntegrationState::Starting, None);
         let (stop_tx, stop_rx) = watch::channel(false);
         let handle = tokio::spawn(supervise_integration(
-            id,
+            id.to_owned(),
             Arc::clone(&self.start_fn),
             Arc::clone(&self.context.supervisor),
             self.board.clone(),
             self.health.clone(),
             stop_rx,
         ));
-        tasks.insert(id, (stop_tx, handle));
+        tasks.insert(id.to_owned(), (stop_tx, handle));
     }
 
     /// Stops supervising `id`: its Adapters are stopped and its status becomes `stopped`.
@@ -1090,7 +1093,7 @@ pub fn resolve_config_secret(
 /// Starts one integration by id. Every Adapter it starts is recorded through
 /// [`STARTED_PRINCIPALS`] by [`start_guarded_root_adapter`].
 async fn start_integration(
-    id: &'static str,
+    id: &str,
     ctx: &IntegrationContext,
     config: &DaemonConfig,
 ) -> Result<(), DaemonError> {
@@ -1110,14 +1113,23 @@ async fn start_integration(
 
     // A plugin may carry the id of a built-in device integration only while that one is not set
     // up, so it is looked up first.
-    if let Some(installed) = ctx.plugins.get(id) {
-        crate::plugins::schemas::register(&ctx.bus).map_err(|err| {
-            DaemonError::Startup(format!("the hub's definitions of the standard traits could not be registered: {err}"))
-        })?;
-        let adapter = crate::plugins::build(&installed, &ctx.plugins, &ctx.grants, vault)
-            .await
-            .map_err(DaemonError::Startup)?;
-        start_guarded_root_adapter(supervisor, grants, adapter)?;
+    if let Some(section) = config.integrations.get(id) {
+        if !section.enabled {
+            return Err(not_enabled());
+        }
+        let registry = crate::driver::IntegrationRegistry::new(&ctx.plugins);
+        let driver = registry.get(id).ok_or_else(|| DaemonError::Startup(format!("Install {id} again.")))?;
+        let settings = driver.validate(section).map_err(DaemonError::Startup)?;
+        crate::plugins::schemas::register(&ctx.bus)?;
+        let context = crate::driver::DriverContext {
+            data_dir: &config.daemon.data_dir,
+            vault,
+            network: ctx.plugins.network(),
+            sightings: ctx.sightings.clone(),
+        };
+        for adapter in driver.start(context, settings).await.map_err(DaemonError::Startup)? {
+            start_guarded_root_adapter(supervisor, grants, adapter)?;
+        }
         return Ok(());
     }
 
@@ -1218,7 +1230,6 @@ async fn start_integration(
                 grants,
                 section!(aladdin),
                 vault,
-                config.homekit.as_ref().is_some_and(|hk| hk.enabled),
             )
             .await
         }
@@ -1417,12 +1428,6 @@ impl DaemonRuntime {
     ) -> Result<RunningDaemon, DaemonError> {
         config.validate()?;
         config.check_folders_are_folders()?;
-        let (base_config, merge) = tokio::task::spawn_blocking(move || {
-            let merge = crate::managed::merge_managed(&config);
-            (config, merge)
-        }).await.map_err(std::io::Error::other)?;
-        let config = merge.config.clone();
-
         ensure_private_dir(&config.daemon.data_dir).map_err(|err| {
             hub_failed(
                 "data folder",
@@ -1435,6 +1440,12 @@ impl DaemonRuntime {
             )
         })?;
         let hub_lock = acquire_hub_lock(&config.daemon.data_dir)?;
+        let (base_config, merge) = tokio::task::spawn_blocking(move || {
+            crate::managed::migrate_settings(&config.daemon.data_dir);
+            let merge = crate::managed::merge_managed(&config);
+            (config, merge)
+        }).await.map_err(std::io::Error::other)?;
+        let config = merge.config.clone();
         if let Some(parent) = config
             .daemon
             .state_db
@@ -1509,7 +1520,7 @@ impl DaemonRuntime {
         }
 
         let mut critical_adapters: Vec<PrincipalId> = Vec::new();
-        let mut enabled_adapters: Vec<&'static str> = Vec::new();
+        let mut enabled_adapters: Vec<String> = Vec::new();
 
         let state_adapter = Arc::new(StateAdapter::from_store(
             StateConfig::new(),
@@ -1528,7 +1539,7 @@ impl DaemonRuntime {
         )
         .await?;
         critical_adapters.push(state_principal);
-        enabled_adapters.push("state");
+        enabled_adapters.push("state".into());
 
         let mut clock_driver = None;
         let mut recorder_handle = None;
@@ -1555,7 +1566,7 @@ impl DaemonRuntime {
                 })?;
             critical_adapters.push(p);
             vault_store = Some(store);
-            enabled_adapters.push("vault");
+            enabled_adapters.push("vault".into());
             // The hub's own key file can be changed while it runs; say so while it can still be
             // put back, not at the next start.
             if vault.passphrase.as_deref().is_none_or(|passphrase| passphrase.trim().is_empty()) {
@@ -1595,7 +1606,7 @@ impl DaemonRuntime {
                         vec![handle.recorder_principal().clone(), handle.query_principal().clone()],
                     ));
                     recorder_handle = Some(handle);
-                    enabled_adapters.push("recorder");
+                    enabled_adapters.push("recorder".into());
                 }
                 Err(err) => soft_parts.push(SoftPart::failed("recorder", &err)),
             }
@@ -1632,7 +1643,7 @@ impl DaemonRuntime {
                 Ok((clock_principal, driver)) => {
                     soft_parts.push(SoftPart::running("clock", vec![clock_principal]));
                     clock_driver = Some(driver);
-                    enabled_adapters.push("clock");
+                    enabled_adapters.push("clock".into());
                 }
                 Err(err) => soft_parts.push(SoftPart::failed("clock", &err)),
             }
@@ -1667,7 +1678,7 @@ impl DaemonRuntime {
             match start_flow_adapter(&supervisor, &grants, &config.flows, &restore_report, timing, recorder_handle.as_ref()).await {
                 Ok(flow_principal) => {
                     soft_parts.push(SoftPart::running("flows", vec![flow_principal]));
-                    enabled_adapters.push("flows");
+                    enabled_adapters.push("flows".into());
                 }
                 Err(err) => soft_parts.push(SoftPart::failed("flows", &err)),
             }
@@ -1683,9 +1694,6 @@ impl DaemonRuntime {
             }
             // Added from the app but turned off, or saved settings that cannot be used.
             for (id, entry) in &merge.managed {
-                let Some(id) = crate::integrations::static_id(id) else {
-                    continue;
-                };
                 if entry.enabled && entry.problem.is_none() {
                     continue;
                 }
@@ -1777,25 +1785,23 @@ impl DaemonRuntime {
             }
             None => None,
         }.unzip();
-        let started_principals: Arc<
-            StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>,
-        > = Arc::default();
-        let plugins = Arc::new(crate::plugins::Plugins::new(
-            &config.daemon.data_dir,
-            options.plugin_network.clone(),
-        ));
+        let started_principals: StartedByIntegration = Arc::default();
+        let network = options.plugin_network.clone();
         let books = admin_view.borrow().books.clone();
+        let current = config.clone();
         let plugins = tokio::task::spawn_blocking(move || {
-            books.scan(&plugins);
+            let plugins = Arc::new(crate::plugins::Plugins::new(&current.daemon.data_dir, network));
+            books.scan(&plugins, &current);
             plugins
         }).await.map_err(std::io::Error::other)?;
         // The hub's own definition of every trait a plugin may name, before any plugin mounts.
-        if !plugins.all().is_empty() {
+        if !config.integrations.is_empty() || plugins.has_local_packages() {
             crate::plugins::schemas::register(&bus)?;
         }
         let homekit_mdns = broadcast::Sender::new(MDNS_OBSERVATION_CHANNEL_CAPACITY);
         let (nodes, esphome_discovered_nodes) = watch::channel(Arc::default());
-        let mdns_bridge = AbortOnDrop::new(spawn_mdns_bridge(&bus, homekit_mdns.clone(), nodes));
+        let (observations, sightings) = watch::channel(Arc::default());
+        let mdns_bridge = AbortOnDrop::new(spawn_discovery_bridge(&bus, homekit_mdns.clone(), nodes, observations));
         let context = Arc::new(IntegrationContext {
             shelly_resolver: options.shelly_resolver.clone(),
             plugins,
@@ -1809,14 +1815,17 @@ impl DaemonRuntime {
             clock_driver: clock_driver.clone(),
             started: Arc::clone(&started_principals),
             homekit_mdns,
+            sightings,
         });
         let start_fn: StartFn = {
             let context = Arc::clone(&context);
             let started_principals = Arc::clone(&started_principals);
             Arc::new(move |id, collected| {
+                let id = id.to_owned();
                 let context = Arc::clone(&context);
                 let started_principals = Arc::clone(&started_principals);
                 Box::pin(async move {
+                    let id = id.as_str();
                     // Recorded even when the attempt is dropped half-way (the integration was
                     // changed or turned off while it was still starting), so whatever it had
                     // started and mounted by then can be found and retired.
@@ -1951,14 +1960,12 @@ impl DaemonRuntime {
                 IntegrationState::Retrying => parts_run(),
                 _ => false,
             };
-            if started {
-                if let Some(known) = integration_ids.iter().find(|known| **known == id.as_str()) {
-                    enabled_adapters.push(known);
-                }
+            if started && (integration_ids.contains(&id.as_str()) || config.integrations.contains_key(id)) {
+                enabled_adapters.push(id.clone());
             }
         }
-        if !enabled_adapters.contains(&"http") {
-            enabled_adapters.push("http");
+        if !enabled_adapters.iter().any(|id| id == "http") {
+            enabled_adapters.push("http".into());
         }
 
         // The hub has started once every integration had its first attempt, or the wait for
@@ -2368,11 +2375,10 @@ fn start_guarded_root_adapter(
     // adapter task so there is not even a microsecond window where a dynamically
     // started non-setup adapter could subscribe without the Deny in place.
     deny_setup_step_receive(grants, &principal)?;
-    // A device listed with a name publishes the name as typed.
-    let adapter = match TYPED_NAMES.try_with(Arc::clone) {
-        Ok(names) if !names.is_empty() => crate::typed_names::publishing(adapter, names),
-        _ => adapter,
-    };
+    // One hook handles both pins and names. Installing a second one would replace the first.
+    let names = TYPED_NAMES.try_with(Arc::clone).ok().filter(|names| !names.is_empty());
+    let pins = crate::driver::critical_pins(Arc::clone(supervisor.bus()));
+    let adapter = crate::typed_names::publishing(adapter, names, pins);
     // A panic in its task stops it as failed, so it is never left marked running.
     supervisor.start_root_adapter(crate::supervise::catch_panics(Arc::clone(&adapter)))?;
     // Inside an integration start attempt, remember the principal so its supervisor
@@ -2863,10 +2869,11 @@ pub fn parse_esphome_mdns_discovery(found: &DiscoveryFoundPayload) -> Option<Dis
     DiscoveredEsphomeNode::from_advert(&advert).ok()
 }
 
-fn spawn_mdns_bridge(
+fn spawn_discovery_bridge(
     bus: &Arc<EventBus>,
     homekit: broadcast::Sender<MdnsObservation>,
     nodes: watch::Sender<Arc<EsphomeNodes>>,
+    sightings: watch::Sender<Arc<crate::driver::Sightings>>,
 ) -> tokio::task::JoinHandle<()> {
     use wrath_adapter_discovery::schemas::{discovery_found, discovery_lost};
     let events = bus.subscribe(Route::observer(
@@ -2879,10 +2886,28 @@ fn spawn_mdns_bridge(
                 ack.ack();
             }
             let event = delivery.event;
+            if !event.emitter.is_root() && event.emitter.as_str() != crate::admin::DISCOVERY_PRINCIPAL {
+                continue;
+            }
             let (key, node) = if event.schema == discovery_found() {
                 let Ok(found) = serde_json::from_value::<DiscoveryFoundPayload>(event.payload) else {
                     continue;
                 };
+                sightings.send_if_modified(|snapshot| {
+                    if snapshot.get(&found.fingerprint).is_some_and(|previous| {
+                        previous.service_type == found.service_type && previous.transport == found.transport
+                            && previous.port == found.port && previous.addresses == found.addresses
+                    }) {
+                        return false;
+                    }
+                    let active = Arc::make_mut(snapshot);
+                    if active.len() >= wrath_adapter_discovery::DEFAULT_MAX_ACTIVE_CANDIDATES
+                        && !active.contains_key(&found.fingerprint) {
+                        active.pop_first();
+                    }
+                    active.insert(found.fingerprint.clone(), Arc::new(found.clone()));
+                    true
+                });
                 if found.transport == DiscoveryTransport::Mdns
                     && found.service_type.to_ascii_lowercase().starts_with("_hap._tcp")
                 {
@@ -2900,6 +2925,9 @@ fn spawn_mdns_bridge(
                 let Ok(lost) = serde_json::from_value::<DiscoveryLostPayload>(event.payload) else {
                     continue;
                 };
+                sightings.send_if_modified(|snapshot| {
+                    Arc::make_mut(snapshot).remove(&lost.fingerprint).is_some()
+                });
                 (lost.fingerprint, None)
             } else {
                 continue;
@@ -3644,7 +3672,6 @@ async fn start_aladdin_adapter(
     grants: &GrantTable,
     aladdin: &crate::config::AladdinSection,
     vault_store: Option<&Arc<VaultStore>>,
-    homekit_enabled: bool,
 ) -> Result<(), DaemonError> {
     let egress = if aladdin.allowed_hosts.is_empty() {
         EgressRule::LocalOnly {
@@ -3711,7 +3738,7 @@ async fn start_aladdin_adapter(
     }
 
     let config = config
-        .with_initial_doors(configured_door_ids.clone())
+        .with_initial_doors(configured_door_ids)
         .map_err(|err| adapter_failed("aladdin", err))?;
 
     let broker = egress_broker(vault_store);
@@ -3719,198 +3746,9 @@ async fn start_aladdin_adapter(
         build_aladdin_adapter_with_broker(config, broker)
             .map_err(|err| adapter_failed("aladdin", err))?,
     );
-    let adapter_principal = app.manifest().principal.clone();
     start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-    app.wait_ready()
-        .await
-        .map_err(|err| adapter_failed("aladdin", err))?;
-
-    // Every door the integration mounts gets the same pins: the configured ones now, before
-    // start returns, and each door the account reports later as soon as the hub mounts it, so
-    // a door nobody named is protected exactly like one they did.
-    let doors = AladdinDoorPins::new(
-        Arc::clone(supervisor),
-        adapter_principal,
-        aladdin.owned_prefix.as_str(),
-        configured_door_ids
-            .iter()
-            .filter_map(|door_id| aladdin.friendly_paths.get(door_id))
-            .filter(|friendly| friendly.starts_with('/'))
-            .cloned()
-            .collect(),
-        homekit_enabled,
-    )?;
-    doors.pin_mounted(grants);
-    doors.keep_pinning(Arc::downgrade(&app));
+    app.wait_ready().await.map_err(|err| adapter_failed("aladdin", err))?;
     Ok(())
-}
-
-/// How often the hub looks for an Aladdin door it has not pinned yet. A door appears only after
-/// a poll of the account, at most once a clock tick, so this only bounds how long a new door
-/// waits for its pins.
-const ALADDIN_DOOR_PIN_INTERVAL: Duration = Duration::from_millis(250);
-
-/// The grants every Genie Aladdin Connect garage door holds, whether it was named in
-/// `initial_doors` / `friendly_paths` or found in the account later.
-///
-/// `cover@1` is `SafetyClass::Critical`, and the core turns a path-glob `Allow` into an `Ask` for
-/// a Critical Thing mounted after the grant, so each door is pinned by `ThingId`:
-///
-/// - the integration may report the door (`Emit`) and take its commands (`Receive`);
-/// - the owner reads it and asks it to move (`Receive`, `Request`);
-/// - family members keep their role's rule: every request waits for the owner's approval;
-/// - Apple Home (`/adapters/homekit`, when it is on) may read the door so the Home app shows it,
-///   and its requests hold the same `Ask` its own `protected_request_grants` declare for every
-///   protected kind, pinned to the door so no broader grant can outrank it. Apple Home never
-///   holds a pinned `Request` `Allow`: the bridge has no household role, and a pinned `Allow`
-///   would let anyone with the Home app open the garage with nobody asked.
-struct AladdinDoorPins {
-    supervisor: Arc<Supervisor>,
-    adapter: PrincipalId,
-    owned: PathGlob,
-    /// Configured doors the operator placed outside the owned prefix.
-    elsewhere: Vec<String>,
-    homekit_enabled: bool,
-    pinned: StdMutex<std::collections::HashSet<ThingId>>,
-}
-
-impl AladdinDoorPins {
-    fn new(
-        supervisor: Arc<Supervisor>,
-        adapter: PrincipalId,
-        owned_prefix: &str,
-        elsewhere: Vec<String>,
-        homekit_enabled: bool,
-    ) -> Result<Arc<Self>, DaemonError> {
-        let owned = PathGlob::new(format!("{}/**", owned_prefix.trim_end_matches('/')))
-            .map_err(|err| adapter_failed("aladdin", err))?;
-        Ok(Arc::new(Self {
-            supervisor,
-            adapter,
-            owned,
-            elsewhere,
-            homekit_enabled,
-            pinned: StdMutex::new(std::collections::HashSet::new()),
-        }))
-    }
-
-    /// Every `cover@1` Thing the integration owns right now.
-    fn doors(&self) -> Vec<ThingId> {
-        let paths = self.supervisor.bus().paths();
-        let cover = SchemaName::parse("cover@1").expect("static schema is valid");
-        let mut found: Vec<ThingId> = paths
-            .match_glob(&self.owned)
-            .into_iter()
-            .map(|(_, tid)| tid)
-            .chain(self.elsewhere.iter().filter_map(|raw| {
-                wrath_core::Path::new(raw)
-                    .ok()
-                    .and_then(|path| paths.resolve(&path))
-            }))
-            .filter(|tid| {
-                paths.get(*tid).is_some_and(|record| {
-                    record.owner.as_ref() == Some(&self.adapter)
-                        && (record.schemas_emitted.contains(&cover)
-                            || record.schemas_accepted.contains(&cover))
-                })
-            })
-            .collect();
-        found.sort_unstable_by_key(|tid| tid.to_string());
-        found.dedup();
-        found
-    }
-
-    /// Pins every door mounted now that is not pinned yet.
-    fn pin_mounted(&self, grants: &GrantTable) {
-        for tid in self.doors() {
-            let fresh = self
-                .pinned
-                .lock()
-                .map(|mut pinned| pinned.insert(tid))
-                .unwrap_or(false);
-            if fresh {
-                self.pin(grants, tid);
-            }
-        }
-    }
-
-    fn pin(&self, grants: &GrantTable, tid: ThingId) {
-        let root = PrincipalId::root();
-        let homekit = PrincipalId::new("/adapters/homekit").expect("static principal is valid");
-        let cover = SchemaName::parse("cover@1").expect("static schema is valid");
-        let exact = SchemaPattern::Exact(cover.clone());
-
-        // Nothing earlier may have left Apple Home a pinned request Allow on this door.
-        for grant in grants.list_for_principal(&homekit) {
-            if grant.action == BusAction::Request
-                && grant.effect == GrantEffect::Allow
-                && grant.target == GrantTarget::Thing(tid)
-            {
-                let _ = grants.revoke_grant(grant.id, &root);
-            }
-        }
-
-        let mut pins: Vec<(&PrincipalId, BusAction, SchemaPattern, GrantEffect)> = vec![
-            (
-                &self.adapter,
-                BusAction::Emit,
-                exact.clone(),
-                GrantEffect::Allow,
-            ),
-            (
-                &self.adapter,
-                BusAction::Receive,
-                exact.clone(),
-                GrantEffect::Allow,
-            ),
-            (&root, BusAction::Request, exact.clone(), GrantEffect::Allow),
-            (&root, BusAction::Receive, exact.clone(), GrantEffect::Allow),
-        ];
-        if self.homekit_enabled {
-            pins.push((&homekit, BusAction::Receive, exact, GrantEffect::Allow));
-            pins.push((
-                &homekit,
-                BusAction::Request,
-                SchemaPattern::Family(cover.family().to_string()),
-                GrantEffect::Ask,
-            ));
-        }
-        let held = |principal: &PrincipalId| grants.list_for_principal(principal);
-        for (principal, action, schema, effect) in pins {
-            let present = held(principal).iter().any(|grant| {
-                grant.action == action
-                    && grant.target == GrantTarget::Thing(tid)
-                    && grant.schema == schema
-                    && grant.effect == effect
-            });
-            if !present {
-                let _ = grants.add_grant(Grant::new(
-                    principal.clone(),
-                    action,
-                    GrantTarget::Thing(tid),
-                    schema,
-                    effect,
-                    root.clone(),
-                ));
-            }
-        }
-    }
-
-    /// Keeps pinning doors the account reports later, for as long as this integration runs.
-    fn keep_pinning<A: Send + Sync + 'static>(self: Arc<Self>, adapter: std::sync::Weak<A>) {
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(ALADDIN_DOOR_PIN_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                ticker.tick().await;
-                if adapter.strong_count() == 0 {
-                    return;
-                }
-                let grants = Arc::clone(self.supervisor.bus().grants());
-                self.pin_mounted(&grants);
-            }
-        });
-    }
 }
 
 fn start_weather_adapter(
@@ -7374,10 +7212,7 @@ async fn start_sonoff_adapters(
 
 /// Starts one Meross LAN Adapter per declared device.
 ///
-/// A garage door is a `cover@1` barrier and therefore `SafetyClass::Critical`: every declared
-/// garage channel is resolved to its mounted `ThingId` and pinned for the Adapter and the root
-/// principal. The pin watcher also covers a device that was offline during start-up and mounts a
-/// cover only once it answers a later poll.
+/// The shared mount hook pins a garage door even if it first answers after startup.
 async fn start_meross_adapters(
     supervisor: &Arc<Supervisor>,
     grants: &Arc<GrantTable>,
@@ -7431,17 +7266,15 @@ async fn start_meross_adapters(
             .with_secret_handle(handle)
             .map_err(|err| adapter_failed("meross", err))?;
 
-        let prefix = config.owned_prefix.trim_end_matches('/').to_string();
-        let garage_channels = config.garage_channels;
         let app = build_meross_adapter_with_vault(config, Arc::clone(&vault))
             .map_err(|err| adapter_failed("meross", err))?;
         let principal =
             start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-        started.push((principal, app, prefix, garage_channels));
+        started.push((principal, app));
     }
     // Every device is started before any is waited for, so each one the person entered is
     // listed at once, not only after the ones before it have answered or given up.
-    for (principal, app, prefix, garage_channels) in started {
+    for (principal, app) in started {
         wait_adapter_ready(
             supervisor,
             &principal,
@@ -7450,17 +7283,6 @@ async fn start_meross_adapters(
         )
         .await?;
 
-        let cover = SchemaName::parse("cover@1").expect("static schema is valid");
-        let targets: Vec<(String, SchemaName)> = (0..garage_channels)
-            .map(|channel| (format!("{prefix}/cover/{channel}"), cover.clone()))
-            .collect();
-        spawn_critical_thing_pinner(
-            supervisor,
-            grants,
-            principal,
-            targets,
-            Duration::from_secs(60),
-        );
     }
     Ok(())
 }
@@ -7652,16 +7474,6 @@ async fn start_bambu_adapters(
         )
         .await?;
 
-        let prefix = printer.owned_prefix.trim_end_matches('/');
-        let slug = printer_slug(printer.serial.trim());
-        let printer_schema = SchemaName::parse("printer3d@1").expect("static schema is valid");
-        spawn_critical_thing_pinner(
-            supervisor,
-            grants,
-            principal,
-            vec![(format!("{prefix}/{slug}/printer"), printer_schema)],
-            Duration::from_secs(600),
-        );
     }
     Ok(())
 }
@@ -7747,69 +7559,6 @@ async fn start_hvac_adapters(
         .await?;
     }
     Ok(())
-}
-
-/// Pins a Critical schema to the `ThingId` at each path as soon as that Thing is mounted.
-///
-/// A `PathGlob` grant cannot authorize a `SafetyClass::Critical` schema: the kernel downgrades it
-/// to `Ask` for a newly mounted Thing. Resolving the live `ThingId` and granting against it is the
-/// only form the kernel accepts. Some Adapters mount a Thing only after their first successful
-/// poll or report, so the pin is retried for `budget` rather than raced once.
-fn spawn_critical_thing_pinner(
-    supervisor: &Arc<Supervisor>,
-    grants: &Arc<GrantTable>,
-    adapter_principal: PrincipalId,
-    mut targets: Vec<(String, SchemaName)>,
-    budget: Duration,
-) {
-    if targets.is_empty() {
-        return;
-    }
-    let supervisor = Arc::clone(supervisor);
-    let grants = Arc::clone(grants);
-    tokio::spawn(async move {
-        let root = PrincipalId::root();
-        let mut ticker = tokio::time::interval(Duration::from_millis(250));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let deadline = tokio::time::Instant::now() + budget;
-        while tokio::time::Instant::now() < deadline {
-            ticker.tick().await;
-            targets.retain(|(path, schema)| {
-                let Ok(path) = WrathPath::new(path.as_str()) else {
-                    return false;
-                };
-                let Some(thing_id) = supervisor.bus().paths().resolve(&path) else {
-                    return true;
-                };
-                let pairs = [
-                    (&adapter_principal, BusAction::Emit),
-                    (&adapter_principal, BusAction::Receive),
-                    (&root, BusAction::Request),
-                    (&root, BusAction::Receive),
-                ];
-                for (principal, action) in pairs {
-                    let _ = grants.add_grant(Grant::new(
-                        principal.clone(),
-                        action,
-                        GrantTarget::Thing(thing_id),
-                        SchemaPattern::Exact(schema.clone()),
-                        GrantEffect::Allow,
-                        root.clone(),
-                    ));
-                }
-                false
-            });
-            if targets.is_empty() {
-                return;
-            }
-        }
-        for (path, _) in targets {
-            tracing::debug!(
-                path = %path,
-                "a Critical thing did not mount; its ThingId was not pinned"
-            );
-        }
-    });
 }
 
 /// Reads the sealed Bambu LAN access code from the Vault under the Adapter's principal.

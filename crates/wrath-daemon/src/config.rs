@@ -769,6 +769,9 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct DaemonConfig {
+    /// Manifest-backed sections in wrath.toml and the hub's managed files.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub integrations: BTreeMap<String, crate::driver::DriverSettings>,
     /// Core daemon identity and storage settings.
     pub daemon: DaemonSection,
     /// Optional local-only error log collection settings.
@@ -1221,6 +1224,14 @@ max_active_candidates = 128
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        for id in self.integrations.keys() {
+            if !crate::managed::valid_id(id) {
+                return Err(ConfigError::Validation("Use a plain integration id under [integrations].".into()));
+            }
+            if let Some(problem) = crate::plugins::id_problem(id, crate::managed::has_native_section(self, id)) {
+                return Err(ConfigError::Validation(problem));
+            }
+        }
         require_non_empty(&self.daemon.bus_id, "daemon.bus_id")?;
         if self.daemon.bus_id.len() > 128 {
             return Err(ConfigError::Validation(

@@ -46,6 +46,10 @@ macro_rules! single_sections {
     ($($id:literal => $field:ident),* $(,)?) => {
         /// Whether `config` has a section for `id`, turned on or not.
         pub fn has_section(config: &DaemonConfig, id: &str) -> bool {
+            config.integrations.contains_key(id) || has_native_section(config, id)
+        }
+
+        pub(crate) fn has_native_section(config: &DaemonConfig, id: &str) -> bool {
             match id {
                 $($id => config.$field.is_some(),)*
                 "homekit_controller" => {
@@ -57,6 +61,9 @@ macro_rules! single_sections {
 
         /// Whether `id`'s section in `config` is turned on.
         pub fn section_enabled(config: &DaemonConfig, id: &str) -> bool {
+            if let Some(section) = config.integrations.get(id) {
+                return section.enabled;
+            }
             match id {
                 $($id => config.$field.as_ref().is_some_and(|section| section.enabled),)*
                 "homekit_controller" => config
@@ -73,6 +80,10 @@ macro_rules! single_sections {
                 Some(names) => to.typed_names.insert(id.to_string(), names.clone()),
                 None => to.typed_names.remove(id),
             };
+            if let Some(section) = from.integrations.get(id) {
+                to.integrations.insert(id.to_owned(), section.clone());
+                return;
+            }
             match id {
                 $($id => to.$field = from.$field,)*
                 "homekit_controller" => {
@@ -85,6 +96,7 @@ macro_rules! single_sections {
 
         /// Removes `id`'s section from `config`.
         pub fn clear_section(config: &mut DaemonConfig, id: &str) {
+            config.integrations.remove(id);
             config.typed_names.remove(id);
             match id {
                 $($id => config.$field = None,)*
@@ -215,18 +227,29 @@ where
     let (raw, names) = split_names(raw)?;
     let raw = raw.as_str();
     let table: toml::Table = toml::from_str(raw)?;
-    let expected = section_key(id);
-    if let Some(other) = table.keys().find(|key| key.as_str() != expected) {
-        return Err(ConfigError::Validation(format!(
-            "the file may only hold [{expected}], but it also has [{other}]"
-        )));
-    }
-    if table.is_empty() {
-        return Err(ConfigError::Validation(format!(
-            "the file has no [{expected}] section"
-        )));
-    }
-    let mut config = DaemonConfig::parse_unvalidated(raw, lookup)?;
+    let mut config = if let Some(sections) = table.get("integrations") {
+        let section = sections.as_table().filter(|t| table.len() == 1 && t.len() == 1)
+            .and_then(|t| t.get(id)).ok_or_else(|| ConfigError::Validation(
+                format!("the file may only hold [integrations.{id}]")
+            ))?;
+        // Form text is literal, including dollar signs and braces.
+        let mut config = DaemonConfig::default();
+        config.integrations.insert(id.to_owned(), section.clone().try_into()?);
+        config
+    } else {
+        let expected = section_key(id);
+        if let Some(other) = table.keys().find(|key| key.as_str() != expected) {
+            return Err(ConfigError::Validation(format!(
+                "the file may only hold [{expected}], but it also has [{other}]"
+            )));
+        }
+        if table.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "the file has no [{expected}] section"
+            )));
+        }
+        DaemonConfig::parse_unvalidated(raw, lookup)?
+    };
     // `<list>.<id>` -> the name as typed, by the device's id.
     let typed: BTreeMap<String, String> = names
         .into_iter()
@@ -465,6 +488,60 @@ pub(crate) fn write_private(target: &Path, bytes: &[u8]) -> std::io::Result<()> 
     written
 }
 
+/// Only plain file names are eligible, including when unpacking an archive.
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|c|
+        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
+}
+
+pub(crate) fn legacy_files(data_dir: &Path) -> Vec<(String, PathBuf)> {
+    let dir = data_dir.join(crate::plugins::SETTINGS_DIR);
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries.flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let id = name.to_str()?.strip_suffix(".json")?;
+        (valid_id(id) && entry.file_type().ok()?.is_file()).then(|| (id.to_string(), entry.path()))
+    }).collect()
+}
+
+pub(crate) fn saved_driver_ids(data_dir: &Path) -> Vec<String> {
+    let mut ids: Vec<_> = legacy_files(data_dir).into_iter().map(|(id, _)| id).collect();
+    ids.extend(read_files(data_dir).into_iter().filter_map(|(id, raw)| {
+        let table: toml::Table = toml::from_str(&raw).ok()?;
+        table.contains_key("integrations").then_some(id)
+    }));
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn legacy_contents(id: &str, path: &Path) -> std::io::Result<String> {
+    let saved: crate::driver::ValidatedSettings = serde_json::from_slice(&std::fs::read(path)?)?;
+    saved.section().render(id, &BTreeMap::new())
+}
+
+/// Called only after taking the hub lock. A managed file always wins. Never remove
+/// the old file until the new one is durable, or overwrite a hand edit on retry.
+pub(crate) fn migrate_settings(data_dir: &Path) {
+    for (id, path) in legacy_files(data_dir) {
+        let target = managed_file(data_dir, &id);
+        let migrate = || -> std::io::Result<()> {
+            let contents = legacy_contents(&id, &path)?;
+            if target.try_exists()? {
+                if std::fs::read_to_string(&target)? != contents {
+                    return Ok(());
+                }
+            } else {
+                KnownFiles::default().write_file(data_dir, &id, &contents)?;
+            }
+            std::fs::remove_file(&path)
+        };
+        if let Err(error) = migrate() {
+            tracing::warn!(%id, %error, "Could not move the saved settings; the old file was kept");
+        }
+    }
+}
+
 /// Every saved file in `<data_dir>/integrations/`: those read, and those that are there but
 /// could not be read, with why.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -496,7 +573,7 @@ pub fn read_saved(data_dir: &Path) -> SavedFiles {
         let Some(id) = name.strip_suffix(".toml") else {
             continue;
         };
-        if name.starts_with('.') || !crate::catalog::addable_ids().any(|known| known == id) {
+        if !valid_id(id) || (crate::integrations::static_id(id).is_some() && !crate::catalog::addable_ids().any(|known| known == id)) {
             continue;
         }
         let read = if path.is_dir() {
@@ -530,7 +607,17 @@ pub fn kept_copies(data_dir: &Path) -> Vec<PathBuf> {
 
 /// Reads and merges the saved files for `base`, logging each shadowed file once.
 pub fn merge_managed(base: &DaemonConfig) -> MergeReport {
-    let saved = read_saved(&base.daemon.data_dir);
+    let mut saved = read_saved(&base.daemon.data_dir);
+    // Checks and backups may run before the first start after an upgrade.
+    for (id, path) in legacy_files(&base.daemon.data_dir) {
+        if managed_file(&base.daemon.data_dir, &id).try_exists().unwrap_or(true) {
+            continue;
+        }
+        match legacy_contents(&id, &path) {
+            Ok(raw) => saved.files.push((id, raw)),
+            Err(error) => saved.unreadable.push((id, error.to_string())),
+        }
+    }
     let mut report = merge_files(base, saved.files, |name| std::env::var(name).ok());
     for (id, why) in saved.unreadable {
         if has_section(base, &id) {

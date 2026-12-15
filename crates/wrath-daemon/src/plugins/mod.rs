@@ -1,18 +1,8 @@
-//! Plugins: two files in `<data_dir>/plugins/<id>/` the hub runs like a built-in integration.
-//!
-//! At start the hub reads every folder there through the same loader `wrath plugins test` and
-//! `wrath plugins install` use ([`wrath_plugin_host::package::load_plugin`]): a plain folder
-//! named after the plugin's id, a `plugin.toml` that derives and a `codec.js` that compiles. A
-//! folder that fails any check is left out, fail closed, with one plain sentence in the log.
-//!
-//! Before any plugin mounts a Thing the hub registers its own definition of every standard trait
-//! as root ([`schemas`]), so a plugin's lock is Critical because the hub says so. Each installed
-//! plugin is listed in the app's catalog with the setup form its manifest derives; its secrets
-//! are sealed in the vault under `/adapters/<id>`, and only their names are kept beside the
-//! settings in `<data_dir>/plugin-settings/<id>.json`.
+//! Embedded integrations and local overrides in `<data_dir>/plugins/<id>/`.
+//! Both use the same manifest, sandbox, managed settings and vault.
 
 pub mod bundled;
-pub use bundled::install_bundled_plugin;
+mod discovery;
 pub mod manage;
 pub mod schemas;
 
@@ -24,15 +14,15 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::catalog::picker_name;
+pub use crate::driver::ValidatedSettings as PluginSettings;
+use crate::driver::{DriverContext, DriverSettings, IntegrationDriver, IntegrationSpec};
+use crate::secret_uses::{SavedAs, SecretUse};
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 use wrath_adapter_vault::{EgressBroker, OAuthCredential, VaultStore};
-use wrath_core::{
-    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, Grant, GrantEffect, GrantTable,
-    GrantTarget, MountHook, PrincipalId, SafetyClass, SchemaName, SchemaPattern,
-};
+use wrath_core::Adapter;
 use wrath_plugin_host::engine::{PluginAdapter, Target};
 use wrath_plugin_host::manifest::{
     Derived, FieldKind as PluginFieldKind, FieldSpec, OAuthPlan, Transport, OAUTH_ACCESS,
@@ -49,7 +39,7 @@ use wrath_protocol::{
 
 /// The folder under the data folder that holds one folder per installed plugin.
 pub const PLUGINS_DIR: &str = "plugins";
-/// Where each added plugin's settings are kept, by id.
+/// Settings written by older hubs.
 pub const SETTINGS_DIR: &str = "plugin-settings";
 /// Where each plugin's private store is kept, by id.
 pub const STATE_DIR: &str = "plugin-state";
@@ -83,21 +73,8 @@ pub struct PluginNetwork {
 
 /// One plugin the hub loaded.
 pub struct Installed {
-    /// Its id, which is also its integration id.
-    pub id: &'static str,
-    pub dir: PathBuf,
     pub derived: Derived,
     pub codec: Arc<PsychoScriptCodec>,
-}
-
-/// What is kept for a plugin added from the app: never a secret, only which secrets are sealed.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct PluginSettings {
-    pub enabled: bool,
-    #[serde(default)]
-    pub values: Map<String, Value>,
-    #[serde(default)]
-    pub secrets: Vec<String>,
 }
 
 // One outcome per id, so a loaded plugin can never also be refused.
@@ -111,7 +88,7 @@ struct PluginSnapshot {
 pub struct Plugins {
     data_dir: PathBuf,
     network: Option<PluginNetwork>,
-    bundled: BTreeMap<&'static str, Derived>,
+    bundled: BTreeMap<&'static str, Arc<Installed>>,
     snapshot: watch::Sender<Arc<PluginSnapshot>>,
 }
 
@@ -139,13 +116,8 @@ pub fn id_problem(id: &str, built_in_set_up: bool) -> Option<String> {
     None
 }
 
-fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("json.new");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path)
+fn ranges(network: Option<&PluginNetwork>) -> Option<Vec<&str>> {
+    network.map(|n| n.lan_ranges.iter().map(String::as_str).collect())
 }
 
 impl Plugins {
@@ -153,8 +125,8 @@ impl Plugins {
     pub fn new(data_dir: &Path, network: Option<PluginNetwork>) -> Self {
         Self {
             data_dir: data_dir.to_path_buf(),
+            bundled: bundled::catalog(ranges(network.as_ref()).as_deref()),
             network,
-            bundled: bundled::catalog(),
             snapshot: watch::Sender::new(Arc::default()),
         }
     }
@@ -212,7 +184,7 @@ impl Plugins {
             .collect();
         names.sort();
         for name in names {
-            if self.get(&name).is_some() {
+            if matches!(self.snapshot.borrow().entries.get(&name), Some(Ok(_))) {
                 continue;
             }
             if let Err(sentence) = self.load_one(&name, set_up) {
@@ -224,26 +196,9 @@ impl Plugins {
         self.check_missing_saved();
     }
 
-    /// Plugin ids that have saved settings in `<data_dir>/plugin-settings/<id>.json`.
+    /// Includes pre-upgrade settings, even before the hub has started.
     pub fn saved_ids(&self) -> Vec<String> {
-        let dir = self.data_dir.join(SETTINGS_DIR);
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return Vec::new();
-        };
-        let mut ids: Vec<String> = entries
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    return None;
-                }
-                let id = name.strip_suffix(".json")?;
-                (!id.is_empty()).then(|| id.to_string())
-            })
-            .collect();
-        ids.sort();
-        ids
+        crate::managed::saved_driver_ids(&self.data_dir)
     }
 
     fn check_missing_saved(&self) {
@@ -269,7 +224,9 @@ impl Plugins {
                 Some(Err(known)) if known == reason => return false,
                 _ => {}
             }
-            Arc::make_mut(plugins).entries.insert(id.to_owned(), Err(reason.to_owned()));
+            Arc::make_mut(plugins)
+                .entries
+                .insert(id.to_owned(), Err(reason.to_owned()));
             true
         })
     }
@@ -284,7 +241,8 @@ impl Plugins {
     }
 
     pub(crate) fn release_builtin(&self, id: &str) {
-        self.snapshot.send_if_modified(|plugins| Arc::make_mut(plugins).builtins.remove(id));
+        self.snapshot
+            .send_if_modified(|plugins| Arc::make_mut(plugins).builtins.remove(id));
     }
 
     fn read_one(
@@ -293,10 +251,7 @@ impl Plugins {
         name: &str,
         set_up: &dyn Fn(&str) -> bool,
     ) -> Result<LoadedPlugin, String> {
-        let ranges: Option<Vec<&str>> = self
-            .network
-            .as_ref()
-            .map(|n| n.lan_ranges.iter().map(String::as_str).collect());
+        let ranges = ranges(self.network());
         let loaded = load_plugin(dir, ranges.as_deref()).map_err(|e| e.to_string())?;
         let id = &loaded.derived.id;
         if id != name {
@@ -313,8 +268,6 @@ impl Plugins {
         let loaded = self.read_one(&dir, name, set_up)?;
         self.publish(name, || {
             Arc::new(Installed {
-                id: Box::leak(name.to_owned().into_boxed_str()),
-                dir,
                 derived: loaded.derived,
                 codec: loaded.codec,
             })
@@ -322,29 +275,14 @@ impl Plugins {
         Ok(())
     }
 
-    /// Run the same loader without making the bundle visible until Add succeeds.
-    pub(crate) fn stage_bundle(
-        &self,
-        id: &str,
-    ) -> std::io::Result<(Arc<Installed>, bundled::StagedBundle)> {
-        let staged = bundled::stage(&self.data_dir, id)?;
-        // The bundle catalog excludes all built-in ids.
-        let loaded = self.read_one(&staged.dir, id, &|_| false).map_err(std::io::Error::other)?;
-        let plugin = Arc::new(Installed {
-            id: staged.id,
-            dir: staged.target.clone(),
-            derived: loaded.derived,
-            codec: loaded.codec,
-        });
-        Ok((plugin, staged))
-    }
-
     fn publish(&self, name: &str, plugin: impl FnOnce() -> Arc<Installed>) {
         if self.snapshot.send_if_modified(|plugins| {
             if plugins.builtins.contains(name) || matches!(plugins.entries.get(name), Some(Ok(_))) {
                 return false;
             }
-            Arc::make_mut(plugins).entries.insert(name.to_owned(), Ok(plugin()));
+            Arc::make_mut(plugins)
+                .entries
+                .insert(name.to_owned(), Ok(plugin()));
             true
         }) {
             tracing::info!(plugin = %name, "loaded the plugin");
@@ -353,103 +291,53 @@ impl Plugins {
 
     /// The plugin `id`, when it is loaded.
     pub fn get(&self, id: &str) -> Option<Arc<Installed>> {
-        self.snapshot.borrow().entries.get(id)?.as_ref().ok().cloned()
+        if let Some(local) = self.snapshot.borrow().entries.get(id) {
+            return local.as_ref().ok().cloned();
+        }
+        let bundled = self.bundled.get(id)?;
+        let folder = self.folder();
+        match std::fs::symlink_metadata(&folder) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(bundled.clone()),
+            _ => return None,
+        }
+        match std::fs::symlink_metadata(folder.join(id)) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(bundled.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_local_packages(&self) -> bool {
+        self.snapshot.borrow().entries.values().any(Result::is_ok)
     }
 
     /// Every loaded plugin, by id.
     pub fn all(&self) -> Vec<Arc<Installed>> {
         let plugins = self.snapshot.borrow().clone();
-        plugins.entries.values().filter_map(|p| p.as_ref().ok()).cloned().collect()
-    }
-
-    /// A local install always wins, including a folder that failed to load. A missing
-    /// plugin with existing settings requires recovery, not a second Add.
-    pub(crate) fn available_bundle(&self, id: &str) -> Option<&Derived> {
-        let derived = self.bundled.get(id)?;
-        let folder = self.folder();
-        match std::fs::symlink_metadata(&folder) {
-            Ok(meta) if meta.is_dir() => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return None,
-        }
-        if self.settings_file(id).try_exists().ok()? {
-            return None;
-        }
-        match std::fs::symlink_metadata(folder.join(id)) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(derived),
-            _ => None,
-        }
-    }
-
-    /// Installed and available plugins share the same manifest-derived form.
-    pub(crate) fn catalog(&self, watch: bool) -> Vec<CatalogEntry> {
-        let installed = self.all();
-        let mut entries = Vec::new();
-        for plugin in &installed {
-            let state = if self.settings(plugin.id).is_some() {
-                CatalogState::Added
-            } else {
-                CatalogState::NotAdded
-            };
-            entries.push(catalog_entry(plugin, state, watch));
-        }
-        for id in self.bundled.keys() {
-            if installed.iter().any(|plugin| plugin.id == *id) {
-                continue;
-            }
-            if let Some(derived) = self.available_bundle(id) {
-                entries.push(manifest_entry(derived, CatalogState::NotAdded, watch));
-            }
-        }
-        // Keep the picker description short, preserving custom descriptions on disk.
-        if let Some(ring) = self.bundled.get("ring") {
-            if let Some(entry) = entries.iter_mut().find(|entry| entry.id == "ring" && entry.summary == ring.summary) {
-                entry.summary = "Button presses, motion and battery levels from Ring devices.".into();
-            }
-        }
-        entries.sort_by(|a, b| a.id.cmp(&b.id));
-        entries
+        let mut all: Vec<_> = plugins
+            .entries
+            .values()
+            .filter_map(|p| p.as_ref().ok())
+            .cloned()
+            .collect();
+        all.extend(
+            self.bundled
+                .keys()
+                .filter(|id| !plugins.entries.contains_key(**id))
+                .filter_map(|id| self.get(id)),
+        );
+        all.sort_by(|a, b| a.id().cmp(b.id()));
+        all
     }
 
     /// The folders that were not loaded, with why.
     pub fn refused(&self) -> BTreeMap<String, String> {
         let plugins = self.snapshot.borrow().clone();
-        plugins.entries
+        plugins
+            .entries
             .iter()
             .filter_map(|(id, p)| p.as_ref().err().map(|reason| (id.clone(), reason.clone())))
             .collect()
-    }
-
-    fn settings_file(&self, id: &str) -> PathBuf {
-        self.data_dir.join(SETTINGS_DIR).join(format!("{id}.json"))
-    }
-
-    /// The private store of `id`.
-    pub fn state_file(&self, id: &str) -> PathBuf {
-        self.data_dir.join(STATE_DIR).join(format!("{id}.json"))
-    }
-
-    /// What is kept for `id`, when it was added.
-    pub fn settings(&self, id: &str) -> Option<PluginSettings> {
-        let text = std::fs::read_to_string(self.settings_file(id)).ok()?;
-        serde_json::from_str(&text).ok()
-    }
-
-    /// Keeps `settings` for `id`.
-    pub fn keep_settings(&self, id: &str, settings: &PluginSettings) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
-        write_atomically(&self.settings_file(id), &bytes)
-    }
-
-    /// Forgets what was kept for `id`: its settings and its private store.
-    pub fn forget(&self, id: &str) -> std::io::Result<()> {
-        for file in [self.settings_file(id), self.state_file(id)] {
-            match std::fs::remove_file(&file) {
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
-                _ => {}
-            }
-        }
-        Ok(())
     }
 }
 
@@ -502,17 +390,10 @@ pub fn form_field(spec: &FieldSpec) -> FormField {
     }
 }
 
-/// The catalog entry of an installed plugin.
-pub fn catalog_entry(installed: &Installed, state: CatalogState, watch_only: bool) -> CatalogEntry {
-    manifest_entry(&installed.derived, state, watch_only)
-}
-
-fn manifest_entry(derived: &Derived, state: CatalogState, watch_only: bool) -> CatalogEntry {
-    let blocked = (watch_only && derived.controls_devices)
-        .then(|| crate::catalog::WATCH_ONLY_MESSAGE.to_string());
+fn manifest_entry(derived: &Derived) -> CatalogEntry {
     CatalogEntry {
         id: derived.id.clone(),
-        name: derived.name.clone(),
+        name: picker_name(&derived.id, &derived.name).to_owned(),
         category: derived.category.clone(),
         summary: derived.summary.clone(),
         connection: match derived.connection() {
@@ -520,9 +401,9 @@ fn manifest_entry(derived: &Derived, state: CatalogState, watch_only: bool) -> C
             wrath_plugin_host::manifest::Connection::Cloud => IntegrationConnection::Cloud,
         },
         add: AddMethod::Form,
-        state,
-        allowed: blocked.is_none(),
-        blocked_reason: blocked,
+        state: CatalogState::NotAdded,
+        allowed: true,
+        blocked_reason: None,
         fields: derived.fields.iter().map(form_field).collect(),
         steps: Vec::new(),
     }
@@ -714,159 +595,202 @@ pub fn secret_hosts(derived: &Derived, values: &Map<String, Value>) -> Vec<Strin
 // Running a plugin
 // ---------------------------------------------------------------------------------------------
 
-/// The Critical schemas a plugin's Things use, by the hub's own table.
-fn critical_schemas(derived: &Derived) -> Vec<SchemaName> {
-    derived
-        .emitted_schemas()
-        .into_iter()
-        .chain(derived.accepted_schemas())
-        .filter(|s| {
-            schemas::descriptor(s.family()).is_some_and(|d| d.safety == SafetyClass::Critical)
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
-/// A plugin, with each Critical Thing pinned as it mounts: a path grant cannot cover a Thing
-/// that is newer than it, so the plugin may report and answer for the lock it just mounted and
-/// the owner may use it, and a family member still waits for an approval.
-struct PinCritical {
-    inner: Arc<dyn Adapter>,
-    grants: Arc<GrantTable>,
-    critical: Vec<SchemaName>,
-}
-
-#[async_trait]
-impl Adapter for PinCritical {
-    fn manifest(&self) -> &AdapterManifest {
-        self.inner.manifest()
-    }
-
-    async fn run(
-        &self,
-        ctx: AdapterContext,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<(), CoreError> {
-        let grants = Arc::clone(&self.grants);
-        let critical = self.critical.clone();
-        let hook: MountHook = Arc::new(move |ctx, thing, _path| {
-            let root = PrincipalId::root();
-            let plugin = ctx.principal().clone();
-            for schema in &critical {
-                for (principal, action) in [
-                    (&plugin, BusAction::Emit),
-                    (&plugin, BusAction::Receive),
-                    (&root, BusAction::Request),
-                    (&root, BusAction::Receive),
-                ] {
-                    let grant = Grant::new(
-                        principal.clone(),
-                        action,
-                        GrantTarget::Thing(thing),
-                        SchemaPattern::Exact(schema.clone()),
-                        GrantEffect::Allow,
-                        root.clone(),
-                    );
-                    if let Err(err) = grants.add_grant(grant) {
-                        tracing::warn!(error = %err, "a plugin's Critical device could not be pinned");
-                    }
-                }
-            }
-        });
-        let ctx = if self.critical.is_empty() {
-            ctx
-        } else {
-            ctx.with_mount_hook(hook)
-        };
-        self.inner.run(ctx, shutdown).await
-    }
-}
-
 /// A replacement manifest cannot move previously sealed inputs to another service.
 fn same_service(plan: &OAuthPlan, credential: &OAuthCredential, hosts: &[String]) -> bool {
     credential.allowed_hosts == hosts
         && credential.token_url == plan.token_url
         && credential.token_auth == plan.token_auth
-        && credential.pkce_bootstrap.as_ref().map(|p| (&p.auth_code_url, &p.redirect_uri))
-            == plan.bootstrap.as_ref().map(|p| (&p.auth_code_url, &p.redirect_uri))
+        && credential
+            .pkce_bootstrap
+            .as_ref()
+            .map(|p| (&p.auth_code_url, &p.redirect_uri))
+            == plan
+                .bootstrap
+                .as_ref()
+                .map(|p| (&p.auth_code_url, &p.redirect_uri))
 }
 
-/// Builds the Adapter that runs `installed` with its saved settings: its own socket or the
-/// vault's broker, its private store on disk, and its Critical Things pinned as they mount.
-pub async fn build(
-    installed: &Installed,
-    plugins: &Plugins,
-    grants: &Arc<GrantTable>,
-    vault: Option<&Arc<VaultStore>>,
-) -> Result<Arc<dyn Adapter>, String> {
-    let derived = &installed.derived;
-    let settings = plugins.settings(installed.id).ok_or_else(|| {
-        format!(
-            "{} has no saved settings; add it again from the app",
-            derived.name
-        )
-    })?;
-    let targets = Target::from_settings(derived, &Value::Object(settings.values.clone()));
-    let transport = if derived.tcp.is_some() {
-        let policy = TcpLanPolicy::from_derived(derived).map_err(|e| e.to_string())?;
-        HostTransport::tcp(Arc::new(TcpLanBroker::new(policy)))
-    } else {
-        match &derived.transport {
-            Transport::Udp { .. } => {
-                let policy = UdpLanPolicy::from_capabilities(&derived.capabilities)
-                    .map_err(|e| e.to_string())?;
-                let bind = plugins.network().map_or(Ipv4Addr::UNSPECIFIED, |n| n.bind);
-                let mut broker = UdpLanBroker::bind_on(policy, bind)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let Some(network) = plugins.network() {
-                    broker = broker
-                        .with_broadcast_address(network.broadcast)
-                        .map_err(|e| e.to_string())?;
+pub(crate) fn state_file(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join(STATE_DIR).join(format!("{id}.json"))
+}
+
+#[async_trait]
+impl IntegrationDriver for Installed {
+    fn id(&self) -> &str {
+        &self.derived.id
+    }
+
+    fn spec(&self) -> IntegrationSpec {
+        IntegrationSpec {
+            entry: manifest_entry(&self.derived),
+            controls_devices: self.derived.controls_devices,
+            mdns: self.derived.discovery.mdns.clone(),
+            ssdp_st: self.derived.discovery.ssdp_st.clone(),
+        }
+    }
+
+    fn validate(&self, settings: &DriverSettings) -> Result<PluginSettings, String> {
+        let mut fields = settings.fields.clone();
+        if let Some(value) = fields.remove("field-enabled") {
+            fields.insert("enabled".into(), value);
+        }
+        let mut secrets = BTreeSet::new();
+        for key in &self.derived.secret_fields {
+            if let Some(value) = fields.remove(key) {
+                let handle = format!("secret://{key}");
+                if value != handle {
+                    return Err(format!(
+                        "Use {handle} for {key} and save the secret in the vault."
+                    ));
                 }
-                HostTransport::udp(Arc::new(broker))
-            }
-            Transport::LanHttp { .. } | Transport::CloudHttp { .. } => {
-                if !derived.secret_fields.is_empty() && vault.is_none() {
-                    return Err(format!("{} keeps a secret, and the hub's vault is turned off; turn on [vault] in wrath.toml", derived.name));
-                }
-                let broker = match vault {
-                    Some(store) => EgressBroker::with_http_oauth(Arc::clone(store)),
-                    None => EgressBroker::new(Arc::new(VaultStore::in_memory())),
-                };
-                if let Some(plan) = &derived.http.oauth {
-                    let hosts = secret_hosts(derived, &settings.values);
-                    let saved = broker
-                        .oauth()
-                        .load_persisted_bundle(&derived.principal(), OAUTH_ACCESS)
-                        .map_err(|e| e.to_string())?;
-                    if saved.is_none_or(|cred| !same_service(plan, &cred, &hosts)) {
-                        return Err(format!("Sign in to {} again from its settings.", derived.name));
-                    }
-                }
-                HostTransport::http(
-                    Arc::new(broker),
-                    derived.adapter_manifest(env!("CARGO_PKG_VERSION")),
-                    derived.egress_options(),
-                )
+                secrets.insert(key.clone());
             }
         }
-    };
-    let adapter = PluginAdapter::new(
-        derived.clone(),
-        env!("CARGO_PKG_VERSION"),
-        Arc::clone(&installed.codec) as Arc<dyn wrath_plugin_host::CodecRunner>,
-        Arc::new(transport),
-        Arc::new(FileKv::new(plugins.state_file(installed.id))),
-        targets,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(Arc::new(PinCritical {
-        inner: Arc::new(adapter),
-        grants: Arc::clone(grants),
-        critical: critical_schemas(derived),
-    }))
+        let checked = check_form(&self.derived, &fields, &Map::new(), &secrets)
+            .map_err(|problem| problem.message)?;
+        Ok(PluginSettings {
+            enabled: settings.enabled,
+            values: checked.values,
+            secrets: secrets.into_iter().collect(),
+        })
+    }
+
+    fn secret_uses(&self, settings: &PluginSettings) -> Vec<SecretUse> {
+        let hosts = secret_hosts(&self.derived, &settings.values);
+        let oauth = self.derived.http.oauth.as_ref();
+        let mut keys: Vec<&str> = settings
+            .secrets
+            .iter()
+            .filter(|key| !oauth.is_some_and(|plan| plan.uses_secret(key)))
+            .map(String::as_str)
+            .collect();
+        if oauth.is_some() {
+            keys.push(OAUTH_ACCESS);
+        }
+        keys.into_iter()
+            .map(|key| SecretUse {
+                section: self.id().to_owned(),
+                setting: key.to_string(),
+                owner: self.derived.principal().to_string(),
+                name: key.to_string(),
+                handle: format!("secret://{key}"),
+                host: hosts.first().cloned(),
+                saved_as: if key == OAUTH_ACCESS {
+                    SavedAs::OAuth
+                } else {
+                    SavedAs::Secret
+                },
+            })
+            .collect()
+    }
+
+    fn backup_files(&self, data_dir: &Path) -> Vec<(String, PathBuf)> {
+        let id = self.id();
+        let mut files = Vec::new();
+        let state = state_file(data_dir, id);
+        if state.is_file() {
+            files.push((format!("plugin-state-{id}.json"), state));
+        }
+        let dir = data_dir.join(PLUGINS_DIR).join(id);
+        if dir.is_dir() {
+            for name in [host::package::MANIFEST_FILE, host::package::CODEC_FILE] {
+                files.push((format!("plugin-{id}-{name}"), dir.join(name)));
+            }
+        }
+        files
+    }
+
+    async fn start(
+        &self,
+        ctx: DriverContext<'_>,
+        settings: PluginSettings,
+    ) -> Result<Vec<Arc<dyn Adapter>>, String> {
+        let derived = &self.derived;
+        let vault = ctx.vault;
+        let targets = Target::from_settings(derived, &Value::Object(settings.values.clone()));
+        let transport = if derived.tcp.is_some() {
+            let policy = TcpLanPolicy::from_derived(derived).map_err(|e| e.to_string())?;
+            HostTransport::tcp(Arc::new(TcpLanBroker::new(policy)))
+        } else {
+            match &derived.transport {
+                Transport::Udp { .. } => {
+                    let policy = UdpLanPolicy::from_capabilities(&derived.capabilities)
+                        .map_err(|e| e.to_string())?;
+                    let bind = ctx.network.map_or(Ipv4Addr::UNSPECIFIED, |n| n.bind);
+                    let mut broker = UdpLanBroker::bind_on(policy, bind)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if let Some(network) = ctx.network {
+                        broker = broker
+                            .with_broadcast_address(network.broadcast)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    HostTransport::udp(Arc::new(broker))
+                }
+                Transport::LanHttp { .. } | Transport::CloudHttp { .. } => {
+                    if !derived.secret_fields.is_empty() && vault.is_none() {
+                        return Err(format!("{} keeps a secret, and the hub's vault is turned off; turn on [vault] in wrath.toml", derived.name));
+                    }
+                    let broker = match vault {
+                        Some(store) => EgressBroker::with_http_oauth(Arc::clone(store)),
+                        None => EgressBroker::new(Arc::new(VaultStore::in_memory())),
+                    };
+                    for key in &settings.secrets {
+                        if derived
+                            .http
+                            .oauth
+                            .as_ref()
+                            .is_some_and(|plan| plan.uses_secret(key))
+                        {
+                            continue;
+                        }
+                        let store = vault
+                            .ok_or_else(|| "Turn on the vault to use saved secrets.".to_string())?;
+                        if store
+                            .get(&derived.principal(), key)
+                            .map_err(|e| e.to_string())?
+                            .is_none()
+                        {
+                            return Err(format!("Save {key} in the vault for {}.", derived.name));
+                        }
+                    }
+                    if let Some(plan) = &derived.http.oauth {
+                        let hosts = secret_hosts(derived, &settings.values);
+                        let saved = broker
+                            .oauth()
+                            .load_persisted_bundle(&derived.principal(), OAUTH_ACCESS)
+                            .map_err(|e| e.to_string())?;
+                        if saved.is_none_or(|cred| !same_service(plan, &cred, &hosts)) {
+                            return Err(format!(
+                                "Sign in to {} again from its settings.",
+                                derived.name
+                            ));
+                        }
+                    }
+                    HostTransport::http(
+                        Arc::new(broker),
+                        derived.adapter_manifest(env!("CARGO_PKG_VERSION")),
+                        derived.egress_options(),
+                    )
+                }
+            }
+        };
+        let adapter = PluginAdapter::new(
+            derived.clone(),
+            env!("CARGO_PKG_VERSION"),
+            Arc::clone(&self.codec) as Arc<dyn wrath_plugin_host::CodecRunner>,
+            Arc::new(transport),
+            Arc::new(FileKv::new(state_file(ctx.data_dir, self.id()))),
+            targets,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(vec![discovery::connect(
+            adapter,
+            self.spec(),
+            derived,
+            ctx.sightings,
+        )])
+    }
 }
 
 #[cfg(test)]
@@ -920,11 +844,6 @@ mod tests {
         let bridges = fields.iter().find(|f| f.key == "bridges").unwrap();
         assert_eq!(bridges.kind, FieldKind::Group);
         assert_eq!(bridges.fields.as_ref().unwrap().len(), 2);
-        assert_eq!(
-            critical_schemas(&nuki),
-            vec![SchemaName::parse("lock@1").unwrap()]
-        );
-        assert!(critical_schemas(&derived("wiz")).is_empty());
     }
 
     #[test]

@@ -2743,7 +2743,7 @@
   },
   {
    "id": "govee-cloud",
-   "name": "Govee",
+   "name": "Govee Cloud",
    "category": "lights",
    "summary": "Govee lights and plugs, through Govee's cloud with your own API key.",
    "connection": "cloud",

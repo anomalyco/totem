@@ -21,7 +21,9 @@ use wrath_protocol::{
 };
 use wrath_server::{AdminError, AdminResult};
 
-use super::{bundled, check_form, secret_hosts, FormProblem, Installed, PluginSettings};
+use super::{check_form, secret_hosts, FormProblem, Installed, PluginSettings};
+use crate::admin::Books;
+use crate::driver::{IntegrationDriver, IntegrationRegistry};
 use crate::integrations::{IntegrationState, IntegrationStatus};
 use crate::runtime::IntegrationRuntime;
 
@@ -71,7 +73,7 @@ fn not_kept(detail: impl std::fmt::Display) -> AdminError {
 }
 
 fn named(installed: &Installed, mut status: IntegrationStatus) -> IntegrationStatus {
-    status.name = installed.derived.name.clone();
+    status.name = crate::catalog::picker_name(installed.id(), &installed.derived.name).to_owned();
     status
 }
 
@@ -237,16 +239,30 @@ fn forget_secrets(vault: Option<&Arc<VaultStore>>, installed: &Installed, keys: 
     }
 }
 
+fn saved_settings(
+    runtime: &IntegrationRuntime,
+    installed: &Installed,
+) -> AdminResult<PluginSettings> {
+    let config = runtime.config();
+    let section = config
+        .integrations
+        .get(installed.id())
+        .ok_or_else(|| not_added(installed))?;
+    installed.validate(section).map_err(|problem| {
+        AdminError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field", problem)
+    })
+}
+
 async fn apply(
     runtime: &IntegrationRuntime,
+    books: &mut Books,
     installed: &Arc<Installed>,
-    staged: Option<bundled::StagedBundle>,
     settings: &PluginSettings,
     submitted: &BTreeMap<String, String>,
 ) -> AdminResult<IntegrationChangeResponse> {
-    let id = installed.id;
+    let id = installed.id();
     if let Some(plan) = &installed.derived.http.oauth {
-        let previous = runtime.plugins().settings(id);
+        let previous = saved_settings(runtime, installed).ok();
         let store = runtime.vault().ok_or_else(vault_off)?;
         let changed = previous.as_ref().is_none_or(|old| {
             installed.derived.fields.iter().any(|field| {
@@ -266,17 +282,38 @@ async fn apply(
             }
         }
     }
-    runtime
-        .plugins()
-        .keep_settings(id, settings)
-        .map_err(not_kept)?;
-    // Publish last so a refused Add never appears as a local install to a concurrent scan.
-    if let Some(bundle) = staged {
-        bundle.install().map_err(not_kept)?;
-        runtime.plugins().publish(id, || Arc::clone(installed));
-    }
+    let mut config = (*runtime.config()).clone();
+    let section = settings.section();
+    let names = books
+        .managed
+        .get(id)
+        .map(|entry| entry.names.clone())
+        .unwrap_or_default();
+    let contents = section.render(id, &names).map_err(not_kept)?;
+    let kept = books
+        .known
+        .write_file(&config.daemon.data_dir, id, &contents)
+        .map_err(not_kept)?
+        .map(|copy| {
+            wrath_adapter_config::kept::kept_sentence(
+                &crate::managed::managed_file(&config.daemon.data_dir, id)
+                    .display()
+                    .to_string(),
+                &copy.display().to_string(),
+            )
+        });
+    config.integrations.insert(id.into(), section);
+    books.managed.insert(
+        id.into(),
+        crate::managed::ManagedEntry {
+            enabled: settings.enabled,
+            problem: None,
+            names,
+        },
+    );
     runtime.stop(id).await;
     runtime.retire_things(id);
+    runtime.swap_config(config).await;
     let status = if settings.enabled {
         runtime.spawn(id);
         runtime.first_status(id, FIRST_STATUS_WAIT).await
@@ -297,19 +334,21 @@ async fn apply(
     Ok(IntegrationChangeResponse {
         integration: crate::admin::to_wire(&named(installed, status)),
         source: SettingsSource::App,
-        kept: None,
+        kept,
     })
 }
 
 /// Adds the plugin with the form's values.
 pub(crate) async fn add(
     runtime: &IntegrationRuntime,
+    books: &mut Books,
     installed: &Arc<Installed>,
-    staged: Option<bundled::StagedBundle>,
     request: AddIntegrationRequest,
     watch: bool,
 ) -> AdminResult<IntegrationChangeResponse> {
-    if runtime.plugins().settings(installed.id).is_some() {
+    if runtime.config().integrations.contains_key(installed.id())
+        || books.managed.contains_key(installed.id())
+    {
         return Err(AdminError::new(
             StatusCode::CONFLICT,
             "already_added",
@@ -349,10 +388,9 @@ pub(crate) async fn add(
         values: checked.values,
         secrets: sealed.clone(),
     };
-    let result = apply(runtime, installed, staged, &settings, &checked.secrets).await;
+    let result = apply(runtime, books, installed, &settings, &checked.secrets).await;
     if result.is_err() {
         forget_secrets(vault.as_ref(), installed, &sealed);
-        let _ = runtime.plugins().forget(installed.id);
     }
     result
 }
@@ -360,14 +398,12 @@ pub(crate) async fn add(
 /// Changes the plugin's settings, turns it on or off, or forgets saved secrets.
 pub(crate) async fn change(
     runtime: &IntegrationRuntime,
+    books: &mut Books,
     installed: &Arc<Installed>,
     request: ChangeIntegrationRequest,
     watch: bool,
 ) -> AdminResult<IntegrationChangeResponse> {
-    let saved = runtime
-        .plugins()
-        .settings(installed.id)
-        .ok_or_else(|| not_added(installed))?;
+    let saved = saved_settings(runtime, installed)?;
     let enabled = request.enabled.unwrap_or(saved.enabled);
     if enabled && watch && installed.derived.controls_devices {
         return Err(watch_only());
@@ -419,29 +455,47 @@ pub(crate) async fn change(
         values: checked.values,
         secrets: secrets.into_iter().collect(),
     };
-    apply(runtime, installed, None, &settings, &checked.secrets).await
+    apply(runtime, books, installed, &settings, &checked.secrets).await
 }
 
 /// Removes the plugin's settings, secrets and devices. Its folder stays installed.
 pub(crate) async fn remove(
     runtime: &IntegrationRuntime,
+    books: &mut Books,
     installed: &Installed,
     rooms: Option<&wrath_server::RoomsActor>,
 ) -> AdminResult<RemovedIntegrationResponse> {
-    let saved = runtime
-        .plugins()
-        .settings(installed.id)
-        .ok_or_else(|| not_added(installed))?;
-    runtime.unmount_things(installed.id, rooms).await;
-    runtime.plugins().forget(installed.id).map_err(not_kept)?;
+    let saved = saved_settings(runtime, installed)?;
+    runtime.unmount_things(installed.id(), rooms).await;
+    let mut config = (*runtime.config()).clone();
+    let data_dir = &config.daemon.data_dir;
+    for file in [
+        data_dir
+            .join(super::SETTINGS_DIR)
+            .join(format!("{}.json", installed.id())),
+        super::state_file(data_dir, installed.id()),
+    ] {
+        match std::fs::remove_file(file) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(not_kept(err)),
+            _ => {}
+        }
+    }
+    books
+        .known
+        .remove_file(data_dir, installed.id())
+        .map_err(not_kept)?;
+    books.managed.remove(installed.id());
+    config.integrations.remove(installed.id());
+    config.typed_names.remove(installed.id());
+    runtime.swap_config(config).await;
     forget_secrets(runtime.vault(), installed, &saved.secrets);
-    runtime.forget(installed.id).await;
+    runtime.forget(installed.id()).await;
     tracing::info!(
         "the plugin {} was removed from the app or the wrath command",
         installed.derived.name
     );
     Ok(RemovedIntegrationResponse {
-        id: installed.id.to_string(),
+        id: installed.id().to_string(),
         removed: true,
     })
 }
@@ -450,11 +504,9 @@ pub(crate) async fn remove(
 pub(crate) fn settings(
     runtime: &IntegrationRuntime,
     installed: &Installed,
+    source: SettingsSource,
 ) -> AdminResult<IntegrationSettings> {
-    let saved = runtime
-        .plugins()
-        .settings(installed.id)
-        .ok_or_else(|| not_added(installed))?;
+    let saved = saved_settings(runtime, installed)?;
     let secrets = installed
         .derived
         .secret_fields
@@ -466,7 +518,7 @@ pub(crate) fn settings(
                 key
             };
             let usable = saved.secrets.contains(key)
-                && runtime.vault().is_none_or(|vault| {
+                && runtime.vault().is_some_and(|vault| {
                     vault
                         .get(&principal(installed), handle)
                         .is_ok_and(|e| e.is_some())
@@ -475,31 +527,41 @@ pub(crate) fn settings(
         })
         .collect();
     Ok(IntegrationSettings {
-        id: installed.id.to_string(),
-        source: SettingsSource::App,
+        id: installed.id().to_string(),
+        source,
         enabled: saved.enabled,
         values: saved.values,
         secrets,
     })
 }
 
-/// Starts every plugin added from the app and turned on, at hub start; one that controls
+/// Starts every configured driver that is turned on. An integration that controls
 /// devices waits while the hub only watches.
 pub(crate) fn start_saved(runtime: &IntegrationRuntime, watch: bool) {
-    for installed in runtime.plugins().all() {
-        let Some(settings) = runtime.plugins().settings(installed.id) else {
+    let config = runtime.config();
+    let registry = IntegrationRegistry::new(runtime.plugins());
+    for (key, settings) in &config.integrations {
+        let Some(installed) = registry.get(key) else {
+            runtime.set_status(
+                key,
+                IntegrationState::Failed,
+                Some(format!("Install {key} again or check its folder.")),
+            );
             continue;
         };
+        let id = installed.id();
         if !settings.enabled {
-            runtime.set_status(installed.id, IntegrationState::Stopped, None);
-        } else if watch && installed.derived.controls_devices {
+            runtime.set_status(id, IntegrationState::Stopped, None);
+        } else if let Err(problem) = installed.validate(settings) {
+            runtime.set_status(id, IntegrationState::Failed, Some(problem));
+        } else if watch && installed.spec().controls_devices {
             runtime.set_status(
-                installed.id,
+                id,
                 IntegrationState::Stopped,
                 Some(crate::catalog::WATCH_ONLY_MESSAGE.to_string()),
             );
         } else {
-            runtime.spawn(installed.id);
+            runtime.spawn(id);
         }
     }
 }

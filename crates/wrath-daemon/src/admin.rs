@@ -62,7 +62,7 @@ const PAIRING_TTL_MS: i64 = 15 * 60 * 1000;
 pub const FOUND_WATCHER_PRINCIPAL: &str = "/adapters/integration-admin";
 
 /// Discovery facts are trusted only from the hub's own discovery.
-const DISCOVERY_PRINCIPAL: &str = "/adapters/discovery";
+pub(crate) const DISCOVERY_PRINCIPAL: &str = "/adapters/discovery";
 
 /// Message when the Hue bridge did not see the button press.
 const BUTTON_NOT_PRESSED_MESSAGE: &str =
@@ -474,13 +474,14 @@ pub(crate) fn to_wire(status: &IntegrationStatus) -> wrath_protocol::Integration
 #[derive(Clone)]
 pub(crate) struct Books {
     base: Arc<DaemonConfig>,
-    managed: BTreeMap<String, ManagedEntry>,
-    known: managed::KnownFiles,
+    pub(crate) managed: BTreeMap<String, ManagedEntry>,
+    pub(crate) known: managed::KnownFiles,
 }
 
 impl Books {
-    pub(crate) fn scan(&self, plugins: &crate::plugins::Plugins) {
-        plugins.scan(&|id| managed::has_section(&self.base, id) || self.managed.contains_key(id));
+    pub(crate) fn scan(&self, plugins: &crate::plugins::Plugins, config: &DaemonConfig) {
+        plugins.scan(&|id| managed::has_native_section(config, id)
+            || (self.managed.contains_key(id) && !config.integrations.contains_key(id)));
     }
 }
 
@@ -844,7 +845,7 @@ impl AdminActor {
     /// The installed plugin `id`, after looking for any installed since the last look. A plugin
     /// whose id a set-up built-in integration has is never loaded.
     fn plugin(&self, id: &str) -> Option<Arc<crate::plugins::Installed>> {
-        self.books.scan(self.runtime.plugins());
+        self.books.scan(self.runtime.plugins(), &self.runtime.config());
         self.runtime.plugins().get(id)
     }
 
@@ -1338,17 +1339,10 @@ impl AdminActor {
 
     async fn form_add(&mut self, id: &str, request: AddIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
         let watch = Self::watch_only(&self.runtime.config());
-        let plugins = self.runtime.plugins();
         if let Some(plugin) = self.plugin(id) {
-            return crate::plugins::manage::add(&self.runtime, &plugin, None, request, watch).await;
-        }
-        if let Some(bundle) = plugins.available_bundle(id) {
-            if watch && bundle.controls_devices {
-                return Err(watch_only());
-            }
-            let (plugin, staged) = plugins.stage_bundle(id)
-                .map_err(|err| not_kept(&plugins.folder(), err))?;
-            return crate::plugins::manage::add(&self.runtime, &plugin, Some(staged), request, watch).await;
+            let result = crate::plugins::manage::add(&self.runtime, Arc::make_mut(&mut self.books), &plugin, request, watch).await;
+            self.publish();
+            return result;
         }
         let (spec, _) = spec_or_404(id)?;
         let config = self.runtime.config();
@@ -1394,7 +1388,12 @@ impl AdminActor {
     async fn change(&mut self, id: &str, request: ChangeIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
         if let Some(plugin) = self.plugin(id) {
             let watch = Self::watch_only(&self.runtime.config());
-            return crate::plugins::manage::change(&self.runtime, &plugin, request, watch).await;
+            if self.books.base.integrations.contains_key(id) {
+                return Err(managed_by_config_file());
+            }
+            let result = crate::plugins::manage::change(&self.runtime, Arc::make_mut(&mut self.books), &plugin, request, watch).await;
+            self.publish();
+            return result;
         }
         let (spec, id) = settings_spec(id)?;
         if managed::has_section(&self.books.base, id) {
@@ -1465,7 +1464,12 @@ impl AdminActor {
 
     async fn remove(&mut self, id: &str) -> AdminResult<RemovedIntegrationResponse> {
         if let Some(plugin) = self.plugin(id) {
-            return crate::plugins::manage::remove(&self.runtime, &plugin, self.rooms.as_deref()).await;
+            if self.books.base.integrations.contains_key(id) {
+                return Err(managed_by_config_file());
+            }
+            let result = crate::plugins::manage::remove(&self.runtime, Arc::make_mut(&mut self.books), &plugin, self.rooms.as_deref()).await;
+            self.publish();
+            return result;
         }
         let (_, id) = spec_or_404(id)?;
         let books = &self.books;
@@ -1893,8 +1897,8 @@ impl AdminSnapshot {
         // Installed and bundled plugins share one form per id. A plugin with the id of a
         // built-in device integration that is not set up takes its place.
         let plugins = runtime.plugins();
-        books.scan(plugins);
-        let offered = plugins.catalog(watch);
+        books.scan(plugins, &self.config);
+        let offered = crate::driver::IntegrationRegistry::new(plugins).catalog(&self.config, &books.base, watch);
         integrations.retain(|entry| !offered.iter().any(|plugin| plugin.id == entry.id));
         integrations.extend(offered);
         Ok(CatalogResponse { integrations })
@@ -1905,9 +1909,14 @@ impl AdminSnapshot {
             return Ok(saved.clone());
         }
         let books = &self.books;
-        books.scan(runtime.plugins());
+        books.scan(runtime.plugins(), &self.config);
         if let Some(plugin) = runtime.plugins().get(id) {
-            return crate::plugins::manage::settings(runtime, &plugin);
+            let source = if books.base.integrations.contains_key(id) {
+                SettingsSource::ConfigFile
+            } else {
+                SettingsSource::App
+            };
+            return crate::plugins::manage::settings(runtime, &plugin, source);
         }
         let config = &self.config;
         let no_form = |id: &'static str, enabled| Ok(IntegrationSettings {
