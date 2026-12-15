@@ -2,10 +2,10 @@
 //!
 //! ```text
 //! Wrath 0.1.0 is running
-//!   Open      http://127.0.0.1:8787
-//!   Sign in   run `wrathd token` for a one-click link
-//!   Running   6 integrations
-//!   Problem   hue: could not reach the bridge at 192.0.2.5 (retrying in 30s)
+//!   Open        http://localhost:8787
+//!   Sign in     run `wrathd token` for a one-click link
+//!   Running     6 integrations
+//!   Problem     hue: could not reach the bridge (retrying in 30s)
 //! ```
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -124,21 +124,21 @@ pub struct BannerInput<'a> {
 /// Renders the banner.
 pub fn render(input: &BannerInput<'_>) -> String {
     let mut out = format!("Wrath {} is running\n", input.version);
-    out.push_str(&format!("  {:<10}{}\n", "Open", open_url(input.http_addr)));
+    out.push_str(&format!("  {:<12}{}\n", "Open", open_url(input.http_addr)));
     if let Some(addr) = lan_address(input.http_addr) {
-        out.push_str(&format!("  {:<10}{}\n", "On LAN", open_url(addr)));
+        out.push_str(&format!("  {:<12}{}\n", "On LAN", open_url(addr)));
     }
     if let Some([reach, plain]) = network_notice(input.http_addr) {
-        out.push_str(&format!("  {:<10}{reach}\n", "Network"));
-        out.push_str(&format!("  {:<10}{plain}\n", ""));
+        out.push_str(&format!("  {:<12}{reach}\n", "Network"));
+        out.push_str(&format!("  {:<12}{plain}\n", ""));
     }
     out.push_str(&format!(
-        "  {:<10}run `wrathd token` for a one-click link\n",
+        "  {:<12}run `wrathd token` for a one-click link\n",
         "Sign in"
     ));
     if input.homekit {
         out.push_str(&format!(
-            "  {:<10}run `wrathd homekit` for the pairing code\n",
+            "  {:<12}run `wrathd homekit` for the pairing code\n",
             "Apple Home"
         ));
     }
@@ -162,11 +162,11 @@ pub fn render(input: &BannerInput<'_>) -> String {
     // While every integration is still starting, the Starting line says it: "0 running" would
     // read as if none worked.
     if running > 0 || starting.is_empty() {
-        out.push_str(&format!("  {:<10}{running_text}\n", "Running"));
+        out.push_str(&format!("  {:<12}{running_text}\n", "Running"));
     }
     if !starting.is_empty() {
         out.push_str(&format!(
-            "  {:<10}{} (each says here when it works, or what is wrong)\n",
+            "  {:<12}{} (each says here when it works, or what is wrong)\n",
             "Starting",
             starting.join(", ")
         ));
@@ -176,7 +176,7 @@ pub fn render(input: &BannerInput<'_>) -> String {
             continue;
         }
         if let Some(line) = status.problem_line(input.now_ms) {
-            out.push_str(&format!("  {:<10}{line}\n", "Problem"));
+            out.push_str(&format!("  {:<12}{line}\n", "Problem"));
         }
     }
     out
@@ -198,7 +198,7 @@ mod tests {
         let hue = status(
             "hue",
             IntegrationState::Retrying,
-            Some("Could not reach the bridge at 192.0.2.5"),
+            Some("Could not reach the bridge"),
         );
         let mqtt = status("mqtt", IntegrationState::Running, None);
         let text = render(&BannerInput {
@@ -210,11 +210,11 @@ mod tests {
         });
         assert_eq!(
             text,
-            "Wrath 0.1.0 is running\n\
-             \x20 Open      http://127.0.0.1:8787\n\
-             \x20 Sign in   run `wrathd token` for a one-click link\n\
-             \x20 Running   1 integration\n\
-             \x20 Problem   hue: could not reach the bridge at 192.0.2.5 (retrying in 30s)\n"
+            format!("Wrath 0.1.0 is running\n\
+             \x20 Open        http://{}:8787\n\
+             \x20 Sign in     run `wrathd token` for a one-click link\n\
+             \x20 Running     1 integration\n\
+             \x20 Problem     hue: could not reach the bridge (retrying in 30s)\n", Ipv4Addr::LOCALHOST)
         );
     }
 
@@ -229,7 +229,7 @@ mod tests {
             now_ms: 0,
         });
         assert!(!text.contains("0 integrations"), "{text}");
-        assert!(text.contains("  Starting  Device discovery (each says here when it works, or what is wrong)\n"), "{text}");
+        assert!(text.contains("  Starting    Device discovery (each says here when it works, or what is wrong)\n"), "{text}");
     }
 
     #[test]
@@ -263,11 +263,12 @@ mod tests {
             now_ms: 0,
         });
         assert!(text.contains(
-            "  Network   other devices on your network can reach the hub on port 8787\n\
-             \x20           it speaks plain HTTP, so use this only on a network you trust\n"
+            "  Network     other devices on your network can reach the hub on port 8787\n\
+             \x20             it speaks plain HTTP, so use this only on a network you trust\n"
         ));
         assert!(text.contains("no integrations yet"));
-        assert!(text.contains("`wrathd homekit`"));
+        assert!(!text.contains("Apple Homerun"));
+        assert!(text.contains("Apple Home  run `wrathd homekit`"));
     }
 
     #[test]
