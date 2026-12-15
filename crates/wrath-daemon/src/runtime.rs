@@ -2792,6 +2792,9 @@ fn start_homekit_adapter(
         bridge_name: homekit.bridge_name.clone(),
         host_name: homekit.host_name.clone(),
         scope: PathGlob::new(&homekit.scope)?,
+        exclude: homekit.exclude.iter()
+            .map(|path| PathGlob::new(path.trim()))
+            .collect::<Result<_, _>>()?,
         include_groups: homekit.include_groups,
         ..HomeKitBridgeConfig::default()
     };

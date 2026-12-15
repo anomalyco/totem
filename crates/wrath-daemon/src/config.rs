@@ -60,6 +60,9 @@ pub const DEFAULT_BIND_PORT: u16 = 8787;
 /// Default `[homekit] scope`: every device of the home.
 pub const DEFAULT_HOMEKIT_SCOPE: &str = "/**";
 
+/// Limit the number of path comparisons per device on each bridge refresh.
+pub(crate) const MAX_HOMEKIT_EXCLUSIONS: usize = 128;
+
 /// Default HomeKit accessory-server port used by the bridge scope.
 pub const DEFAULT_HOMEKIT_PORT: u16 = 51826;
 
@@ -1440,6 +1443,14 @@ max_active_candidates = 128
         }
 
         if let Some(homekit) = &self.homekit {
+            if homekit.exclude.len() > MAX_HOMEKIT_EXCLUSIONS {
+                return Err(ConfigError::Validation(format!(
+                    "homekit.exclude accepts at most {MAX_HOMEKIT_EXCLUSIONS} paths"
+                )));
+            }
+            for (index, path) in homekit.exclude.iter().enumerate() {
+                require_glob(path, &format!("homekit.exclude[{index}]"))?;
+            }
             if homekit.enabled {
                 require_non_empty(&homekit.bridge_name, "homekit.bridge_name")?;
                 require_non_empty(&homekit.host_name, "homekit.host_name")?;
@@ -5353,6 +5364,9 @@ pub struct HomeKitSection {
     /// Thing-pinned grant exists (Genie Aladdin Connect pins its doors for the bridge when
     /// Apple Home is on), exactly as with a narrower scope.
     pub scope: String,
+    /// Primary paths to leave out of Apple Home, even within the bridge scope.
+    #[serde(default)]
+    pub exclude: Vec<String>,
     /// Also offer virtual groups as accessories alongside their members.
     #[serde(default)]
     pub include_groups: bool,
@@ -5370,6 +5384,7 @@ impl Default for HomeKitSection {
             setup_code: String::new(),
             pairing_store_path: PathBuf::from("wrath-data/homekit-pairings.json"),
             scope: DEFAULT_HOMEKIT_SCOPE.to_string(),
+            exclude: Vec::new(),
             include_groups: false,
             advertise_mdns: true,
         }
@@ -5386,6 +5401,7 @@ impl fmt::Debug for HomeKitSection {
             .field("setup_code", &REDACTED)
             .field("pairing_store_path", &self.pairing_store_path)
             .field("scope", &self.scope)
+            .field("exclude", &self.exclude)
             .field("include_groups", &self.include_groups)
             .field("advertise_mdns", &self.advertise_mdns)
             .finish()
@@ -13148,6 +13164,24 @@ secret_handle = "secret://camera_unit"
         for device in ["/hue/lights/1", "/home/kitchen/pendants", "/zigbee/hall_sensor", "/aladdin/garage/main"] {
             assert!(scope.matches(&wrath_core::Path::new(device).unwrap()), "{device}");
         }
+    }
+
+    #[test]
+    fn homekit_exclusions_accept_paths_and_reject_invalid_or_excess_entries() {
+        let parse = |setting: &str| {
+            let raw = minimal_toml(&format!("[homekit]\n{setting}\n"));
+            DaemonConfig::from_toml_str_with_env(&raw, |_| None)
+        };
+        assert!(parse("").unwrap().homekit.unwrap().exclude.is_empty());
+        let config = parse(r#"exclude = ["/home/hue/**", "/home/insteon/hall-switch"]"#).unwrap();
+        assert_eq!(config.homekit.unwrap().exclude, ["/home/hue/**", "/home/insteon/hall-switch"]);
+        for bad in ["", "   ", "home/hue", "/home/**/lamp", "/home//lamp"] {
+            let err = parse(&format!(r#"exclude = ["/home/plug", "{bad}"]"#)).unwrap_err();
+            assert!(err.to_string().contains("homekit.exclude[1]"), "{err}");
+        }
+        let entries = vec![r#""/home/plug""#; 129].join(",");
+        let err = parse(&format!("exclude = [{entries}]")).unwrap_err();
+        assert!(err.to_string().contains("128"), "{err}");
     }
 
     #[test]

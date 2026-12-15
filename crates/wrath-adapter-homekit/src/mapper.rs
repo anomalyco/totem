@@ -59,7 +59,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use wrath_adapter_sdk::wrath_core::{Path, SafetyClass, SchemaName, ThingId, ThingRecord};
+use wrath_adapter_sdk::wrath_core::{Path, PathGlob, SafetyClass, SchemaName, ThingId, ThingRecord};
 
 use crate::mdns::BridgeMode;
 use crate::store::PairingStore;
@@ -2524,7 +2524,7 @@ pub enum PendingAidWrite {
         /// The HAP accessory instance id allocated for `thing_id`.
         aid: u64,
     },
-    /// `aid` was reclaimed from an unmounted Thing; its persisted assignment must be removed.
+    /// `aid` was reclaimed from an unmounted or excluded Thing.
     Remove {
         /// The Thing that previously held `aid`, when it is still known.
         thing_id: Option<ThingId>,
@@ -2552,6 +2552,8 @@ pub struct BridgeMapper {
     registry: Arc<ProjectionRegistry>,
     /// Include virtual groups as accessories on the next topology sync.
     pub include_groups: bool,
+    /// Skip matching primary paths on the next topology sync.
+    pub exclude: Arc<[PathGlob]>,
     persist_aids: bool,
     /// How this accessory presents itself: a `ci=2` bridge with bridged accessories, or a
     /// single standalone accessory (camera, doorbell, television).
@@ -2599,6 +2601,7 @@ impl BridgeMapper {
             metadata,
             registry: Arc::new(registry),
             include_groups: false,
+            exclude: Arc::default(),
             persist_aids: false,
             mode,
             thing_to_aid: HashMap::new(),
@@ -2745,7 +2748,23 @@ impl BridgeMapper {
         let mut availability_by_parent = HashMap::new();
         let registry = Arc::clone(&self.registry);
         let mut eligible = Vec::new();
+        let mut removed_excluded = false;
         for rec in sorted {
+            if self.exclude.iter().any(|glob| glob.matches(&rec.primary_path)) {
+                // After a restart the old AID may be the only evidence of a removal.
+                // Retire it once so even an empty bridge announces the new c#.
+                if let Some(aid) = self.thing_to_aid.remove(&rec.thing_id) {
+                    removed_excluded = true;
+                    self.cached_values.remove(&rec.thing_id);
+                    if self.persist_aids {
+                        self.pending_aid_writes.push(PendingAidWrite::Remove {
+                            thing_id: Some(rec.thing_id),
+                            aid,
+                        });
+                    }
+                }
+                continue;
+            }
             // The system and adapter namespaces describe the hub, not its devices.
             let path = rec.primary_path.as_str();
             if path.starts_with("/system/") || path.starts_with("/adapters/") {
@@ -2899,7 +2918,7 @@ impl BridgeMapper {
         }
 
         self.accessories = new_accessories;
-        self.topology_signature() != prev_signature
+        removed_excluded || self.topology_signature() != prev_signature
     }
 
     /// Number of projectable Wrath Things the last [`BridgeMapper::sync_things`] could not
@@ -3799,6 +3818,57 @@ mod tests {
                 vec![schema("switch.request@1"), schema("brightness.request@1")],
             ).unwrap();
         }
+    }
+
+    #[test]
+    fn homekit_excludes_subtrees_and_individual_devices() {
+        let tree = PathTree::new();
+        let devices = [
+            ("/home/hue/desk-lamp", false),
+            ("/home/hue/bedroom/floor-lamp", false),
+            ("/home/insteon/hall-switch", false),
+            ("/home/insteon/hall-switch-2", true),
+            ("/home/matter/plug", true),
+        ];
+        let ids = devices.map(|(path, visible)| {
+            let id = tree.register(
+                Path::new(path).unwrap(),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            ).unwrap();
+            (id, path, visible)
+        });
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.exclude = Arc::new([
+            PathGlob::new("/home/hue/**").unwrap(),
+            PathGlob::new("/home/insteon/hall-switch").unwrap(),
+        ]);
+        mapper.sync_things(&tree.list());
+        for (id, path, visible) in ids {
+            assert_eq!(mapper.aid_for_thing(id).is_some(), visible, "{path}");
+        }
+        assert_eq!(mapper.dropped_thing_count(), 0);
+    }
+
+    #[test]
+    fn homekit_excluding_a_bridged_device_changes_topology_once() {
+        let tree = PathTree::new();
+        let id = tree.register(
+            Path::new("/home/insteon/hall-switch").unwrap(),
+            vec![schema("switch@1")],
+            vec![schema("switch.request@1")],
+        ).unwrap();
+        let records = tree.list();
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.sync_things(&records);
+        assert!(mapper.find_characteristic(id, hap_uuid::ON).is_some());
+
+        mapper.exclude = Arc::new([PathGlob::new("/home/insteon/hall-switch").unwrap()]);
+        assert!(mapper.sync_things(&records), "removal must bump c#");
+        assert_eq!(mapper.aid_for_thing(id), None);
+        assert!(mapper.find_characteristic(id, hap_uuid::ON).is_none());
+        assert_eq!(mapper.accessories_json()["accessories"].as_array().unwrap().len(), 1);
+        assert!(!mapper.sync_things(&records), "no second c# bump");
     }
 
     #[test]

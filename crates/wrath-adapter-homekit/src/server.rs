@@ -398,6 +398,8 @@ pub struct HomeKitBridgeConfig {
     /// Wrath path glob defining which Things this bridge observes and controls.
     /// Defaults to the narrow `/rooms/**` subtree (not global `/**`).
     pub scope: PathGlob,
+    /// Primary paths to omit from Apple Home within the scope.
+    pub exclude: Vec<PathGlob>,
     /// Also expose virtual groups as accessories alongside individual devices.
     pub include_groups: bool,
     /// Request deadline in milliseconds when translating Apple Home writes to Wrath Requests.
@@ -459,6 +461,7 @@ impl Default for HomeKitBridgeConfig {
             model: "Wrath-Bridge".to_string(),
             setup_id: Some("TOTM".to_string()),
             scope: PathGlob::new("/rooms/**").expect("static default scope valid"),
+            exclude: Vec::new(),
             include_groups: false,
             request_deadline_ms: 5_000,
             critical_request_deadline_ms: DEFAULT_CRITICAL_REQUEST_DEADLINE_MS,
@@ -633,6 +636,7 @@ impl BridgeOwner {
             config.mode,
         );
         mapper.include_groups = config.include_groups;
+        mapper.exclude = Arc::from(config.exclude.as_slice());
         let topology = structural_fingerprint(mapper.accessories_json());
         let current = Arc::new(Snapshot {
             mapper,
@@ -3255,6 +3259,28 @@ mod tests {
             h.advertiser.txt_transitions(),
             vec![(1, 1), (0, 1), (0, 2), (0, 3)]
         );
+    }
+
+    #[tokio::test]
+    async fn homekit_excluding_the_last_accessory_on_restart_bumps_c_number_once() {
+        let h = harness().await;
+        let lamp = h.bus.paths().register(
+            Path::new("/rooms/living/lamp").unwrap(),
+            vec![schema("switch@1")],
+            vec![schema("switch.request@1")],
+        ).unwrap();
+        h.state.submit(Command::Refresh).await.unwrap();
+        assert!(h.store.load_aid_assignments().contains_key(&lamp));
+        let before = h.store.bridge_identity().config_number;
+        let state = h.start(HomeKitBridgeConfig {
+            exclude: vec![PathGlob::new("/rooms/living/**").unwrap()],
+            ..HomeKitBridgeConfig::default()
+        });
+        state.submit(Command::Refresh).await.unwrap();
+        assert!(!h.store.load_aid_assignments().contains_key(&lamp));
+        assert_eq!(h.store.bridge_identity().config_number, before + 1);
+        state.submit(Command::Refresh).await.unwrap();
+        assert_eq!(h.store.bridge_identity().config_number, before + 1);
     }
 
     #[tokio::test]
