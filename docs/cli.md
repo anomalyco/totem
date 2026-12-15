@@ -52,7 +52,7 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `wrath arm home\|away\|night`, `wrath disarm` | The alarm. Name the alarm when you have more than one. |
 | `wrath routines`, `wrath routines run <routine>` | List routines, or run one now. |
 | `wrath routines add "<sentence>"`, `wrath routines on`, `off`, `remove <routine>` | Make a routine from a sentence; turn one on or off, or delete it. |
-| `wrath scenes`, `wrath scenes save <name>`, `wrath scenes activate <scene>`, `wrath scenes rename <scene> --to <name>`, `wrath scenes remove <scene>` | List, save, activate, rename or remove scenes. |
+| `wrath scenes`, `wrath scenes save <name> [--room <room>] [--set <target>=<action>]`, `wrath scenes activate <scene>`, `wrath scenes rename <scene> --to <name>`, `wrath scenes remove <scene>` | List, save, activate, rename or remove scenes. |
 | `wrath approvals`, `wrath approvals allow <id>`, `wrath approvals deny <id>` | Changes waiting for your approval. |
 | `wrath integrations` | Each integration and whether it is working. |
 | `wrath integrations available [<words>]`, `wrath integrations found` | What the hub can add, and supported devices it found on your network. |
@@ -169,13 +169,21 @@ wrath routines remove "porch light at sunset" --yes
 wrath routines run "porch light for guests"
 wrath routines run "porch light for guests" --check-conditions
 wrath scenes save "Movie night"
+wrath scenes save "Evening" --room Kitchen --room Bedroom
+wrath scenes save "Good Night" --set "Living Room Lamp=off" --set "Bedroom=brightness:10"
 wrath scenes activate "movie night"
 wrath scenes rename "movie night" --to "Film night"
 wrath scenes remove "film night"
 ```
 
-`wrath scenes save` keeps how your devices are set right now, like **New scene** in the app. It
-keeps what devices can be set to, not readings such as the weather:
+`wrath scenes` lists saved scenes and scenes from integrations such as Hue. You can activate
+either by name or ID. Rename or remove an integration scene in its own app.
+
+`wrath scenes save` captures current device settings. Repeat `--room` to limit the capture to
+the rooms you name. Alternatively, repeat `--set "target=action"` to save settings without
+changing any devices. Name a device, use `Room/Device`, or name a room to set all its lights
+and switches that support the action. Use `on`, `off`, `brightness:0` through `brightness:100`,
+`color-temp:2700` (kelvin), `color:orange` or `color:#FF6A00`.
 
 ```text
 Saved Porch on: 2 devices. Bring it back with: wrath scenes activate "Porch on"

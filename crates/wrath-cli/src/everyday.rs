@@ -1182,6 +1182,14 @@ pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Res
                 format!("No {what} is called \"{query}\".{hint}"),
             ))
         }
+        many if what == "scene" && many.iter().any(|s| s["source"] == "integration") => {
+            let names: Vec<_> = many.iter().map(|s| format!(
+                "{} ({})", display_name(s), s["id"].as_str().unwrap_or_default()
+            )).collect();
+            Err(Problem::usage("ambiguous_scene", format!(
+                "\"{query}\" matches more than one scene. Use an ID: {}.", names.join(", ")
+            )))
+        }
         many => {
             let names: Vec<String> = many.iter().map(|item| display_name(item)).collect();
             Err(Problem::usage(
@@ -1464,59 +1472,89 @@ fn missing_reading_words(condition: &Value, devices: &[Device], unit: TempUnit) 
 }
 
 pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &mut W) -> Done {
-    let payload = manage(hub, SCENE_LIST, json!({}), "Scenes").await?;
-    let scenes = payload.get("scenes").and_then(Value::as_array).cloned().unwrap_or_default();
-    if let Some(ScenesCommand::Rename { scene, to }) = command {
-        return rename_scene(hub, &scenes, &scene.join(" "), to, out).await;
-    }
-    if let Some(ScenesCommand::Save { name }) = command {
-        return save_scene(hub, &scenes, &name.join(" "), out).await;
-    }
-    if let Some(ScenesCommand::Remove { scene }) = command {
-        return remove_scene(hub, &scenes, &scene.join(" "), out).await;
-    }
-    let Some(ScenesCommand::Activate { scene }) = command else {
-        let list: Vec<Value> = scenes
-            .iter()
-            .map(|s| {
-                json!({
-                    "id": s.get("id").cloned().unwrap_or(Value::Null),
-                    "name": display_name(s),
-                    "devices": scene_devices(s),
-                })
-            })
-            .collect();
-        if hub.json {
-            return json_out(out, &json!({ "scenes": list }));
-        }
-        if list.is_empty() {
-            return print(out, "No scenes yet. Save one in the Wrath app under Routines.\n");
-        }
-        let rows: Vec<Vec<String>> = list
-            .iter()
-            .map(|s| {
-                vec![
-                    shown_exactly(s["name"].as_str().unwrap_or_default()),
-                    s["devices"].as_u64().unwrap_or(0).to_string(),
-                ]
-            })
-            .collect();
-        return print(out, &text::table(&["Scene", "Devices"], &rows));
+    let inventory = hub.client.device_policies().await.map_err(|e| hub.problem(&e))?;
+    let integrations = inventory.integration_scenes;
+    let mut scenes: Vec<Value> = match manage(hub, SCENE_LIST, json!({}), "Scenes").await {
+        Ok(payload) => payload.get("scenes").and_then(Value::as_array).into_iter().flatten()
+            .map(|scene| json!({
+                "id": scene.get("id"), "name": display_name(scene),
+                "source": "saved", "devices": scene_devices(scene),
+            }))
+            .collect(),
+        Err(e) if e.code == "routines_unavailable" && !integrations.is_empty()
+            && !matches!(command, Some(ScenesCommand::Save { .. })) => Vec::new(),
+        Err(e) => return Err(e),
     };
-
-    let chosen = pick_named(&scenes, &scene.join(" "), "scene")?;
+    // The colon cannot occur in a saved id. Resolve recalls from this scoped inventory.
+    scenes.extend(integrations.iter().map(|s| json!({
+        "id": format!("integration:{}", s.id), "name": s.name, "source": "integration",
+        "room": s.room, "room_id": s.room_id,
+    })));
+    let query = match command {
+        Some(ScenesCommand::Save { name, set, room }) => {
+            return save_scene(hub, &scenes, inventory.devices, &name.join(" "), set, room, out).await;
+        }
+        Some(ScenesCommand::Activate { scene } | ScenesCommand::Remove { scene }
+            | ScenesCommand::Rename { scene, .. }) => scene.join(" "),
+        None => {
+            if hub.json {
+                return json_out(out, &json!({ "scenes": scenes }));
+            }
+            if scenes.is_empty() {
+                return print(out, "No scenes yet. Save one with: wrath scenes save \"Movie night\"\n");
+            }
+            let rows: Vec<Vec<String>> = scenes.iter().map(|s| vec![
+                shown_exactly(s["name"].as_str().unwrap_or_default()),
+                if s["source"] == "saved" { "Saved" } else { "Integration" }.into(),
+                s["devices"].as_u64().map(|n| n.to_string()).unwrap_or_default(),
+                s["room"].as_str().unwrap_or_default().to_owned(),
+            ]).collect();
+            return print(out, &text::table(&["Scene", "Source", "Devices", "Room"], &rows));
+        }
+    };
+    let chosen = pick_named(&scenes, &query, "scene")?;
     let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
     let name = display_name(chosen);
+    if let Some(integration_id) = id.strip_prefix("integration:") {
+        if !matches!(command, Some(ScenesCommand::Activate { .. })) {
+            return Err(Problem::usage("read_only_scene", format!(
+                "{name} comes from an integration. Rename or remove it in that integration's app."
+            )));
+        }
+        let scene = uuid::Uuid::parse_str(integration_id).ok()
+            .and_then(|id| integrations.iter().find(|s| s.id == id))
+            .ok_or_else(|| Problem::not_found("unknown_scene", "That scene is no longer available."))?;
+        let reply = hub.client.send_request(&SubmitRequestBody {
+            path: scene.path.clone(),
+            schema: SchemaName::parse("scene@1").expect("static schema valid"),
+            payload: json!({"active": true}),
+            deadline_ms: 30_000,
+            caused_by: None,
+        }).await.map_err(|e| hub.problem(&e))?;
+        if let Some(refusal) = Refusal::of(&reply.outcome.payload) {
+            return Err(Problem::failed(refusal.code(), refusal.message(&name)));
+        }
+        if !matches!(reply.outcome.kind, EventKind::Response { .. })
+            || reply.outcome.payload["active"] == false
+        {
+            return Err(Problem::failed("not_confirmed", format!("The integration did not confirm {name}.")));
+        }
+        if hub.json {
+            return json_out(out, &json!({"ok": true, "scene": chosen}));
+        }
+        return print(out, &format!("Activated {}.\n", sanitize_terminal(&name)));
+    }
+    match command {
+        Some(ScenesCommand::Rename { to, .. }) => return rename_scene(hub, &scenes, chosen, to, out).await,
+        Some(ScenesCommand::Remove { .. }) => return remove_scene(hub, chosen, out).await,
+        _ => {}
+    }
     let result = manage(hub, SCENE_ACTIVATE, json!({ "id": id }), "Scenes").await?;
     let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
     let (requested, confirmed, rejected) = (count("requested"), count("confirmed"), count("rejected"));
     let (no_answer, not_sent) = (count("no_answer"), count("not_sent"));
-    let listed = ["refused_paths", "no_answer_paths", "not_sent_paths", "unresolved_paths", "waiting_approval_paths"];
-    let devices = if listed.iter().any(|key| result.get(*key).is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))) {
-        hub.devices().await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let devices = inventory.devices;
+    let device_count = chosen["devices"].as_u64().unwrap_or_default() as usize;
     let names = |key: &str| names_for_paths(&devices, result.get(key).unwrap_or(&Value::Null));
     let outcome = SceneOutcome {
         requested,
@@ -1542,7 +1580,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
             &json!({
                 "ok": true,
                 "scene": { "id": id, "name": name },
-                "devices": scene_devices(chosen),
+                "devices": device_count,
                 "requested": requested,
                 "confirmed": confirmed,
                 "rejected": rejected,
@@ -1569,7 +1607,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
             }),
         );
     }
-    print(out, &activated_line(&name, scene_devices(chosen), &outcome))
+    print(out, &activated_line(&name, device_count, &outcome))
 }
 
 /// The first device a routine changes that the hub no longer has, by its path, or `None`
@@ -2211,8 +2249,7 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
 }
 
 /// `wrath scenes remove`: deletes the scene, so its name can be used again.
-async fn remove_scene<W: Write>(hub: &Hub, scenes: &[Value], query: &str, out: &mut W) -> Done {
-    let chosen = pick_named(scenes, query, "scene")?;
+async fn remove_scene<W: Write>(hub: &Hub, chosen: &Value, out: &mut W) -> Done {
     let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
     let name = display_name(chosen);
     manage(hub, SCENE_REMOVE, json!({ "id": id }), "Scenes").await?;
@@ -2222,8 +2259,7 @@ async fn remove_scene<W: Write>(hub: &Hub, scenes: &[Value], query: &str, out: &
     print(out, &format!("Removed the scene {}.\n", sanitize_terminal(&name)))
 }
 
-async fn rename_scene<W: Write>(hub: &Hub, scenes: &[Value], query: &str, to: &str, out: &mut W) -> Done {
-    let chosen = pick_named(scenes, query, "scene")?;
+async fn rename_scene<W: Write>(hub: &Hub, scenes: &[Value], chosen: &Value, to: &str, out: &mut W) -> Done {
     let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
     let old = display_name(chosen);
     let new = to.trim();
@@ -2422,10 +2458,91 @@ fn left_out_lines(plan: &ScenePlan, kept: &[&str], capture: &Value, devices: &[D
 /// The most kinds of setting one scene capture may name.
 const MAX_SCENE_KINDS: usize = 8;
 
-async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], typed: &str, out: &mut W) -> Done {
+/// Plan settings through the same capability checks and wire units as direct control.
+fn scene_entries(
+    settings: &[String],
+    devices: &[Device],
+    rows: &[SceneRow],
+    rooms: &[wrath_protocol::Room],
+) -> Result<Vec<Value>, Problem> {
+    let accepted = |device: &Device| {
+        rows.iter().find(|row| row.device.id == device.id)
+            .map(|row| row.accepted.as_slice()).unwrap_or_default()
+    };
+    let mut entries = Vec::new();
+    for setting in settings {
+        let invalid = || Problem::usage(
+            "invalid_setting",
+            "Use --set \"Device or room=action\" with on, off, brightness:10, color-temp:2700 or color:orange.",
+        );
+        let (target, value) = setting.split_once('=').ok_or_else(invalid)?;
+        let target = target.trim();
+        if target.is_empty() {
+            return Err(invalid());
+        }
+        let value = value.trim().to_ascii_lowercase();
+        let action = match value.as_str() {
+            "on" => Action::On,
+            "off" => Action::Off,
+            _ => match value.split_once(':') {
+                Some((key @ ("brightness" | "color-temp" | "color"), arg)) => set_action(key, arg.trim(), target)?,
+                _ => return Err(invalid()),
+            },
+        };
+        let plan = |device: &Device| {
+            let command = control::plan(device, accepted(device), action.clone())?;
+            Ok::<_, control::CannotDo>(json!({
+                "target_path": device.path, "schema": command.schema, "payload": command.payload,
+            }))
+        };
+        // Only an exact room name expands a single target into several devices.
+        if rooms.iter().any(|r| find::normalize(&r.name) == find::normalize(target)) {
+            let room = crate::rooms::pick_room(rooms, target)?;
+            let before = entries.len();
+            for device in devices.iter().filter(|d| d.room_id.as_ref() == Some(&room.id)
+                && matches!(d.kind, DeviceKind::Light | DeviceKind::Switch))
+            {
+                if let Ok(entry) = plan(device) {
+                    entries.push(entry);
+                }
+            }
+            if entries.len() == before {
+                return Err(Problem::usage("nothing_to_save", format!(
+                    "No light or switch in {} can take that setting. Check the action and value.", room.name
+                )));
+            }
+        } else {
+            let found = find::find_device(devices, target)
+                .for_action(&action, |device| accepted(device).to_vec())
+                .map_err(|e| Problem::failed("not_supported", e.0))?;
+            let device = pick_device(found, target, "scenes save")?;
+            entries.push(plan(device).map_err(|e| Problem::usage("invalid_setting", e.0))?);
+        }
+    }
+    Ok(entries)
+}
+
+async fn save_scene<W: Write>(
+    hub: &Hub,
+    scenes: &[Value],
+    mut devices: Vec<Device>,
+    typed: &str,
+    settings: &[String],
+    room_names: &[String],
+    out: &mut W,
+) -> Done {
     let name = typed.trim();
     check_scene_name(scenes, name, None)?;
-    let devices = hub.devices().await?;
+    let rooms = if settings.is_empty() && room_names.is_empty() {
+        Vec::new()
+    } else {
+        hub.client.list_rooms().await.map_err(|e| hub.problem(&e))?.rooms
+    };
+    if !room_names.is_empty() {
+        let ids = room_names.iter().map(|name| crate::rooms::pick_room(&rooms, name).map(|r| &r.id))
+            .collect::<Result<Vec<_>, _>>()?;
+        devices.retain(|d| d.room_id.as_ref().is_some_and(|id| ids.contains(&id)));
+    }
     let paths = hub.client.list_paths().await.map_err(|e| hub.problem(&e))?.paths;
     let rows: Vec<SceneRow> = devices
         .iter()
@@ -2439,24 +2556,26 @@ async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], typed: &str, out: &mu
             })
         })
         .collect();
-    let plan = scene_plan(&rows);
-    let kinds = plan.kinds.clone();
-    if kinds.is_empty() {
-        return Err(Problem::failed(
-            "nothing_to_save",
-            "No device in this home can be set yet, so the scene would be empty. Add an \
-             integration with lights or switches first.",
-        ));
-    }
     let id = free_scene_id(scenes);
-    let patterns: Vec<Value> = kinds.iter().map(|k| json!({ "kind": "exact", "value": k })).collect();
-    let result = manage(
-        hub,
-        SCENE_CAPTURE,
-        json!({ "id": id, "name": name, "schemas": patterns }),
-        "Scenes",
-    )
-    .await?;
+    let mut request = json!({"id": id, "name": name});
+    let plan = if settings.is_empty() {
+        let plan = scene_plan(&rows);
+        if plan.kinds.is_empty() {
+            return Err(Problem::failed(
+                "nothing_to_save",
+                "There are no device settings to save here. Add a light or switch first.",
+            ));
+        }
+        request["schemas"] = plan.kinds.iter().map(|k| json!({"kind":"exact", "value": k})).collect();
+        if !room_names.is_empty() {
+            request["paths"] = json!(plan.keepable);
+        }
+        plan
+    } else {
+        request["entries"] = Value::Array(scene_entries(settings, &devices, &rows, &rooms)?);
+        ScenePlan::default()
+    };
+    let result = manage(hub, SCENE_CAPTURE, request, "Scenes").await?;
     // The answer counts settings; the saved scene says which devices they belong to.
     let saved: Vec<String> = result
         .get("scene")

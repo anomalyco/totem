@@ -639,3 +639,85 @@ async fn a_lock_change_is_confirmed_first_a_script_says_yes_and_one_the_hub_thin
     assert!(sent_again.status.success(), "{}", text(&sent_again.stderr));
     assert_eq!(text(&sent_again.stdout), "Front Door is unlocked\n");
 }
+
+#[tokio::test]
+async fn declarative_scene_sets_devices_and_rooms_only_on_activation() {
+    let home = start_home().await;
+    let brightness = schema("brightness@1");
+    home.bus.schemas().register(Schema::new(brightness.clone(), json!({})).with_retained(true)).unwrap();
+    let mut lamps = Vec::new();
+    for path in ["/home/bedroom/ceiling", "/home/bedroom/desk"] {
+        let id = home.bus.paths().register_owned(
+            p(path), vec![brightness.clone()], vec![brightness.clone()], PrincipalId::new(OWNER).unwrap(),
+        ).unwrap();
+        lamps.push(id);
+    }
+    let save = run(home.wrath(), &[
+        "--json", "scenes", "save", "Good Night", "--set", "Ceiling Lamp=on",
+        "--set", "Bedroom=brightness:10",
+    ]).await;
+    assert!(save.status.success(), "{}", text(&save.stderr));
+    assert_eq!(json_of(&save)["devices"], 3);
+    assert!(home.bus.retained_event(lamps[0], &brightness).is_none());
+    let activate = run(home.wrath(), &["scenes", "activate", "Good Night"]).await;
+    assert!(activate.status.success(), "{}", text(&activate.stderr));
+    for id in lamps {
+        assert_eq!(home.bus.retained_event(id, &brightness).unwrap().payload, json!({"level": 0.1}));
+    }
+    let ceiling = home.bus.paths().resolve(&p("/home/living-room/ceiling-lamp")).unwrap();
+    assert_eq!(home.bus.retained_event(ceiling, &schema("switch@1")).unwrap().payload["on"], true);
+    let bad = run(home.wrath(), &["scenes", "save", "Too bright", "--set", "Bedroom=brightness:101"]).await;
+    assert!(!bad.status.success());
+}
+
+#[tokio::test]
+async fn scene_room_capture_only_restores_the_named_rooms() {
+    let home = start_home().await;
+    for device in ["Bedroom/Lamp", "Patio/Lamp", "Ceiling Lamp"] {
+        assert!(run(home.wrath(), &["on", device]).await.status.success());
+    }
+    let save = run(home.wrath(), &[
+        "--json", "scenes", "save", "Evening", "--room", "Bedroom", "--room", "Living Room",
+    ]).await;
+    assert!(save.status.success(), "{}", text(&save.stderr));
+    assert_eq!(json_of(&save)["devices"], 2);
+    for device in ["Bedroom/Lamp", "Patio/Lamp", "Ceiling Lamp"] {
+        assert!(run(home.wrath(), &["off", device]).await.status.success());
+    }
+    assert!(run(home.wrath(), &["scenes", "activate", "Evening"]).await.status.success());
+    for (path, on) in [("/home/bedroom/lamp", true), ("/home/living-room/ceiling-lamp", true), ("/home/patio/lamp", false)] {
+        let id = home.bus.paths().resolve(&p(path)).unwrap();
+        assert_eq!(home.bus.retained_event(id, &schema("switch@1")).unwrap().payload["on"], on, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn integration_scene_is_listed_and_activated_but_managed_at_its_source() {
+    let home = start_home().await;
+    let scene = schema("scene@1");
+    home.bus.schemas().register(Schema::new(scene.clone(), json!({})).with_retained(true)).unwrap();
+    let id = home.bus.paths().register_owned(
+        p("/home/kitchen/sunset"), vec![scene.clone()], vec![scene.clone()], PrincipalId::new(OWNER).unwrap(),
+    ).unwrap();
+    let list = run(home.wrath(), &["--json", "scenes"]).await;
+    let listed = json_of(&list);
+    assert_eq!(listed["scenes"][0]["name"], "Sunset", "{listed}");
+    assert_eq!(listed["scenes"][0]["source"], "integration");
+    assert_eq!(listed["scenes"][0]["id"], format!("integration:{}", id.id));
+    let table = run(home.wrath(), &["scenes"]).await;
+    assert!(text(&table.stdout).contains("Integration"));
+    for args in [&["scenes", "rename", "Sunset", "--to", "Dinner"][..], &["scenes", "remove", "Sunset"]] {
+        let edit = run(home.wrath(), args).await;
+        assert!(!edit.status.success());
+        assert!(text(&edit.stderr).contains("integration"), "{}", text(&edit.stderr));
+    }
+    let activate = run(home.wrath(), &["scenes", "activate", "Sunset"]).await;
+    assert!(activate.status.success(), "{}", text(&activate.stderr));
+    assert_eq!(home.bus.retained_event(id, &scene).unwrap().payload, json!({"active": true}));
+
+    let save = run(home.wrath(), &["scenes", "save", "Evening", "--set", "Ceiling Lamp=off"]).await;
+    assert!(save.status.success(), "{}", text(&save.stderr));
+    let both = json_of(&run(home.wrath(), &["--json", "scenes"]).await);
+    assert_eq!(both["scenes"][0]["source"], "saved");
+    assert_eq!(both["scenes"][1]["source"], "integration");
+}

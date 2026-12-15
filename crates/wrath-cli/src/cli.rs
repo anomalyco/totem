@@ -112,7 +112,7 @@ example: wrath set \"House mode\" option away"
     /// List routines, make one from a sentence, or run, turn off or remove one
     Routines(RoutinesArgs),
 
-    /// List scenes, activate one, or rename one
+    /// List, save, activate, rename or remove scenes
     Scenes(ScenesArgs),
 
     /// List changes waiting for your approval, or allow or deny one
@@ -393,11 +393,17 @@ pub struct ScenesArgs {
 /// `wrath scenes` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum ScenesCommand {
-    /// Save how the devices are set right now as a new scene
+    /// Save current settings or specify what the scene should do
     Save {
         /// The new scene's name
         #[arg(required = true, num_args = 1.., value_name = "NAME")]
         name: Vec<String>,
+        /// Set a device or room: on, off, brightness:10, color-temp:2700 or color:orange. Repeat for more settings
+        #[arg(long, value_name = "TARGET=ACTION", conflicts_with = "room")]
+        set: Vec<String>,
+        /// Capture only this room's current settings. Repeat for more rooms
+        #[arg(long, value_name = "ROOM")]
+        room: Vec<String>,
     },
     /// Activate a scene
     Activate {
