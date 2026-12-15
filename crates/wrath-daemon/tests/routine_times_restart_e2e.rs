@@ -114,10 +114,19 @@ async fn ask_engine(daemon: &RunningDaemon, request: &str, payload: Value) -> Va
         .payload
 }
 
-async fn last_run(daemon: &RunningDaemon, id: &str) -> Option<wrath_adapter_flow::RoutineRun> {
-    let listed: FlowListResponse =
-        serde_json::from_value(ask_engine(daemon, "flow.list.request@1", json!({})).await).expect("a list");
-    listed.runs.get(id).cloned()
+// A device can publish its new state before the engine records the run that changed it.
+async fn wait_for_run(daemon: &RunningDaemon, id: &str) -> wrath_adapter_flow::RoutineRun {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut listed: FlowListResponse =
+            serde_json::from_value(ask_engine(daemon, "flow.list.request@1", json!({})).await).expect("a list");
+        assert!(listed.ok, "failed to list routines: {:?}", listed.error);
+        if let Some(run) = listed.runs.remove(id) {
+            return run;
+        }
+        assert!(Instant::now() < deadline, "no run recorded for {id}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn wait_for<F: std::future::Future<Output = bool>>(what: &str, mut done: impl FnMut() -> F) {
@@ -193,7 +202,7 @@ async fn a_time_missed_across_a_restart_runs_late_once_or_is_recorded_as_missed(
     assert!(!porch_on(&daemon));
     tick(&daemon, at(1, 4, 9));
     wait_for("the late run", || async { porch_on(&daemon) }).await;
-    let run = last_run(&daemon, "flow-porch-at-7").await.expect("its run is kept");
+    let run = wait_for_run(&daemon, "flow-porch-at-7").await;
     assert_eq!(run.outcome, RunOutcome::RanLate);
     assert_eq!(run.summary, "Ran at 7:04 AM instead of 7:00 AM: the hub was not running at 7:00 AM.");
     turn_porch_off(&daemon).await;
@@ -214,14 +223,7 @@ async fn a_time_missed_across_a_restart_runs_late_once_or_is_recorded_as_missed(
     // missed, and the porch is left alone.
     let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts a fourth time");
     tick(&daemon, at(2, 30, 9));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let missed = loop {
-        if let Some(run) = last_run(&daemon, "flow-porch-at-8").await {
-            break run;
-        }
-        assert!(Instant::now() < deadline, "the missed time was never recorded");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let missed = wait_for_run(&daemon, "flow-porch-at-8").await;
     assert_eq!(missed.outcome, RunOutcome::Missed);
     assert_eq!(missed.summary, "Didn't run at 8:00 AM: the hub was not running then. It runs at its next time.");
     assert!(!porch_on(&daemon));
