@@ -95,8 +95,10 @@ async fn the_apps_copy_of_the_catalog_is_the_hubs_catalog() {
     daemon.shutdown().await.expect("the hub stops");
 
     for entry in &mut listed.integrations {
-        let spec = catalog::spec(&entry.id).unwrap_or_else(|| panic!("{} has a spec", entry.id));
-        without_serial_ports(&mut entry.fields, spec.fields);
+        // Plugin fields come from their manifests and have no serial port choices.
+        if let Some(spec) = catalog::spec(&entry.id) {
+            without_serial_ports(&mut entry.fields, spec.fields);
+        }
     }
     let hub = serde_json::to_value(&listed).expect("JSON");
 

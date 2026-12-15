@@ -2637,6 +2637,310 @@
    "blocked_reason": "Linking hubs needs an access token from the other hub, so it is set up in the hub's wrath.toml file. Its guide shows how.",
    "fields": [],
    "steps": []
+  },
+  {
+   "id": "came-connect",
+   "name": "CAME Connect",
+   "category": "security",
+   "summary": "Check and control gates through your CAME Connect account.",
+   "connection": "cloud",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "client_id",
+     "label": "Client ID",
+     "kind": "text",
+     "required": true,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "client_secret",
+     "label": "Client secret",
+     "kind": "secret",
+     "required": true,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "username",
+     "label": "CAME Connect username",
+     "kind": "text",
+     "required": true,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "password",
+     "label": "CAME Connect password",
+     "kind": "secret",
+     "required": true,
+     "help": "",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "ecobee",
+   "name": "Ecobee",
+   "category": "climate",
+   "summary": "Ecobee thermostats and SmartSensors for homes with an existing developer key.",
+   "connection": "cloud",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "api_key",
+     "label": "Ecobee API key",
+     "kind": "text",
+     "required": true,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "refresh_token",
+     "label": "Refresh token",
+     "kind": "secret",
+     "required": true,
+     "help": "Use the refresh token from authorizing your Ecobee application.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "govee-cloud",
+   "name": "Govee",
+   "category": "lights",
+   "summary": "Govee lights and plugs, through Govee's cloud with your own API key.",
+   "connection": "cloud",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "api_key",
+     "label": "API key",
+     "kind": "secret",
+     "required": true,
+     "help": "In the Govee Home app: Profile, Settings, Apply for API Key. It arrives by email.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "kasa",
+   "name": "TP-Link Kasa",
+   "category": "energy",
+   "summary": "Kasa smart plugs and power strips that answer on your own network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": false,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "nuki",
+   "name": "Nuki",
+   "category": "security",
+   "summary": "Nuki smart locks, through the Nuki Bridge on your own network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "bridges",
+     "label": "Bridges",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    },
+    {
+     "key": "token",
+     "label": "Bridge token",
+     "kind": "secret",
+     "required": true,
+     "help": "Bridge token crosses your network unencrypted. In the Nuki app: Manage Bridge, turn on the HTTP API and copy the token it shows.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "ring",
+   "name": "Ring",
+   "category": "security",
+   "summary": "Button presses, motion and battery levels from Ring devices.",
+   "connection": "cloud",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "refresh_token",
+     "label": "Refresh token",
+     "kind": "secret",
+     "required": true,
+     "help": "A refresh token for your Ring account. Ring replaces it at every use; the hub keeps the newest.",
+     "default": null
+    },
+    {
+     "key": "hardware_id",
+     "label": "Hardware ID",
+     "kind": "secret",
+     "required": true,
+     "help": "The device ID the refresh token was created with.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "somfy-tahoma",
+   "name": "Somfy TaHoma",
+   "category": "hubs",
+   "summary": "Somfy io and RTS blinds and roller shutters through a local TaHoma hub.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "hubs",
+     "label": "Hubs",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    },
+    {
+     "key": "token",
+     "label": "Developer token",
+     "kind": "secret",
+     "required": true,
+     "help": "Developer token crosses your network unencrypted. Turn on Developer Mode in your Somfy account, then create a local API token for your hub.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "yeelight",
+   "name": "Yeelight",
+   "category": "lights",
+   "summary": "Yeelight Wi-Fi bulbs and strips over local TCP JSON-RPC.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "lights",
+     "label": "Lights",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
   }
  ]
 }

@@ -11,6 +11,8 @@
 //! are sealed in the vault under `/adapters/<id>`, and only their names are kept beside the
 //! settings in `<data_dir>/plugin-settings/<id>.json`.
 
+pub mod bundled;
+pub use bundled::install_bundled_plugin;
 pub mod manage;
 pub mod schemas;
 
@@ -109,6 +111,7 @@ struct PluginSnapshot {
 pub struct Plugins {
     data_dir: PathBuf,
     network: Option<PluginNetwork>,
+    bundled: BTreeMap<&'static str, Derived>,
     snapshot: watch::Sender<Arc<PluginSnapshot>>,
 }
 
@@ -151,6 +154,7 @@ impl Plugins {
         Self {
             data_dir: data_dir.to_path_buf(),
             network,
+            bundled: bundled::catalog(),
             snapshot: watch::Sender::new(Arc::default()),
         }
     }
@@ -327,6 +331,55 @@ impl Plugins {
         plugins.entries.values().filter_map(|p| p.as_ref().ok()).cloned().collect()
     }
 
+    /// A local install always wins, including a folder that failed to load. A missing
+    /// plugin with existing settings requires recovery, not a second Add.
+    pub(crate) fn available_bundle(&self, id: &str) -> Option<&Derived> {
+        let derived = self.bundled.get(id)?;
+        let folder = self.folder();
+        match std::fs::symlink_metadata(&folder) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+        if self.settings_file(id).try_exists().ok()? {
+            return None;
+        }
+        match std::fs::symlink_metadata(folder.join(id)) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(derived),
+            _ => None,
+        }
+    }
+
+    /// Installed and available plugins share the same manifest-derived form.
+    pub(crate) fn catalog(&self, watch: bool) -> Vec<CatalogEntry> {
+        let installed = self.all();
+        let mut entries = Vec::new();
+        for plugin in &installed {
+            let state = if self.settings(plugin.id).is_some() {
+                CatalogState::Added
+            } else {
+                CatalogState::NotAdded
+            };
+            entries.push(catalog_entry(plugin, state, watch));
+        }
+        for id in self.bundled.keys() {
+            if installed.iter().any(|plugin| plugin.id == *id) {
+                continue;
+            }
+            if let Some(derived) = self.available_bundle(id) {
+                entries.push(manifest_entry(derived, CatalogState::NotAdded, watch));
+            }
+        }
+        // Keep the picker description short, preserving custom descriptions on disk.
+        if let Some(ring) = self.bundled.get("ring") {
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.id == "ring" && entry.summary == ring.summary) {
+                entry.summary = "Button presses, motion and battery levels from Ring devices.".into();
+            }
+        }
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        entries
+    }
+
     /// The folders that were not loaded, with why.
     pub fn refused(&self) -> BTreeMap<String, String> {
         let plugins = self.snapshot.borrow().clone();
@@ -420,7 +473,10 @@ pub fn form_field(spec: &FieldSpec) -> FormField {
 
 /// The catalog entry of an installed plugin.
 pub fn catalog_entry(installed: &Installed, state: CatalogState, watch_only: bool) -> CatalogEntry {
-    let derived = &installed.derived;
+    manifest_entry(&installed.derived, state, watch_only)
+}
+
+fn manifest_entry(derived: &Derived, state: CatalogState, watch_only: bool) -> CatalogEntry {
     let blocked = (watch_only && derived.controls_devices)
         .then(|| crate::catalog::WATCH_ONLY_MESSAGE.to_string());
     CatalogEntry {

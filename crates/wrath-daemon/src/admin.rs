@@ -1337,8 +1337,23 @@ impl AdminActor {
     }
 
     async fn form_add(&mut self, id: &str, request: AddIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
-        if let Some(plugin) = self.plugin(id) {
-            let watch = Self::watch_only(&self.runtime.config());
+        let watch = Self::watch_only(&self.runtime.config());
+        let mut plugin = self.plugin(id);
+        if plugin.is_none() {
+            let plugins = self.runtime.plugins();
+            if let Some(bundle) = plugins.available_bundle(id) {
+                if watch && bundle.controls_devices {
+                    return Err(watch_only());
+                }
+                crate::plugins::install_bundled_plugin(&self.runtime.config().daemon.data_dir, id)
+                    .map_err(|err| not_kept(&plugins.folder(), err))?;
+                plugin = self.plugin(id);
+                if plugin.is_none() {
+                    return Err(internal("The installed plugin could not be loaded."));
+                }
+            }
+        }
+        if let Some(plugin) = plugin {
             return crate::plugins::manage::add(&self.runtime, &plugin, request, watch).await;
         }
         let (spec, _) = spec_or_404(id)?;
@@ -1849,7 +1864,7 @@ impl AdminSnapshot {
         let books = &self.books;
         let watch = AdminActor::watch_only(&self.config);
         let ports = offered_serial_ports(&self.config);
-        let integrations = catalog::catalog_ids()
+        let mut integrations = catalog::catalog_ids()
             .filter_map(catalog::spec)
             .map(|spec| {
                 let state = if managed::has_section(&books.base, spec.id) {
@@ -1881,23 +1896,13 @@ impl AdminSnapshot {
                 }
             })
             .collect::<Vec<CatalogEntry>>();
-        // Installed plugins, each with the form its manifest derives. A plugin with the id of a
+        // Installed and bundled plugins share one form per id. A plugin with the id of a
         // built-in device integration that is not set up takes its place.
         let plugins = runtime.plugins();
         books.scan(plugins);
-        let installed = plugins.all();
-        let mut integrations: Vec<CatalogEntry> = integrations
-            .into_iter()
-            .filter(|entry| !installed.iter().any(|plugin| plugin.id == entry.id))
-            .collect();
-        for plugin in installed {
-            let state = if plugins.settings(plugin.id).is_some() {
-                CatalogState::Added
-            } else {
-                CatalogState::NotAdded
-            };
-            integrations.push(crate::plugins::catalog_entry(&plugin, state, watch));
-        }
+        let offered = plugins.catalog(watch);
+        integrations.retain(|entry| !offered.iter().any(|plugin| plugin.id == entry.id));
+        integrations.extend(offered);
         Ok(CatalogResponse { integrations })
     }
 

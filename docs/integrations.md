@@ -14,6 +14,17 @@ Editing an integration (**Change settings** or `wrath integrations change <id>`)
 the fields you pass; renaming a device or changing its IP keeps its room, routines, scenes,
 history, and saved credentials.
 
+## Bundled plugins
+
+The hub includes **TP-Link Kasa**, **Nuki**, **Somfy TaHoma** and **Yeelight** for the home
+network. Select one in **Settings > Integrations** and submit its form. The hub installs
+and starts it in one step. A plugin already in the data folder keeps its own files and form.
+
+The hub also bundles **CAME Connect**, **Ecobee**, **Govee Cloud** and **Ring**. These use
+online accounts. The app currently blocks cloud setup, so use `wrath integrations add <id>`
+with `came-connect`, `ecobee`, `govee-cloud` or `ring`. No separate plugin install is needed.
+Enable the vault for plugins that need credentials.
+
 ## All integrations
 
 Every integration the hub can add, by the category the app lists it under. **Form** and
@@ -882,9 +893,8 @@ Ecobee cloud or a developer key.
 
 If you already have an [Ecobee API key](https://www.ecobee.com/home/developer/api/), you can
 use the [Ecobee plugin](../examples/plugins/ecobee/) instead. With the hub's vault enabled,
-run `wrath plugins install examples/plugins/ecobee` from the repository, then add **Ecobee**
-in **Settings > Integrations**. Enter your API key and the refresh token issued when you
-authorized your application. The vault renews the sign-in.
+add `ecobee` as described under [Bundled plugins](#bundled-plugins). Enter your API key
+and the refresh token issued when you authorized your application. The vault renews the sign-in.
 
 Each thermostat reports temperature and humidity. Change its mode or hold a temperature
 until the next scheduled change. Remote SmartSensors report temperature and occupancy.
@@ -892,9 +902,9 @@ until the next scheduled change. Remote SmartSensors report temperature and occu
 ### CAME Connect
 
 The [CAME Connect plugin](../examples/plugins/came-connect/) lists gates from your
-[CAME Connect account](https://www.cameconnect.net/). Enable the hub's vault, then run
-`wrath plugins install examples/plugins/came-connect` from the repository. Add **CAME Connect**
-in **Settings > Integrations** and enter your client ID, client secret, username and password.
+[CAME Connect account](https://www.cameconnect.net/). Enable the hub's vault and add
+`came-connect` as described under [Bundled plugins](#bundled-plugins). Enter your client ID,
+client secret, username and password.
 The vault handles sign-in and renewal.
 
 You can see whether the gate is open, closed, moving or offline, and ask it to open, close
@@ -926,9 +936,9 @@ reports a press of its button, motion and its battery level. The plugin reads Ri
 way Ring's own app does. Ring publishes no interface for this, so it can stop working whenever
 Ring changes its service, and it has so far been tested only against a simulated service.
 
-Enable the hub's vault, then run `wrath plugins install examples/plugins/ring` from the
-repository. Add **Ring** in **Settings > Integrations** and enter a refresh token for your
-account and the hardware ID it was created with. The hub does not sign in to Ring for you:
+Enable the hub's vault, then add `ring` as described under [Bundled plugins](#bundled-plugins).
+Enter a refresh token for your account and the hardware ID it was created with.
+The hub does not sign in to Ring for you:
 Ring asks for a verification code when you sign in, so the token comes from a tool that
 signs in on your behalf. Ring replaces the token every time it is used and the vault keeps the
 newest, so a token saved here cannot also be used anywhere else.

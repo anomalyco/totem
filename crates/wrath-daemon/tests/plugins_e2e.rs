@@ -255,6 +255,51 @@ fn mint(daemon: &RunningDaemon, name: &str, role: PrincipalRole) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bundled_plugins_are_offered_before_install_and_start_on_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("plugins");
+    std::fs::create_dir(&root).unwrap();
+    let options = DaemonOptions {
+        plugin_network: Some(PluginNetwork {
+            lan_ranges: vec!["127.0.0.0/8".to_string()],
+            bind: Ipv4Addr::LOCALHOST,
+            broadcast: Ipv4Addr::LOCALHOST,
+        }),
+        ..Default::default()
+    };
+    let daemon = DaemonRuntime::start_with_options(hub_config(dir.path()), options).await.unwrap();
+    let api = Api { client: reqwest::Client::new(), addr: daemon.http_addr() };
+    let catalog = api.get("/v1/integrations/catalog").await;
+    for id in ["came-connect", "ecobee", "govee-cloud", "kasa", "nuki", "ring", "somfy-tahoma", "yeelight"] {
+        let offered = entry(&catalog, id);
+        assert_eq!(offered["state"], "not_added");
+        assert_eq!(offered["add"], "form");
+        assert!(!offered["fields"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(entry(&catalog, "ecobee")["connection"], "cloud");
+    assert_eq!(entry(&catalog, "ring")["connection"], "cloud");
+    assert_eq!(entry(&catalog, "nuki")["connection"], "local");
+    assert!(entry(&catalog, "nuki")["fields"].as_array().unwrap().iter().any(|field|
+        field["kind"] == "secret" && field["help"].as_str().is_some_and(|s| s.contains("unencrypted"))
+    ));
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    let (status, added) = api.call(
+        ROOT_TOKEN, reqwest::Method::POST, "/v1/integrations/yeelight",
+        Some(json!({"values":{"lights":[{"name":"Desk","host":"127.0.0.1"}]}})),
+    ).await;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "{added}");
+    assert_eq!(added["integration"]["state"], "running", "{added}");
+    for file in ["plugin.toml", "codec.js"] {
+        assert_eq!(std::fs::read(root.join("yeelight").join(file)).unwrap(),
+            std::fs::read(example("yeelight").join(file)).unwrap());
+    }
+    let after = api.get("/v1/integrations/catalog").await;
+    assert_eq!(entry(&after, "yeelight")["state"], "added");
+    assert_eq!(entry(&after, "yeelight")["fields"], entry(&catalog, "yeelight")["fields"]);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded() {
     let dir = tempfile::tempdir().unwrap();
     let bulb_on = Arc::new(Mutex::new(false));
@@ -324,7 +369,7 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
         .is_some());
     assert!(schemas.get(&SchemaName::parse("name@1").unwrap()).is_some());
 
-    // The catalog lists both plugins with the forms their manifests derive, and nothing else.
+    // Each local plugin has one entry with the form its own manifest derives.
     let catalog = api.get("/v1/integrations/catalog").await;
     let wiz = entry(&catalog, "wiz");
     assert_eq!(wiz["name"], json!("WiZ"));
