@@ -2705,6 +2705,8 @@ async fn start_insteon_adapter(
         owned_prefix: insteon.owned_prefix.clone(),
         hardware_spec: format!("serial:{}", insteon.serial_port),
         device_paths: insteon.devices.clone(),
+        ignore_addresses: insteon.ignore_addresses.clone(),
+        hide_unresponsive: insteon.hide_unresponsive,
         poll_initial_status: insteon.poll_initial_status,
         ..InsteonConfig::default()
     };

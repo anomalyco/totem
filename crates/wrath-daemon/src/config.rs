@@ -5303,6 +5303,10 @@ pub struct InsteonSection {
     pub owned_prefix: String,
     /// Optional mapping from Insteon hex address (`"aa.bb.cc"`) to an explicit room/name Path.
     pub devices: std::collections::BTreeMap<String, String>,
+    /// Linked addresses to skip without contacting them.
+    pub ignore_addresses: Vec<String>,
+    /// Only mount devices that answer a status query during discovery.
+    pub hide_unresponsive: bool,
     /// Whether to poll each discovered device on startup so initial state is populated.
     pub poll_initial_status: bool,
 }
@@ -5314,6 +5318,8 @@ impl Default for InsteonSection {
             serial_port: "/dev/ttyUSB0".to_string(),
             owned_prefix: "/insteon".to_string(),
             devices: std::collections::BTreeMap::new(),
+            ignore_addresses: Vec::new(),
+            hide_unresponsive: false,
             poll_initial_status: true,
         }
     }

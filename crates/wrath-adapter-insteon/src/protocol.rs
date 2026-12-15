@@ -73,15 +73,20 @@ impl FromStr for InsteonAddress {
     type Err = SdkError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let parts: Vec<&str> = s.split('.').collect();
+        let s = s.trim();
+        let parts = if s.len() == 6 && s.is_ascii() {
+            vec![&s[..2], &s[2..4], &s[4..]]
+        } else {
+            s.split('.').collect()
+        };
         if parts.len() != 3 {
             return Err(SdkError::Protocol(format!(
-                "invalid Insteon address '{s}': expected xx.yy.zz"
+                "invalid Insteon address '{s}': expected xx.yy.zz or xxyyzz"
             )));
         }
         let mut bytes = [0u8; 3];
         for (idx, part) in parts.iter().enumerate() {
-            if part.len() != 2 {
+            if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(SdkError::Protocol(format!(
                     "invalid Insteon address octet '{part}' in '{s}'"
                 )));

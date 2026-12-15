@@ -240,6 +240,8 @@ serial_port = "/dev/ttyUSB0"
 | --- | --- | --- |
 | `serial_port` | `"/dev/ttyUSB0"` | The modem's serial port. |
 | `devices` | none | Optional names for devices, by Insteon address. |
+| `ignore_addresses` | `[]` | Skip old modem links without contacting them. For example, `ignore_addresses = ["AA.BB.CC", "112233"]`. |
+| `hide_unresponsive` | `false` | Check devices before listing them. A device that does not answer stays hidden until the next discovery. This can slow startup. |
 | `poll_initial_status` | `true` | Ask every device for its state when the hub starts. |
 
 ### Shelly

@@ -308,8 +308,9 @@ fn build_mock_plm_responses(
                     }
                 }
                 CMD_STATUS_REQUEST => {
-                    let level = state.status_levels.lock().get(&to).copied().unwrap_or(0x00);
-                    out.push(encode_standard_rx(to, state.modem.address, 0x2F, 0x01, level));
+                    if let Some(&level) = state.status_levels.lock().get(&to) {
+                        out.push(encode_standard_rx(to, state.modem.address, 0x2F, 0x01, level));
+                    }
                 }
                 CMD_THERMOSTAT_STATUS => {
                     let ext_data = *state.thermostat_ext_status.lock();
@@ -437,6 +438,29 @@ async fn boot_standard_insteon_fixture() -> (TestHarness, InsteonAdapter, MockPl
         .expect("discovery should finish within 3s")
         .expect("discovery should succeed");
     (harness, adapter, mock)
+}
+
+#[tokio::test]
+async fn discovery_skips_ignored_links_and_can_hide_silent_devices() {
+    let harness = TestHarness::new();
+    let (transport, peer) = ByteChannel::pair(4096);
+    let fixture = MockPlmState::standard_fixture();
+    fixture.status_levels.lock().remove(&SWITCH_ADDR);
+    let mock = spawn_mock_2413s_plm(peer, fixture);
+    let mut config = fast_test_config();
+    config.session.device_ack_timeout = Duration::from_millis(100);
+    config.ignore_addresses = vec!["223355".into(), "AA.BB.CC".into()];
+    config.hide_unresponsive = true;
+    config.poll_initial_status = true;
+    let adapter = InsteonAdapter::build(transport, config).unwrap();
+    harness.mount_app(adapter.app()).await.unwrap();
+    let found = tokio::time::timeout(Duration::from_secs(3), adapter.wait_discovered())
+        .await.unwrap().unwrap();
+    let addresses: Vec<_> = found.devices.iter().map(|device| device.address).collect();
+    assert_eq!(addresses, [DIMMER_ADDR, THERMOSTAT_ADDR]);
+    assert!(!mock.recorded_tx().iter().any(|frame| frame.get(2..5) == Some(MODULE_ADDR.as_bytes())));
+    assert_eq!("AAbbCC".parse::<InsteonAddress>().unwrap(), "aa.bb.cc".parse().unwrap());
+    assert!("aa.bbcc".parse::<InsteonAddress>().is_err());
 }
 
 #[tokio::test]
