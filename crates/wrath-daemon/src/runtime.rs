@@ -6562,6 +6562,7 @@ fn mqtt_meter(
         async move {
             let codec = config.codec();
             let mut state = SolarState::default();
+            let mut stream = dsmr::PackedDsmrStream::default();
             let mut shutdown = rt.shutdown();
             config.apply_effects(&rt, codec.entered_mounts());
             let stale = config.poll_interval.max(wrath_adapter_solar::MIN_POLL_INTERVAL)
@@ -6569,14 +6570,15 @@ fn mqtt_meter(
             let expiry = tokio::time::sleep(stale);
             tokio::pin!(expiry);
             loop {
-                let input = tokio::select! {
+                let inputs = tokio::select! {
                     _ = shutdown.changed() => return Ok(()),
                     _ = &mut expiry => {
                         rt.not_connected("No meter telegram received");
-                        SolarInput::Reset
+                        vec![SolarInput::Reset]
                     }
                     event = client.next_event() => match event {
                         Some(MqttTransportEvent::Connected) => {
+                            stream.reset();
                             tokio::select! {
                                 _ = shutdown.changed() => return Ok(()),
                                 result = client.subscribe(&topic, QoS::AtMostOnce) => {
@@ -6593,22 +6595,25 @@ fn mqtt_meter(
                             if msg.topic != topic {
                                 continue;
                             }
-                            let Some(bytes) = dsmr::telegram_payload(msg.payload) else { continue };
-                            SolarInput::DsmrTelegram { bytes }
+                            stream.decode(msg.payload).into_iter()
+                                .map(|bytes| SolarInput::DsmrTelegram { bytes })
+                                .collect()
                         }
                         None => return Err(SdkError::handler("mqtt_closed", "MQTT connection closed")),
                     }
                 };
-                let (next, effects) = codec.reduce(&state, input);
-                state = next;
-                config.apply_effects(&rt, effects);
-                if let Some(reason) = codec.answered_otherwise(&state) {
-                    rt.answered_otherwise(reason);
-                    continue;
-                }
-                expiry.set(tokio::time::sleep(stale));
-                if state.polled {
-                    rt.connected();
+                for input in inputs {
+                    let (next, effects) = codec.reduce(&state, input);
+                    state = next;
+                    config.apply_effects(&rt, effects);
+                    if let Some(reason) = codec.answered_otherwise(&state) {
+                        rt.answered_otherwise(reason);
+                        continue;
+                    }
+                    expiry.set(tokio::time::sleep(stale));
+                    if state.polled {
+                        rt.connected();
+                    }
                 }
             }
         }
@@ -8095,6 +8100,28 @@ mod tests {
         broker.simulate_reconnect(id);
         broker.publish_str(topic, frame(12), true);
         assert_eq!(read().await.unwrap().payload["kwh"], 12.0);
+
+        // Synthetic frames 13 through 16 from the same /HAN fixture, compressed
+        // together with zlib wbits=11 and Z_SYNC_FLUSH after each telegram.
+        let packed = |encoded| {
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            let bytes = STANDARD.decode(encoded).unwrap();
+            broker.publish_from_device(wrath_adapter_mqtt::MqttMessage::new(topic, bytes));
+        };
+        packed(concat!(
+            "CAESOQkNAAAAAAAAABICUDEaKDhP0vdw9OPlMtQ1sDLUs9Az0DA01soOz9Dk5VJ0dHU04uUCAAAA",
+            "//8gIBIjCQ4AAAAAAAAAEgJQMRoS0keXN4HJW7pamPByAQAAAP//ICAYAQ=="
+        ));
+        assert_eq!(read().await.unwrap().payload["kwh"], 13.0);
+        assert_eq!(read().await.unwrap().payload["kwh"], 14.0);
+        packed("CAISIgkPAAAAAAAAABICUDEaEcKQN4XJG7haWPJyAQAAAP//ICAYAQ==");
+        assert_eq!(read().await.unwrap().payload["kwh"], 15.0);
+        broker.simulate_reconnect(id);
+        broker.publish_str(topic, frame(17), true);
+        assert_eq!(read().await.unwrap().payload["kwh"], 17.0);
+        packed("CAMSIgkQAAAAAAAAABICUDEaEcKQN4PJu7lauvByAQAAAP//ICAYAQ==");
+        broker.publish_str(topic, frame(18), false);
+        assert_eq!(read().await.unwrap().payload["kwh"], 18.0);
         harness.shutdown();
     }
 

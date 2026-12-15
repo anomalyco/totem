@@ -1107,10 +1107,12 @@ transport = "mqtt"
 topic = "meter/telegram"
 ```
 
-The reader must publish one complete raw telegram per message, from `/` through `!` and the
-four checksum digits. Wrath skips status messages and fragments and checks the CRC before
-using any reading. The meter uses the broker's port, sign-in and TLS settings with its own
-client ID. Its resolved address must be local and allowed by both sets of CIDRs. For TLS,
+Wrath reads both plaintext DSMR (one complete telegram per message) and packed, compressed
+DSMR from Tibber Pulse firmware 1.0.8 on the same topic. It skips status messages and checks
+each telegram's CRC. After a reconnect, packed readings resume at the next zlib header.
+
+The meter uses the broker's port, sign-in and TLS settings with its own client ID.
+Its resolved address must be local and allowed by both sets of CIDRs. For TLS,
 the certificate must cover that IP address because Wrath connects to the checked IP.
 
 For both connections, import and export use the billing totals `1-0:1.8.0` and `1-0:2.8.0`

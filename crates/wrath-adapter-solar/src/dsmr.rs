@@ -46,14 +46,18 @@
 //!
 //! - DSMR P1 interface specification (Alliander / Netbeheer Nederland), DSMR 4.0 and 5.0:
 //!   <https://www.dsmr.com/>
+//! - Protocol Buffers wire format: <https://protobuf.dev/programming-guides/encoding/>
+//! - zlib stream format: <https://www.rfc-editor.org/rfc/rfc1950>
 //! - CRC-16/ARC parameters and check value: <https://reveng.sourceforge.io/crc-catalogue/17crc.htm>
 
 use std::fmt;
 
+use flate2::{Decompress, FlushDecompress, Status};
+
 use crate::sanitize::{sanitize_optional, sanitize_text};
 
 /// Largest telegram this adapter will parse, in bytes.
-pub const MAX_TELEGRAM_BYTES: usize = 4_096;
+pub const MAX_TELEGRAM_BYTES: usize = 8_192;
 
 /// Most lines a telegram may carry.
 pub const MAX_TELEGRAM_LINES: usize = 96;
@@ -261,6 +265,175 @@ pub fn telegram_payload(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     (span.end == bytes.len() && bytes.contains(&b'\n')).then_some(bytes)
 }
 
+const MAX_MQTT_BYTES: usize = 64 * 1024;
+const MAX_RECORDS: usize = 32;
+
+/// One Tibber Pulse topic. Firmware 1.0.8 sync-flushes one continuous zlib
+/// stream after each P1 record, even across MQTT publish boundaries.
+#[derive(Default)]
+pub struct PackedDsmrStream {
+    inflater: Option<Decompress>,
+}
+
+impl PackedDsmrStream {
+    /// A reconnect may have missed records that the dictionary depends on.
+    pub fn reset(&mut self) {
+        self.inflater = None;
+    }
+
+    /// Return complete telegrams in wire order. Plaintext and status messages
+    /// share the topic but never contribute to the compression dictionary.
+    #[must_use]
+    pub fn decode(&mut self, payload: Vec<u8>) -> Vec<Vec<u8>> {
+        if payload.len() > MAX_MQTT_BYTES {
+            self.reset();
+            return Vec::new();
+        }
+        if payload.starts_with(b"/") {
+            return telegram_payload(payload).into_iter().collect();
+        }
+        let Some(records) = records(&payload) else {
+            self.reset();
+            return Vec::new();
+        };
+        let mut frames = Vec::with_capacity(records.len());
+        for record in records {
+            if self.unpack(record, &mut frames).is_none() {
+                self.reset();
+            }
+        }
+        frames
+    }
+
+    fn unpack(&mut self, mut record: &[u8], frames: &mut Vec<Vec<u8>>) -> Option<()> {
+        let (mut kind, mut data, mut length) = (None, None, None);
+        while !record.is_empty() {
+            match field(&mut record)? {
+                (2, Field::Bytes(value)) => kind = Some(value),
+                (3, Field::Bytes(value)) => data = Some(value),
+                (4, Field::Number(value)) => length = Some(value),
+                (2..=4, _) => return None,
+                _ => {}
+            }
+        }
+        if kind? != b"P1" {
+            return Some(());
+        }
+
+        let data = data?;
+        let length = usize::try_from(length?).ok()?;
+        if !(1..=MAX_TELEGRAM_BYTES).contains(&length) || !data.ends_with(&[0, 0, 0xff, 0xff]) {
+            return None;
+        }
+        if zlib_header(data) {
+            self.inflater = Some(Decompress::new(true));
+        }
+        let inflater = self.inflater.as_mut()?;
+        let (start, before) = (inflater.total_in(), inflater.total_out());
+        // Leave a sentinel byte of space: a full buffer alone would not prove
+        // the record has exactly the declared length.
+        let mut bytes = vec![0; length + 1];
+        let status = inflater
+            .decompress(data, &mut bytes, FlushDecompress::Sync)
+            .ok()?;
+        if status != Status::Ok
+            || inflater.total_in() - start != data.len() as u64
+            || inflater.total_out() - before != length as u64
+        {
+            return None;
+        }
+        bytes.truncate(length);
+        let bytes = telegram_payload(bytes)?;
+        checked_body(&bytes).ok()?;
+        frames.push(bytes);
+        Some(())
+    }
+}
+
+fn zlib_header(bytes: &[u8]) -> bool {
+    let [cmf, flg, ..] = *bytes else { return false };
+    cmf & 0x0f == 8
+        && cmf >> 4 <= 7
+        && flg & 0x20 == 0
+        && u16::from_be_bytes([cmf, flg]).is_multiple_of(31)
+}
+
+/// Check framing and the record count before advancing any stream state.
+fn records(mut envelope: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut records = Vec::new();
+    let mut recognized = false;
+    while let Some(&key) = envelope.first() {
+        // Unknown fields can precede the counter. Until a Pulse field appears,
+        // unrelated binary, pairing text and JSON do not invalidate the stream.
+        recognized |= matches!(key, 0x08 | 0x12 | 0x18);
+        match field(&mut envelope) {
+            Some((2, Field::Bytes(record))) if records.len() < MAX_RECORDS => {
+                recognized = true;
+                records.push(record);
+            }
+            None if !recognized => break,
+            Some((2, _)) | None => return None,
+            _ => {}
+        }
+    }
+    Some(records)
+}
+
+enum Field<'a> {
+    Number(u64),
+    Bytes(&'a [u8]),
+    Skipped,
+}
+
+/// Borrow length-delimited fields without trusting their sizes. Skip fixed
+/// widths (including uptime) and obsolete groups, bounding group nesting.
+fn field<'a>(input: &mut &'a [u8]) -> Option<(u32, Field<'a>)> {
+    let mut groups = Vec::new();
+    loop {
+        let key = u32::try_from(varint(input)?).ok()?;
+        let tag = key >> 3;
+        if tag == 0 {
+            return None;
+        }
+        let value = match key & 7 {
+            0 => Field::Number(varint(input)?),
+            wire @ (1 | 5) => {
+                let width = if wire == 1 { 8 } else { 4 };
+                input.split_off(..width)?;
+                Field::Skipped
+            }
+            2 => {
+                let len = usize::try_from(varint(input)?).ok()?;
+                Field::Bytes(input.split_off(..len)?)
+            }
+            3 if groups.len() < 16 => {
+                groups.push(tag);
+                continue;
+            }
+            4 if groups.pop()? == tag => Field::Skipped,
+            _ => return None,
+        };
+        if groups.is_empty() {
+            return Some((tag, value));
+        }
+    }
+}
+
+fn varint(input: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let byte = *input.split_off_first()?;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return Some(value);
+        }
+    }
+    None
+}
+
 /// One parsed OBIS line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObisEntry {
@@ -390,15 +563,7 @@ impl DsmrReading {
     }
 }
 
-/// Parses one complete telegram, verifying its checksum first.
-///
-/// `bytes` must be exactly the span [`find_telegram`] returned: from the leading `/` through the
-/// four CRC characters.
-///
-/// # Errors
-///
-/// Any variant of [`DsmrError`].
-pub fn parse_telegram(bytes: &[u8]) -> Result<DsmrReading, DsmrError> {
+fn checked_body(bytes: &[u8]) -> Result<(&[u8], u16), DsmrError> {
     if bytes.len() > MAX_TELEGRAM_BYTES {
         return Err(DsmrError::TooLarge { len: bytes.len() });
     }
@@ -422,8 +587,21 @@ pub fn parse_telegram(bytes: &[u8]) -> Result<DsmrReading, DsmrError> {
         return Err(DsmrError::CrcMismatch { declared, computed });
     }
 
-    let body = std::str::from_utf8(&bytes[..bang]).map_err(|_| DsmrError::MalformedLine {
-        line: sanitize_text(&String::from_utf8_lossy(&bytes[..bang])),
+    Ok((&bytes[..bang], declared))
+}
+
+/// Parses one complete telegram, verifying its checksum first.
+///
+/// `bytes` must be exactly the span [`find_telegram`] returned: from the leading `/` through the
+/// four CRC characters.
+///
+/// # Errors
+///
+/// Any variant of [`DsmrError`].
+pub fn parse_telegram(bytes: &[u8]) -> Result<DsmrReading, DsmrError> {
+    let (body, declared) = checked_body(bytes)?;
+    let body = std::str::from_utf8(body).map_err(|_| DsmrError::MalformedLine {
+        line: sanitize_text(&String::from_utf8_lossy(body)),
     })?;
 
     let mut lines = body.split('\n').map(|line| line.trim_end_matches('\r'));
@@ -574,6 +752,7 @@ fn slot_for(code: &str, codes: &[&str; 3]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::{Compress, Compression, FlushCompress};
 
     /// Builds a telegram body (everything up to and including `!`) and appends its checksum.
     fn seal(body: &str) -> Vec<u8> {
@@ -611,6 +790,160 @@ mod tests {
             "0-1:24.2.1(240101120000S)(000123.456*m3)\r\n",
         )
         .to_string()
+    }
+
+    fn put_varint(bytes: &mut Vec<u8>, mut value: usize) {
+        while value >= 128 {
+            bytes.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        bytes.push(value as u8);
+    }
+
+    fn envelope(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = vec![8, 0x80, 1];
+        for record in records {
+            bytes.push(0x12);
+            put_varint(&mut bytes, record.len());
+            bytes.extend(record);
+        }
+        bytes.extend([0x18, 1]);
+        bytes
+    }
+
+    fn packed(compressor: &mut Compress, bytes: &[u8], declared: usize) -> Vec<u8> {
+        let mut compressed = Vec::with_capacity(bytes.len() + 128);
+        assert_eq!(
+            compressor
+                .compress_vec(bytes, &mut compressed, FlushCompress::Sync)
+                .unwrap(),
+            Status::Ok
+        );
+        assert!(compressed.ends_with(&[0, 0, 0xff, 0xff]));
+        let mut record = vec![9];
+        record.extend(42_u64.to_le_bytes());
+        record.extend([0x12, 2, b'P', b'1', 0x1a]);
+        put_varint(&mut record, compressed.len());
+        record.extend(compressed);
+        record.push(0x20);
+        put_varint(&mut record, declared);
+        record
+    }
+
+    #[test]
+    fn packed_records_continue_across_publishes_alongside_plaintext_and_status() {
+        let mut stream = PackedDsmrStream::default();
+        let mut compressor = Compress::new(Compression::fast(), true);
+        let mut record = |value| {
+            let frame = seal(&format!("/HAN\r\n1-0:1.8.0({value}*kWh)\r\n"));
+            let bytes = [frame.as_slice(), b"\r\n"].concat();
+            (packed(&mut compressor, &bytes, bytes.len()), frame)
+        };
+        let (mut first, one) = record(1);
+        let (second, two) = record(2);
+        let (third, three) = record(3);
+        // The Rust compressor advertises 32 KiB. These fixtures together are
+        // shorter than 2 KiB, so every back-reference fits Pulse's window.
+        let offset = first.windows(2).position(zlib_header).unwrap();
+        first[offset..offset + 2].copy_from_slice(&[0x38, 0x4f]);
+        // Unknown fixed32, group, varint and length-delimited fields.
+        first.extend([0x2d, 1, 2, 3, 4, 0x33, 8, 1, 0x34, 0x3a, 2, 0, 0]);
+        let other = vec![0x12, 2, b'H', b'W'];
+        assert_eq!(stream.decode(envelope(&[first, other, second])), [one, two]);
+        for text in ["Hello pairing", "Rebooting\r\n", r#"{"status":"/ready"}"#] {
+            assert!(stream.decode(text.as_bytes().to_vec()).is_empty());
+        }
+        assert!(stream.decode(vec![0xff, 0xfe]).is_empty());
+        let plain = seal(&sample_body());
+        assert_eq!(stream.decode(plain.clone()), [plain]);
+        assert_eq!(stream.decode(envelope(&[third])), [three]);
+    }
+
+    #[test]
+    fn packed_stream_survives_dictionary_wrap_and_resets_on_reconnect() {
+        let mut stream = PackedDsmrStream::default();
+        let mut compressor = Compress::new(Compression::default(), true);
+        let frame = seal(&sample_body());
+        for _ in 0..100 {
+            let packet = envelope(&[packed(&mut compressor, &frame, frame.len())]);
+            assert_eq!(stream.decode(packet), std::slice::from_ref(&frame));
+        }
+        stream.reset();
+        let next = packed(&mut compressor, &frame, frame.len());
+        assert!(stream.decode(envelope(&[next])).is_empty());
+        compressor.reset();
+        let fresh = packed(&mut compressor, &frame, frame.len());
+        assert_eq!(stream.decode(envelope(&[fresh])), [frame]);
+    }
+
+    #[test]
+    fn packed_corruption_discards_the_dictionary_until_a_fresh_header() {
+        let frame = seal(&sample_body());
+        let mut torn = frame.clone();
+        torn[1] ^= 1;
+        for (bytes, length) in [
+            (&torn, frame.len()),
+            (&frame, frame.len() - 1),
+            (&frame, frame.len() + 1),
+            (&frame, MAX_TELEGRAM_BYTES + 1),
+            (&frame, 0),
+        ] {
+            let mut stream = PackedDsmrStream::default();
+            let mut compressor = Compress::new(Compression::fast(), true);
+            let first = packed(&mut compressor, &frame, frame.len());
+            let bad = packed(&mut compressor, bytes, length);
+            let continuation = packed(&mut compressor, &frame, frame.len());
+            compressor.reset();
+            let fresh = packed(&mut compressor, &frame, frame.len());
+            assert_eq!(
+                stream.decode(envelope(&[first, bad, continuation, fresh])),
+                [frame.clone(), frame.clone()]
+            );
+        }
+    }
+
+    #[test]
+    fn packed_inflate_is_bounded_even_when_the_declared_size_is_a_lie() {
+        let mut stream = PackedDsmrStream::default();
+        let bytes = vec![b'A'; MAX_TELEGRAM_BYTES * 32];
+        for length in [bytes.len(), MAX_TELEGRAM_BYTES, 64] {
+            let mut compressor = Compress::new(Compression::default(), true);
+            let bomb = packed(&mut compressor, &bytes, length);
+            assert!(stream.decode(envelope(&[bomb])).is_empty());
+            assert!(stream.inflater.is_none());
+        }
+    }
+
+    #[test]
+    fn packed_malformed_wire_or_inflate_and_oversized_envelopes_fail_closed() {
+        let mut compressor = Compress::new(Compression::fast(), true);
+        let frame = seal(&sample_body());
+        let first = packed(&mut compressor, &frame, frame.len());
+        let next = envelope(&[packed(&mut compressor, &frame, frame.len())]);
+        let mut invalid_deflate = first.clone();
+        let header = invalid_deflate.windows(2).position(zlib_header).unwrap();
+        invalid_deflate[header + 2] |= 6; // Reserved DEFLATE block type.
+        for bad in [
+            envelope(&[invalid_deflate]),
+            envelope(&[vec![0x12, 5, b'P']]),
+            envelope(&[vec![0x12, 2, b'P', b'1', 0x20, 0xff]]),
+            envelope(&vec![first.clone(); MAX_RECORDS + 1]),
+            vec![8; MAX_MQTT_BYTES + 1],
+            vec![8, 1, 0x12, 0xff, 0xff],
+            vec![0x28, 3, 8, 1, 0x12, 0xff],
+            vec![8, 1, 0x10, 3],
+            [vec![8], vec![0xff; 10]].concat(),
+        ] {
+            let mut stream = PackedDsmrStream::default();
+            assert_eq!(
+                stream.decode(envelope(std::slice::from_ref(&first))).len(),
+                1
+            );
+            assert!(stream.decode(bad).is_empty());
+            assert!(stream.decode(next.clone()).is_empty());
+        }
+        assert!(!zlib_header(&[0x78, 0x20])); // Preset dictionary.
+        assert!(!zlib_header(&[0x38, 0x4e])); // Bad header checksum.
     }
 
     #[test]
@@ -675,7 +1008,8 @@ mod tests {
     fn billing_registers_win_independently_of_tariffs_and_line_order() {
         let import = "1-0:1.8.0(0*kWh)\r\n";
         let export = "1-0:2.8.0(9.5*kWh)\r\n";
-        let splits = "1-0:1.8.1(1*kWh)\r\n1-0:1.8.2(2*kWh)\r\n1-0:2.8.1(4*kWh)\r\n1-0:2.8.2(5*kWh)\r\n";
+        let splits =
+            "1-0:1.8.1(1*kWh)\r\n1-0:1.8.2(2*kWh)\r\n1-0:2.8.1(4*kWh)\r\n1-0:2.8.2(5*kWh)\r\n";
         for (lines, imported, exported) in [
             (format!("{import}{export}"), 0.0, 9.5),
             (format!("{import}{splits}{export}"), 0.0, 9.5),

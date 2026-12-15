@@ -5016,6 +5016,7 @@ dependencies = [
 name = "wrath-adapter-solar"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "parking_lot",
  "serde_json",
  "tokio",
