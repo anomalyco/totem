@@ -1,10 +1,8 @@
-//! Scenes — snapshot current Thing states and atomically restore a multi-Thing
-//! Scene on demand.
+//! Scenes: save current or requested Thing states and restore them on demand.
 //!
-//! A [`SceneSpec`] is a named, bounded set of [`SceneEntry`] values: one captured
-//! `(path, schema, payload)` observation per Thing, together with the monotonic
-//! [`Provenance`] of the observation it came from. Capturing a Scene records what
-//! Things currently report; activating a Scene derives one correlated `Request`
+//! A [`SceneSpec`] is a named, bounded set of [`SceneEntry`] values: one
+//! `(path, schema, payload)` setting per Thing and schema, together with its
+//! monotonic [`Provenance`]. Activating a Scene derives one correlated `Request`
 //! per entry so every participating adapter restores its own Thing.
 //!
 //! Everything here is pure data plus bounded in-memory bookkeeping:
@@ -148,7 +146,7 @@ pub fn scene_management_schemas() -> Vec<Schema> {
             json!({ "type": "object", "required": ["id", "name"] }),
         )
         .with_safety(SafetyClass::Standard)
-        .with_description("Request to snapshot current Thing states into a named Scene"),
+        .with_description("Request to save current or explicit settings as a named Scene"),
         Schema::new(
             scene_capture_response_schema_name(),
             json!({ "type": "object", "required": ["ok", "id", "entries", "scenes"] }),
@@ -219,6 +217,42 @@ pub struct SceneEntry {
     /// activating a Scene captured from untrusted input can never launder taint.
     #[serde(default)]
     pub provenance: Provenance,
+}
+
+impl SceneEntry {
+    /// Only absolute settings, never a toggle, a reading, or another command
+    /// hidden alongside a valid field. Request-only dimmers use percent.
+    pub(crate) fn valid_setting(&self) -> bool {
+        use wrath_adapter_sdk::schemas::{home_safety::COMMAND_RANGES, parse_color_payload};
+
+        let Some(fields) = self.payload.as_object() else { return false };
+        let family = self.schema.family();
+        let setter = family.strip_suffix(".request").unwrap_or(family);
+        if self.schema.major() != 1 {
+            return false;
+        }
+        match setter {
+            power if crate::toggle::POWER_FAMILIES.contains(&power) => {
+                fields.len() == 1 && fields.get("on").is_some_and(Value::is_boolean)
+            }
+            "brightness" | "color_temp" => {
+                let field = if setter == "brightness" { "level" } else { "kelvin" };
+                let Some(value) = fields.get(field).and_then(Value::as_f64) else { return false };
+                let units = if setter == "brightness" { family } else { setter };
+                fields.len() == 1 && COMMAND_RANGES.iter().any(|rule| {
+                    rule.family == units && rule.field == field && (rule.min..=rule.max).contains(&value)
+                        && (!rule.integral || fields[field].is_u64())
+                })
+            }
+            "color" => {
+                let keys = |allowed: &[&str]| fields.keys().all(|key| allowed.contains(&key.as_str()));
+                (keys(&["hue", "saturation"]) || keys(&["r", "g", "b"]) || keys(&["hex"]))
+                    && !fields.values().any(Value::is_null)
+                    && parse_color_payload(&self.payload).is_ok()
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A named, bounded snapshot of Thing states that can be restored on demand.
@@ -318,6 +352,12 @@ pub struct SceneCaptureRequest {
     pub target: Option<GrantTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schemas: Option<Vec<SchemaPattern>>,
+    /// Exact device paths for a live capture across rooms or integrations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<BTreeSet<Path>>,
+    /// Explicit targets instead of current reports. All settings must be usable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<SceneEntry>>,
 }
 
 /// Payload of `scene.capture.response@1`.
@@ -633,7 +673,7 @@ impl SceneStateCache {
         schemas: &[SchemaPattern],
         limit: usize,
     ) -> Vec<SceneEntry> {
-        self.capture_with_truncation(target, schemas, limit).0
+        self.capture_with_truncation(target, schemas, None, limit).0
     }
 
     /// Like [`Self::capture`], also reporting whether more matching states were
@@ -642,13 +682,16 @@ impl SceneStateCache {
         &self,
         target: &GrantTarget,
         schemas: &[SchemaPattern],
+        paths: Option<&BTreeSet<Path>>,
         limit: usize,
     ) -> (Vec<SceneEntry>, bool) {
         let cap = limit.min(MAX_SCENE_ENTRIES);
         let mut out: Vec<SceneEntry> = Vec::new();
         let mut truncated = false;
         for state in self.entries.values() {
-            if !target.matches(state.thing_id, &state.path) {
+            if !target.matches(state.thing_id, &state.path)
+                || paths.is_some_and(|paths| !paths.contains(&state.path))
+            {
                 continue;
             }
             if !schemas.is_empty() && !schemas.iter().any(|p| p.matches(&state.schema)) {

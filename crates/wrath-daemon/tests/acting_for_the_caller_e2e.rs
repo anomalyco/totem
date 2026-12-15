@@ -427,6 +427,7 @@ async fn every_role_changes_through_the_hub_exactly_what_it_may_change_directly(
             name: "Yard".to_string(),
             target: Some(GrantTarget::PathGlob(PathGlob::new("/yard/*").unwrap())),
             schemas: Some(vec![SchemaPattern::Exact(schema("switch@1")), SchemaPattern::Exact(schema("valve@1"))]),
+            ..Default::default()
         })
         .unwrap(),
     )

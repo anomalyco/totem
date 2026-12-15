@@ -37,6 +37,7 @@ async fn capture(bus: &EventBus, flow: wrath_core::ThingId, owner: &PrincipalId,
             name: id.to_string(),
             target: Some(GrantTarget::PathGlob(PathGlob::new("/helpers/**").unwrap())),
             schemas: Some(vec![SchemaPattern::Exact(switch())]),
+            ..Default::default()
         })
         .unwrap(),
         3_000,

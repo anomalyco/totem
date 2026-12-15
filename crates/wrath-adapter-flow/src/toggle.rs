@@ -59,7 +59,7 @@ const MAX_DEVICE_DEADLINE_MS: u64 = 30_000;
 /// [`MAX_DEVICE_DEADLINE_MS`] in seconds: the longest a toggle in flight holds its place.
 pub const MAX_DEVICE_DEADLINE_SECS: u64 = MAX_DEVICE_DEADLINE_MS / 1000;
 /// Families whose `on` field turns a device on and off, in the order they are preferred.
-const POWER_FAMILIES: [&str; 5] = ["switch", "outlet", "fan", "light", "power"];
+pub(crate) const POWER_FAMILIES: [&str; 5] = ["switch", "outlet", "fan", "light", "power"];
 
 /// `device.toggle.request@1`.
 pub fn device_toggle_request_schema_name() -> SchemaName {

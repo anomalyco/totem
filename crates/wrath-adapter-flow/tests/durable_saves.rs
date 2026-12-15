@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use wrath_adapter_flow::{
     FlowEngineAdapter, FlowEngineConfig, FlowSpec, RoutineStore, SceneSpec,
     flow_list_request_schema_name, flow_remove_request_schema_name,
-    flow_upsert_request_schema_name, scene_capture_request_schema_name,
+    flow_upsert_request_schema_name, scene_activate_request_schema_name, scene_capture_request_schema_name,
     scene_list_request_schema_name, scene_remove_request_schema_name,
     scene_rename_request_schema_name,
 };
@@ -88,6 +88,7 @@ async fn engine(initial: Vec<SceneSpec>) -> Engine {
         .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
         .with_store(Arc::clone(&store) as Arc<dyn RoutineStore>);
     let flows = Arc::new(FlowEngineAdapter::new(config).unwrap());
+    bus.grants().allow_acting_for_callers(flows.manifest().principal.clone());
     supervisor.start_root_adapter(Arc::clone(&flows) as Arc<dyn Adapter>).unwrap();
     flows.wait_ready().await.unwrap();
     Engine { bus, supervisor, flows, admin, store }
@@ -199,4 +200,120 @@ async fn restart_keeps_committed_scenes_and_does_not_restore_removed_ones() {
         engine.flows.wait_ready().await.unwrap();
     }).await.unwrap();
     assert_eq!(engine.scene_names().await, ["Dusk"]);
+}
+
+fn setting(path: &str, schema: &str, payload: Value) -> Value {
+    json!({"target_path": path, "schema": schema, "payload": payload})
+}
+
+fn good_night(entries: Vec<Value>) -> Value {
+    json!({"id": "good-night", "name": "Good Night", "entries": entries})
+}
+
+#[tokio::test]
+async fn declarative_scene_is_written_before_reply_and_applies_without_prior_reports() {
+    use wrath_core::{DeliveryClass, EventKind, Route, RouteFilter};
+    use wrath_adapter_sdk::schemas;
+
+    let engine = engine(vec![]).await;
+    let bus = &engine.bus;
+    let entries = vec![
+        setting("/home/living-room/lamp", "switch@1", json!({"on": false})),
+        setting("/home/bedroom/lamp", "brightness@1", json!({"level": 0.01})),
+    ];
+    for (entry, schema) in entries.iter().zip([schemas::switch_schema(), schemas::brightness_schema()]) {
+        let path = Path::new(entry["target_path"].as_str().unwrap()).unwrap();
+        bus.paths().register_owned(path, vec![schema.name.clone()], vec![schema.name.clone()], engine.admin.clone()).unwrap();
+        bus.schemas().register(schema).unwrap();
+    }
+    let requests = bus.subscribe(Route::new(
+        engine.admin.clone(), SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(PathGlob::new("/home/**").unwrap()), SchemaPattern::Any),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    let saved = engine.ask(scene_capture_request_schema_name(), good_night(entries.clone())).await;
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["entries"], 2);
+    assert_eq!(saved["devices"], 2);
+    assert_eq!(saved["scene"]["entries"][1]["payload"], entries[1]["payload"]);
+    assert_eq!(*engine.store.scenes.lock(), [("good-night".to_owned(), "Good Night".to_owned())]);
+
+    let answer = async {
+        let mut pending = entries;
+        while !pending.is_empty() {
+            let request = requests.recv().await.unwrap().event;
+            if !matches!(request.kind, EventKind::Request { .. }) {
+                continue;
+            }
+            let index = pending.iter().position(|e| e["target_path"] == request.path.as_str()).unwrap();
+            let entry = pending.remove(index);
+            assert_eq!(request.payload, entry["payload"]);
+            assert_eq!(request.schema.as_str(), entry["schema"]);
+            bus.emit(Event::response_to(&request, request.schema.clone(), request.payload.clone(),
+                engine.admin.clone(), Origin::Adapter)).unwrap();
+        }
+    };
+    let activate = engine.ask(scene_activate_request_schema_name(), json!({"id":"good-night"}));
+    let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(activate, answer)
+    }).await.unwrap();
+    assert_eq!(result["confirmed"], 2, "{result}");
+}
+
+#[tokio::test]
+async fn declarative_scene_refuses_unsafe_or_invalid_settings_as_a_whole() {
+    use wrath_core::{SafetyClass, Schema, SchemaName};
+
+    let engine = engine(vec![]).await;
+    let lamp = setting("/home/bedroom/lamp", "switch@1", json!({"on": false}));
+    for (path, kind, safety) in [
+        ("lamp", "switch@1", SafetyClass::Standard),
+        ("door", "lock@1", SafetyClass::Standard),
+        ("shade", "cover@1", SafetyClass::Standard),
+        ("sensor", "temperature@1", SafetyClass::Standard),
+        ("outlet", "outlet@1", SafetyClass::Critical),
+    ] {
+        let schema = SchemaName::parse(kind).unwrap();
+        engine.bus.schemas().register(Schema::new(schema.clone(), json!({})).with_safety(safety)).unwrap();
+        let path = Path::new(format!("/home/bedroom/{path}")).unwrap();
+        engine.bus.paths().register(path, vec![schema.clone()], vec![schema]).unwrap();
+    }
+    for entries in [
+        vec![], vec![lamp.clone(); wrath_adapter_flow::MAX_SCENE_ENTRIES + 1],
+        vec![lamp.clone(), setting("/home/bedroom/door", "lock@1", json!({"locked":false}))],
+        vec![lamp.clone(), setting("/home/bedroom/shade", "cover@1", json!({"position":1.0}))],
+        vec![setting("/home/bedroom/outlet", "outlet@1", json!({"on":true}))],
+        vec![setting("/home/bedroom/sensor", "temperature@1", json!({"celsius":21}))],
+        vec![setting("/home/bedroom/lamp", "switch@1", json!({"on":"no"}))],
+        vec![setting("/home/bedroom/lamp", "brightness@1", json!({"level":0.5}))],
+    ] {
+        let result = engine.ask(scene_capture_request_schema_name(), good_night(entries)).await;
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(result.get("scene").is_none());
+    }
+    let id = engine.bus.paths().resolve(&Path::new("/home/bedroom/lamp").unwrap()).unwrap();
+    engine.bus.protect_load(id, true).unwrap();
+    let result = engine.ask(scene_capture_request_schema_name(), good_night(vec![lamp])).await;
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(engine.scene_names().await.is_empty());
+}
+
+#[tokio::test]
+async fn declarative_scene_refuses_tainted_requests_and_missing_device_grants_without_paths() {
+    let engine = engine(vec![]).await;
+    let path = Path::new("/home/kitchen/lamp").unwrap();
+    let switch = wrath_adapter_sdk::schemas::switch();
+    engine.bus.schemas().register(wrath_adapter_sdk::schemas::switch_schema()).unwrap();
+    engine.bus.paths().register(path.clone(), vec![switch.clone()], vec![switch]).unwrap();
+    let payload = good_night(vec![setting(path.as_str(), "switch@1", json!({"on": true}))]);
+    let flow = Path::new("/adapters/flow").unwrap();
+    let request = Event::request(engine.bus.paths().resolve(&flow).unwrap(), flow,
+        scene_capture_request_schema_name(), payload.clone(), 2_000, engine.admin.clone(), Origin::ExternalUntrusted);
+    assert_eq!(engine.bus.request(request).await.unwrap().payload["ok"], false);
+    engine.bus.grants().add_grant(Grant::new(engine.admin.clone(), BusAction::Request,
+        GrantTarget::ExactPath(path.clone()), SchemaPattern::Any, GrantEffect::Deny, PrincipalId::root())).unwrap();
+    let result = engine.ask(scene_capture_request_schema_name(), payload).await;
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(!result.to_string().contains(path.as_str()));
+    assert!(engine.scene_names().await.is_empty());
 }

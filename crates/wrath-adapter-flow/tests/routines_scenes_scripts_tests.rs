@@ -960,6 +960,7 @@ async fn e2e_scene_capture_then_activate_restores_multi_thing_state() {
             name: "Movie Night".to_string(),
             target: None,
             schemas: None,
+            ..Default::default()
         })
         .unwrap(),
         3_000,
@@ -1101,6 +1102,7 @@ async fn e2e_scene_activate_reports_unresolved_entries_and_never_substitutes_a_t
                     name: "Movie Night".to_string(),
                     target: None,
                     schemas: None,
+                    ..Default::default()
                 })
                 .unwrap(),
                 3_000,
@@ -1309,6 +1311,7 @@ async fn e2e_scene_management_is_fail_closed_for_unauthorized_and_tainted_princi
                 name: "Movie Night".to_string(),
                 target: None,
                 schemas: None,
+                ..Default::default()
             })
             .unwrap(),
             3_000,
@@ -1926,6 +1929,7 @@ async fn e2e_scene_capture_with_an_invalid_id_does_not_wedge_the_management_loop
                 name: "Movie Night".to_string(),
                 target: None,
                 schemas: None,
+                ..Default::default()
             })
             .unwrap(),
             5_000,
@@ -2200,6 +2204,7 @@ async fn e2e_a_scene_captured_by_an_llm_manager_activates_with_llm_provenance() 
                     name: "Goodnight".to_string(),
                     target: Some(GrantTarget::PathGlob(pg("/sandbox/**"))),
                     schemas: None,
+                    ..Default::default()
                 })
                 .unwrap(),
                 5_000,
@@ -2313,6 +2318,7 @@ fn e2e_a_scoped_manager_cannot_overwrite_another_principals_scene() {
                     name: "Movie Night".to_string(),
                     target: Some(GrantTarget::PathGlob(pg("/sandbox/**"))),
                     schemas: None,
+                    ..Default::default()
                 })
                 .unwrap(),
                 5_000,

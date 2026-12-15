@@ -1105,7 +1105,20 @@ impl FlowEngineAdapter {
             .take(MAX_SCENE_CAPTURE_PATTERNS)
             .collect();
 
-        if let Err(msg) = self.authorize_scene_read(req, &target) {
+        if let Some(entries) = &parsed.entries {
+            if entries.is_empty() || entries.len() > MAX_SCENE_ENTRIES {
+                return fail(parsed.id, format!("Give the scene between 1 and {MAX_SCENE_ENTRIES} settings."));
+            }
+            if parsed.paths.is_some() || parsed.schemas.is_some() || parsed.target.is_some() {
+                return fail(parsed.id, "Choose either explicit settings or a live capture.".into());
+            }
+            let paths: Vec<_> = entries.iter().map(|e| e.target_path.clone()).collect();
+            if self.authorize_scene_paths(req, &paths).is_err()
+                || paths.into_iter().any(|path| self.authorize_scene_read(req, &GrantTarget::ExactPath(path)).is_err())
+            {
+                return fail(parsed.id, "This access cannot save those settings.".into());
+            }
+        } else if let Err(msg) = self.authorize_scene_read(req, &target) {
             return fail(parsed.id, msg);
         }
 
@@ -1149,52 +1162,59 @@ impl FlowEngineAdapter {
         if !ephemeral.is_empty() {
             engine.snapshot.send_modify(|s| Arc::make_mut(s).states.set_blocked_schemas(ephemeral));
         }
-        let allowed: std::collections::HashSet<&str> = known_schemas
-            .iter()
-            .map(|schema| schema.name.as_str())
-            .collect();
+        let explicit = parsed.entries.is_some();
+        let (mut entries, truncated, left_out, not_allowed) = if let Some(entries) = parsed.entries {
+            (entries, false, Vec::new(), 0)
+        } else {
+            let allowed: std::collections::HashSet<&str> = known_schemas
+                .iter()
+                .map(|schema| schema.name.as_str())
+                .collect();
 
-        let snapshot = engine.snapshot.borrow().clone();
-        let (mut entries, truncated) = snapshot.states.capture_with_truncation(
-            &target,
-            &schemas,
-            MAX_SCENE_ENTRIES,
-        );
-        // Fail closed: an entry whose schema is unknown or ephemeral never becomes part
-        // of a Scene, so a Scene can never republish live-only data.
-        entries.retain(|entry| allowed.contains(entry.schema.as_str()));
-        // A scene is saved from the devices in the hub now: a device removed since it last
-        // reported is not one of them, however recent its last report.
-        entries.retain(|entry| session.resolve_path(&entry.target_path).is_some());
-        // Drop anything outside the caller's policy instead of failing on the first
-        // uncovered path (which would echo that path back to the caller).
-        let before_policy = entries.len();
-        entries.retain(|entry| self.path_allowed_for_scene(req, &entry.target_path));
-        let not_allowed = before_policy - entries.len();
-        // Each device once, and no group put back over its own devices: see `settle_capture`.
-        let (entries, mut left_out) = scene::settle_capture(&snapshot.states, entries);
-        drop(snapshot);
-        // Only what a device takes back is kept: a reading it reports (a room's temperature,
-        // a blind's current tilt) would be refused on every activation.
-        let mut entries: Vec<SceneEntry> = entries
-            .into_iter()
-            .filter_map(|mut entry| match scene::settable_part(&entry.schema, &entry.payload) {
-                Some(payload) => {
-                    entry.payload = payload;
-                    Some(entry)
-                }
-                None => {
-                    let path = entry.target_path.as_str().to_owned();
-                    if !left_out.iter().any(|out| out.path == path) {
-                        left_out.push(scene::SceneLeftOut {
-                            path,
-                            reason: scene::LEFT_OUT_ONLY_READINGS.to_owned(),
-                        });
+            let snapshot = engine.snapshot.borrow().clone();
+            let (mut entries, truncated) = snapshot.states.capture_with_truncation(
+                &target,
+                &schemas,
+                parsed.paths.as_ref(),
+                MAX_SCENE_ENTRIES,
+            );
+            // Fail closed: an entry whose schema is unknown or ephemeral never becomes part
+            // of a Scene, so a Scene can never republish live-only data.
+            entries.retain(|entry| allowed.contains(entry.schema.as_str()));
+            // A scene is saved from the devices in the hub now: a device removed since it last
+            // reported is not one of them, however recent its last report.
+            entries.retain(|entry| session.resolve_path(&entry.target_path).is_some());
+            // Drop anything outside the caller's policy instead of failing on the first
+            // uncovered path (which would echo that path back to the caller).
+            let before_policy = entries.len();
+            entries.retain(|entry| self.path_allowed_for_scene(req, &entry.target_path));
+            let not_allowed = before_policy - entries.len();
+            // Each device once, and no group put back over its own devices: see `settle_capture`.
+            let (entries, mut left_out) = scene::settle_capture(&snapshot.states, entries);
+            drop(snapshot);
+            // Only what a device takes back is kept: a reading it reports (a room's temperature,
+            // a blind's current tilt) would be refused on every activation.
+            let entries: Vec<SceneEntry> = entries
+                .into_iter()
+                .filter_map(|mut entry| match scene::settable_part(&entry.schema, &entry.payload) {
+                    Some(payload) => {
+                        entry.payload = payload;
+                        Some(entry)
                     }
-                    None
-                }
-            })
-            .collect();
+                    None => {
+                        let path = entry.target_path.as_str().to_owned();
+                        if !left_out.iter().any(|out| out.path == path) {
+                            left_out.push(scene::SceneLeftOut {
+                                path,
+                                reason: scene::LEFT_OUT_ONLY_READINGS.to_owned(),
+                            });
+                        }
+                        None
+                    }
+                })
+                .collect();
+            (entries, truncated, left_out, not_allowed)
+        };
         for entry in entries.iter_mut() {
             // The capturing request's provenance travels with every captured entry.
             entry.provenance = entry.provenance.merge_parent(&req.provenance);
@@ -1208,6 +1228,11 @@ impl FlowEngineAdapter {
             captured_by: Some(req.emitter.clone()),
             capture_provenance: req.provenance,
         };
+        if explicit {
+            if let Err(message) = self.check_scene_settings(ctx, &session, req, &scene, &known_schemas) {
+                return fail(parsed.id, message.into());
+            }
+        }
         if let Err(msg) = Arc::make_mut(&mut store).upsert(scene.clone()) {
             return fail(parsed.id, msg);
         }
@@ -1227,6 +1252,62 @@ impl FlowEngineAdapter {
             left_out,
             not_allowed,
         }
+    }
+
+    /// Preview the actual activation requests as the caller, without issuing any.
+    /// An inaccessible target and a missing one give the same path-free answer.
+    fn check_scene_settings(
+        &self,
+        ctx: &AdapterContext,
+        session: &PrincipalSession,
+        req: &Event,
+        scene: &SceneSpec,
+        schemas: &[wrath_adapter_sdk::wrath_core::Schema],
+    ) -> Result<(), &'static str> {
+        use wrath_adapter_sdk::schemas::PROTECTED_DEVICE_KINDS;
+        use wrath_adapter_sdk::wrath_core::safety::{ActionGate, HazardClass, PolicyRefusal};
+
+        const REFUSED: &str = "This scene includes a device or setting that this access cannot use.";
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in &scene.entries {
+            if !entry.valid_setting() {
+                return Err("A setting is invalid. Use on, off, brightness, color or color temperature.");
+            }
+            if !seen.insert((&entry.target_path, &entry.schema)) {
+                return Err("Give each device just one value for each setting.");
+            }
+            if entry.provenance.tainted_by_external || entry.provenance.llm_derived {
+                return Err(REFUSED);
+            }
+        }
+        let plan = build_scene_activation_events(
+            scene, req, ctx.principal(), &|path| session.resolve_path(path), &[], DEFAULT_SCENE_DEADLINE_MS,
+        );
+        if plan.events.len() != scene.entries.len() {
+            return Err(REFUSED);
+        }
+        for event in plan.events {
+            let record = session.thing_record(event.thing_id).ok_or(REFUSED)?;
+            if !self.config.scene_capture_target.matches(event.thing_id, &event.path)
+                || (!self.config.scene_capture_schemas.is_empty()
+                    && !self.config.scene_capture_schemas.iter().any(|p| p.matches(&event.schema)))
+                || !record.schemas_accepted.contains(&event.schema)
+                || !schemas.iter().any(|s| s.name == event.schema && !s.ephemeral)
+                || record.schemas_accepted.iter().chain(&record.schemas_emitted).any(|s| {
+                    PROTECTED_DEVICE_KINDS.contains(&s.family().split('.').next().unwrap_or_default())
+                })
+            {
+                return Err(REFUSED);
+            }
+            let preview = ctx.preview_for_caller(event).map_err(|_| REFUSED)?;
+            // A mounted device can be offline today. NoRoute is only set after Allow.
+            if preview.hazard != HazardClass::Normal
+                || !matches!(preview.gate, ActionGate::Allow | ActionGate::Refuse { refusal: PolicyRefusal::NoRoute })
+            {
+                return Err(REFUSED);
+            }
+        }
+        Ok(())
     }
 
     /// Authorizes and resolves a `scene.activate.request@1`, returning the Scene to

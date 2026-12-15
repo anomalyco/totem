@@ -513,6 +513,7 @@ async fn a_routine_activates_a_scene_by_reference_and_a_rename_keeps_it() {
                 name: "Movie night".into(),
                 target: Some(GrantTarget::PathGlob(PathGlob::new("/home/den/**").unwrap())),
                 schemas: None,
+                ..Default::default()
             })
             .unwrap(),
             &root,
@@ -557,6 +558,7 @@ async fn a_routine_activates_a_scene_by_reference_and_a_rename_keeps_it() {
                 name: "Film night".into(),
                 target: Some(GrantTarget::PathGlob(PathGlob::new("/home/den/**").unwrap())),
                 schemas: None,
+                ..Default::default()
             })
             .unwrap(),
             &root,
@@ -766,6 +768,7 @@ async fn a_routine_cannot_unlock_without_approval_whichever_way_it_runs() {
                 name: "Welcome".into(),
                 target: Some(GrantTarget::ExactPath(p("/home/entry/front"))),
                 schemas: None,
+                ..Default::default()
             })
             .unwrap(),
             &PrincipalId::root(),
