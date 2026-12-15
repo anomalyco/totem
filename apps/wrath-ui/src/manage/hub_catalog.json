@@ -425,11 +425,85 @@
    "category": "other",
    "summary": "Send notifications to your phone.",
    "connection": "local",
-   "add": "config_file",
+   "add": "form",
    "state": "not_added",
-   "allowed": false,
-   "blocked_reason": "Notifications need a service and its sign-in chosen for each channel, so they are set up in the hub's wrath.toml file. Its guide shows how.",
-   "fields": [],
+   "allowed": true,
+   "fields": [
+    {
+     "key": "channels",
+     "label": "Channels",
+     "kind": "group",
+     "required": true,
+     "help": "The first channel receives alerts by default.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "For example, Door alerts.",
+       "default": null
+      },
+      {
+       "key": "kind",
+       "label": "Service",
+       "kind": "select",
+       "required": true,
+       "help": "Choose how to deliver alerts.",
+       "default": "ntfy",
+       "options": [
+        {
+         "value": "ntfy",
+         "label": "ntfy"
+        },
+        {
+         "value": "webhook",
+         "label": "Signed webhook"
+        }
+       ]
+      },
+      {
+       "key": "url",
+       "label": "Local URL",
+       "kind": "text",
+       "required": true,
+       "help": "Enter an HTTP or HTTPS address on your home network without sign-in details. HTTP is unencrypted.",
+       "default": null
+      },
+      {
+       "key": "topic",
+       "label": "Topic",
+       "kind": "text",
+       "required": true,
+       "help": "Enter the ntfy topic to publish to.",
+       "default": null,
+       "only_when": {
+        "field": "kind",
+        "value": "ntfy"
+       }
+      },
+      {
+       "key": "secret",
+       "label": "Token or signing key",
+       "kind": "secret",
+       "required": false,
+       "help": "Required for a webhook. Optional for ntfy. Saved in the hub's vault.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another channel"
+    },
+    {
+     "key": "allowed_cidrs",
+     "label": "Allowed networks",
+     "kind": "text",
+     "required": false,
+     "help": "Optional. Enter local ranges separated by commas, like 192.168.1.0/24. Leave blank to use the channel addresses.",
+     "default": null
+    }
+   ],
    "steps": []
   },
   {
@@ -438,11 +512,99 @@
    "category": "sensors",
    "summary": "Who is home, from phones and webhooks.",
    "connection": "local",
-   "add": "config_file",
+   "add": "form",
    "state": "not_added",
-   "allowed": false,
-   "blocked_reason": "Presence needs the people in your home and the places to watch, so it is set up in the hub's wrath.toml file. Its guide shows how.",
-   "fields": [],
+   "allowed": true,
+   "fields": [
+    {
+     "key": "people",
+     "label": "People",
+     "kind": "group",
+     "required": true,
+     "help": "Add the people you want to track.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "Give each person a different name.",
+       "default": null
+      },
+      {
+       "key": "wifi_macs",
+       "label": "Wi-Fi address",
+       "kind": "text",
+       "required": false,
+       "help": "Optional. With UniFi, enter one phone's MAC address, like 00:11:22:33:44:55.",
+       "default": null
+      },
+      {
+       "key": "webhook_secret",
+       "label": "Webhook key",
+       "kind": "secret",
+       "required": false,
+       "help": "Optional. Use a unique signing key of at least 32 bytes. Saved in the hub's vault.",
+       "default": null
+      }
+     ],
+     "max_items": 64,
+     "add_label": "Add another person"
+    },
+    {
+     "key": "webhook_bind",
+     "label": "Webhook address",
+     "kind": "text",
+     "required": false,
+     "help": "Optional. Enter the hub's local address and port, like 192.168.1.20:8799, to receive signed updates.",
+     "default": null
+    },
+    {
+     "key": "zones",
+     "label": "Places",
+     "kind": "group",
+     "required": false,
+     "help": "Choose where to check for arrivals and departures.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "For example, Home.",
+       "default": null
+      },
+      {
+       "key": "latitude",
+       "label": "Latitude",
+       "kind": "number",
+       "required": true,
+       "help": "Latitude of this place, in degrees.",
+       "default": null
+      },
+      {
+       "key": "longitude",
+       "label": "Longitude",
+       "kind": "number",
+       "required": true,
+       "help": "Longitude of this place, in degrees.",
+       "default": null
+      },
+      {
+       "key": "radius_m",
+       "label": "Radius",
+       "kind": "number",
+       "required": false,
+       "help": "Distance from the centre in metres.",
+       "default": 100
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another place"
+    }
+   ],
    "steps": []
   },
   {
@@ -451,11 +613,105 @@
    "category": "energy",
    "summary": "Energy use and prices.",
    "connection": "local",
-   "add": "config_file",
+   "add": "form",
    "state": "not_added",
-   "allowed": false,
-   "blocked_reason": "Energy needs to know which devices measure what, so it is set up in the hub's wrath.toml file. Its guide shows how.",
-   "fields": [],
+   "allowed": true,
+   "fields": [
+    {
+     "key": "currency",
+     "label": "Currency",
+     "kind": "text",
+     "required": false,
+     "help": "Three letters, like USD or EUR.",
+     "default": "USD"
+    },
+    {
+     "key": "import_rate_per_kwh",
+     "label": "Import price per kWh",
+     "kind": "number",
+     "required": false,
+     "help": "What you pay for electricity.",
+     "default": 0.15
+    },
+    {
+     "key": "export_rate_per_kwh",
+     "label": "Export price per kWh",
+     "kind": "number",
+     "required": false,
+     "help": "What you earn for electricity you send back.",
+     "default": 0.05
+    },
+    {
+     "key": "price_source",
+     "label": "Live prices",
+     "kind": "text",
+     "required": false,
+     "help": "Optional. Enter the source of your prices, like /prices/day.",
+     "default": null
+    },
+    {
+     "key": "bindings",
+     "label": "Meters",
+     "kind": "group",
+     "required": true,
+     "help": "Choose what each meter measures.",
+     "default": null,
+     "fields": [
+      {
+       "key": "glob",
+       "label": "Meter",
+       "kind": "text",
+       "required": true,
+       "help": "For example, /home/grid or /home/solar/**.",
+       "default": null
+      },
+      {
+       "key": "role",
+       "label": "Reading",
+       "kind": "select",
+       "required": true,
+       "help": "How to count this meter.",
+       "default": "grid_import",
+       "options": [
+        {
+         "value": "grid_import",
+         "label": "Grid import"
+        },
+        {
+         "value": "grid_export",
+         "label": "Grid export"
+        },
+        {
+         "value": "grid_net",
+         "label": "Net grid use"
+        },
+        {
+         "value": "solar",
+         "label": "Solar production"
+        },
+        {
+         "value": "battery_charge",
+         "label": "Battery charge"
+        },
+        {
+         "value": "battery_discharge",
+         "label": "Battery discharge"
+        },
+        {
+         "value": "battery_net",
+         "label": "Net battery use"
+        },
+        {
+         "value": "ev_charger",
+         "label": "EV charger"
+        }
+       ]
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another meter"
+    }
+   ],
    "steps": []
   },
   {
@@ -1747,11 +2003,211 @@
    "category": "security",
    "summary": "A home alarm with codes and sirens.",
    "connection": "local",
-   "add": "config_file",
+   "add": "form",
    "state": "not_added",
-   "allowed": false,
-   "blocked_reason": "An alarm needs its sensors, codes and sirens chosen one by one, so it is set up in the hub's wrath.toml file. Its guide shows how.",
-   "fields": [],
+   "allowed": true,
+   "fields": [
+    {
+     "key": "users",
+     "label": "Users",
+     "kind": "group",
+     "required": true,
+     "help": "Give each person their own PIN.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "Who uses this PIN.",
+       "default": null
+      },
+      {
+       "key": "pin",
+       "label": "PIN",
+       "kind": "secret",
+       "required": true,
+       "help": "Use 4 to 32 characters without spaces. Saved in the hub's vault.",
+       "default": null
+      },
+      {
+       "key": "can_arm",
+       "label": "Can arm",
+       "kind": "toggle",
+       "required": false,
+       "help": "Allow this PIN to arm the panel.",
+       "default": true
+      },
+      {
+       "key": "can_disarm",
+       "label": "Can disarm",
+       "kind": "toggle",
+       "required": false,
+       "help": "Allow this PIN to disarm or silence the panel.",
+       "default": true
+      },
+      {
+       "key": "can_panic",
+       "label": "Can trigger panic",
+       "kind": "toggle",
+       "required": false,
+       "help": "Allow this PIN to trigger the panic alarm.",
+       "default": true
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another user"
+    },
+    {
+     "key": "sensors",
+     "label": "Sensors",
+     "kind": "group",
+     "required": false,
+     "help": "Choose which sensors the panel watches.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "For example, Front door.",
+       "default": null
+      },
+      {
+       "key": "path",
+       "label": "Sensor",
+       "kind": "text",
+       "required": true,
+       "help": "Enter the sensor address, like /home/door.",
+       "default": null
+      },
+      {
+       "key": "kind",
+       "label": "Reading",
+       "kind": "select",
+       "required": true,
+       "help": "What this sensor reports.",
+       "default": "contact",
+       "options": [
+        {
+         "value": "contact",
+         "label": "Contact"
+        },
+        {
+         "value": "motion",
+         "label": "Motion"
+        },
+        {
+         "value": "occupancy",
+         "label": "Occupancy"
+        },
+        {
+         "value": "smoke",
+         "label": "Smoke"
+        },
+        {
+         "value": "leak",
+         "label": "Leak"
+        },
+        {
+         "value": "co",
+         "label": "Carbon monoxide"
+        }
+       ]
+      },
+      {
+       "key": "zone",
+       "label": "Zone",
+       "kind": "select",
+       "required": true,
+       "help": "Choose 24-hour safety for smoke, leaks and carbon monoxide.",
+       "default": "perimeter",
+       "options": [
+        {
+         "value": "perimeter",
+         "label": "Perimeter"
+        },
+        {
+         "value": "interior",
+         "label": "Interior"
+        },
+        {
+         "value": "twenty_four_hour_safety",
+         "label": "24-hour safety"
+        }
+       ]
+      },
+      {
+       "key": "invert",
+       "label": "Reverse reading",
+       "kind": "toggle",
+       "required": false,
+       "help": "Turn on if the contact reports open when closed.",
+       "default": false
+      }
+     ],
+     "max_items": 128,
+     "add_label": "Add another sensor"
+    },
+    {
+     "key": "exit_secs",
+     "label": "Exit delay",
+     "kind": "number",
+     "required": false,
+     "help": "Seconds to leave after arming.",
+     "default": 0
+    },
+    {
+     "key": "entry_secs",
+     "label": "Entry delay",
+     "kind": "number",
+     "required": false,
+     "help": "Seconds to disarm after entering.",
+     "default": 0
+    },
+    {
+     "key": "max_failures",
+     "label": "Failed attempts",
+     "kind": "number",
+     "required": false,
+     "help": "Wrong PINs allowed before a lockout.",
+     "default": 5
+    },
+    {
+     "key": "lockout_secs",
+     "label": "Lockout time",
+     "kind": "number",
+     "required": false,
+     "help": "Seconds before another attempt.",
+     "default": 300
+    },
+    {
+     "key": "require_pin_to_arm",
+     "label": "Require PIN to arm",
+     "kind": "toggle",
+     "required": false,
+     "help": "Ask for a PIN when arming.",
+     "default": false
+    },
+    {
+     "key": "require_pin_to_disarm",
+     "label": "Require PIN to disarm",
+     "kind": "toggle",
+     "required": false,
+     "help": "Ask for a PIN to disarm, bypass or silence.",
+     "default": false
+    },
+    {
+     "key": "require_pin_to_panic",
+     "label": "Require PIN for panic",
+     "kind": "toggle",
+     "required": false,
+     "help": "Ask for a PIN to trigger the panic alarm.",
+     "default": false
+    }
+   ],
    "steps": []
   },
   {

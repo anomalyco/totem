@@ -662,9 +662,8 @@ fn reject_plaintext_camera_passwords(root: &toml::Value) -> Result<(), ConfigErr
 /// Rejects literal per-person presence webhook secrets.
 ///
 /// `presence.webhook_secrets` is a table of named HMAC keys, so the generic
-/// typed-path check cannot enumerate it. Every non-empty value MUST be a strict
-/// `${ENV_VAR}` placeholder; a literal key or a `secret://` handle is refused
-/// here because a raw shared secret in the file is unrecoverable from history.
+/// typed-path check cannot enumerate it. Accept environment placeholders and
+/// vault names scoped to Presence, never literal signing keys.
 fn reject_plaintext_presence_webhook_secrets(root: &toml::Value) -> Result<(), ConfigError> {
     let Some(value) = lookup_path(root, &["presence", "webhook_secrets"]) else {
         return Ok(());
@@ -687,7 +686,10 @@ fn reject_plaintext_presence_webhook_secrets(root: &toml::Value) -> Result<(), C
         if trimmed.is_empty() {
             continue;
         }
-        if !is_strict_env_placeholder(trimmed) {
+        let handle = trimmed.strip_prefix(SECRET_REFERENCE_PREFIX)
+            .map(|name| name.strip_prefix("adapters/presence/").unwrap_or(name))
+            .is_some_and(wrath_adapter_vault::is_valid_secret_name);
+        if !is_strict_env_placeholder(trimmed) && !handle {
             return Err(ConfigError::PlaintextSecretInConfig { field });
         }
     }
@@ -1823,6 +1825,28 @@ max_active_candidates = 128
                             "presence zone '{}' radius_m ({}) must be a finite value greater than zero",
                             zone.name, zone.radius_m
                         )));
+                    }
+                }
+                let unifi = self.unifi.as_ref().filter(|section| section.enabled);
+                let clients = unifi.map_or(&[][..], |section| section.tracked_clients.as_slice());
+                let mut macs = HashSet::new();
+                if clients.len() + presence.wifi_macs.len() > wrath_adapter_unifi::MAX_TRACKED_CLIENTS {
+                    return Err(ConfigError::Validation("too many tracked Wi-Fi clients".into()));
+                }
+                for (person, raw) in &presence.wifi_macs {
+                    let mac = wrath_adapter_unifi::MacAddress::parse(raw).map_err(|_| {
+                        ConfigError::Validation("presence.wifi_macs needs a MAC address".into())
+                    })?;
+                    if !presence.people.contains(person)
+                        || !wrath_adapter_presence::is_valid_person_slug(person)
+                        || !macs.insert(mac)
+                        || clients.iter().any(|client| {
+                            client.person.trim() == person || wrath_adapter_unifi::MacAddress::parse(&client.mac).ok() == Some(mac)
+                        })
+                    {
+                        return Err(ConfigError::Validation(
+                            "Use one Wi-Fi address per tracked person across Presence and UniFi.".into(),
+                        ));
                     }
                 }
                 if presence.webhook_bind.is_some() && presence.webhook_secrets.is_empty() {
@@ -6194,7 +6218,9 @@ pub struct PresenceSection {
     pub zones: Vec<PresenceZoneConfig>,
     /// Optional local bind address for the signed webhook.
     pub webhook_bind: Option<SocketAddr>,
-    /// Per-person HMAC secrets. Every value must be an `${ENV_VAR}` placeholder.
+    /// One UniFi client MAC address per person slug.
+    pub wifi_macs: std::collections::BTreeMap<String, String>,
+    /// Per-person HMAC secrets: environment placeholders or Presence vault handles.
     pub webhook_secrets: std::collections::BTreeMap<String, String>,
 }
 
@@ -6207,6 +6233,7 @@ impl Default for PresenceSection {
             clock_glob: Some("/adapters/clock/**".to_string()),
             zones: Vec::new(),
             webhook_bind: None,
+            wifi_macs: std::collections::BTreeMap::new(),
             webhook_secrets: std::collections::BTreeMap::new(),
         }
     }
@@ -6226,6 +6253,7 @@ impl fmt::Debug for PresenceSection {
             .field("clock_glob", &self.clock_glob)
             .field("zones", &self.zones)
             .field("webhook_bind", &self.webhook_bind)
+            .field("wifi_macs", &self.wifi_macs.keys())
             .field("webhook_secrets", &redacted)
             .finish()
     }

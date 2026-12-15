@@ -99,6 +99,10 @@ macro_rules! single_sections {
 }
 
 single_sections! {
+    "alarm" => alarm,
+    "energy" => energy,
+    "notify" => notify,
+    "presence" => presence,
     "weather" => weather,
     "sun" => sun,
     "adaptive_lighting" => adaptive_lighting,

@@ -1197,7 +1197,7 @@ impl AdminActor {
         // listed, and a turned-off integration lists nothing. The devices that stay (renamed
         // or not: a rename keeps a device's id) mount again with the same ids when it starts.
         self.runtime.retire_things(id);
-        self.runtime.swap_config(candidate);
+        self.runtime.swap_config(candidate).await;
         Arc::make_mut(&mut self.books).managed.insert(
             id.to_string(),
             ManagedEntry {
@@ -1494,7 +1494,7 @@ impl AdminActor {
                 }
             }
         }
-        self.runtime.swap_config(managed::without_section(&config, id));
+        self.runtime.swap_config(managed::without_section(&config, id)).await;
         Arc::make_mut(&mut self.books).managed.remove(id);
         self.publish();
         self.runtime.forget(id).await;

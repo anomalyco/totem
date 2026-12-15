@@ -4,9 +4,9 @@ Every built-in integration, with what it connects, how to add it, and a working 
 example. Addresses like `192.168.1.11` are placeholders for your own network.
 
 Most integrations can be added from **Settings > Integrations** in the app or with
-`wrath integrations add <id>` (run `wrath integrations available <id>` to list fields): 39 are
-added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 12
-need settings better kept in `wrath.toml`, such as rules, people, or a cloud sign-in. Any
+`wrath integrations add <id>` (run `wrath integrations available <id>` to list fields): 43 are
+added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 8
+need settings in `wrath.toml`, such as rules or a cloud sign-in. Any
 integration can also be configured in `wrath.toml` (see
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file)).
 
@@ -49,18 +49,18 @@ checks this table against the hub's own list.
 | [Google Nest](#google-nest) | `nest` | Climate | Config file | Simulated devices |
 | [Heating and cooling](#heating-and-cooling) | `hvac` | Climate | Form | Simulated devices |
 | [Battery backup (UPS)](#battery-backup-ups) | `ups` | Energy | Form | Simulated devices |
-| [Energy](#energy) | `energy` | Energy | Config file | Simulated devices |
+| [Energy](#energy) | `energy` | Energy | Form | Simulated devices |
 | [EV chargers](#ev-chargers) | `ev` | Energy | Form | Simulated devices |
 | [Power estimates](#power-estimates) | `powercalc` | Energy | Config file | Simulated devices |
 | [Solar and smart meters](#solar-and-smart-meters) | `solar` | Energy | Form | Simulated devices |
-| [Alarm panel](#alarm-panel) | `alarm` | Security | Config file | Simulated devices |
+| [Alarm panel](#alarm-panel) | `alarm` | Security | Form | Simulated devices |
 | [Cameras](#cameras) | `camera` | Security | Form | Simulated devices |
 | [Frigate cameras](#frigate-cameras) | `frigate` | Security | Form | Simulated devices |
 | [Genie Aladdin Connect](#genie-aladdin-connect) | `aladdin` | Security | Config file | Simulated devices |
 | [UniFi](#unifi) | `unifi` | Security | Form | Simulated devices |
 | [Bluetooth sensors](#bluetooth-sensors) | `ble` | Sensors | Form | Simulated devices |
 | [ESPHome](#esphome) | `esphome` | Sensors | Form | Simulated devices |
-| [Presence](#presence) | `presence` | Sensors | Config file | Simulated devices |
+| [Presence](#presence) | `presence` | Sensors | Form | Simulated devices |
 | [Room presence](#room-presence) | `room_presence` | Sensors | Config file | Simulated devices |
 | [Weather](#weather) | `weather` | Sensors | Form | Real equipment |
 | [Apple TV](#apple-tv) | `appletv` | Media | Form | Simulated devices |
@@ -72,7 +72,7 @@ checks this table against the hub's own list.
 | [Calendar](#calendar) | `calendar` | Other | Form | Simulated devices |
 | [Helpers](#helpers) | `helpers` | Other | Form | Simulated devices |
 | [Irrigation](#irrigation) | `irrigation` | Other | Form | Simulated devices |
-| [Notifications](#notifications) | `notify` | Other | Config file | Simulated devices |
+| [Notifications](#notifications) | `notify` | Other | Form | Simulated devices |
 | [Robot vacuums](#robot-vacuums) | `vacuum` | Other | Form | Simulated devices |
 | [Schedules](#schedules) | `scheduler` | Other | Config file | Simulated devices |
 | [Sunrise and sunset](#sunrise-and-sunset) | `sun` | Other | Form | Real equipment |
@@ -1171,7 +1171,8 @@ allowed_cidrs = ["192.168.1.98/32"]
 `[energy]`. Adds up power and energy readings from your meters and works out cost with your
 prices. It reads what other integrations report and talks to no device.
 
-**Add it:** in the configuration file, as below. Energy needs to know which devices measure what.
+**Add it:** in **Settings > Integrations > Energy**, assign each meter a role and enter
+your currency and import and export prices per kWh. A live price source is optional.
 
 **You need:** at least one integration that reports power or energy, and your electricity
 prices.
@@ -1285,14 +1286,14 @@ allowed_cidrs = ["192.168.1.50/32"]
 `[alarm]`. A security alarm run by the hub: it watches your door, window and motion sensors and
 sounds sirens when it is armed and something opens.
 
-**Add it:** in the configuration file, as below. An alarm needs its sensors, codes and sirens
-chosen one by one.
+**Add it:** in **Settings > Integrations > Alarm panel**, add users and sensors, then choose
+which actions require a PIN, the entry and exit delays, and the lockout after failed attempts.
+The hub saves PINs in the vault. To connect sirens or notification targets, use the file below.
 
 **You need:** sensors from another integration, and a PIN for each person, saved in the vault.
 
 **Devices that appear:** an alarm panel with Away, Home, Night and Disarmed, exit and entry
-delays, and a keypad in the app. Arming, disarming and panic need a PIN, and wrong PINs lock the
-keypad for a while.
+delays, and a keypad in the app. Turn on **Require PIN to disarm** to protect disarming.
 
 ```toml
 [alarm]
@@ -1664,8 +1665,10 @@ initial_players = ["living-room"]
 
 `[presence]`. Works out who is home from phone locations and other presence readings.
 
-**Add it:** in the configuration file, as below. Presence needs the people in your home and the
-places to watch.
+**Add it:** in **Settings > Integrations > Presence**, add people and places. With UniFi,
+enter one phone's Wi-Fi MAC address per person to track it on your network. For signed
+location updates, enter the hub's local listening address and a key of at least 32 bytes
+per phone. The hub saves each key in the vault.
 
 **You need:** the people to track and your home's location. Phones can report their location
 to the hub through a signed web address (`webhook_bind` and one secret per person).
@@ -1689,7 +1692,8 @@ radius_m = 150.0
 | `people` | none | Short names for the people to track. |
 | `zones` | none | Places with a `name`, `lat`, `lon` and `radius_m`. |
 | `webhook_bind` | none | Where the hub listens for phone reports, like `"0.0.0.0:8799"`. |
-| `webhook_secrets` | none | One `"${VARIABLE}"` secret per person, like `sam = "${WRATH_SAM_SECRET}"`. Needed with `webhook_bind`. |
+| `webhook_secrets` | none | One key per person, like `sam = "${WRATH_SAM_SECRET}"` or `sam = "secret://phone-key"`. Needed with `webhook_bind`. |
+| `wifi_macs` | none | One UniFi client per person, like `sam = "00:11:22:33:44:55"`. |
 
 ### Room presence
 
@@ -2128,10 +2132,12 @@ allowed_cidrs = ["127.0.0.1/32"]
 
 `[notify]`. Sends notifications to your phone through ntfy, Pushover or a signed web request.
 
-**Add it:** in the configuration file, as below. Notifications need a service and its sign-in
-chosen for each channel.
+**Add it:** in **Settings > Integrations > Notifications**, add a local ntfy server and topic
+or a webhook URL and HMAC signing key. The first channel is the default. The hub saves keys
+and optional ntfy tokens in the vault. Use HTTPS to protect messages and tokens in transit.
 
-**You need:** an ntfy server and topic (your own, or a public one), or a Pushover account.
+**You need:** a receiver on your home network. You can restrict delivery to smaller local
+network ranges. For Pushover or a public ntfy server, use the configuration file.
 
 **Devices that appear:** a notification target per channel, for routines and the alarm.
 

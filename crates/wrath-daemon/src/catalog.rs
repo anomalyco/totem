@@ -20,6 +20,8 @@
 //! - [`secret_target`] / [`secret_value`]: where and how a typed secret is sealed.
 //! - [`values_from_config`]: the reverse, for the settings screen (never a secret).
 
+mod household;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
@@ -106,6 +108,8 @@ pub struct FieldSpec {
     pub kind: FieldKind,
     pub required: bool,
     pub help: &'static str,
+    /// Prefill for text.
+    pub default_text: Option<&'static str>,
     /// Prefill for numbers.
     pub default_number: Option<f64>,
     /// Prefill for toggles.
@@ -145,6 +149,7 @@ impl FieldSpec {
             kind,
             required: false,
             help,
+            default_text: None,
             default_number: None,
             default_toggle: None,
             range: None,
@@ -223,6 +228,7 @@ impl FieldSpec {
             }
         });
         let default = match self.kind {
+            FieldKind::Text => self.default_text.map(Value::from),
             FieldKind::Number => self.default_number.map(number_value),
             FieldKind::Toggle => self.default_toggle.map(Value::Bool),
             FieldKind::Select => options
@@ -243,6 +249,12 @@ impl FieldSpec {
             fields: group.then(|| self.items.iter().map(|item| item.form_field_with(serial_ports)).collect()),
             max_items: group.then_some(self.max_items),
             add_label: group.then(|| match self.key {
+                "users" => "Add another user".to_string(),
+                "sensors" => "Add another sensor".to_string(),
+                "channels" => "Add another channel".to_string(),
+                "people" => "Add another person".to_string(),
+                "zones" => "Add another place".to_string(),
+                "bindings" => "Add another meter".to_string(),
                 "rooms" => "Add another room".to_string(),
                 "exclude" => "Add another exclusion".to_string(),
                 _ => ADD_ANOTHER_LABEL.to_string(),
@@ -1132,6 +1144,10 @@ pub fn spec(id: &str) -> Option<Spec> {
         reason: config_file_reason(id),
     };
     let (engine, fields, steps): (Engine, &'static [FieldSpec], &'static [StepSpec]) = match id {
+        "alarm" => (Engine::Generic, household::ALARM, &[]),
+        "energy" => (Engine::Generic, household::ENERGY, &[]),
+        "notify" => (Engine::Generic, household::NOTIFY, &[]),
+        "presence" => (Engine::Generic, household::PRESENCE, &[]),
         "weather" | "sun" => (Engine::Generic, LOCATION_FIELDS, &[]),
         "zwave" => (Engine::Generic, ZWAVE_FIELDS, &[]),
         "zigbee" => (Engine::Generic, ZIGBEE_FIELDS, &[]),
@@ -1190,11 +1206,7 @@ fn config_file_reason(id: &str) -> &'static str {
         "nest" => NEEDS_CLOUD_SIGN_IN_MESSAGE,
         "aladdin" => ALADDIN_SIGN_IN_MESSAGE,
         "http" => "Webhooks and web polling are built from your own rules for each address, so they are set up in the hub's wrath.toml file. Its guide shows how.",
-        "notify" => "Notifications need a service and its sign-in chosen for each channel, so they are set up in the hub's wrath.toml file. Its guide shows how.",
-        "presence" => "Presence needs the people in your home and the places to watch, so it is set up in the hub's wrath.toml file. Its guide shows how.",
-        "energy" => "Energy needs to know which devices measure what, so it is set up in the hub's wrath.toml file. Its guide shows how.",
         "voice" => "Voice control needs speech services and a list of what it may control, so it is set up in the hub's wrath.toml file. Its guide shows how.",
-        "alarm" => "An alarm needs its sensors, codes and sirens chosen one by one, so it is set up in the hub's wrath.toml file. Its guide shows how.",
         "powercalc" => "Power estimates need a model for each device, so they are set up in the hub's wrath.toml file. Its guide shows how.",
         "scheduler" => "Schedules are made of your own times and days, so they are set up in the hub's wrath.toml file. Its guide shows how.",
         "room_presence" => "Room presence needs each Bluetooth scanner placed and measured in its room, so it is set up in the hub's wrath.toml file. Its guide shows how.",
@@ -1416,6 +1428,7 @@ pub fn validate_values(
         check_field(field, sent, current.get(field.key), saved_secrets, ctx, field.key, &mut out)?;
     }
     check_needs(spec.fields, |key| key.to_string(), saved_secrets, &out).map_err(|field| FieldError::invalid(field, PASSWORD_NEEDS_USER_MESSAGE))?;
+    household::check(spec.id, &mut out, current, saved_secrets, ctx)?;
     Ok(out)
 }
 
@@ -1931,6 +1944,12 @@ fn check_secret(field: &FieldSpec, value: &Value) -> Result<Zeroizing<String>, F
             format!("The {} is too long or has characters the hub can't use.", in_sentence(field.label)),
         ));
     }
+    if field.key == "pin" && wrath_adapter_alarm::PinInput::new(text).is_err() {
+        return Err(FieldError::invalid(field.key, "Enter 4 to 32 characters without spaces."));
+    }
+    if field.key == "webhook_secret" && text.len() < wrath_adapter_presence::WebhookSecret::MIN_LEN {
+        return Err(FieldError::invalid(field.key, "Enter a signing key of at least 32 bytes."));
+    }
     if field.key == "setup_code" {
         // Taken as printed on the accessory (`482-91-375`) or as typed without the dashes.
         let code = setup_code(text).ok_or_else(|| {
@@ -2093,6 +2112,9 @@ pub fn device_adapter_name(id: &str, slug: &str) -> String {
 /// Section-level adapter name of an integration whose devices share one adapter.
 fn shared_adapter_name(id: &str) -> Option<&'static str> {
     Some(match id {
+        "alarm" => "alarm",
+        "presence" => "presence",
+        "notify" => "notify",
         "sonos" => "sonos",
         "appletv" => "appletv",
         "cast" => "cast",
@@ -2252,6 +2274,7 @@ pub fn build_section(
     };
     let handle = |key: &str| handles.get(key).cloned();
     match id {
+        "alarm" | "energy" | "notify" | "presence" => return household::section(id, values, handles, enabled),
         "weather" | "sun" => {
             if id == "weather" {
                 put_str(&mut table, "provider", "metno".into());
@@ -2941,6 +2964,7 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
     let mut secrets: Vec<(String, Option<String>)> = Vec::new();
     let mut items: Vec<Value> = Vec::new();
     let enabled = match id {
+        "alarm" | "energy" | "notify" | "presence" => household::settings(id, config, values, &mut secrets)?,
         "weather" => {
             let section = config.weather.as_ref()?;
             put(values, "latitude", number_value(section.latitude));
@@ -3527,9 +3551,73 @@ mod tests {
         assert!(!secret_in_use(slot, &other));
     }
 
+    #[test]
+    fn household_forms_save_handles_and_restore_settings_without_credentials() {
+        for id in ["energy", "alarm", "presence", "notify"] {
+            let checked = check(id, sample(id)).unwrap_or_else(|err| panic!("{id}: {err:?}"));
+            let (saved, table) = saved_again(id, &checked);
+            let file = render_managed_file(id, table.clone(), &checked.names);
+            let parsed = crate::managed::parse_managed(id, &file, |_| None).unwrap();
+            assert!(crate::managed::section_enabled(&parsed, id));
+            if id == "energy" {
+                assert_eq!(table["currency"].as_str(), Some("USD"));
+                assert!(checked.secrets.is_empty());
+            } else {
+                assert!(!checked.secrets.is_empty());
+            }
+            for (key, value) in &checked.secrets {
+                let target = secret_target(id, key).unwrap();
+                assert_eq!(target.owner, format!("/adapters/{id}"));
+                assert_eq!(saved.handles[key], target.handle);
+                assert!(file.contains(&target.handle));
+                assert!(!file.contains(value.as_str()));
+                assert!(!json!(saved.values).to_string().contains(value.as_str()));
+            }
+            let again = check_with(id, json!({}), &saved.values, &saved.handles.keys().cloned().collect()).unwrap();
+            assert_eq!(checked.values, again.values);
+            assert_eq!(checked.names, again.names);
+            assert_eq!(table, saved_again_with(id, &again, &saved.handles).1);
+        }
+    }
+
+    #[test]
+    fn household_forms_refuse_invalid_input_before_saving() {
+        for (id, key, bad) in [
+            ("energy", "import_rate_per_kwh", json!(-1)),
+            ("energy", "bindings", json!([{"glob":"meter","role":"solar"}])),
+            ("alarm", "entry_secs", json!(1.5)),
+            ("alarm", "users", json!([{"name":"Guest","pin":"12"}])),
+            ("presence", "people", json!([{"name":"Guest","wifi_macs":"bad"}])),
+            ("notify", "allowed_cidrs", json!("0.0.0.0/0")),
+            ("notify", "allowed_cidrs", json!("192.168.2.0/24")),
+            ("notify", "channels", json!([{"name":"Door","kind":"webhook","url":"http://192.168.1.20"}])),
+        ] {
+            let mut raw = sample(id);
+            raw[key] = bad;
+            assert!(check(id, raw).is_err(), "{id}.{key}");
+        }
+        for url in ["https://example.org", "http://192.168.1.10/?token=x", "http://u:p@192.168.1.10"] {
+            let mut raw = sample("notify");
+            raw["channels"][0]["url"] = json!(url);
+            assert!(check("notify", raw).is_err());
+        }
+    }
+
     /// A filled-in form for every integration the app adds.
     fn sample(id: &str) -> Value {
         match id {
+            "energy" => json!({"import_rate_per_kwh":0.21, "export_rate_per_kwh":0.07,
+                "price_source":"/prices/day", "bindings":[{"glob":"/meter/**","role":"grid_import"}]}),
+            "alarm" => json!({"users":[{"name":"Guest","pin":"402917","can_panic":false}],
+                "sensors":[{"name":"Door","path":"/home/door","kind":"contact","zone":"perimeter","invert":true}],
+                "require_pin_to_disarm":true,"entry_secs":12,"exit_secs":45,"max_failures":4,"lockout_secs":120}),
+            "presence" => json!({"people":[{"name":"Guest","wifi_macs":"00:11:22:33:44:55",
+                "webhook_secret":"example-location-signing-key-12345"}],
+                "zones":[{"name":"Home","latitude":51.5,"longitude":0,"radius_m":150}]}),
+            "notify" => json!({"channels":[{"name":"Alerts","kind":"ntfy","url":"http://192.168.1.10",
+                "topic":"house","secret":"example-topic-token"},{"name":"Events","kind":"webhook",
+                "url":"http://192.168.1.11/notify","secret":"example-webhook-signing-key-12345"}],
+                "allowed_cidrs":"192.168.1.0/24"}),
             "weather" | "sun" => json!({"latitude": 52.37, "longitude": 4.9}),
             "zwave" => json!({"host": "192.168.1.30"}),
             "zigbee" => json!({"host": "192.168.1.31", "username": "wrath", "password": "pw"}),
@@ -4205,6 +4293,9 @@ mod tests {
                             ("name", _) => json!("Unit"),
                             (_, FieldKind::Host) => json!("192.168.1.50"),
                             (_, FieldKind::Select) => json!(field.options[0].0),
+                            ("glob", _) => json!("/meter/**"),
+                            ("path", _) => json!("/home/door"),
+                            ("url", _) => json!("http://192.168.1.50"),
                             ("local_key", _) => json!("0123456789abcdef"),
                             ("access_code", _) => json!("12345678"),
                             (_, FieldKind::Secret | FieldKind::Text) => json!("x1"),
@@ -4220,12 +4311,21 @@ mod tests {
                             }
                         }
                     }
-                    let taken = check(id, json!({ group.key: [Value::Object(item.clone())] }));
+                    let mut form = sample(id);
+                    if id == "notify" && *option == "webhook" {
+                        item.insert("secret".into(), json!("test-signing-key"));
+                    }
+                    if id == "alarm" && matches!(*option, "smoke" | "leak" | "co") {
+                        item.insert("zone".into(), json!("twenty_four_hour_safety"));
+                    }
+                    form[group.key] = json!([item]);
+                    let taken = check(id, form.clone());
                     assert!(taken.is_ok(), "{id}: a {label} with only its required fields was refused: {:?}", taken.err().map(|e| e.message));
                     for other in group.items.iter().filter(|field| !belongs(field)) {
                         let mut wrong = item.clone();
                         wrong.insert(other.key.to_string(), json!("x1"));
-                        let refused = check(id, json!({ group.key: [Value::Object(wrong)] }))
+                        form[group.key] = json!([wrong]);
+                        let refused = check(id, form.clone())
                             .err()
                             .unwrap_or_else(|| panic!("{id}: a {label} took {}", other.key));
                         assert_eq!(refused.field, format!("{}.0.{}", group.key, other.key), "{id}");
@@ -4606,6 +4706,9 @@ mod tests {
             fresh["name"] = listed[0]["name"].clone();
             if let Some(host) = fresh.get_mut("host") {
                 *host = json!("192.168.1.120");
+            }
+            if let Some(mac) = fresh.get_mut("wifi_macs") {
+                *mac = json!("00:11:22:33:44:66");
             }
             sent.push(fresh);
             let both = check_with(id, json!({ group: sent }), &saved.values, &secrets).unwrap_or_else(|err| panic!("{id}: {err:?}"));

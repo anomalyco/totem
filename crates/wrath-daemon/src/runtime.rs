@@ -674,8 +674,18 @@ impl IntegrationRuntime {
     }
 
     /// Replaces the configuration; the next start attempt of every integration reads it.
-    pub(crate) fn swap_config(&self, config: DaemonConfig) {
-        self.context.config.send_replace(Arc::new(config));
+    pub(crate) async fn swap_config(&self, config: DaemonConfig) {
+        let old = self.context.config.send_replace(Arc::new(config));
+        let new = self.config();
+        // UniFi reads the tracked phones at startup. Refresh it only when that list changes.
+        fn phones(config: &DaemonConfig) -> Option<&BTreeMap<String, String>> {
+            config.presence.as_ref().filter(|s| s.enabled && !s.wifi_macs.is_empty()).map(|s| &s.wifi_macs)
+        }
+        if new.unifi.as_ref().is_some_and(|s| s.enabled) && phones(&old) != phones(&new) {
+            self.stop("unifi").await;
+            self.retire_things("unifi");
+            self.spawn("unifi");
+        }
     }
 
     /// The vault, when it is turned on.
@@ -1213,7 +1223,7 @@ async fn start_integration(
             .await
         }
         "notify" => start_notify_adapter(supervisor, grants, section!(notify), vault),
-        "presence" => start_presence_adapter(supervisor, grants, section!(presence)),
+        "presence" => start_presence_adapter(supervisor, grants, section!(presence), vault),
         "energy" => {
             let home = config.daemon.home_zone().unwrap_or_default();
             start_energy_adapter(supervisor, grants, section!(energy), &home, &config.daemon.data_dir)
@@ -1276,7 +1286,7 @@ async fn start_integration(
         "cast" => start_cast_adapter(supervisor, grants, section!(cast)).await,
         "unifi" => {
             let history = config.daemon.camera_event_history();
-            start_unifi_adapter(supervisor, grants, section!(unifi), vault, history).await
+            start_unifi_adapter(supervisor, grants, section!(unifi), config.presence.as_ref(), vault, history).await
         }
         "ble" => start_ble_adapter(supervisor, grants, section!(ble)).await,
         "tv" => start_tv_adapter(supervisor, grants, section!(tv), vault).await,
@@ -3439,6 +3449,7 @@ fn start_presence_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     presence: &crate::config::PresenceSection,
+    vault: Option<&Arc<VaultStore>>,
 ) -> Result<(), DaemonError> {
     let zones = presence
         .zones
@@ -3459,7 +3470,8 @@ fn start_presence_adapter(
         ..PresenceAdapterConfig::default()
     };
     for (person, secret) in &presence.webhook_secrets {
-        config = config.with_webhook_person_secret(person.clone(), secret.clone().into_bytes());
+        let key = resolve_config_secret(vault, "presence.webhook_secrets", "/adapters/presence", secret)?;
+        config = config.with_webhook_person_secret(person.clone(), key.into_bytes());
     }
 
     let app = PresenceAdapter::build(config).map_err(|err| adapter_failed("presence", err))?;
@@ -5065,6 +5077,7 @@ async fn start_unifi_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     section: &crate::config::UnifiSection,
+    presence: Option<&crate::config::PresenceSection>,
     vault_store: Option<&Arc<VaultStore>>,
     event_history: wrath_adapter_sdk::schemas::CameraEventHistory,
 ) -> Result<(), DaemonError> {
@@ -5145,6 +5158,11 @@ async fn start_unifi_adapter(
     config.integration_api = section.integration_api;
     for client in &section.tracked_clients {
         config = config.with_tracked_client(client.mac.trim(), client.person.trim());
+    }
+    if let Some(presence) = presence.filter(|s| s.enabled) {
+        for (person, mac) in &presence.wifi_macs {
+            config = config.with_tracked_client(mac.trim(), person);
+        }
     }
     if let Some(pem) = section
         .pinned_ca_pem
@@ -8374,6 +8392,31 @@ mod tests {
         assert_eq!(setup_step_denies(bus.grants().as_ref(), &principal), 1);
 
         supervisor.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn presence_requires_the_webhook_key_under_its_own_vault_owner() {
+        use wrath_adapter_sdk::TestHarness;
+        use wrath_adapter_vault::{SecretEntry, SecretKind, SecretValue};
+
+        let section = crate::config::PresenceSection {
+            enabled: true,
+            people: vec!["resident".into()],
+            webhook_secrets: [("resident".into(), "secret://resident-key".into())].into(),
+            ..Default::default()
+        };
+        let harness = TestHarness::new();
+        let vault = Arc::new(VaultStore::in_memory());
+        let start = || start_presence_adapter(
+            harness.supervisor(), harness.bus().grants().as_ref(), &section, Some(&vault),
+        );
+        assert!(start().is_err());
+        vault.put(SecretEntry::new(
+            PrincipalId::new("/adapters/presence").unwrap(), "resident-key", Vec::new(),
+            SecretKind::StaticToken, SecretValue::from_utf8("example-signing-key-at-least-32-bytes"), None,
+        )).unwrap();
+        start().expect("resolves the key before validating its length");
+        harness.supervisor().shutdown_all();
     }
 
     /// An alarm section with a Vault-backed PIN slot and a PIN required to disarm must resolve

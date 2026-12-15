@@ -221,6 +221,11 @@ pub fn secret_uses(config: &DaemonConfig) -> Vec<SecretUse> {
         c.flat_as("aladdin", "secret_handle".into(), Some(&s.secret_handle), ADAPTER_NAME, host.as_deref(), sign_in);
         c.flat("aladdin", "api_key_secret_handle".into(), s.api_key_secret_handle.as_deref(), ADAPTER_NAME, host.as_deref());
     }
+    if let Some(s) = on!(presence) {
+        for (person, key) in &s.webhook_secrets {
+            c.hub("presence", &format!("webhook_secrets.{person}"), Some(key), "/adapters/presence");
+        }
+    }
     if let Some(s) = on!(notify) {
         for channel in &s.channels {
             for (label, value) in [

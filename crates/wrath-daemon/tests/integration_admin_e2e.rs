@@ -305,6 +305,39 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle.as_bytes())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn household_forms_start_with_vault_secrets_and_keep_them_on_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = DaemonRuntime::start(load(dir.path())).await.unwrap();
+    let api = Api::new(&daemon, ROOT_TOKEN);
+    let vault = daemon.vault_store().unwrap();
+    let key = "test-location-key-with-32-bytes-or-more";
+    for (id, input, secret, slot) in [
+        ("energy", json!({"bindings":[{"glob":"/meter/**","role":"solar"}]}), "", ""),
+        ("alarm", json!({"users":[{"name":"Resident","pin":"762918"}],"require_pin_to_disarm":true}), "762918", "alarm-resident-pin"),
+        ("presence", json!({"people":[{"name":"Resident","webhook_secret":key}],"webhook_bind":"127.0.0.1:0"}), key, "presence-resident-webhook_secret"),
+        ("notify", json!({"channels":[{"name":"Alerts","kind":"webhook","url":"http://127.0.0.1:9876/events","secret":"test-alert-key"}]}), "test-alert-key", "notify-alerts-secret"),
+    ] {
+        let endpoint = format!("/v1/integrations/{id}");
+        let (status, response) = api.post(&endpoint, json!({"values":input})).await;
+        assert_eq!(status, StatusCode::CREATED, "{id}: {response}");
+        assert_eq!(response["integration"]["state"], "running", "{id}: {response}");
+        let (_, settings) = api.get(&format!("{endpoint}/settings")).await;
+        let (status, changed) = api.call(reqwest::Method::PATCH, &endpoint, Some(json!({"values":settings["values"]}))).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {changed}");
+        assert_eq!(changed["integration"]["state"], "running", "{id}: {changed}");
+        if !slot.is_empty() {
+            let text = std::fs::read_to_string(dir.path().join(format!("integrations/{id}.toml"))).unwrap();
+            assert!(!text.contains(secret) && !settings.to_string().contains(secret));
+            assert!(text.contains(&format!("secret://{slot}")));
+            let owner = PrincipalId::new(format!("/adapters/{id}")).unwrap();
+            let entry = vault.get(&owner, slot).unwrap().unwrap();
+            assert_eq!(entry.value.as_bytes(), secret.as_bytes());
+        }
+    }
+    daemon.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
@@ -349,9 +382,9 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     assert_eq!((status, body["error"]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("server_url")));
     let (status, body) = api.post("/v1/integrations/nest", json!({"values":{}})).await;
     assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("needs_cloud_sign_in")));
-    let (status, body) = api.post("/v1/integrations/alarm", json!({"values":{}})).await;
+    let (status, body) = api.post("/v1/integrations/room_presence", json!({"values":{}})).await;
     assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("managed_by_config_file")));
-    assert!(body["error"]["message"].as_str().unwrap().starts_with("An alarm needs its sensors"));
+    assert!(body["error"]["message"].as_str().unwrap().contains("wrath.toml"));
     let (status, body) = api.post("/v1/integrations/toaster", json!({"values":{}})).await;
     assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::NOT_FOUND, Some("unknown_integration")));
     assert!(!dir.path().join("integrations/mqtt.toml").exists());
@@ -672,8 +705,7 @@ async fn a_hub_set_in_wrath_toml_keeps_control_of_its_sections() {
     assert_eq!(status, StatusCode::CONFLICT);
     let (_, catalog) = api.get("/v1/integrations/catalog").await;
     assert_eq!(catalog_entry(&catalog, "sun")["state"], "added_in_config_file");
-    // An integration only wrath.toml can set up, running from it, is set up there: never
-    // "not added".
+    // A form integration configured by hand stays read-only.
     let (status, alarm) = api.get("/v1/integrations/alarm/settings").await;
     assert_eq!(status, StatusCode::OK, "{alarm}");
     assert_eq!((alarm["source"].as_str(), alarm["enabled"].as_bool()), (Some("config_file"), Some(true)), "{alarm}");
