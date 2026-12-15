@@ -324,6 +324,17 @@ pub fn subscribe_headers(
     ])
 }
 
+/// A renewal identifies the existing subscription instead of sending CALLBACK or NT.
+#[cfg(feature = "host")]
+pub(crate) fn renew_headers(sid: &str) -> Result<Vec<(String, String)>, AlgebraError> {
+    let mut headers = unsubscribe_headers(sid)?;
+    headers.push((
+        "TIMEOUT".to_owned(),
+        format!("Second-{DEFAULT_SUBSCRIPTION_TIMEOUT_SECS}"),
+    ));
+    Ok(headers)
+}
+
 /// Builds the headers of an `UNSUBSCRIBE` request.
 ///
 /// # Errors
@@ -366,6 +377,9 @@ pub fn parse_subscribe_response(
         }
     };
 
+    if timeout_secs == Some(0) {
+        return Err(decode("subscribe TIMEOUT is zero"));
+    }
     Ok(Subscription { sid, timeout_secs })
 }
 

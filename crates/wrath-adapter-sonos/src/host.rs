@@ -34,8 +34,8 @@
 //!   subscription's `SEQ` number; an event older than one already folded in for its
 //!   subscription is acknowledged and dropped.
 //!
-//! Folding and publishing happen under the state lock, so the order things are folded in is the
-//! order they are published in.
+//! One task owns the reducer, subscriptions and fence. It publishes snapshots and facts in
+//! fold order while SOAP and GENA requests run concurrently.
 //!
 //! # Taint
 //!
@@ -54,7 +54,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -65,7 +65,8 @@ use axum::routing::any;
 use axum::Router;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use wrath_adapter_media::schema::MediaCommand;
 use wrath_adapter_sdk::app::{
     AdapterApp, AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext,
@@ -88,6 +89,9 @@ use crate::gena;
 use crate::schema;
 use crate::soap::{self, SoapCall, SoapOutcome, SoapService};
 use crate::topology::ZoneGroup;
+
+mod subscriptions;
+use subscriptions::Subscriptions;
 
 /// Default adapter name, also the last segment of its derived principal.
 pub const DEFAULT_NAME: &str = "sonos";
@@ -468,59 +472,48 @@ impl SonosConfig {
     }
 }
 
-/// Everything the shell needs at run time.
+/// Shared configuration and read-only views of the current run.
 struct Shell {
-    codec: SonosCodec,
-    state: Mutex<SonosState>,
+    state: watch::Sender<Arc<SonosState>>,
+    commands: watch::Sender<Option<mpsc::Sender<Message>>>,
+    callback_addr: watch::Sender<Option<SocketAddr>>,
     endpoints: BTreeMap<String, SpeakerEndpoint>,
     client: reqwest::Client,
     policy: EgressPolicy,
-    subscriptions: Mutex<BTreeMap<String, (String, SoapService)>>,
-    listener: Mutex<Option<TcpListener>>,
-    callback_addr: OnceLock<SocketAddr>,
-    owned_prefix: String,
+    config: SonosConfig,
     accepted: Vec<SchemaName>,
-    allowed_uri_hosts: Vec<String>,
-    poll_interval: Duration,
-    subscribe_events: bool,
-    callback_host: String,
-    callback_bind: SocketAddr,
-    /// Orders poll reads against commands and events per speaker; see the module documentation.
-    /// Locked only while the state lock is held.
-    fence: Mutex<StateFence>,
-    /// The `SEQ` of the newest event folded in, per subscription. Locked only while the state
-    /// lock is held.
-    event_seqs: Mutex<BTreeMap<String, u32>>,
+}
+
+enum Message {
+    Start(AdapterRuntime<Arc<Shell>>, TcpListener, oneshot::Sender<()>),
+    Begin(String, oneshot::Sender<FenceStamp>),
+    Settle(
+        String,
+        FenceStamp,
+        Vec<SonosInput>,
+        oneshot::Sender<SdkResult<()>>,
+    ),
+    Announce(Box<SonosInput>, oneshot::Sender<SdkResult<()>>),
+    Notify(
+        gena::NotifyHeaders,
+        gena::LastChange,
+        oneshot::Sender<StatusCode>,
+    ),
+}
+
+fn stopped() -> SdkError {
+    SdkError::Disconnected("Sonos adapter stopped".to_owned())
 }
 
 impl Shell {
-    /// Locks the pure state.
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, SonosState> {
-        self.state.lock().unwrap_or_else(|err| err.into_inner())
-    }
-
-    /// Locks the fence. Call it only while holding the state lock.
-    fn lock_fence(&self) -> std::sync::MutexGuard<'_, StateFence> {
-        self.fence.lock().unwrap_or_else(|err| err.into_inner())
-    }
-
-    /// Records that a command to `speaker` is about to be sent.
-    fn command_started(&self, speaker: &str) -> FenceStamp {
-        let _state = self.lock_state();
-        self.lock_fence().command_started(speaker)
-    }
-
-    /// Records that a command to `speaker` was answered or failed; says whether it is still the
-    /// newest command to that speaker.
-    fn command_settled(&self, speaker: &str, stamp: FenceStamp) -> bool {
-        let _state = self.lock_state();
-        self.lock_fence().command_settled(speaker, stamp)
-    }
-
-    /// Stamps a poll read that is about to be sent.
-    fn read_started(&self) -> FenceStamp {
-        let _state = self.lock_state();
-        self.lock_fence().read_started()
+    async fn request<T>(
+        &self,
+        message: impl FnOnce(oneshot::Sender<T>) -> Message,
+    ) -> SdkResult<T> {
+        let commands = self.commands.borrow().clone().ok_or_else(stopped)?;
+        let (tx, rx) = oneshot::channel();
+        commands.send(message(tx)).await.map_err(|_| stopped())?;
+        rx.await.map_err(|_| stopped())
     }
 
     /// The endpoint of one speaker.
@@ -529,31 +522,22 @@ impl Shell {
             .get(id)
             .ok_or_else(|| SdkError::Protocol(format!("unknown speaker '{id}'")))
     }
-
-    /// The live subscription count.
-    fn subscription_count(&self) -> usize {
-        self.subscriptions
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .len()
-    }
 }
 
 /// A runnable Sonos adapter.
 ///
 /// It is a [`Adapter`] over the SDK's [`AdapterApp`]: the manifest, schema registration, thing
 /// mounting and request dispatch come from the SDK, and the I/O this crate owns is wired in
-/// through `on_init` and `on_run` hooks.
+/// through the startup hook and the run loop.
 pub struct SonosAdapter {
     app: AdapterApp<Arc<Shell>>,
-    config: SonosConfig,
 }
 
 impl SonosAdapter {
     /// The configuration this adapter was built from.
     #[must_use]
     pub fn config(&self) -> &SonosConfig {
-        &self.config
+        &self.app.state().config
     }
 
     /// Waits until schemas are registered, things are mounted and startup finished.
@@ -569,7 +553,7 @@ impl SonosAdapter {
     /// The address the GENA callback listener actually bound, once it has.
     #[must_use]
     pub fn callback_addr(&self) -> Option<SocketAddr> {
-        self.app.state().callback_addr.get().copied()
+        *self.app.state().callback_addr.borrow()
     }
 }
 
@@ -584,7 +568,20 @@ impl Adapter for SonosAdapter {
         ctx: AdapterContext,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
-        self.app.run(ctx, shutdown).await
+        // Each supervisor run gets a fresh inbox. Dropping the run also drops its owner
+        // and cancels all in-flight polls and subscription requests.
+        let shell = self.app.state();
+        let (tx, mut rx) = mpsc::channel(64);
+        shell.commands.send_replace(Some(tx));
+        let mut subscriptions = Subscriptions::default();
+        let result = tokio::select! {
+            result = self.app.run(ctx, shutdown) => result,
+            result = run_owner(&mut rx, &mut subscriptions) => result.map_err(CoreError::from),
+        };
+        shell.commands.send_replace(None);
+        shell.callback_addr.send_replace(None);
+        subscriptions.unsubscribe_all(shell).await;
+        result
     }
 }
 
@@ -619,23 +616,14 @@ pub fn build_sonos_adapter(config: SonosConfig) -> SdkResult<SonosAdapter> {
         .collect();
 
     let shell = Arc::new(Shell {
-        codec: SonosCodec::new(),
-        state: Mutex::new(SonosState::default()),
+        state: watch::Sender::new(Arc::default()),
+        commands: watch::Sender::new(None),
+        callback_addr: watch::Sender::new(None),
         endpoints,
         client,
         policy: EgressPolicy::local_only(config.egress_cidrs.clone()),
-        subscriptions: Mutex::new(BTreeMap::new()),
-        listener: Mutex::new(None),
-        callback_addr: OnceLock::new(),
-        owned_prefix: config.owned_prefix.clone(),
+        config: config.clone(),
         accepted: accepted.clone(),
-        allowed_uri_hosts: config.allowed_uri_hosts.clone(),
-        poll_interval: config.poll_interval,
-        subscribe_events: config.subscribe_events,
-        callback_host: config.callback_host.clone(),
-        callback_bind: config.callback_bind,
-        fence: Mutex::new(StateFence::new()),
-        event_seqs: Mutex::new(BTreeMap::new()),
     });
 
     let mut builder: AdapterAppBuilder<Arc<Shell>> =
@@ -694,55 +682,39 @@ pub fn build_sonos_adapter(config: SonosConfig) -> SdkResult<SonosAdapter> {
             handle_control_request,
         )?;
 
-    let init_shell = Arc::clone(&shell);
-    builder = builder.on_init(move |runtime: AdapterRuntime<Arc<Shell>>| {
-        let shell = Arc::clone(&init_shell);
-        async move {
-            bind_listener(&shell).await?;
-            if shell.subscribe_events {
-                subscribe_all(&shell).await;
-            }
-            let _ = poll_round(&shell, &runtime).await;
-            Ok(())
-        }
-    });
-
-    let gena_shell = Arc::clone(&shell);
-    builder = builder.on_run(move |runtime: AdapterRuntime<Arc<Shell>>| {
-        let shell = Arc::clone(&gena_shell);
-        async move { run_gena_listener(shell, runtime).await }
-    });
-
-    let poll_shell = Arc::clone(&shell);
-    builder = builder.on_run(move |runtime: AdapterRuntime<Arc<Shell>>| {
-        let shell = Arc::clone(&poll_shell);
-        async move { run_poll_loop(shell, runtime).await }
+    builder = builder.on_init(|runtime| async move {
+        let shell = Arc::clone(runtime.state());
+        let listener = TcpListener::bind(shell.config.callback_bind).await?;
+        shell
+            .callback_addr
+            .send_replace(Some(listener.local_addr()?));
+        shell
+            .request(|ready| Message::Start(runtime, listener, ready))
+            .await
     });
 
     Ok(SonosAdapter {
         app: builder.build()?,
-        config,
     })
 }
 
 /// Handles a `media_player@1` request.
 async fn handle_media_request(req: RequestContext<Arc<Shell>>) -> SdkResult<HandlerResponse> {
     let shell = Arc::clone(req.state());
-    let runtime = req.runtime.clone();
-    let key = relative_key(req.path().as_str(), &shell.owned_prefix)?;
+    let key = relative_key(req.path().as_str(), &shell.config.owned_prefix)?;
     let command: MediaCommand = serde_json::from_value(req.payload().clone()).map_err(|_| {
         SdkError::handler("invalid_command", "payload is not a media_player@1 command")
     })?;
 
     let calls = {
-        let state = shell.lock_state();
+        let state = shell.state.borrow().clone();
         codec::plan_media_command(&state, &key, &command).map_err(algebra)?
     };
     let speaker = codec::speaker_id_of(&key)
         .ok_or_else(|| SdkError::handler("unknown_thing", "request path is not a speaker"))?
         .to_owned();
 
-    let performed = perform_all(&shell, &runtime, &speaker, &calls).await?;
+    let performed = perform_all(&shell, &speaker, &calls).await?;
     Ok(HandlerResponse::json(json!({
         "ok": true,
         "speaker": speaker,
@@ -753,8 +725,7 @@ async fn handle_media_request(req: RequestContext<Arc<Shell>>) -> SdkResult<Hand
 /// Handles a `sonos.control@1` request.
 async fn handle_control_request(req: RequestContext<Arc<Shell>>) -> SdkResult<HandlerResponse> {
     let shell = Arc::clone(req.state());
-    let runtime = req.runtime.clone();
-    let key = relative_key(req.path().as_str(), &shell.owned_prefix)?;
+    let key = relative_key(req.path().as_str(), &shell.config.owned_prefix)?;
     let command: ControlCommand = serde_json::from_value(req.payload().clone()).map_err(|_| {
         SdkError::handler(
             "invalid_command",
@@ -763,14 +734,15 @@ async fn handle_control_request(req: RequestContext<Arc<Shell>>) -> SdkResult<Ha
     })?;
 
     let calls = {
-        let state = shell.lock_state();
-        codec::plan_control(&state, &key, &command, &shell.allowed_uri_hosts).map_err(algebra)?
+        let state = shell.state.borrow().clone();
+        codec::plan_control(&state, &key, &command, &shell.config.allowed_uri_hosts)
+            .map_err(algebra)?
     };
     let speaker = codec::speaker_id_of(&key)
         .ok_or_else(|| SdkError::handler("unknown_thing", "request path is not a speaker"))?
         .to_owned();
 
-    let performed = perform_all(&shell, &runtime, &speaker, &calls).await?;
+    let performed = perform_all(&shell, &speaker, &calls).await?;
     Ok(HandlerResponse::json(json!({
         "ok": true,
         "speaker": speaker,
@@ -781,8 +753,7 @@ async fn handle_control_request(req: RequestContext<Arc<Shell>>) -> SdkResult<Ha
 /// Handles a `media.announce@1` request: snapshot, play, hold, restore.
 async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<HandlerResponse> {
     let shell = Arc::clone(req.state());
-    let runtime = req.runtime.clone();
-    let key = relative_key(req.path().as_str(), &shell.owned_prefix)?;
+    let key = relative_key(req.path().as_str(), &shell.config.owned_prefix)?;
     let command: AnnounceCommand = serde_json::from_value(req.payload().clone()).map_err(|_| {
         SdkError::handler(
             "invalid_command",
@@ -791,41 +762,39 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
     })?;
 
     let plan: AnnouncementPlan = {
-        let state = shell.lock_state();
-        codec::plan_announcement(&state, &key, &command, &shell.allowed_uri_hosts)
+        let state = shell.state.borrow().clone();
+        codec::plan_announcement(&state, &key, &command, &shell.config.allowed_uri_hosts)
             .map_err(algebra)?
     };
     let speaker = plan.speaker.clone();
-    let stamp = shell.command_started(&speaker);
-    let outcome = announce(&shell, &runtime, &plan).await;
-    let _ = shell.command_settled(&speaker, stamp);
+    let stamp = shell
+        .request(|tx| Message::Begin(speaker.clone(), tx))
+        .await?;
+    let outcome = announce(&shell, &plan).await;
+    shell
+        .request(|tx| Message::Settle(speaker, stamp, Vec::new(), tx))
+        .await??;
     outcome
 }
 
 /// Plays one planned announcement on its speaker and restores what was playing.
-async fn announce(
-    shell: &Arc<Shell>,
-    runtime: &AdapterRuntime<Arc<Shell>>,
-    plan: &AnnouncementPlan,
-) -> SdkResult<HandlerResponse> {
-    let (shell, runtime) = (Arc::clone(shell), runtime.clone());
+async fn announce(shell: &Arc<Shell>, plan: &AnnouncementPlan) -> SdkResult<HandlerResponse> {
     let speaker = plan.speaker.clone();
 
     let snapshot = match plan.snapshot.clone() {
         Some(snapshot) => snapshot,
-        None => snapshot_speaker(&shell, &speaker, &plan.snapshot_calls).await?,
+        None => snapshot_speaker(shell, &speaker, &plan.snapshot_calls).await?,
     };
 
-    fold_and_publish(
-        &shell,
-        &runtime,
-        vec![codec::announcement_started_input(&speaker, &plan.announcement).map_err(algebra)?],
-    )
-    .await?;
+    let started =
+        codec::announcement_started_input(&speaker, &plan.announcement).map_err(algebra)?;
+    shell
+        .request(|tx| Message::Announce(Box::new(started), tx))
+        .await??;
 
     let mut failure: Option<String> = None;
     for call in &plan.play_calls {
-        if let Err(err) = perform(&shell, &speaker, call).await {
+        if let Err(err) = perform(shell, &speaker, call).await {
             failure = Some(err.to_string());
             break;
         }
@@ -836,7 +805,7 @@ async fn announce(
     let mut restored = failure.is_none();
     if plan.announcement.restore {
         for call in codec::restore_calls(&snapshot) {
-            if perform(&shell, &speaker, &call).await.is_err() {
+            if perform(shell, &speaker, &call).await.is_err() {
                 restored = false;
             }
         }
@@ -844,12 +813,10 @@ async fn announce(
         restored = false;
     }
 
-    fold_and_publish(
-        &shell,
-        &runtime,
-        vec![codec::announcement_finished_input(&speaker, restored).map_err(algebra)?],
-    )
-    .await?;
+    let finished = codec::announcement_finished_input(&speaker, restored).map_err(algebra)?;
+    shell
+        .request(|tx| Message::Announce(Box::new(finished), tx))
+        .await??;
 
     if let Some(message) = failure {
         return Err(SdkError::handler("announce_failed", message));
@@ -900,22 +867,19 @@ async fn snapshot_speaker(
 }
 
 /// Performs a planned call list, folding whatever the replies teach into state.
-async fn perform_all(
-    shell: &Arc<Shell>,
-    runtime: &AdapterRuntime<Arc<Shell>>,
-    speaker: &str,
-    calls: &[SoapCall],
-) -> SdkResult<usize> {
-    let stamp = shell.command_started(speaker);
+async fn perform_all(shell: &Arc<Shell>, speaker: &str, calls: &[SoapCall]) -> SdkResult<usize> {
+    let stamp = shell
+        .request(|tx| Message::Begin(speaker.to_owned(), tx))
+        .await?;
     let outcome = perform_calls(shell, speaker, calls).await;
-    // False when a newer command to this speaker went out meanwhile: what it reports, not this,
-    // describes the speaker now.
-    let current = shell.command_settled(speaker, stamp);
-    let (performed, inputs) = outcome?;
-    if current && !inputs.is_empty() {
-        fold_and_publish(shell, runtime, inputs).await?;
-    }
-    Ok(performed)
+    let (count, inputs) = match outcome {
+        Ok((count, inputs)) => (Ok(count), inputs),
+        Err(err) => (Err(err), Vec::new()),
+    };
+    shell
+        .request(|tx| Message::Settle(speaker.to_owned(), stamp, inputs, tx))
+        .await??;
+    count
 }
 
 /// Performs planned calls in order and returns how many ran and what their replies teach.
@@ -977,17 +941,21 @@ async fn read_capped(mut response: reqwest::Response, cap: usize) -> SdkResult<V
     Ok(out)
 }
 
+struct Poll {
+    answers: Vec<(Vec<String>, Vec<SonosInput>)>,
+    status: SonosInput,
+    error: Option<String>,
+}
+
 /// One poll round: every speaker's transport, position, volume and mute, plus the topology.
-async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) -> bool {
-    // What each read taught, with the stamp it left with; filtered by the fence when folded.
-    let mut answers: Vec<(Vec<String>, FenceStamp, Vec<SonosInput>)> = Vec::new();
+async fn poll_round(shell: Arc<Shell>) -> Poll {
+    let mut answers = Vec::new();
     let mut ok = true;
     let mut failed: Option<String> = None;
     let mut reason: Option<String> = None;
 
     let ids: Vec<String> = shell.endpoints.keys().cloned().collect();
     for id in &ids {
-        let stamp = shell.read_started();
         let mut inputs: Vec<SonosInput> = Vec::new();
         for call in [
             SoapCall::get_transport_info(),
@@ -995,7 +963,7 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
             SoapCall::get_volume(),
             SoapCall::get_mute(),
         ] {
-            match perform(shell, id, &call).await {
+            match perform(&shell, id, &call).await {
                 Ok(outcome) => match codec::inputs_from_outcome(id, &call.action, &outcome) {
                     Ok(mut produced) => inputs.append(&mut produced),
                     Err(_) => {
@@ -1010,17 +978,16 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
                 }
             }
         }
-        answers.push((vec![id.clone()], stamp, inputs));
+        answers.push((vec![id.clone()], inputs));
     }
 
     if let Some(id) = ids.first() {
         let call = SoapCall::get_zone_group_state();
         // The topology spans every speaker, so a write to any of them makes it stale.
-        let stamp = shell.read_started();
-        match perform(shell, id, &call).await {
+        match perform(&shell, id, &call).await {
             Ok(outcome) => {
                 if let Ok(produced) = codec::inputs_from_outcome(id, &call.action, &outcome) {
-                    answers.push((ids.clone(), stamp, produced));
+                    answers.push((ids.clone(), produced));
                 } else {
                     ok = false;
                 }
@@ -1032,66 +999,99 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
         }
     }
 
-    let mut inputs: Vec<SonosInput> = Vec::new();
-    inputs.push(SonosInput::SubscriptionCount {
-        count: shell.subscription_count(),
-    });
-    inputs.push(if ok {
-        SonosInput::PollSucceeded
-    } else {
-        SonosInput::PollFailed { speaker: failed }
-    });
+    Poll {
+        answers,
+        status: if ok {
+            SonosInput::PollSucceeded
+        } else {
+            SonosInput::PollFailed { speaker: failed }
+        },
+        error: (!ok)
+            .then(|| reason.unwrap_or_else(|| "the device did not answer as expected".into())),
+    }
+}
 
-    if ok {
-        runtime.connected();
-    } else {
-        runtime.not_connected(
-            reason
-                .as_deref()
-                .unwrap_or("the device did not answer as expected"),
-        );
+struct Owner {
+    runtime: AdapterRuntime<Arc<Shell>>,
+    state: Arc<SonosState>,
+    fence: StateFence,
+}
+
+impl Owner {
+    fn fold(&mut self, inputs: impl IntoIterator<Item = SonosInput>) -> SdkResult<()> {
+        let mut deltas = Vec::new();
+        for input in inputs {
+            let (next, produced) = SonosCodec::new().step(&self.state, input);
+            self.state = Arc::new(next);
+            deltas.extend(produced);
+        }
+        let shell = self.runtime.state();
+        shell.state.send_replace(Arc::clone(&self.state));
+        publish(shell, &self.runtime, deltas)
     }
 
-    let mut state = shell.lock_state();
-    let mut current: Vec<SonosInput> = Vec::new();
-    {
-        let fence = shell.lock_fence();
-        for (speakers, stamp, mut produced) in answers {
-            // A stale answer is dropped whole; the next round reads the speaker again.
-            if speakers.iter().all(|id| fence.is_current(id, stamp)) {
-                current.append(&mut produced);
+    fn finish_poll(&mut self, stamp: FenceStamp, poll: Poll) -> SdkResult<()> {
+        if let Some(reason) = poll.error {
+            self.runtime.not_connected(&reason);
+        } else {
+            self.runtime.connected();
+        }
+        let mut inputs = Vec::new();
+        for (speakers, answers) in poll.answers {
+            if speakers.iter().all(|id| self.fence.is_current(id, stamp)) {
+                inputs.extend(answers);
             }
         }
+        inputs.push(poll.status);
+        self.fold(inputs)
     }
-    current.append(&mut inputs);
-    fold_and_publish_locked(shell, runtime, &mut state, current).is_ok() && ok
-}
 
-/// Folds inputs into the pure state and publishes the deltas they produced.
-async fn fold_and_publish(
-    shell: &Arc<Shell>,
-    runtime: &AdapterRuntime<Arc<Shell>>,
-    inputs: Vec<SonosInput>,
-) -> SdkResult<()> {
-    let mut state = shell.lock_state();
-    fold_and_publish_locked(shell, runtime, &mut state, inputs)
-}
-
-/// Folds inputs into the locked state and publishes what they produced before the lock is
-/// released, so things are published in the order they were folded in.
-fn fold_and_publish_locked(
-    shell: &Arc<Shell>,
-    runtime: &AdapterRuntime<Arc<Shell>>,
-    state: &mut SonosState,
-    inputs: Vec<SonosInput>,
-) -> SdkResult<()> {
-    let mut all: Vec<ThingDelta> = Vec::new();
-    for input in inputs {
-        let (next, produced) = shell.codec.step(state, input);
-        *state = next;
-        all.extend(produced);
+    fn handle(&mut self, message: Message, subscriptions: &mut Subscriptions) {
+        match message {
+            Message::Begin(speaker, reply) => {
+                let _ = reply.send(self.fence.command_started(&speaker));
+            }
+            Message::Settle(speaker, stamp, inputs, reply) => {
+                let result = if self.fence.command_settled(&speaker, stamp) && !inputs.is_empty() {
+                    self.fold(inputs)
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            Message::Announce(input, reply) => {
+                let _ = reply.send(self.fold([*input]));
+            }
+            Message::Notify(headers, change, reply) => {
+                let _ = reply.send(self.notify(subscriptions, headers, change));
+            }
+            Message::Start(..) => unreachable!("startup runs once per inbox"),
+        }
     }
-    publish(shell, runtime, all)
+
+    fn notify(
+        &mut self,
+        subscriptions: &mut Subscriptions,
+        headers: gena::NotifyHeaders,
+        change: gena::LastChange,
+    ) -> StatusCode {
+        let Some((speaker, seq)) = subscriptions.lookup(&headers.sid) else {
+            return StatusCode::PRECONDITION_FAILED;
+        };
+        if seq.is_some_and(|last| gena_seq_is_older(headers.seq, last)) {
+            return StatusCode::OK;
+        }
+        let Ok(input) = codec::inputs_from_notify(speaker, &change) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        *seq = Some(headers.seq);
+        let stamp = self.fence.command_started(speaker);
+        self.fence.command_settled(speaker, stamp);
+        match self.fold([input]) {
+            Ok(()) => StatusCode::OK,
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
 }
 
 /// Turns deltas into mounted things and bus facts.
@@ -1136,7 +1136,7 @@ fn ensure_mounted(
     key: &ThingKey,
     schemas: &[SchemaTag],
 ) -> SdkResult<wrath_adapter_sdk::ThingHandle> {
-    let path = format!("{}/{}", shell.owned_prefix, key.as_str());
+    let path = format!("{}/{}", shell.config.owned_prefix, key.as_str());
     if let Some(handle) = runtime.thing(&path) {
         return Ok(handle);
     }
@@ -1166,182 +1166,64 @@ fn emit_fact(
     Ok(())
 }
 
-/// Binds the GENA callback listener and records the address it got.
-async fn bind_listener(shell: &Arc<Shell>) -> SdkResult<()> {
-    // The bind address comes from the configuration; the advertised host is separate, because a
-    // host behind NAT advertises a different address than the one it binds.
-    let listener = TcpListener::bind(shell.callback_bind).await?;
-    let addr = listener
-        .local_addr()
-        .map_err(|err| SdkError::Io(std::io::Error::other(err.to_string())))?;
-    let _ = shell.callback_addr.set(addr);
-    *shell.listener.lock().unwrap_or_else(|err| err.into_inner()) = Some(listener);
-    Ok(())
-}
-
-/// Subscribes to every event service on every speaker, tolerating individual failures.
-async fn subscribe_all(shell: &Arc<Shell>) {
-    let Some(addr) = shell.callback_addr.get().copied() else {
-        return;
+/// The SDK startup hook waits for the first poll and each initial subscription attempt.
+/// Keep servicing callbacks and lease deadlines while those requests are in flight.
+async fn run_owner(
+    rx: &mut mpsc::Receiver<Message>,
+    subscriptions: &mut Subscriptions,
+) -> SdkResult<()> {
+    let Some(Message::Start(runtime, listener, ready)) = rx.recv().await else {
+        return Err(stopped());
     };
-    let callback = format!(
-        "http://{}:{}{CALLBACK_PATH}",
-        endpoint_host_literal(&shell.callback_host),
-        addr.port()
-    );
+    let shell = Arc::clone(runtime.state());
+    let mut owner = Owner {
+        runtime,
+        state: Arc::default(),
+        fence: StateFence::new(),
+    };
+    let app = Router::new()
+        .route(CALLBACK_PATH, any(handle_notify))
+        .layer(DefaultBodyLimit::max(MAX_NOTIFY_BYTES))
+        .with_state(Arc::clone(&shell));
+    subscriptions.start(&shell, listener.local_addr()?.port());
+    let server = async { axum::serve(listener, app).await };
+    tokio::pin!(server);
 
-    let ids: Vec<String> = shell.endpoints.keys().cloned().collect();
-    for id in ids {
-        for service in [
-            SoapService::AvTransport,
-            SoapService::RenderingControl,
-            SoapService::ZoneGroupTopology,
-        ] {
-            if let Ok(subscription) = subscribe(shell, &id, service, &callback).await {
-                shell
-                    .subscriptions
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .insert(subscription.sid, (id.clone(), service));
+    let mut ready = Some(ready);
+    let mut polls = JoinSet::new();
+    let mut ticker = tokio::time::interval(shell.config.poll_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            result = &mut server => return result.map_err(SdkError::Io),
+            Some(message) = rx.recv() => owner.handle(message, subscriptions),
+            _ = ticker.tick(), if polls.is_empty() => {
+                let stamp = owner.fence.read_started();
+                let shell = Arc::clone(&shell);
+                polls.spawn(async move { (stamp, poll_round(shell).await) });
+            }
+            Some(result) = polls.join_next() => {
+                let (stamp, poll) = result.map_err(|err| SdkError::Protocol(err.to_string()))?;
+                owner.finish_poll(stamp, poll)?;
+            }
+            count = subscriptions.update(&shell) => {
+                let count = count?;
+                if owner.state.subscriptions != count {
+                    owner.fold([SonosInput::SubscriptionCount { count }])?;
+                }
+            }
+        }
+        if owner.state.last_poll_ok.is_some() && subscriptions.initialized() {
+            if let Some(ready) = ready.take() {
+                let _ = ready.send(());
             }
         }
     }
 }
 
-/// Sends one `SUBSCRIBE` and parses the granted subscription.
-async fn subscribe(
-    shell: &Arc<Shell>,
-    speaker: &str,
-    service: SoapService,
-    callback: &str,
-) -> SdkResult<gena::Subscription> {
-    let endpoint = shell.endpoint(speaker)?;
-    shell
-        .policy
-        .check_host_only(&endpoint.host)
-        .map_err(|err| SdkError::EgressDenied(err.to_string()))?;
-    let url = endpoint.control_url(service.event_path())?;
-    let headers = gena::subscribe_headers(callback, gena::DEFAULT_SUBSCRIPTION_TIMEOUT_SECS)
-        .map_err(algebra)?;
-
-    let method = reqwest::Method::from_bytes(b"SUBSCRIBE")
-        .map_err(|err| SdkError::Protocol(err.to_string()))?;
-    let mut request = shell.client.request(method, &url);
-    for (name, value) in headers {
-        request = request.header(name, value);
-    }
-
-    let response = request
-        .send()
-        .await
-        .map_err(|err| SdkError::HttpTransport(err.without_url().to_string()))?;
-    if !response.status().is_success() {
-        return Err(SdkError::HttpStatus {
-            status: response.status().as_u16(),
-            detail: "subscribe refused".to_owned(),
-        });
-    }
-
-    let headers: Vec<(String, String)> = response
-        .headers()
-        .iter()
-        .map(|(name, value)| {
-            (
-                name.as_str().to_owned(),
-                value.to_str().unwrap_or_default().to_owned(),
-            )
-        })
-        .collect();
-    gena::parse_subscribe_response(&headers).map_err(algebra)
-}
-
-/// Unsubscribes every live subscription, best effort.
-async fn unsubscribe_all(shell: &Arc<Shell>) {
-    let live: Vec<(String, String)> = {
-        let guard = shell
-            .subscriptions
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        guard
-            .iter()
-            .map(|(sid, (speaker, _))| (sid.clone(), speaker.clone()))
-            .collect()
-    };
-
-    for (sid, speaker) in live {
-        let Ok(endpoint) = shell.endpoint(&speaker) else {
-            continue;
-        };
-        let Ok(url) = endpoint.control_url(SoapService::AvTransport.event_path()) else {
-            continue;
-        };
-        let Ok(headers) = gena::unsubscribe_headers(&sid) else {
-            continue;
-        };
-        let Ok(method) = reqwest::Method::from_bytes(b"UNSUBSCRIBE") else {
-            continue;
-        };
-        let mut request = shell.client.request(method, &url);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        let _ = request.send().await;
-    }
-    shell
-        .subscriptions
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .clear();
-    let _state = shell.lock_state();
-    shell
-        .event_seqs
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .clear();
-}
-
-/// Serves the GENA callback listener until shutdown.
-async fn run_gena_listener(
-    shell: Arc<Shell>,
-    runtime: AdapterRuntime<Arc<Shell>>,
-) -> SdkResult<()> {
-    let listener = shell
-        .listener
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .take();
-    let Some(listener) = listener else {
-        return Ok(());
-    };
-
-    let state = GenaState {
-        shell: Arc::clone(&shell),
-        runtime: runtime.clone(),
-    };
-    let app = Router::new()
-        .route(CALLBACK_PATH, any(handle_notify))
-        .layer(DefaultBodyLimit::max(MAX_NOTIFY_BYTES))
-        .with_state(state);
-
-    let mut shutdown = runtime.shutdown();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = shutdown.changed().await;
-        })
-        .await
-        .map_err(|err| SdkError::Io(std::io::Error::other(err.to_string())))
-}
-
-/// State the `NOTIFY` handler needs.
-#[derive(Clone)]
-struct GenaState {
-    shell: Arc<Shell>,
-    runtime: AdapterRuntime<Arc<Shell>>,
-}
-
 /// Handles one GENA `NOTIFY`.
 async fn handle_notify(
-    State(state): State<GenaState>,
+    State(shell): State<Arc<Shell>>,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
@@ -1366,49 +1248,13 @@ async fn handle_notify(
     let Ok(notify) = gena::parse_notify_headers(&pairs) else {
         return StatusCode::BAD_REQUEST;
     };
-    let target = {
-        let guard = state
-            .shell
-            .subscriptions
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        guard.get(&notify.sid).cloned()
-    };
-    let Some((speaker, _service)) = target else {
-        return StatusCode::PRECONDITION_FAILED;
-    };
-
     let Ok(change) = gena::decode_notify(&body) else {
         return StatusCode::BAD_REQUEST;
     };
-    let Ok(input) = codec::inputs_from_notify(&speaker, &change) else {
-        return StatusCode::BAD_REQUEST;
-    };
-    let shell = &state.shell;
-    let mut locked = shell.lock_state();
-    {
-        let mut seqs = shell
-            .event_seqs
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        if let Some(last) = seqs.get(&notify.sid) {
-            if gena_seq_is_older(notify.seq, *last) {
-                // A newer event of this subscription was already folded in.
-                return StatusCode::OK;
-            }
-        }
-        seqs.insert(notify.sid.clone(), notify.seq);
-    }
-    {
-        // The event is the speaker's own word: a poll read that left before it is stale.
-        let mut fence = shell.lock_fence();
-        let stamp = fence.command_started(&speaker);
-        let _ = fence.command_settled(&speaker, stamp);
-    }
-    if fold_and_publish_locked(shell, &state.runtime, &mut locked, vec![input]).is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR;
-    }
-    StatusCode::OK
+    shell
+        .request(|tx| Message::Notify(notify, change, tx))
+        .await
+        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 
 /// Whether event number `seq` is older than `last`, the newest one folded in for its
@@ -1419,28 +1265,6 @@ async fn handle_notify(
 fn gena_seq_is_older(seq: u32, last: u32) -> bool {
     let behind = last.wrapping_sub(seq);
     behind != 0 && behind < u32::MAX / 2
-}
-
-/// Polls every speaker on the configured interval until shutdown.
-async fn run_poll_loop(shell: Arc<Shell>, runtime: AdapterRuntime<Arc<Shell>>) -> SdkResult<()> {
-    let mut shutdown = runtime.shutdown();
-    let mut ticker = tokio::time::interval(shell.poll_interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The first tick of a fresh interval fires immediately, and `on_init` has already polled:
-    // consume it so a speaker is not polled twice at startup.
-    ticker.tick().await;
-
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                let _ = poll_round(&shell, &runtime).await;
-            }
-            _ = shutdown.changed() => {
-                unsubscribe_all(&shell).await;
-                return Ok(());
-            }
-        }
-    }
 }
 
 /// Strips the owned prefix from a bus path and validates the remainder as a thing key.

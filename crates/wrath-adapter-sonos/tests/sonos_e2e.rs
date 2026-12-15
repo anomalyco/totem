@@ -18,6 +18,7 @@
 //!   previous URI, volume, mute and transport state — in that order.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -75,7 +76,8 @@ struct FakeSpeaker {
     volume: Mutex<u8>,
     muted: Mutex<bool>,
     transport: Mutex<String>,
-    subscriptions: Mutex<Vec<String>>,
+    subscriptions: tokio::sync::watch::Sender<Vec<HeaderMap>>,
+    expired: AtomicBool,
     hold: Hold,
 }
 
@@ -86,7 +88,8 @@ impl FakeSpeaker {
             volume: Mutex::new(25),
             muted: Mutex::new(false),
             transport: Mutex::new("PLAYING".to_owned()),
-            subscriptions: Mutex::new(Vec::new()),
+            subscriptions: tokio::sync::watch::Sender::new(Vec::new()),
+            expired: AtomicBool::new(false),
             hold: Hold::new(),
         }
     }
@@ -213,20 +216,33 @@ async fn event_endpoint(
     State(speaker): State<Arc<FakeSpeaker>>,
     method: Method,
     headers: HeaderMap,
+    uri: Uri,
 ) -> Response {
     match method.as_str() {
         "SUBSCRIBE" => {
-            if let Some(callback) = headers.get("CALLBACK").and_then(|v| v.to_str().ok()) {
-                speaker
-                    .subscriptions
-                    .lock()
-                    .expect("subscriptions")
-                    .push(callback.to_owned());
-            }
+            let (sid, timeout) = match uri.path() {
+                "/MediaRenderer/AVTransport/Event" => {
+                    let expired = speaker.expired.load(Ordering::SeqCst);
+                    if expired && headers.get("SID").is_some() {
+                        speaker.subscriptions.send_modify(|log| log.push(headers));
+                        return StatusCode::PRECONDITION_FAILED.into_response();
+                    }
+                    let sid = if expired {
+                        "uuid:replacement"
+                    } else {
+                        SUBSCRIPTION_ID
+                    };
+                    let timeout = if headers.contains_key("SID") { 20 } else { 60 };
+                    (sid, timeout)
+                }
+                "/MediaRenderer/RenderingControl/Event" => ("uuid:render", 1800),
+                _ => ("uuid:topology", 1800),
+            };
+            speaker.subscriptions.send_modify(|log| log.push(headers));
             Response::builder()
                 .status(StatusCode::OK)
-                .header("SID", SUBSCRIPTION_ID)
-                .header("TIMEOUT", "Second-1800")
+                .header("SID", sid)
+                .header("TIMEOUT", format!("Second-{timeout}"))
                 .body(Body::empty())
                 .expect("response builds")
                 .into_response()
@@ -581,6 +597,80 @@ async fn a_control_request_seeks_and_groups() {
 }
 
 #[tokio::test]
+async fn transient_gena_leases_renew_at_half_each_granted_timeout() {
+    let (speaker, addr) = start_fake_speaker().await;
+    let (_harness, adapter) = start_adapter(addr).await;
+    let mut log = speaker.subscriptions.subscribe();
+    // Advance the lease clock explicitly, resuming real time for loopback I/O.
+    for (half, expected) in [(30, 4), (10, 5)] {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(half - 1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(log.borrow().len(), expected - 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        let requests = tokio::time::timeout(
+            Duration::from_secs(1),
+            log.wait_for(|log| log.len() >= expected),
+        )
+        .await
+        .expect("renewal at half the granted timeout")
+        .unwrap();
+        let renewal = &requests[expected - 1];
+        assert_eq!(renewal["SID"], SUBSCRIPTION_ID);
+        assert!(renewal.contains_key("TIMEOUT"));
+        assert!(!renewal.contains_key("CALLBACK") && !renewal.contains_key("NT"));
+        drop(requests);
+        // Wait for the response to reach the adapter before advancing its clock again.
+        let callback = adapter.callback_addr().unwrap();
+        assert_eq!(
+            push_notify(callback, SUBSCRIPTION_ID, &last_change(&[("Volume", "33")])).await,
+            200
+        );
+    }
+}
+
+#[tokio::test]
+async fn transient_gena_412_replaces_the_sid_without_counting_it_twice() {
+    let (speaker, addr) = start_fake_speaker().await;
+    let (harness, adapter) = start_adapter(addr).await;
+    let callback = adapter.callback_addr().unwrap();
+    let mut log = speaker.subscriptions.subscribe();
+    harness.drain_events();
+    speaker.expired.store(true, Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::time::resume();
+    {
+        let requests =
+            tokio::time::timeout(Duration::from_secs(1), log.wait_for(|log| log.len() >= 5))
+                .await
+                .expect("a fresh subscription follows 412")
+                .unwrap();
+        assert_eq!(requests[3]["SID"], SUBSCRIPTION_ID);
+        assert!(!requests[4].contains_key("SID"));
+        assert!(requests[4].contains_key("CALLBACK"));
+        assert_eq!(requests[4]["NT"], "upnp:event");
+    }
+    // The replacement must be installed before it can receive its first event.
+    let status = await_fact_where(
+        &harness,
+        "/sonos/status",
+        status_schema_name().unwrap(),
+        |payload| payload["subscriptions"] == 3,
+    )
+    .await;
+    let body = last_change(&[("Volume", "45")]);
+    assert_eq!(push_notify(callback, SUBSCRIPTION_ID, &body).await, 412);
+    assert_eq!(push_notify(callback, "uuid:replacement", &body).await, 200);
+    let latest = harness
+        .bus()
+        .retained_event(status.thing_id, &status.schema)
+        .unwrap();
+    assert_eq!(latest.payload["subscriptions"], 3);
+}
+
+#[tokio::test]
 async fn a_gena_notification_updates_the_bus_and_bad_notifications_are_refused() {
     let (speaker, addr) = start_fake_speaker().await;
     let (harness, adapter) = start_adapter(addr).await;
@@ -589,9 +679,10 @@ async fn a_gena_notification_updates_the_bus_and_bad_notifications_are_refused()
         .expect("the callback listener is bound");
 
     // The adapter subscribed to all three event services and advertised a local callback.
-    let subscriptions = speaker.subscriptions.lock().expect("subscriptions").clone();
+    let subscriptions = speaker.subscriptions.borrow().clone();
     assert_eq!(subscriptions.len(), 3, "{subscriptions:?}");
-    for callback_header in &subscriptions {
+    for headers in &subscriptions {
+        let callback_header = headers["CALLBACK"].to_str().unwrap();
         assert!(
             callback_header.starts_with("<http://127.0.0.1:")
                 && callback_header.ends_with("/gena>"),
