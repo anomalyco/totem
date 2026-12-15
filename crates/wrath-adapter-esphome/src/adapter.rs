@@ -639,8 +639,7 @@ where
                         // device had reported them: only the validated setpoint and
                         // mode are acknowledged here. Any real reading arrives later
                         // as a device-originated Fact.
-                        current_celsius: None,
-                        hvac_action: None,
+                        ..standard::ThermostatState::default()
                     };
                     command_entity(
                         &req,
@@ -2703,6 +2702,7 @@ fn climate_state_from_update(update: &ClimateStateUpdate) -> standard::Thermosta
         target_celsius: target,
         current_celsius: current,
         hvac_action: Some(action.to_string()),
+        ..standard::ThermostatState::default()
     }
 }
 

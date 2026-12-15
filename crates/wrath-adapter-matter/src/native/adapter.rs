@@ -28,7 +28,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::schemas::{
-    self, BrightnessState, ColorTempState, CoverState, SwitchState,
+    self, BrightnessState, ColorTempState, CoverState, SwitchState, ThermostatState,
 };
 use wrath_adapter_sdk::wrath_core::{
     Adapter, AdapterContext, AdapterManifest, CoreError, PrincipalId, SchemaName, SchemaPattern,
@@ -64,7 +64,7 @@ use crate::native::project::{
     cover_request_to_commands, identify_request_to_command, is_critical_schema,
     lock_request_to_command, native_matter_schemas, switch_request_to_command,
     thermostat_request_to_commands, AvailabilityState, ColorState, EndpointProjection,
-    NodeProjectionState, ThermostatSettings,
+    NodeProjectionState,
 };
 use crate::native::vault_fabric::{VaultFabricError, VaultFabricStore};
 use crate::schemas::LockState;
@@ -971,7 +971,7 @@ impl NativeMatterAdapter {
             })?;
 
         let h_thermostat = handle.clone();
-        builder = builder.on_request_typed::<ThermostatSettings, _, _>(
+        builder = builder.on_request_typed::<ThermostatState, _, _>(
             &endpoint_glob,
             move |req, desired| {
                 let handle = h_thermostat.clone();
@@ -1390,12 +1390,12 @@ async fn handle_cover(
 async fn handle_thermostat(
     handle: NativeMatterHandle,
     req: RequestContext,
-    desired: ThermostatSettings,
+    desired: ThermostatState,
 ) -> SdkResult<HandlerResponse> {
     let (node_id, ep, spec) = lookup_endpoint(&handle.shared, &req)?;
     ensure_available(&spec)?;
     spec.check_actuation_allowed(&schemas::thermostat())?;
-    let (commands, confirmed) = thermostat_request_to_commands(ep, desired, &spec)?;
+    let (commands, confirmed) = thermostat_request_to_commands(ep, &desired, &spec)?;
     for cmd in commands {
         handle.command(node_id, cmd).await.map_err(map_matter_err)?;
     }

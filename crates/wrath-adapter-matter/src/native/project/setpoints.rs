@@ -1,35 +1,5 @@
 //! Matter thermostat setpoints. Plan in hundredths so rounding cannot narrow the deadband.
 use super::*;
-use wrath_adapter_sdk::schemas::ThermostatState;
-
-/// The standard thermostat payload plus its separate heating and cooling targets.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ThermostatSettings {
-    #[serde(flatten)]
-    pub state: ThermostatState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub heat_setpoint_celsius: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cool_setpoint_celsius: Option<f64>,
-}
-
-impl TypedSchema for ThermostatSettings {
-    fn schema_name() -> SchemaName {
-        schemas::thermostat()
-    }
-    fn schema_descriptor() -> Schema {
-        schemas::thermostat_schema()
-    }
-}
-
-impl From<&ThermostatState> for ThermostatSettings {
-    fn from(state: &ThermostatState) -> Self {
-        Self {
-            state: state.clone(),
-            ..Self::default()
-        }
-    }
-}
 
 impl EndpointRawState {
     pub(super) fn thermostat_mode(&self) -> Option<SystemMode> {
@@ -42,40 +12,36 @@ impl EndpointRawState {
     pub(super) fn thermostat_temp(&self, attr: AttributeId) -> Option<f64> {
         decode_temp_c(self.attr(thermostat::ID, attr)?)
     }
-}
 
-impl ThermostatSettings {
-    pub(super) fn read(raw: &EndpointRawState) -> Self {
-        Self::new(
-            raw.thermostat_mode(),
-            raw.thermostat_temp(thermostat::LOCAL_TEMPERATURE),
-            raw.thermostat_temp(thermostat::OCCUPIED_HEATING_SETPOINT),
-            raw.thermostat_temp(thermostat::OCCUPIED_COOLING_SETPOINT),
+    pub(super) fn thermostat_state(&self) -> ThermostatState {
+        thermostat_state(
+            self.thermostat_mode(),
+            self.thermostat_temp(thermostat::LOCAL_TEMPERATURE),
+            self.thermostat_temp(thermostat::OCCUPIED_HEATING_SETPOINT),
+            self.thermostat_temp(thermostat::OCCUPIED_COOLING_SETPOINT),
         )
     }
+}
 
-    fn new(
-        mode: Option<SystemMode>,
-        current: Option<f64>,
-        heat: Option<f64>,
-        cool: Option<f64>,
-    ) -> Self {
-        let target_celsius = match mode {
-            Some(SystemMode::Heat | SystemMode::EmergencyHeat) => heat,
-            Some(SystemMode::Cool | SystemMode::Precooling) => cool,
-            Some(SystemMode::Auto) => heat.zip(cool).map(|(h, c)| (h + c) / 2.0),
-            _ => None,
-        };
-        Self {
-            state: ThermostatState {
-                mode: mode.map(|m| system_mode_name(m).to_owned()),
-                current_celsius: current,
-                target_celsius,
-                hvac_action: None,
-            },
-            heat_setpoint_celsius: heat,
-            cool_setpoint_celsius: cool,
-        }
+fn thermostat_state(
+    mode: Option<SystemMode>,
+    current: Option<f64>,
+    heat: Option<f64>,
+    cool: Option<f64>,
+) -> ThermostatState {
+    let target_celsius = match mode {
+        Some(SystemMode::Heat | SystemMode::EmergencyHeat) => heat,
+        Some(SystemMode::Cool | SystemMode::Precooling) => cool,
+        Some(SystemMode::Auto) => heat.zip(cool).map(|(h, c)| (h + c) / 2.0),
+        _ => None,
+    };
+    ThermostatState {
+        mode: mode.map(|m| system_mode_name(m).to_owned()),
+        current_celsius: current,
+        target_celsius,
+        heat_setpoint_celsius: heat,
+        cool_setpoint_celsius: cool,
+        hvac_action: None,
     }
 }
 
@@ -149,12 +115,10 @@ fn setpoint(value: f64) -> SdkResult<i16> {
 /// Translate a mode or occupied setpoint change, confirming exactly the values written.
 pub fn thermostat_request_to_commands(
     endpoint: EndpointId,
-    desired: impl Into<ThermostatSettings>,
+    desired: &ThermostatState,
     spec: &EndpointProjection,
-) -> SdkResult<(Vec<NodeCommand>, ThermostatSettings)> {
-    let desired = desired.into();
+) -> SdkResult<(Vec<NodeCommand>, ThermostatState)> {
     let requested_mode = desired
-        .state
         .mode
         .as_deref()
         .map(|raw| {
@@ -170,7 +134,7 @@ pub fn thermostat_request_to_commands(
     let limits = spec.setpoint_limits;
     let mut heat = desired.heat_setpoint_celsius.map(setpoint).transpose()?;
     let mut cool = desired.cool_setpoint_celsius.map(setpoint).transpose()?;
-    if let Some(target) = desired.state.target_celsius.map(setpoint).transpose()? {
+    if let Some(target) = desired.target_celsius.map(setpoint).transpose()? {
         match mode {
             Some(SystemMode::Heat | SystemMode::EmergencyHeat) => heat = Some(target),
             Some(SystemMode::Cool | SystemMode::Precooling) => cool = Some(target),
@@ -251,7 +215,7 @@ pub fn thermostat_request_to_commands(
     let celsius = |n| f64::from(n) / 100.0;
     Ok((
         commands,
-        ThermostatSettings::new(
+        thermostat_state(
             mode,
             spec.cached_thermostat_local_c,
             final_heat.map(celsius),
@@ -292,8 +256,8 @@ mod tests {
     fn thermostat_write(node: &mut NodeProjectionState, payload: Value) -> SdkResult<Value> {
         let ep = EndpointId::new(1);
         let spec = node.project_endpoint(ep).unwrap();
-        let desired: ThermostatSettings = serde_json::from_value(payload).unwrap();
-        let (commands, confirmed) = thermostat_request_to_commands(ep, desired, &spec)?;
+        let desired: ThermostatState = serde_json::from_value(payload).unwrap();
+        let (commands, confirmed) = thermostat_request_to_commands(ep, &desired, &spec)?;
         let mut reports = Vec::new();
         for command in commands {
             let NodeCommand::Write { attributes, .. } = command else {

@@ -948,7 +948,7 @@ async fn handle_thermostat(
         current_celsius: binding
             .attribute(CLUSTER_THERMOSTAT, ATTR_LOCAL_TEMPERATURE)
             .and_then(hundredths_to_celsius),
-        hvac_action: None,
+        ..ThermostatState::default()
     };
     if state.target_celsius.is_none() {
         state.target_celsius = binding

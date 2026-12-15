@@ -804,6 +804,8 @@ pub fn thermostat_schema() -> Schema {
             "properties": {
                 "mode": { "type": "string" },
                 "target_celsius": { "type": "number" },
+                "heat_setpoint_celsius": { "type": "number" },
+                "cool_setpoint_celsius": { "type": "number" },
                 "current_celsius": { "type": "number" },
                 "hvac_action": { "type": "string" }
             }
@@ -1763,6 +1765,10 @@ pub struct ThermostatState {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_celsius: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heat_setpoint_celsius: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cool_setpoint_celsius: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_celsius: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

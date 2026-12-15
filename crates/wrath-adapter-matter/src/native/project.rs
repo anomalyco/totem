@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::schemas::{
     self, BrightnessState, ColorTempState, CoverState, IdentifyDuration, IdentifyRequest,
-    SwitchState, TypedSchema,
+    SwitchState, ThermostatState, TypedSchema,
 };
 use wrath_adapter_sdk::wrath_core::{SafetyClass, Schema, SchemaName};
 use wrath_adapter_sdk::{SdkError, SdkResult};
@@ -66,7 +66,7 @@ use wrath_matter::tlv::TlvValue;
 use crate::schemas::LockState;
 
 mod setpoints;
-pub use setpoints::{thermostat_request_to_commands, SetpointLimits, ThermostatSettings};
+pub use setpoints::{thermostat_request_to_commands, SetpointLimits};
 
 /// Matter device type id for an Aggregator endpoint (`0x000E`).
 pub const DEVICE_TYPE_AGGREGATOR: u32 = 0x000E;
@@ -1444,7 +1444,7 @@ fn project_window_covering(raw: &EndpointRawState) -> Option<Value> {
 }
 
 fn project_thermostat(raw: &EndpointRawState) -> Option<Value> {
-    let mut settings = ThermostatSettings::read(raw);
+    let mut settings = raw.thermostat_state();
     if let Some(running) = raw
         .attr(thermostat::ID, thermostat::THERMOSTAT_RUNNING_MODE)
         .and_then(|v| {
@@ -1465,10 +1465,10 @@ fn project_thermostat(raw: &EndpointRawState) -> Option<Value> {
             SystemMode::Dry => "drying",
             SystemMode::Auto | SystemMode::Sleep => "idle",
         };
-        settings.state.hvac_action = Some(action.to_owned());
+        settings.hvac_action = Some(action.to_owned());
     }
 
-    (settings != ThermostatSettings::default()).then(|| json!(settings))
+    (settings != ThermostatState::default()).then(|| json!(settings))
 }
 
 fn project_battery(raw: &EndpointRawState) -> Option<Value> {

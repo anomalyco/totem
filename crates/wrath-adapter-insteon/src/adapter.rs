@@ -1003,6 +1003,7 @@ fn current_thermostat_state(state: &AdapterState, address: InsteonAddress) -> Th
             target_celsius: dev.target_celsius,
             current_celsius: dev.current_celsius,
             hvac_action: dev.hvac_action.clone(),
+            ..ThermostatState::default()
         },
         None => ThermostatState::default(),
     }

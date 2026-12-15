@@ -555,8 +555,7 @@ where
                 let wanted = ThermostatState {
                     mode: canonical_mode.map(str::to_string),
                     target_celsius: setpoint_celsius,
-                    current_celsius: None,
-                    hvac_action: None,
+                    ..ThermostatState::default()
                 };
                 let writes = async {
                 if let Some(canonical) = canonical_mode {
