@@ -11,6 +11,27 @@ if (ctx.http) {
 }
 
 const wrath = (() => {
+    // Keep the same path as the manifest engine for existing installations.
+    // Two different external ids may have the same normalized or truncated form.
+    const paths = new Map();
+    const used = new Set(["connection"]);
+    function deviceId(raw) {
+        const id = String(raw);
+        if (paths.has(id)) return paths.get(id);
+        if (paths.size >= 256) throw new Error("device limit");
+        let stem = id.toLowerCase().replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-/, "").slice(0, 48).replace(/-$/, "");
+        if (!/^[a-z]/.test(stem)) stem = ("d-" + stem).replace(/-$/, "").slice(0, 48);
+        let path = stem;
+        for (let n = 2; used.has(path); n++) {
+            const suffix = "-" + n;
+            path = stem.slice(0, 48 - suffix.length).replace(/-$/, "") + suffix;
+        }
+        paths.set(id, path);
+        used.add(path);
+        return path;
+    }
+
     function backoff(attempt, initial = 1000, limit = 60000) {
         return Math.min(limit, initial * 2 ** Math.min(30, Math.max(0, attempt)));
     }
@@ -66,8 +87,64 @@ const wrath = (() => {
         throw new Error("write not confirmed");
     }
 
+    // Match the sender as well as the protocol response. An acknowledgement or
+    // a late discovery datagram may be ahead of the requested state.
+    async function udpRequest(ctx, host, bytes, decode) {
+        await ctx.udp.send({ host, bytes });
+        for (let i = 0; i < 16; i++) {
+            const reply = await ctx.udp.recv();
+            if (reply.host !== host) continue;
+            const result = decode(reply);
+            if (result != null) return result;
+        }
+        throw new Error("no matching datagram");
+    }
+
+    async function discoverUdp(ctx, bytes, identify) {
+        const names = new Map(ctx.targets.map(t => [t.host, t.name]));
+        const pending = new Set();
+        for (const host of names.keys()) {
+            try {
+                await ctx.udp.send({ host, bytes });
+                pending.add(host);
+            } catch (failure) {
+                // Other configured devices may still be reachable.
+            }
+        }
+        if (ctx.udp.broadcast) {
+            try {
+                await ctx.udp.broadcast({ bytes });
+            } catch (failure) {
+                if (!pending.size) throw failure;
+            }
+        }
+        const found = new Map();
+        for (let i = 0; i < 256 && (ctx.udp.broadcast || pending.size); i++) {
+            let reply;
+            try {
+                reply = await ctx.udp.recv();
+            } catch (failure) {
+                break;
+            }
+            const host = reply.host;
+            if (!ctx.udp.broadcast && !pending.has(host)) continue;
+            try {
+                for (const record of identify(reply)) {
+                    const id = deviceId(record.id);
+                    const name = record.name || names.get(host) || String(record.id);
+                    found.set(id, { ...record, id, name, host });
+                    pending.delete(host);
+                }
+            } catch (failure) {
+                // Ignore unrelated or malformed replies.
+            }
+        }
+        return [...found.values()];
+    }
+
     function definePollingIntegration(options) {
-        const { discover, poll, decode, actuate } = options;
+        const { discover, discoverAll, poll, decode, actuate } = options;
+        const discoveryMs = (spec.discovery?.every_secs ?? 300) * 1000;
         const interval = options.pollEveryMs ?? 30000;
         if (!Number.isInteger(interval) || interval < 100 || interval > 86400000) {
             throw new RangeError("invalid polling interval");
@@ -92,6 +169,7 @@ const wrath = (() => {
                     const accepted = await ctx.bus.emit(device.id, name, facts[name]);
                     if (accepted) confirmed = true;
                 }
+                if (!facts.availability) await ctx.bus.emit(device.id, "availability", { status: "up" });
                 return confirmed;
             }
 
@@ -100,9 +178,6 @@ const wrath = (() => {
                 if (retry && retry.after > ctx.clock.now()) return;
                 try {
                     await read(device);
-                    if (!retry || retry.count >= 3) {
-                        await ctx.bus.emit(device.id, "availability", { status: "up" });
-                    }
                     retries.delete(device.id);
                 } catch (failure) {
                     const count = retry ? retry.count + 1 : 1;
@@ -117,7 +192,7 @@ const wrath = (() => {
             }
 
             async function add(target, fingerprint) {
-                const found = await discover(ctx, target);
+                const found = discoverAll ? await discoverAll(ctx) : await discover(ctx, target);
                 for (const record of found) {
                     const device = { host: target.host, ...record };
                     await ctx.bus.mount(device);
@@ -165,7 +240,9 @@ const wrath = (() => {
 
             // A missing target must not prevent another target from starting.
             // Retry only the instances that failed, after the next poll.
-            let pending = ctx.cloud ? [{}] : ctx.targets;
+            const targets = ctx.cloud || discoverAll ? [{}] : ctx.targets;
+            let pending = targets;
+            let rediscover = ctx.clock.now() + discoveryMs;
             async function startTargets() {
                 const failed = [];
                 for (const target of pending) {
@@ -185,7 +262,12 @@ const wrath = (() => {
                 if (event?.schema) await sighting(event);
                 else if (event) await command(event);
                 if (!event || ctx.clock.now() >= next) {
-                    for (const device of devices.values()) await refresh(device);
+                    if (ctx.clock.now() >= rediscover) {
+                        pending = targets;
+                        rediscover = ctx.clock.now() + discoveryMs;
+                    } else {
+                        for (const device of devices.values()) await refresh(device);
+                    }
                     if (pending.length) await startTargets();
                     next = ctx.clock.now() + interval;
                 }
@@ -195,8 +277,11 @@ const wrath = (() => {
 
     return Object.freeze({
         definePollingIntegration,
+        discoverUdp,
+        udpRequest,
         confirmAfterWrite,
         backoff,
+        deviceId,
         rgbToHs,
         hsToRgb,
         kelvinToMireds,

@@ -1,7 +1,5 @@
-//! The plugins under `examples/plugins/`, each two files (`plugin.toml` and a plain
-//! JavaScript `codec.js`), run by the host engine against fake devices on loopback: real
-//! datagrams through the host's UDP broker, real HTTP through the vault's egress broker, and a
-//! real bus whose hub decides what is Critical. No plugin here has a line of Rust.
+//! Exercise first-party scripts and legacy manifest plugins against mock APIs,
+//! loopback devices and the real hub bus and policy checks.
 
 mod hub;
 mod support;
@@ -37,6 +35,457 @@ use wrath_plugin_host::udp::{UdpLanBroker, UdpLanPolicy};
 
 const WAIT: Duration = Duration::from_secs(5);
 const LOOPBACK: &[&str] = &["127.0.0.0/8", "192.168.0.0/16"];
+
+fn integrations() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../integrations")
+}
+
+#[test]
+fn first_party_specs_have_valid_authority_and_profiles() {
+    use wrath_plugin_host::{load_integration, traits::validate_profile, LoadedIntegration};
+    let mut errors = Vec::new();
+    let mut count = 0;
+    for entry in std::fs::read_dir(integrations()).unwrap() {
+        let dir = entry.unwrap().path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let id = dir.file_name().unwrap().to_str().unwrap();
+        let package = match load_integration(&dir, None) {
+            Ok(LoadedIntegration::Script(script)) => script,
+            Ok(_) => panic!("{id}: expected index.js"),
+            Err(e) => {
+                errors.push(format!("{id}: {e}"));
+                continue;
+            }
+        };
+        let derived = package.derived();
+        assert_eq!(id, derived.id);
+        // A port must keep the installed device contract and vault bindings.
+        let legacy = load_plugin(&example(id), None).unwrap().derived;
+        assert_eq!(derived.secret_fields, legacy.secret_fields, "{id}");
+        assert_eq!(derived.accepted_schemas(), legacy.accepted_schemas(), "{id}");
+        assert_eq!(derived.emitted_schemas(), legacy.emitted_schemas(), "{id}");
+        assert_eq!(derived.transport, legacy.transport, "{id}");
+        assert_eq!(derived.http.cleartext, id == "nuki", "{id}");
+        assert_eq!(derived.http.headers, legacy.http.headers, "{id}");
+        assert_eq!(derived.http.query, legacy.http.query, "{id}");
+        assert_eq!(derived.http.oauth, legacy.http.oauth, "{id}");
+        wrath_core::validate_sandbox_capabilities(&derived.capabilities).unwrap();
+        derived.adapter_manifest("1").validate().unwrap();
+        for profile in derived.profiles.values() {
+            validate_profile(profile).unwrap();
+        }
+        count += 1;
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    assert_eq!(count, 14);
+}
+
+fn script_source(id: &str) -> String {
+    std::fs::read_to_string(integrations().join(id).join("index.js")).unwrap()
+}
+
+async fn mount_script(
+    source: &str,
+    broker: Arc<EgressBroker>,
+    settings: Value,
+) -> wrath_adapter_sdk::testing::TestHarness {
+    use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
+    let script = ScriptPackage::compile(source, Some(&["127.0.0.1/32"])).unwrap();
+    let adapter = ScriptAdapter::new(script, broker, Arc::new(MemoryKv::new()), settings)
+        .with_udp_network(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST)
+        .with_clock(hub::clock());
+    let harness = hub::hub();
+    for schema in [
+        wrath_adapter_sdk::schemas::contact_schema(),
+        wrath_adapter_sdk::schemas::valve_schema(),
+        wrath_adapter_sdk::schemas::blind_schema(),
+    ] {
+        harness.register_schema(schema).unwrap();
+    }
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    harness
+}
+
+// Queue the remote API at the guest's fetch boundary. Leave the package, kit,
+// command stream, schema checks, clock, KV and supervisor running as shipped.
+// A different method, path or ordering cannot produce the expected fact.
+async fn mock_api(
+    id: &str,
+    calls: &[(&str, Value)],
+    settings: Value,
+) -> wrath_adapter_sdk::testing::TestHarness {
+    let steps = serde_json::to_string(calls).unwrap();
+    let source = format!(
+        r#"{}
+        const steps = {steps};
+        ctx.http.fetch = async (req) => {{
+            const [expected, body] = steps.shift();
+            const actual = (req.method ?? "GET") + " " + req.path;
+            if (expected !== actual) throw Error("unexpected API request");
+            return {{ ok: true, status: 200, json: () => body }};
+        }};
+        "#,
+        script_source(id)
+    );
+    mount_script(&source, vault_broker(id, &[]), settings).await
+}
+
+async fn first_fact(
+    harness: &wrath_adapter_sdk::testing::TestHarness,
+    path: &str,
+    schema: &str,
+) -> Value {
+    let result = harness
+        .next_fact_matching(path, hub::schema(schema), WAIT)
+        .await;
+    result
+        .unwrap_or_else(|e| {
+            let id = path.split('/').nth(1).unwrap();
+            let principal = PrincipalId::new(format!("/adapters/{id}")).unwrap();
+            panic!(
+                "{path} {schema}: {e}; {:?}",
+                harness.supervisor().status(&principal)
+            )
+        })
+        .payload
+}
+
+#[tokio::test]
+async fn first_party_http_scripts_discover_and_publish_standard_facts() {
+    let locks = json!([{"deviceId":"front","attributes":{"lockState":1}}]);
+    let blinds = json!([{"deviceURL":"io://hub/1","controllableName":"RollerShutter",
+        "states":[{"name":"core:ClosureState","value":25}]}]);
+    let nuki = json!([{"nukiId":42,"lastKnownState":{"state":3}}]);
+    let thermostat = json!({"thermostatList":[{"identifier":"main","settings":{"hvacMode":"heat"},
+        "runtime":{"desiredHeat":680,"desiredCool":770,"actualTemperature":716,"actualHumidity":55}}]});
+    let target = json!([{"name":"Bridge","host":"127.0.0.1"}]);
+    let setup = "GET /enduser-mobile-web/1/enduserAPI/setup/devices";
+    for (id, device, calls, schema, expected) in [
+        (
+            "august-yale",
+            "front",
+            vec![
+                (
+                    "GET /users/locks/mine",
+                    json!({"front":{"LockName":"Door"}}),
+                ),
+                (
+                    "GET /locks/front",
+                    json!({"LockStatus":{"status":"locked","doorState":"closed"}}),
+                ),
+            ],
+            "contact@1",
+            json!({"open":false}),
+        ),
+        (
+            "came-connect",
+            "d-1",
+            vec![
+                ("GET /api/sites", json!({"Data":[{"Devices":[{"Id":1}]}]})),
+                (
+                    "GET /api/automations/1/commands",
+                    json!({"Data":{"Commands":[
+                {"Name":"OpenTotal","Id":1},{"Name":"Close","Id":2},{"Name":"Stop","Id":3}]}}),
+                ),
+                (
+                    "GET /api/devicestatus",
+                    json!({"Data":[{"Id":1,"States":[{"CommandId":1,"Data":[17,0]}]}]}),
+                ),
+            ],
+            "cover@1",
+            json!({"state":"closed","position":0}),
+        ),
+        (
+            "ecobee",
+            "main",
+            vec![
+                ("GET /1/thermostat", thermostat.clone()),
+                ("GET /1/thermostat", thermostat),
+            ],
+            "temperature@1",
+            json!({"celsius":22}),
+        ),
+        (
+            "govee-cloud",
+            "plug",
+            vec![
+                (
+                    "GET /router/api/v1/user/devices",
+                    json!({"data":[{"device":"plug","sku":"test",
+                "capabilities":[{"instance":"powerSwitch"}]}]}),
+                ),
+                (
+                    "POST /router/api/v1/device/state",
+                    json!({"payload":{"capabilities":[
+                {"instance":"powerSwitch","state":{"value":1}}]}}),
+                ),
+            ],
+            "switch@1",
+            json!({"on":true}),
+        ),
+        (
+            "nuki",
+            "nuki-42",
+            vec![("GET /list", nuki.clone()), ("GET /list", nuki)],
+            "lock@1",
+            json!({"locked":false,"state":"unlocked"}),
+        ),
+        (
+            "rachio",
+            "zone",
+            vec![
+                ("GET /person/info", json!({"id":"owner"})),
+                (
+                    "GET /person/owner",
+                    json!({"id":"owner","devices":[{"id":"garden","on":true,
+                "zones":[{"id":"zone","name":"Garden","enabled":true}]}]}),
+                ),
+                (
+                    "GET /device/garden/current_schedule",
+                    json!({"zoneId":"zone"}),
+                ),
+            ],
+            "valve@1",
+            json!({"active":true,"in_use":true,"on":true,"valve_type":"irrigation","disabled":false}),
+        ),
+        (
+            "ring",
+            "d-7",
+            vec![
+                (
+                    "GET /clients_api/ring_devices",
+                    json!({"doorbots":[{"id":7}]}),
+                ),
+                (
+                    "GET /clients_api/doorbots/7/history",
+                    json!([{"id":1,"kind":"ding","created_at":"2023-11-14T22:13:19Z"}]),
+                ),
+            ],
+            "button@1",
+            json!({"action":"press"}),
+        ),
+        (
+            "schlage",
+            "front",
+            vec![
+                ("GET /v1/devices", locks.clone()),
+                ("GET /v1/devices", locks),
+            ],
+            "lock@1",
+            json!({"locked":true,"state":"locked"}),
+        ),
+        (
+            "somfy-tahoma",
+            "io-hub-1",
+            vec![(setup, blinds.clone()), (setup, blinds)],
+            "blind@1",
+            json!({"position":0.75,"state":"stopped"}),
+        ),
+    ] {
+        let harness = mock_api(id, &calls, json!({"bridges":target,"hubs":target})).await;
+        let path = format!("/{id}/{device}");
+        assert_eq!(first_fact(&harness, &path, schema).await, expected, "{id}");
+        harness.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn first_party_tesla_wakes_before_command_then_reads_back() {
+    let path = "/tesla/d-123";
+    let data = "GET /api/1/vehicles/ABCDEFGH123456789/vehicle_data";
+    let harness = mock_api(
+        "tesla",
+        &[
+            (
+                "GET /api/1/vehicles",
+                json!({"response":[{"id_s":"123","vin":"ABCDEFGH123456789"}]}),
+            ),
+            (data, json!({"response":{"state":"asleep"}})),
+            (
+                "POST /api/1/vehicles/ABCDEFGH123456789/wake_up",
+                json!({"response":{"state":"online"}}),
+            ),
+            (
+                "POST /api/1/vehicles/ABCDEFGH123456789/command/charge_start",
+                json!({"response":{"result":true}}),
+            ),
+            (
+                data,
+                json!({"response":{"charge_state":{"charging_state":"Charging"}}}),
+            ),
+        ],
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&harness, path, "availability@1").await["status"],
+        "down"
+    );
+    let answer = tokio::time::timeout(
+        WAIT,
+        harness.request(path, hub::schema("switch@1"), json!({"on":true})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(answer.payload, json!({"on":true}));
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn first_party_somfy_starts_tls_on_8443_before_sending_a_vault_token() {
+    use tokio::io::AsyncReadExt;
+    use wrath_adapter_vault::{DnsResolver, EgressBrokerConfig, VaultError};
+
+    // Remap the socket only, so the broker still receives the real URL.
+    struct Loopback(std::net::SocketAddr);
+    #[async_trait]
+    impl DnsResolver for Loopback {
+        async fn resolve(
+            &self,
+            host: &str,
+            port: u16,
+        ) -> Result<Vec<std::net::SocketAddr>, VaultError> {
+            assert_eq!((host, port), ("127.0.0.1", 8443));
+            Ok(vec![self.0])
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id = "somfy-tahoma";
+    let vault = vault_broker(id, &[("token", "test-developer-token")]);
+    let broker = EgressBroker::with_components(
+        vault.store().clone(),
+        vault.oauth().clone(),
+        Arc::new(Loopback(listener.local_addr().unwrap())),
+        EgressBrokerConfig {
+            max_redirects: 0,
+            max_response_bytes: 512 * 1024,
+            ..Default::default()
+        },
+    );
+    let harness = mount_script(
+        &script_source(id),
+        Arc::new(broker),
+        json!({"hubs":[{"name":"Bridge","host":"127.0.0.1"}]}),
+    )
+    .await;
+    let (mut peer, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut header = [0; 6];
+    tokio::time::timeout(WAIT, peer.read_exact(&mut header))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (header[0], header[1], header[5]),
+        (22, 3, 1),
+        "expected TLS ClientHello"
+    );
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn first_party_shelly_answers_a_real_digest_challenge() {
+    let port = listen(Router::new().route(
+        "/rpc/Shelly.GetStatus",
+        get(|headers: HeaderMap| async move {
+            if digest_ok(&headers) {
+                Json(FakeShelly::new("abcdef").status()).into_response()
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [("www-authenticate", CHALLENGE)],
+                    "",
+                )
+                    .into_response()
+            }
+        }),
+    ))
+    .await;
+    let source = script_source("shelly").replace("port: 80,", &format!("port: {port},"));
+    let harness = mount_script(
+        &source,
+        vault_broker("shelly", &[("password", PASSWORD)]),
+        json!({"devices":[{"name":"Relay","host":"127.0.0.1"}]}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&harness, "/shelly/abcdef-switch0", "switch@1").await,
+        json!({"on":false})
+    );
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn first_party_local_scripts_read_udp_and_framed_tcp_devices() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut plug = support::FakeKasa {
+        id: "plug".into(),
+        alias: "Outlet".into(),
+        on: false,
+        metered: true,
+    };
+    let mut bulb = FakeWiz::new("lamp", "ESP01_SHRGB_03");
+    let kasa = serve_udp(move |d| plug.answer(d).into_iter().collect()).await;
+    let wiz = serve_udp(move |d| bulb.answer(d).into_iter().collect()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let yeelight = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap()["method"],
+                "get_prop"
+            );
+            stream
+                .write_all(b"{\"id\":1,\"result\":[\"off\",\"50\",\"\",\"\",\"\",\"Desk\"]}\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    for (id, original, port, path) in [
+        ("kasa", 9999, kasa, "/kasa/plug"),
+        ("wiz", 38899, wiz, "/wiz/lamp"),
+        ("yeelight", 55443, yeelight, "/yeelight/yeelight-desk"),
+    ] {
+        let source =
+            script_source(id).replace(&format!("port: {original}"), &format!("port: {port}"));
+        let target = json!([{"name":"Desk","host":"127.0.0.1"}]);
+        let harness = mount_script(
+            &source,
+            vault_broker(id, &[]),
+            if id == "yeelight" {
+                json!({"lights":target})
+            } else {
+                json!({})
+            },
+        )
+        .await;
+        assert_eq!(
+            first_fact(&harness, path, "switch@1").await,
+            json!({"on":false})
+        );
+        if id != "yeelight" {
+            let answer = tokio::time::timeout(
+                WAIT,
+                harness.request(path, hub::schema("switch@1"), json!({"on":true})),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(answer.payload, json!({"on":true}), "{id}");
+        }
+        harness.shutdown();
+    }
+    server.await.unwrap();
+}
 
 fn example(id: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

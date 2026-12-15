@@ -134,7 +134,7 @@ impl UdpLanPolicy {
 
     /// Whether `addr` may stand for "everyone": the limited broadcast, the directed broadcast
     /// of a declared range, or any address inside the declared ranges.
-    fn allows_broadcast_address(&self, addr: Ipv4Addr) -> bool {
+    pub(crate) fn allows_broadcast_address(&self, addr: Ipv4Addr) -> bool {
         if addr == Ipv4Addr::BROADCAST {
             return true;
         }

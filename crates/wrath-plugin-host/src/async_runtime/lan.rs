@@ -10,8 +10,9 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket};
 
-#[derive(Default)]
 pub(super) struct Sockets {
+    bind: Ipv4Addr,
+    broadcast: Ipv4Addr,
     udp: Option<UdpSocket>,
     tcp: Option<BufReader<TcpStream>>,
 }
@@ -25,6 +26,16 @@ fn port(arg: &V, default: u16) -> Result<u16, V> {
 }
 
 impl Sockets {
+    pub(super) fn new(network: Option<(Ipv4Addr, Ipv4Addr)>) -> Self {
+        let (bind, broadcast) = network.unwrap_or((Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST));
+        Self {
+            bind,
+            broadcast,
+            udp: None,
+            tcp: None,
+        }
+    }
+
     pub async fn call(&mut self, d: &Derived, op: &str, args: &[V]) -> HostResult {
         let arg = args.first().unwrap_or(&V::Null);
         let result = tokio::time::timeout(d.request_timeout, async {
@@ -89,7 +100,7 @@ impl Sockets {
         let socket = match &self.udp {
             Some(socket) => socket,
             None => self.udp.insert(
-                UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+                UdpSocket::bind((self.bind, 0))
                     .await
                     .map_err(|_| error("UDP bind failed"))?,
             ),
@@ -113,8 +124,11 @@ impl Sockets {
         }
         let port = port(arg, declared)?;
         let broadcast = op == "broadcast";
-        let target = if broadcast && policy.broadcast() {
-            SocketAddrV4::new(Ipv4Addr::BROADCAST, port)
+        let target = if broadcast {
+            if !policy.broadcast() || !policy.allows_broadcast_address(self.broadcast) {
+                return Err(error("broadcast denied"));
+            }
+            SocketAddrV4::new(self.broadcast, port)
         } else {
             policy
                 .check_target(text(arg.get("host"))?, port)

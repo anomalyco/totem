@@ -23,6 +23,7 @@ use psychoscript::{
 };
 use serde_json::{json, Value};
 use sha2::Digest;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -54,6 +55,7 @@ pub struct ScriptAdapter {
     broker: Arc<EgressBroker>,
     backend: Arc<dyn KvBackend>,
     settings: Value,
+    udp_network: Option<(Ipv4Addr, Ipv4Addr)>,
     clock: Arc<dyn Clock>,
 }
 
@@ -76,12 +78,20 @@ impl ScriptAdapter {
             broker,
             backend,
             settings,
+            udp_network: None,
             clock: Arc::new(SystemClock::default()),
         }
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Select the UDP interface and discovery destination for a test rig.
+    /// The destination must still be allowed by the package's LAN policy.
+    pub fn with_udp_network(mut self, bind: Ipv4Addr, broadcast: Ipv4Addr) -> Self {
+        self.udp_network = Some((bind, broadcast));
         self
     }
 
@@ -183,7 +193,7 @@ impl Adapter for ScriptAdapter {
             .bindings([("spec", Data::from_json(&self.script.spec))]);
         let mut bus = bus::Devices::new(ctx, &self.script.derived);
         let mut kv = KvStore::open(PLUGIN_KV_BYTES, self.backend.clone());
-        let mut sockets = lan::Sockets::default();
+        let mut sockets = lan::Sockets::new(self.udp_network);
         let broker = http::broker(&self.broker);
         // Share the budget across transports and targets. Sleeping between calls
         // keeps bursts bounded even when a script continuously awaits ready work.
