@@ -851,9 +851,10 @@ configuration file below is the alternative.
 
 **You need:** an iPhone, iPad or Mac on the same network.
 
-**Devices that appear:** Apple Home shows individual devices by default. Set `scope` to offer
-fewer. To also show virtual groups, including room and zone lights, as separate accessories,
-set `include_groups = true` under `[homekit]`.
+**Devices that appear:** Apple Home shows individual devices within `scope` by default.
+In **Settings > Integrations > Apple Home**, use **Exclusions** to skip one device
+(`/home/insteon/hall-switch`) or a whole branch (`/home/hue/**`) already paired with Apple Home.
+Turn on **Include groups** (`include_groups = true`) to show room and zone lights as separate accessories.
 
 Unlocking a door, moving a garage door or changing the alarm from Apple Home waits for your
 approval in the Wrath app; see [Apple Home](apple-home.md).
@@ -866,6 +867,7 @@ existing `homekit-pairings.json` file is moved into the vault automatically.
 enabled = true
 bind_addr = "[::]:51826"
 bridge_name = "Wrath"
+exclude = ["/home/hue/**"]
 ```
 
 The default listens on IPv4 and IPv6 when both are available. On a hub without IPv6 it

@@ -361,7 +361,11 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
     let count = field.items.len();
     for (i, item) in field.items.iter().enumerate() {
         let item_path = format!("{path}.{i}");
-        let title = item.item_title(i, count);
+        let title = if spec.key == "exclude" {
+            format!("Exclusion {}", i + 1)
+        } else {
+            item.item_title(i, count)
+        };
         let mut block = col()
             .key(format!("group-item-{item_path}"))
             .role("group")
@@ -400,6 +404,7 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
         let label = match &spec.add_label {
             Some(label) if count > 0 => label.clone(),
             _ if count > 0 => "Add another device".to_owned(),
+            _ if spec.key == "exclude" => "Add an exclusion".to_owned(),
             _ => "Add a device".to_owned(),
         };
         column = column.child(

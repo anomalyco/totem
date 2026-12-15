@@ -81,7 +81,7 @@ pub enum Engine {
     /// Lutron Caseta: an address, then the bridge's pairing button. The hub runs the
     /// certificate exchange and keeps the certificates in its vault.
     LutronLink,
-    /// The Apple Home bridge: no form; the code is shown after it is turned on.
+    /// The Apple Home bridge: the code is shown after it is turned on.
     AppleHome,
     /// Only through wrath.toml.
     ConfigFile,
@@ -244,6 +244,7 @@ impl FieldSpec {
             max_items: group.then_some(self.max_items),
             add_label: group.then(|| match self.key {
                 "rooms" => "Add another room".to_string(),
+                "exclude" => "Add another exclusion".to_string(),
                 _ => ADD_ANOTHER_LABEL.to_string(),
             }),
             only_when: self.only_when.map(|(field, value)| wrath_protocol::OnlyWhen {
@@ -1023,7 +1024,7 @@ const LUTRON_STEPS: &[StepSpec] = &[StepSpec {
     physical: true,
 }];
 
-/// Where the Apple Home bridge listens. Both have defaults, so adding it asks nothing.
+/// Where the bridge listens and which devices it shows in Apple Home.
 const APPLE_HOME_FIELDS: &[FieldSpec] = &[
     port(
         APPLE_HOME_PORT as f64,
@@ -1036,6 +1037,27 @@ const APPLE_HOME_FIELDS: &[FieldSpec] = &[
         "Leave empty to listen on every network connection of this computer, so your iPhone can reach it. To use only one, enter this computer's address on your home network, like 192.168.1.20.",
     )
     .ip_only(),
+    {
+        let mut field = group(
+            "exclude",
+            "Exclusions",
+            "Leave out devices you already added to Apple Home another way.",
+            &[text(
+                "path",
+                "Device or pattern",
+                "Use /home/insteon/hall-switch for one switch or /home/hue/** for all Hue devices.",
+            ).required()],
+            crate::config::MAX_HOMEKIT_EXCLUSIONS as u32,
+        );
+        field.required = false;
+        field
+    },
+    toggle(
+        "include_groups",
+        "Include groups",
+        "Show groups, such as all the lights in a room, alongside individual devices.",
+        false,
+    ),
 ];
 
 const APPLE_HOME_STEPS: &[StepSpec] = &[StepSpec {
@@ -1565,9 +1587,10 @@ fn check_group(
         return Err(FieldError::invalid(group.key, "Add at least one device."));
     }
     if items.len() > group.max_items as usize {
+        let unit = if group.key == "exclude" { "exclusions" } else { "devices" };
         return Err(FieldError::invalid(
             group.key,
-            format!("This form takes at most {} devices.", group.max_items),
+            format!("This form takes at most {} {unit}.", group.max_items),
         ));
     }
     let named = group.items.iter().any(|item| item.key == "name");
@@ -1665,6 +1688,12 @@ fn check_group(
             }
             check_field(field, sent, None, saved_secrets, ctx, &item_key, &mut checked)
                 .map_err(|err| FieldError { field: field.key.to_string(), ..err }.at(group.key, index))?;
+            if group.key == "exclude" && field.key == "path" {
+                wrath_core::PathGlob::new(checked.str(&item_key).unwrap_or_default()).map_err(|_| {
+                    FieldError::invalid(field.key, "Start with / and use a format like /home/lamp or /home/hue/**.")
+                        .at(group.key, index)
+                })?;
+            }
         }
         check_secret_users(group, &name, index, &checked)?;
         let key_of = |field: &str| match &name {
@@ -2342,6 +2371,12 @@ pub fn build_section(
             };
             let bind = std::net::SocketAddr::new(ip, port.unwrap_or(APPLE_HOME_PORT));
             put_str(&mut table, "bind_addr", bind.to_string());
+            let mut exclude = Vec::new();
+            for item in values.items("exclude") {
+                exclude.push(item.get("path")?.as_str()?.to_string());
+            }
+            table.insert("exclude".into(), strings(exclude));
+            table.insert("include_groups".into(), toml::Value::Boolean(values.toggle("include_groups")?));
         }
         "unifi" => {
             put_str(&mut table, "name", "unifi".into());
@@ -3033,6 +3068,9 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
         }
         "homekit" => {
             let section = config.homekit.as_ref()?;
+            let paths = section.exclude.iter().map(|path| serde_json::json!({"path": path.trim()})).collect();
+            put(values, "exclude", Value::Array(paths));
+            put(values, "include_groups", Value::Bool(section.include_groups));
             put(values, "port", Value::from(section.bind_addr.port()));
             if !section.bind_addr.ip().is_unspecified() {
                 put(values, "listen_address", Value::from(section.bind_addr.ip().to_string()));
@@ -3668,6 +3706,31 @@ mod tests {
         let saved = values_from_config("homekit", &config).expect("read back");
         assert_eq!(saved.values.get("port"), Some(&json!(51900)));
         assert_eq!(saved.values.get("listen_address"), Some(&json!("192.168.1.20")));
+    }
+
+    #[test]
+    fn homekit_exclusions_and_groups_round_trip_through_settings() {
+        let paths = json!([{"path": "/home/hue/**"}, {"path": "/home/insteon/hall-switch"}]);
+        let checked = check("homekit", json!({"exclude": paths, "include_groups": true})).unwrap();
+        let (saved, _) = saved_again("homekit", &checked);
+        assert_eq!(saved.values["exclude"], paths);
+        assert_eq!(saved.values["include_groups"], true);
+
+        let cleared = check_with(
+            "homekit", json!({"exclude": [], "include_groups": false}), &saved.values, &BTreeSet::new(),
+        ).unwrap();
+        let (saved, _) = saved_again("homekit", &cleared);
+        assert_eq!(saved.values["exclude"], json!([]));
+        assert_eq!(saved.values["include_groups"], false);
+    }
+
+    #[test]
+    fn homekit_exclusion_errors_point_to_the_invalid_path() {
+        for path in [" ", "home/hue", "/home/**/lamp"] {
+            let bad = json!({"exclude": [{"path": "/home/plug"}, {"path": path}]});
+            let err = check("homekit", bad).expect_err("invalid path");
+            assert_eq!(err.field, "exclude.1.path");
+        }
     }
 
     #[test]

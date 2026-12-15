@@ -211,6 +211,7 @@ fn sample(field: &FieldSpec, n: u8, name: &str) -> Option<Value> {
             _ => format!("secret-{n}"),
         })),
         FieldKind::Text if field.required => Some(json!(match field.key {
+            "path" => format!("/home/unit{n}"),
             "speaker_id" => format!("RINCON_{n:0>12}01400"),
             _ => format!("unit{n}"),
         })),

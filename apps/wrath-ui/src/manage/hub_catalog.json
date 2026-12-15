@@ -177,6 +177,34 @@
      "required": false,
      "help": "Leave empty to listen on every network connection of this computer, so your iPhone can reach it. To use only one, enter this computer's address on your home network, like 192.168.1.20.",
      "default": null
+    },
+    {
+     "key": "exclude",
+     "label": "Exclusions",
+     "kind": "group",
+     "required": false,
+     "help": "Leave out devices you already added to Apple Home another way.",
+     "default": null,
+     "fields": [
+      {
+       "key": "path",
+       "label": "Device or pattern",
+       "kind": "text",
+       "required": true,
+       "help": "Use /home/insteon/hall-switch for one switch or /home/hue/** for all Hue devices.",
+       "default": null
+      }
+     ],
+     "max_items": 128,
+     "add_label": "Add another exclusion"
+    },
+    {
+     "key": "include_groups",
+     "label": "Include groups",
+     "kind": "toggle",
+     "required": false,
+     "help": "Show groups, such as all the lights in a room, alongside individual devices.",
+     "default": false
     }
    ],
    "steps": [
