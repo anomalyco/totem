@@ -382,6 +382,9 @@ pub struct ZoneConfig {
     pub name: String,
     /// Whether adaptation is active for this zone.
     pub enabled: bool,
+    /// Room names or stable room ids. Listed lights take precedence over room membership.
+    #[serde(default)]
+    pub rooms: Vec<String>,
     /// Lights the zone adapts.
     pub lights: Vec<LightConfig>,
 }
@@ -391,6 +394,7 @@ impl Default for ZoneConfig {
         Self {
             name: String::new(),
             enabled: true,
+            rooms: Vec::new(),
             lights: Vec::new(),
         }
     }
@@ -401,8 +405,8 @@ impl ZoneConfig {
     pub fn new(name: impl Into<String>, lights: Vec<LightConfig>) -> Self {
         Self {
             name: name.into(),
-            enabled: true,
             lights,
+            ..Self::default()
         }
     }
 
@@ -416,14 +420,28 @@ impl ZoneConfig {
     ///
     /// # Errors
     ///
-    /// [`ConfigError`] when the name is not one path segment, the zone carries no light, or a
+    /// [`ConfigError`] when the name is not one path segment, the zone has no room or light, or a
     /// light path is not an absolute path.
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_segment("zone.name", &self.name)?;
-        if self.lights.is_empty() {
+        if self.rooms.len() > MAX_LIGHTS_PER_ZONE
+            || self
+                .rooms
+                .iter()
+                .any(|room| wrath_adapter_sdk::layout::check_name(room).is_err())
+        {
+            return Err(ConfigError::new(
+                "zone.rooms",
+                "Use a list of valid room names or ids.",
+            ));
+        }
+        if self.lights.is_empty() && self.rooms.is_empty() {
             return Err(ConfigError::new(
                 "zone.lights",
-                format!("zone '{}' must contain at least one light", self.name),
+                format!(
+                    "zone '{}' must contain at least one light or room",
+                    self.name
+                ),
             ));
         }
         if self.lights.len() > MAX_LIGHTS_PER_ZONE {

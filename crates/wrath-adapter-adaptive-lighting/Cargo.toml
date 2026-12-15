@@ -8,13 +8,12 @@ description = "Wrath integration that shifts your lights' brightness and warmth 
 
 [features]
 default = ["host"]
-host = ["dep:parking_lot", "dep:tokio", "dep:tracing"]
+host = ["dep:tokio", "dep:tracing"]
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
-parking_lot = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 

@@ -9,6 +9,14 @@ use utoipa::ToSchema;
 
 use crate::{Device, Room};
 
+/// The retained home.layout@1 contract and the same placement rules as the directory.
+pub mod layout {
+    pub use wrath_routines::rooms::{
+        check_name, place, HomeLayout, LayoutRoom, Placement, LAYOUT_PATH, LAYOUT_SCHEMA,
+    };
+    pub use wrath_routines::same_name::same as same_name;
+}
+
 /// Where a device's room came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]

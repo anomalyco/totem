@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The modules that must stay pure.
-const PURE_FILES: &[&str] = &["src/config.rs", "src/curve.rs", "src/reducer.rs"];
+const PURE_FILES: &[&str] = &["src/config.rs", "src/curve.rs", "src/reducer.rs", "src/selection.rs"];
 
 /// Tokens forbidden anywhere in `src/**`, whatever the module.
 const CRATE_FORBIDDEN: &[&str] = &[

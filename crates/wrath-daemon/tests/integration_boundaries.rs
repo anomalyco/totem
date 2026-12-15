@@ -57,7 +57,7 @@ const PLATFORM_ITSELF: &[(&str, &[&str], &str)] = &[
     (
         "wrath-adapter-sdk",
         &["wrath-core", "wrath-adapter-vault", "wrath-protocol"],
-        "the SDK wraps the core, brokers vault secrets and shares the protocol color codec",
+        "the SDK wraps the core, brokers vault secrets and shares the color codec and room layout",
     ),
     (
         "wrath-adapter-vault",
@@ -942,10 +942,16 @@ fn production_violations(root: &Path, dir: &Path) -> Vec<String> {
     for file in all_rust_files(&dir.join("src")) {
         let name = relative(root, &file);
         for line in production(&lex(&read(&file))) {
-            if contains_name(&line.code, "wrath_protocol")
-                && line.code.replace(char::is_whitespace, "") != "pubusewrath_protocol::color::{parse_color_str,rgb_to_hs,ParsedColor};"
-            {
-                found.push(format!("{name}:{}: only the shared color codec belongs in the SDK", line.number));
+            if contains_name(&line.code, "wrath_protocol") {
+                let shared_schema = file.ends_with("wrath-adapter-sdk/src/schemas.rs")
+                    && matches!(
+                        line.code.replace(char::is_whitespace, "").as_str(),
+                        "pubusewrath_protocol::color::{parse_color_str,rgb_to_hs,ParsedColor};"
+                            | "pubusewrath_protocol::rooms::layout;"
+                    );
+                if !shared_schema {
+                    found.push(format!("{name}:{}: only the shared color codec and room layout belong in SDK schemas", line.number));
+                }
             }
             for (token, why) in NEVER_IN_PRODUCTION {
                 if contains_name(&line.code, token) {

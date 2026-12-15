@@ -39,6 +39,8 @@ pub mod schemas;
 
 #[cfg(feature = "host")]
 pub mod adapter;
+#[cfg(feature = "host")]
+mod selection;
 
 pub use config::{
     AdaptiveLightingConfig, Capability, CircadianCurve, ConfigError, LightConfig,
