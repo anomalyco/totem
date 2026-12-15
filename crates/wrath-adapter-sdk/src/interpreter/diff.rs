@@ -29,6 +29,7 @@ use wrath_core::{
 
 use super::egress::schema_name_from_tag;
 use super::error::RuntimeError;
+use super::poll::{PollObservation, PollObserver};
 
 /// A thing the interpreter has mounted and is tracking.
 #[derive(Debug, Clone)]
@@ -62,6 +63,7 @@ pub(crate) struct DiffEngine {
     heartbeat: Option<Duration>,
     things: HashMap<ThingKey, TrackedThing>,
     snapshots: HashMap<(ThingKey, SchemaTag), SnapshotEntry>,
+    pub(super) observer: Option<PollObserver>,
 }
 
 impl DiffEngine {
@@ -83,6 +85,7 @@ impl DiffEngine {
             heartbeat,
             things: HashMap::new(),
             snapshots: HashMap::new(),
+            observer: None,
         }
     }
 
@@ -144,12 +147,9 @@ impl DiffEngine {
                 state,
             } => {
                 let primary = self.ensure_mounted(ctx, key, schemas, true)?;
-                let should_emit = should_emit(
-                    self.snapshots.get(&(key.clone(), primary.clone())),
-                    state,
-                    self.heartbeat,
-                );
-                if !should_emit {
+                let snapshot_key = (key.clone(), primary);
+                let previous = self.snapshots.get(&snapshot_key);
+                if !should_emit(previous, state, self.heartbeat) {
                     return Ok(None);
                 }
 
@@ -157,7 +157,7 @@ impl DiffEngine {
                     .things
                     .get(key)
                     .expect("ensure_mounted inserted the tracked thing");
-                let schema = schema_name_from_tag(&primary)?;
+                let schema = schema_name_from_tag(&snapshot_key.1)?;
                 let event = make_event(
                     parent,
                     sticky,
@@ -169,8 +169,16 @@ impl DiffEngine {
                     origin,
                 );
                 let event_id = ctx.emit(event)?;
+                if let (Some(observe), Some(previous)) = (self.observer, previous) {
+                    if previous.value != *state {
+                        observe(&tracked.path, PollObservation::StateChanged {
+                            previous: &previous.value,
+                            current: state,
+                        });
+                    }
+                }
                 self.snapshots.insert(
-                    (key.clone(), primary),
+                    snapshot_key,
                     SnapshotEntry {
                         value: state.clone(),
                         last_emitted: Instant::now(),

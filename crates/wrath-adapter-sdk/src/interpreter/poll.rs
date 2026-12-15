@@ -54,6 +54,23 @@ enum Confirmation {
     Aborted,
 }
 
+/// A published state change or the result of verifying a command. Only the host
+/// observes these events. Payloads can contain private data and must never be logged whole.
+pub enum PollObservation<'a> {
+    /// A new fact replaced a different value on the same path and schema.
+    StateChanged {
+        /// Last published value.
+        previous: &'a serde_json::Value,
+        /// Value just published.
+        current: &'a serde_json::Value,
+    },
+    /// Success or a failure code, without the response body or diagnostic message.
+    Confirmation(Result<(), &'a str>),
+}
+
+/// Synchronous host callback for one observed device.
+pub type PollObserver = fn(&wrath_core::Path, PollObservation<'_>);
+
 /// Runs a [`PollAdapter`] as a standard [`wrath_core::Adapter`].
 pub struct PollInterpreter<A: PollAdapter> {
     adapter: A,
@@ -64,6 +81,7 @@ pub struct PollInterpreter<A: PollAdapter> {
     principal: PrincipalId,
     error_schema: SchemaName,
     ready_tx: watch::Sender<bool>,
+    observer: Option<PollObserver>,
 }
 
 impl<A: PollAdapter> PollInterpreter<A> {
@@ -118,7 +136,15 @@ impl<A: PollAdapter> PollInterpreter<A> {
             principal,
             error_schema,
             ready_tx,
+            observer: None,
         })
+    }
+
+    /// Observe changes synchronously on the interpreter task without a second state cache.
+    #[must_use]
+    pub fn with_observer(mut self, observer: PollObserver) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Returns the manifest the host will install in the supervisor.
@@ -175,6 +201,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
             accepted,
             self.bindings.heartbeat_interval,
         );
+        diff.observer = self.observer;
         diff.mount_initial(&ctx, &self.bindings.initial_things)?;
 
         let owned_glob = owned_glob(&self.bindings.owned_prefix)?;
@@ -615,10 +642,19 @@ impl<A: PollAdapter> PollInterpreter<A> {
         let payload = match verification {
             None => payload,
             Some(plan) => {
-                match self
+                let outcome = self
                     .confirm_end_state(ctx, state, &key, &plan, request, diff, shutdown, remaining)
-                    .await
-                {
+                    .await;
+                if let Some(observe) = self.observer {
+                    let result = match &outcome {
+                        Confirmation::Confirmed(_) => Ok(()),
+                        Confirmation::Failed { code, .. } => Err(code.as_str()),
+                        Confirmation::TimedOut => Err("confirmation_timeout"),
+                        Confirmation::Aborted => Err("shutdown"),
+                    };
+                    observe(&request.path, PollObservation::Confirmation(result));
+                }
+                match outcome {
                     Confirmation::Confirmed(payload) => payload,
                     Confirmation::Failed { code, message } => {
                         self.respond_error(ctx, request, &code, &message);

@@ -124,5 +124,7 @@ pub use manifest::{
     ADAPTER_ACK_SCHEMA, ADAPTER_ERROR_SCHEMA,
 };
 pub use poll::PollInterpreter;
+/// Structured diagnostics for host modules that run through the interpreter.
+pub use tracing::{info, warn};
 pub use reducer::ReducerInterpreter;
 pub use stream::{ChannelFrameTransport, FrameTransport, StreamInterpreter};

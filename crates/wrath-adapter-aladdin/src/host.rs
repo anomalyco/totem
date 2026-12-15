@@ -55,7 +55,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use wrath_adapter_sdk::wrath_core::{EgressRule, SafetyClass};
+use wrath_adapter_sdk::interpreter::poll::PollObservation;
+use wrath_adapter_sdk::interpreter::{info, warn};
+use wrath_adapter_sdk::wrath_core::{EgressRule, Path, SafetyClass};
 use wrath_adapter_sdk::{
     schemas, AuthInjection, HostBindings, PollInterpreter, PollSchedule, RuntimeError, SchemaTag,
     ThingKey,
@@ -232,7 +234,34 @@ pub fn build_aladdin_interpreter_with_codec(
         }
     }
 
-    PollInterpreter::new(codec, bindings, broker)
+    Ok(PollInterpreter::new(codec, bindings, broker)?.with_observer(observe_door))
+}
+
+// The cloud may return arbitrary text for a state. Only known words belong in logs.
+fn logged_state(cover: &serde_json::Value) -> &str {
+    match cover.get("state").and_then(serde_json::Value::as_str) {
+        Some(word @ ("open" | "opening" | "closed" | "closing" | "stopped"
+            | crate::codec::OPEN_TIMEOUT | crate::codec::CLOSED_TIMEOUT)) => word,
+        _ => "unknown",
+    }
+}
+
+fn observe_door(path: &Path, observation: PollObservation<'_>) {
+    match observation {
+        PollObservation::StateChanged { previous, current } => {
+            let previous = logged_state(previous);
+            let current = logged_state(current);
+            if previous != current {
+                info!(%path, previous, current, "Aladdin door {path}: {previous} -> {current}");
+            }
+        }
+        PollObservation::Confirmation(Ok(())) => {
+            info!(%path, "Aladdin door {path} confirmed the command");
+        }
+        PollObservation::Confirmation(Err(code)) => {
+            warn!(%path, code, "Aladdin door {path} did not confirm the command: {code}");
+        }
+    }
 }
 
 /// The usual Aladdin deployment, expressed as host bindings.
@@ -690,6 +719,14 @@ fn validate_secret_handle(handle: &str) -> Result<(), RuntimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn door_logs_only_include_known_states() {
+        for word in ["open", "closing", "closed", "open_timeout", "closed_timeout"] {
+            assert_eq!(logged_state(&serde_json::json!({"state": word})), word);
+        }
+        assert_eq!(logged_state(&serde_json::json!({"state": "unexpected cloud text"})), "unknown");
+    }
 
     #[test]
     fn the_default_secret_handle_is_one_the_mount_accepts() {
