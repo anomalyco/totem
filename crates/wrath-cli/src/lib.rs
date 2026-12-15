@@ -174,7 +174,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
 
     let conn = conn.expect("connection resolved for online commands");
     let client = client_for(&conn).map_err(|e| problem::from_client(&e, &conn.url, None))?;
-    let hub = Hub { client, conn, json };
+    let hub = Hub { client, conn, json, unit: cli.temp_unit.unwrap_or_default() };
 
     // A change to a lock, garage door or the alarm is confirmed first, as in the app.
     let interactive = {

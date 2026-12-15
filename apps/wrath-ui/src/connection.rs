@@ -152,7 +152,7 @@ pub const PREFERENCES_FILE: &str = "preferences.json";
 /// Display choices that belong to this app, not to any one hub.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
-    /// `"celsius"` or `"fahrenheit"`; absent means Celsius.
+    /// `"celsius"` or `"fahrenheit"`; absent means Fahrenheit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature_unit: Option<String>,
     /// `"dark"` or `"light"`; absent means dark. The web page reads it too, so its loading

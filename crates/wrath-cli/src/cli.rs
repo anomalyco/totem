@@ -42,12 +42,21 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
+    /// Display temperatures in fahrenheit (default) or celsius
+    #[arg(long, global = true, env = "WRATH_TEMP_UNIT", value_parser = parse_temp_unit)]
+    pub temp_unit: Option<wrath_routines::format::TempUnit>,
+
     /// Print JSON instead of text, for scripts (errors too)
     #[arg(long, global = true)]
     pub json: bool,
 
     #[command(subcommand)]
     pub command: Command,
+}
+
+fn parse_temp_unit(value: &str) -> Result<wrath_routines::format::TempUnit, &'static str> {
+    wrath_routines::format::TempUnit::from_key(&value.to_ascii_lowercase())
+        .ok_or("choose fahrenheit or celsius")
 }
 
 /// Everyday commands.

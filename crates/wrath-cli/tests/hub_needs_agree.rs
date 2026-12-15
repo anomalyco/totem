@@ -35,7 +35,7 @@ fn the_command_line_refuses_what_the_hub_lacks_with_the_apps_words() {
         let sentence = case["sentence"].as_str().expect("a sentence");
         let home = home(&shared["homes"][case["home"].as_str().expect("a home")]);
         let want = case["refused"].as_str().map(str::to_owned);
-        let got = read_sentence(sentence, &home, &[]).err();
+        let got = read_sentence(sentence, &home, &[], Default::default()).err();
         if got != want {
             wrong.push(format!("{sentence}\n  want {want:?}\n  got  {got:?}"));
         }

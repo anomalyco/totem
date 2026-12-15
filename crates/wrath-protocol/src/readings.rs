@@ -194,6 +194,25 @@ fn number_text(value: f64) -> String {
     }
 }
 
+/// Format just the directory's temperature component for display. Use the unrounded state
+/// value and leave arbitrary helper units, offline messages and other readings intact.
+pub fn display_summary(device: &crate::Device, temperature: impl FnOnce(f64) -> String) -> String {
+    let fields: &[&str] = match device.kind {
+        DeviceKind::Thermostat => &["target_celsius", "current_celsius"],
+        DeviceKind::Sensor | DeviceKind::Other => &["temperature_celsius"],
+        _ => &[],
+    };
+    let Some(celsius) = fields.iter().find_map(|key| device.state.get(*key)?.as_f64()) else {
+        return device.summary.clone();
+    };
+    let canonical = format!("{} °C", number_text(celsius));
+    let display = temperature(celsius);
+    device.summary.split(", ")
+        .map(|part| if part == canonical { display.as_str() } else { part })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// `armed_home` -> `Armed home`.
 fn sentence_word(raw: &str) -> String {
     let spaced = raw.replace(['_', '-'], " ");

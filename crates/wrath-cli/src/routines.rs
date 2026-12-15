@@ -32,6 +32,7 @@ type Done = Result<(), Problem>;
 pub struct Reading {
     /// The routine, as the app's editor would hold it.
     pub spec: RoutineSpec,
+    unit: TempUnit,
     /// The name it is saved under.
     pub name: String,
     /// The routine the hub runs, with the id `draft`.
@@ -43,7 +44,7 @@ pub struct Reading {
 impl Reading {
     /// What starts it, in words.
     pub fn when(&self) -> String {
-        self.spec.trigger_summary_in(TempUnit::Celsius)
+        self.spec.trigger_summary_in(self.unit)
     }
 
     /// The conditions that must hold, in words.
@@ -56,7 +57,7 @@ impl Reading {
         self.spec
             .actions()
             .iter()
-            .map(|action| action.summary_in(TempUnit::Celsius))
+            .map(|action| action.summary_in(self.unit))
             .collect()
     }
 }
@@ -65,7 +66,7 @@ impl Reading {
 ///
 /// Returns the routine, or the one sentence that says why there is none: something the reader
 /// could not place, a missing trigger or action, or something the hub cannot run.
-pub fn read_sentence(sentence: &str, home: &HomeSnapshot, scenes: &[(String, String)]) -> Result<Reading, String> {
+pub fn read_sentence(sentence: &str, home: &HomeSnapshot, scenes: &[(String, String)], unit: TempUnit) -> Result<Reading, String> {
     let outcome = parse_in_home(sentence, &home.things, scenes, &home.layout);
     if outcome.rejected {
         return Err(outcome
@@ -105,9 +106,9 @@ pub fn read_sentence(sentence: &str, home: &HomeSnapshot, scenes: &[(String, Str
     let conditions = parsed
         .conditions
         .iter()
-        .map(|condition| describe_condition_in(condition, &home.things, &home.layout))
+        .map(|condition| describe_condition_in(condition, &home.things, &home.layout, unit))
         .collect();
-    Ok(Reading { spec, name, wire, conditions })
+    Ok(Reading { unit, spec, name, wire, conditions })
 }
 
 /// Why a routine read from a sentence would be refused by a device every time it runs: a
@@ -356,7 +357,7 @@ async fn add<R: BufRead, W: Write, E: Write>(
     let chosen = asked.name.as_deref().map(chosen_name).transpose()?;
     let yes = asked.yes;
     let (home, scenes) = home(hub).await?;
-    let reading = read_sentence(&asked.sentence, &home, &scenes)
+    let reading = read_sentence(&asked.sentence, &home, &scenes, hub.unit)
         .map_err(|reason| Problem::usage("routine_not_understood", format!("{reason} Nothing was saved.")))?;
     // A change its device would refuse every time it runs is said now, not at the first run.
     let devices = hub.client.list_devices().await.map_err(|e| hub.problem(&e))?.devices;
@@ -567,7 +568,7 @@ mod tests {
 
     #[test]
     fn a_sunset_sentence_becomes_a_routine_the_hub_runs() {
-        let reading = read_sentence("At sunset, turn on the porch light", &home(), &[]).expect("understood");
+        let reading = read_sentence("At sunset, turn on the porch light", &home(), &[], Default::default()).expect("understood");
         assert_eq!(reading.when(), "At sunset");
         assert_eq!(reading.then().len(), 1);
         assert!(reading.then()[0].starts_with("Turn on"), "{:?}", reading.then());
@@ -588,6 +589,7 @@ mod tests {
             "At 10:30 pm, turn off the porch light only if guest mode is on",
             &home(),
             &[],
+            Default::default(),
         )
         .expect("understood");
         assert_eq!(reading.when(), "Every day at 10:30 PM");
@@ -601,17 +603,17 @@ mod tests {
 
     #[test]
     fn what_is_not_understood_is_said_in_one_sentence_and_never_guessed() {
-        let unknown = read_sentence("At sunset, turn on the patio light", &home(), &[]).unwrap_err();
+        let unknown = read_sentence("At sunset, turn on the patio light", &home(), &[], Default::default()).unwrap_err();
         assert!(unknown.contains("patio light"), "{unknown}");
         assert!(unknown.ends_with("Say it another way and try again."), "{unknown}");
 
-        let nothing = read_sentence("make it nice", &home(), &[]).unwrap_err();
+        let nothing = read_sentence("make it nice", &home(), &[], Default::default()).unwrap_err();
         assert!(nothing.starts_with("Wrath couldn't turn that into a routine."), "{nothing}");
 
-        let no_trigger = read_sentence("turn on the porch light", &home(), &[]).unwrap_err();
+        let no_trigger = read_sentence("turn on the porch light", &home(), &[], Default::default()).unwrap_err();
         assert!(no_trigger.starts_with("Say when the routine should run"), "{no_trigger}");
 
-        let empty = read_sentence("", &home(), &[]).unwrap_err();
+        let empty = read_sentence("", &home(), &[], Default::default()).unwrap_err();
         assert!(empty.ends_with('?') || empty.ends_with('.'), "{empty}");
 
         for reason in [unknown, nothing, no_trigger] {
@@ -624,14 +626,14 @@ mod tests {
         let mut no_sun = home();
         no_sun.things.retain(|t| t.primary_path != "/home/living/lamp");
         // Motion in a room with no motion sensor: the hub could not run it.
-        let reason = read_sentence("When there is motion in the kitchen, turn on the porch light", &no_sun, &[])
+        let reason = read_sentence("When there is motion in the kitchen, turn on the porch light", &no_sun, &[], Default::default())
             .unwrap_err();
         assert!(reason.contains("kitchen") || reason.contains("Kitchen"), "{reason}");
     }
 
     #[test]
     fn colours_are_left_to_the_app_for_now() {
-        let reason = read_sentence("At sunset, turn the lamp blue", &home(), &[]).unwrap_err();
+        let reason = read_sentence("At sunset, turn the lamp blue", &home(), &[], Default::default()).unwrap_err();
         assert!(reason.contains("colour") && reason.contains("app"), "{reason}");
     }
 
@@ -641,6 +643,7 @@ mod tests {
             "At sunset, turn on the porch light only if guest mode is on",
             &home(),
             &[],
+            Default::default(),
         )
         .expect("understood");
         let id = new_routine_id(&reading.name, &[]);
@@ -684,7 +687,7 @@ mod tests {
     #[test]
     fn renaming_a_device_or_room_keeps_the_routine_its_name_and_its_device() {
         let sentence = "At sunset, turn on the porch light";
-        let before = read_sentence(sentence, &home(), &[]).expect("understood");
+        let before = read_sentence(sentence, &home(), &[], Default::default()).expect("understood");
         let id = new_routine_id(&before.name, &[]);
         let mut renamed = home();
         renamed.layout.rooms.push(LayoutRoom { id: "porch".to_owned(), name: "Porch".to_owned() });
@@ -720,7 +723,7 @@ mod tests {
         .unwrap();
         let mut home = home();
         home.layout = layout_from_hub(&devices, &rooms);
-        let reading = read_sentence("At 7 pm, turn off study visitors", &home, &[]).expect("a routine");
+        let reading = read_sentence("At 7 pm, turn off study visitors", &home, &[], Default::default()).expect("a routine");
         assert_eq!(reading.then(), ["Turn off Study Visitors"]);
         assert_eq!(home.layout.device_rooms.get("/helpers/porch-light"), Some(&None));
         assert!(!home.layout.device_names.contains_key("/home/living/lamp"));
@@ -745,6 +748,7 @@ mod tests {
             "At 10:30 pm, turn off the porch light only if guest mode is on",
             &home,
             &[],
+            Default::default(),
         )
         .expect("understood");
         assert_eq!(reading.only_if(), ["Guest mode is on"]);
@@ -771,7 +775,7 @@ mod tests {
             device("/helpers/volume", "Volume", json!({ "min": 0.0, "max": 100.0, "step": 1.0, "value": 42.0 })),
             device("/helpers/house-mode", "House mode", json!({ "option": "home", "options": ["home", "away", "night"] })),
         ];
-        let reach = |sentence: &str| out_of_reach(&read_sentence(sentence, &home, &[]).expect(sentence).spec, &devices);
+        let reach = |sentence: &str| out_of_reach(&read_sentence(sentence, &home, &[], Default::default()).expect(sentence).spec, &devices);
         assert_eq!(reach("At 7am, set Volume to 30"), None);
         assert_eq!(reach("At 7am, set Volume to 150").as_deref(), Some("Volume takes 0 to 100, so it can't be set to 150."));
         assert_eq!(reach("At 7am, set House mode to away"), None);

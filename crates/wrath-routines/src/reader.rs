@@ -510,14 +510,14 @@ pub fn describe_trigger(trigger: &ParsedTrigger) -> String {
             format!("{room} is vacant for {count} {}", plural_minutes(count))
         }
         ParsedTrigger::DeviceChange { label, change, .. } => {
-            change.sentence(label, crate::format::TempUnit::Celsius)
+            change.sentence(label, crate::format::TempUnit::default())
         }
     }
 }
 
 /// Plain-English label for one condition, matching the wording `parse` emits.
 pub fn describe_condition(condition: &ParsedCondition, things: &[ThingRecord]) -> String {
-    describe_condition_in(condition, things, &HomeLayout::EMPTY)
+    describe_condition_in(condition, things, &HomeLayout::EMPTY, Default::default())
 }
 
 /// [`describe_condition`] in a home whose person set `layout`.
@@ -525,6 +525,7 @@ pub fn describe_condition_in(
     condition: &ParsedCondition,
     things: &[ThingRecord],
     layout: &HomeLayout,
+    unit: crate::format::TempUnit,
 ) -> String {
     match condition {
         ParsedCondition::TimeWindow {
@@ -557,7 +558,7 @@ pub fn describe_condition_in(
             ..
         } => {
             let label = label_for_path(target, things, layout);
-            format!("{label} is {}", describe_state(field, value))
+            format!("{label} is {}", describe_state(field, value, unit))
         }
     }
 }
@@ -589,7 +590,7 @@ pub fn describe_action(action: &ParsedAction) -> String {
             Some(request) => crate::model::request_summary(
                 &action.target_label,
                 request,
-                crate::format::TempUnit::Celsius,
+                crate::format::TempUnit::default(),
             ),
             None => format!("Change {}", action.target_label),
         },
@@ -975,7 +976,7 @@ fn label_for_path(path: &str, things: &[ThingRecord], layout: &HomeLayout) -> St
     }
 }
 
-fn describe_state(field: &str, value: &Value) -> String {
+fn describe_state(field: &str, value: &Value, unit: crate::format::TempUnit) -> String {
     match (field, value) {
         ("on", Value::Bool(true)) => "on".to_owned(),
         ("on", Value::Bool(false)) => "off".to_owned(),
@@ -990,11 +991,8 @@ fn describe_state(field: &str, value: &Value) -> String {
         ("celsius", v) => {
             let op = v.get("op").and_then(Value::as_str).unwrap_or("");
             let threshold = v.get("threshold").and_then(Value::as_f64).unwrap_or(0.0);
-            if op == "lt" {
-                format!("below {threshold:.0}°C")
-            } else {
-                format!("above {threshold:.0}°C")
-            }
+            let direction = if op == "lt" { "below" } else { "above" };
+            format!("{direction} {}", crate::format::temp(threshold, unit))
         }
         ("value", v) => {
             let op = v.get("op").and_then(Value::as_str).unwrap_or("");
@@ -2534,7 +2532,7 @@ impl Parser<'_> {
         for (condition, detail) in self.conditions.iter().zip(self.cond_details.iter()) {
             out.push(ParsedClause {
                 kind: ClauseKind::OnlyIf,
-                label: describe_condition_in(condition, self.things, self.layout),
+                label: describe_condition_in(condition, self.things, self.layout, Default::default()),
                 detail: detail.clone(),
             });
         }
@@ -3201,7 +3199,7 @@ impl Parser<'_> {
                 && let Pick::One(i) = self.resolve_toks(&t[j..at])
             {
                 let label = self.index.things[i].label.clone();
-                let says = change.sentence(&label, crate::format::TempUnit::Celsius);
+                let says = change.sentence(&label, crate::format::TempUnit::default());
                 self.ask(format!("To start it when {label} changes, say \"when {says}\"."));
                 return Some(at + words);
             }
@@ -3232,7 +3230,7 @@ impl Parser<'_> {
             Pick::One(i) => {
                 let thing = &self.index.things[i];
                 if thing.reports_any(&[change.schema()]).is_none() {
-                    let what = change.sentence("it", crate::format::TempUnit::Celsius);
+                    let what = change.sentence("it", crate::format::TempUnit::default());
                     self.ask(format!("{} can't tell the hub when {what}.", thing.label));
                     return Some(end);
                 }

@@ -6,8 +6,8 @@
 /// The temperature unit the household reads numbers in. The hub always speaks Celsius.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TempUnit {
-    #[default]
     Celsius,
+    #[default]
     Fahrenheit,
 }
 
@@ -68,7 +68,7 @@ impl TempUnit {
     }
 }
 
-/// `21.5°C` / `70.7°F`.
+/// `21.5°C` / `71°F`.
 pub fn temp(celsius: f64, unit: TempUnit) -> String {
     format!("{}{}", temp_number(celsius, unit), unit.suffix())
 }
@@ -151,6 +151,7 @@ mod tests {
 
     #[test]
     fn temperatures_follow_the_one_unit_setting() {
+        assert_eq!(temp(20.2, TempUnit::default()), "68°F");
         assert_eq!(temp(21.5, TempUnit::Celsius), "21.5°C");
         assert_eq!(temp(21.5, TempUnit::Fahrenheit), "71°F");
         assert_eq!(temp(-3.25, TempUnit::Celsius), "-3.2°C");

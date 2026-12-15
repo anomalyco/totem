@@ -229,7 +229,7 @@ impl RoutineAction {
                 }
             }
             ActionKind::Device | ActionKind::Wait => {
-                self.summary_in(crate::format::TempUnit::Celsius)
+                self.summary_in(crate::format::TempUnit::default())
             }
             ActionKind::Scene => {
                 if self.target.trim().is_empty() {
@@ -295,6 +295,10 @@ impl RoutineCondition {
 
     /// Plain-English label rendered in the sentence card and the proposal preview.
     pub fn label(&self) -> String {
+        self.label_in(Default::default())
+    }
+
+    pub fn label_in(&self, unit: crate::format::TempUnit) -> String {
         match self {
             Self::TimeWindow {
                 from_hour,
@@ -332,9 +336,10 @@ impl RoutineCondition {
                 ("home", Value::Bool(false)) => format!("{target} is away"),
                 ("celsius", Value::Object(obj)) => {
                     let threshold = obj.get("threshold").and_then(Value::as_f64).unwrap_or(0.0);
+                    let threshold = crate::format::temp(threshold, unit);
                     match obj.get("op").and_then(Value::as_str) {
-                        Some("lt") => format!("{target} is below {threshold:.0}°C"),
-                        _ => format!("{target} is above {threshold:.0}°C"),
+                        Some("lt") => format!("{target} is below {threshold}"),
+                        _ => format!("{target} is above {threshold}"),
                     }
                 }
                 ("level", Value::Object(obj)) => {
@@ -360,9 +365,9 @@ impl RoutineCondition {
 
     /// The label as it reads inside a sentence: `it's dark`, but `Entry Front Lock is locked`
     /// keeps the device's name as it is.
-    pub fn clause(&self) -> String {
+    pub fn clause(&self, unit: crate::format::TempUnit) -> String {
         match self {
-            Self::DeviceState { field, .. } if field != "occupied" => self.label(),
+            Self::DeviceState { field, .. } if field != "occupied" => self.label_in(unit),
             _ => lowercase_first(&self.label()),
         }
     }
@@ -500,7 +505,7 @@ impl RoutineSpec {
 
     /// Short trigger clause for routine rows and summaries.
     pub fn trigger_summary(&self) -> String {
-        self.trigger_summary_in(crate::format::TempUnit::Celsius)
+        self.trigger_summary_in(crate::format::TempUnit::default())
     }
 
     /// [`Self::trigger_summary`] with temperatures in `unit`.
@@ -551,7 +556,7 @@ impl RoutineSpec {
 
     /// Short action clause for routine rows and summaries (the whole cascade, comma-joined).
     pub fn action_summary(&self) -> String {
-        self.action_summary_in(crate::format::TempUnit::Celsius)
+        self.action_summary_in(crate::format::TempUnit::default())
     }
 
     /// [`Self::action_summary`] with temperatures in `unit`.
@@ -585,7 +590,7 @@ impl RoutineSpec {
 
     /// Complete natural-language preview sentence rendered inside the step builder.
     pub fn preview_sentence(&self) -> String {
-        self.preview_sentence_in(crate::format::TempUnit::Celsius)
+        self.preview_sentence_in(crate::format::TempUnit::default())
     }
 
     /// [`Self::preview_sentence`] with temperatures in `unit`.
@@ -623,7 +628,7 @@ impl RoutineSpec {
         let mut sentence = when;
         for condition in &self.conditions {
             sentence.push_str(", only if ");
-            sentence.push_str(&condition.clause());
+            sentence.push_str(&condition.clause(unit));
         }
         // "At sunset, turn on the porch light, then wait 5 min": "then" joins actions only.
         sentence.push_str(", ");

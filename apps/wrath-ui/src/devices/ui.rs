@@ -718,6 +718,7 @@ mod tests {
     #[test]
     fn thermostat_steps_from_the_reported_setpoint_and_rolls_back_on_refusal() {
         let mut s = connected();
+        s.devices.unit = TempUnit::Celsius;
         let path = "/home/living/thermostat".to_owned();
         let effects = dev(&mut s, DeviceMsg::StepThermostat { path: path.clone(), which: Setpoint::Target, steps: 1 });
         let [Effect::SendRequest { body, .. }] = effects.as_slice() else { panic!() };

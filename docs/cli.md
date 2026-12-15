@@ -459,6 +459,7 @@ Each option of `wrath` and `wrathd`, command by command. `wrath <command> --help
 - `wrath --url <URL>`: the hub's address; `WRATH_URL` sets it once. Without it, the hub on this computer.
 - `wrath --token <TOKEN>`: an access token; `WRATH_TOKEN` sets it once. Without it, the hub's own token when the hub runs on this computer.
 - `wrath --config <PATH>`: the hub's configuration file to find its address and token in, when it is not in one of the places `wrathd` looks.
+- `wrath --temp-unit <UNIT>`: show temperatures in `fahrenheit` (default) or `celsius`. Set `WRATH_TEMP_UNIT` to keep your choice.
 - `wrath --json`: JSON instead of text, errors too (see [For scripts](#for-scripts)).
 
 **Devices**

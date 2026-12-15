@@ -56,7 +56,7 @@ fn no_sun() -> HomeSnapshot {
 
 /// What `wrath routines add` would say: the reading on one line, or the refusal.
 fn reading(home: &HomeSnapshot, sentence: &str) -> String {
-    match read_sentence(sentence, home, &[]) {
+    match read_sentence(sentence, home, &[], Default::default()) {
         Ok(reading) => {
             let mut parts = vec![format!("When {}", reading.when())];
             parts.extend(reading.only_if().into_iter().map(|c| format!("Only if {c}")));
@@ -99,7 +99,7 @@ fn a_routine_needing_sunrise_and_sunset_is_refused_without_it() {
 fn every_refusal_is_one_sentence_ending_in_what_to_do() {
     for (home, table) in [(helpers_and_sun(), HUNT), (every_condition(), NEGATIONS), (no_sun(), NO_SUN)] {
         for (sentence, _) in table {
-            if let Err(reason) = read_sentence(sentence, &home, &[]) {
+            if let Err(reason) = read_sentence(sentence, &home, &[], Default::default()) {
                 assert!(!reason.contains('\n'), "{sentence}: {reason}");
                 assert!(!reason.contains('\u{2026}'), "cut short: {sentence}: {reason}");
                 assert!(
@@ -649,7 +649,7 @@ const NEGATIONS: &[(&str, &str)] = &[
     ),
     (
         r#"At 7am, only if the thermometer is above 20 degrees, turn on the fan"#,
-        r#"When Every day at 7:00 AM | Only if Living Thermometer is above 20°C | Then Turn on Fan"#,
+        r#"When Every day at 7:00 AM | Only if Living Thermometer is above 68°F | Then Turn on Fan"#,
     ),
     (
         r#"At 7am, only if the thermometer is not above 20 degrees, turn on the fan"#,

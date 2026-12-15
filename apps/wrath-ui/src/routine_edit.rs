@@ -323,7 +323,7 @@ pub fn apply_run_response(state: &mut State, payload: &Value) {
         .get("condition")
         .and_then(Value::as_u64)
         .and_then(|index| spec.as_ref()?.conditions.get(usize::try_from(index).ok()?).cloned())
-        .map(|condition| condition.clause());
+        .map(|condition| condition.clause(state.devices.unit));
     let waits = spec
         .as_ref()
         .is_some_and(|spec| spec.actions().iter().any(|action| action.kind == ActionKind::Wait));

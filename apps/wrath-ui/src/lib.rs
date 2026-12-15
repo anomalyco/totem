@@ -2276,19 +2276,20 @@ mod tests {
     fn the_temperature_unit_is_a_saved_setting() {
         use crate::devices::format::TempUnit;
         let mut s = State::default();
-        let effects = update(&mut s, Msg::SetTempUnit(TempUnit::Fahrenheit));
         assert_eq!(s.devices.unit, TempUnit::Fahrenheit);
+        let effects = update(&mut s, Msg::SetTempUnit(TempUnit::Celsius));
+        assert_eq!(s.devices.unit, TempUnit::Celsius);
         let [crate::state::Effect::SavePreferences(prefs)] = effects.as_slice() else {
             panic!("the choice is saved: {effects:?}")
         };
-        assert_eq!(prefs.temperature_unit.as_deref(), Some("fahrenheit"));
+        assert_eq!(prefs.temperature_unit.as_deref(), Some("celsius"));
 
         let text = prefs.to_file_text();
         let mut fresh = State::new(None, None);
         fresh.apply_preferences(&crate::connection::Preferences::from_file_text(&text));
-        assert_eq!(fresh.devices.unit, TempUnit::Fahrenheit, "the next launch keeps it");
+        assert_eq!(fresh.devices.unit, TempUnit::Celsius, "the next launch keeps it");
         let _ = update(&mut fresh, Msg::ExploreDemo);
-        assert_eq!(fresh.devices.unit, TempUnit::Fahrenheit, "the demo home keeps it too");
+        assert_eq!(fresh.devices.unit, TempUnit::Celsius, "the demo home keeps it too");
     }
 
     #[test]

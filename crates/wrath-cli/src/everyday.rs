@@ -14,6 +14,7 @@ use wrath_client::{ClientError, SseMessage, WrathClient};
 use wrath_core::compute_request_payload_hash;
 use wrath_protocol::answer::{device_answer_words, effective_kind, Refusal, RefusalWords, SlowChange};
 use wrath_protocol::deadlines;
+use wrath_routines::format::{temp, temp_number, TempUnit};
 use wrath_protocol::{
     Device, DeviceKind, EventKind, EventStreamQuery, GrantAskPayload, IntegrationStatus, Path,
     PendingApproval, PrincipalId, RejectionReason, RequestResponse, SchemaName, StreamControl,
@@ -46,6 +47,7 @@ pub struct Hub {
     pub client: WrathClient,
     pub conn: Connection,
     pub json: bool,
+    pub unit: TempUnit,
 }
 
 type Done = Result<(), Problem>;
@@ -325,6 +327,12 @@ fn no_devices_message(room: Option<&str>) -> String {
     }
 }
 
+fn device_summary(device: &Device, unit: TempUnit) -> String {
+    wrath_protocol::readings::display_summary(device, |c| {
+        format!("{} {}", temp_number(c, unit), unit.suffix())
+    })
+}
+
 pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Done {
     let mut devices = hub.devices().await?;
     let mut room_name: Option<String> = None;
@@ -364,8 +372,7 @@ pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Do
         .map(|d| {
             let state = match d.not_answering_since_ms.and_then(DateTime::from_timestamp_millis) {
                 Some(since) => format!("Not answering since {}", since_words(since, now, home.as_ref())),
-                None if d.available || d.summary != "No data" => d.summary.clone(),
-                None => "No data".to_owned(),
+                None => device_summary(d, hub.unit),
             };
             vec![crate::rooms::room_label(d), d.name.clone(), state]
         })
@@ -1178,7 +1185,7 @@ pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Res
 }
 
 /// A routine's condition in a few words, for "it only runs when ...".
-fn condition_words(condition: &Value, devices: &[Device]) -> String {
+fn condition_words(condition: &Value, devices: &[Device], unit: TempUnit) -> String {
     let device_name = |path: &str| {
         devices
             .iter()
@@ -1212,10 +1219,10 @@ fn condition_words(condition: &Value, devices: &[Device]) -> String {
                     format!("{name} is home")
                 }
                 (Some("greater_than"), "celsius", _) => {
-                    format!("{name} is above {:.0}°C", threshold.unwrap_or_default())
+                    format!("{name} is above {}", temp(threshold.unwrap_or_default(), unit))
                 }
                 (Some("less_than"), "celsius", _) => {
-                    format!("{name} is below {:.0}°C", threshold.unwrap_or_default())
+                    format!("{name} is below {}", temp(threshold.unwrap_or_default(), unit))
                 }
                 (Some("field_equals"), pointer, Some(value)) if !pointer.is_empty() => {
                     format!("{name}'s {} is {}", field_words(pointer), value_words(value))
@@ -1406,7 +1413,7 @@ async fn run_routine<W: Write>(
                 out,
                 &format!(
                     "{name} didn't run: it only runs when {}, and right now that isn't so.\n",
-                    condition_words(&condition, &devices)
+                    condition_words(&condition, &devices, hub.unit)
                 ),
             )
         }
@@ -1419,7 +1426,7 @@ async fn run_routine<W: Write>(
                 .cloned()
                 .unwrap_or(Value::Null);
             let devices = hub.devices().await.unwrap_or_default();
-            print(out, &format!("{name} didn't run: {}\n", missing_reading_words(&condition, &devices)))
+            print(out, &format!("{name} didn't run: {}\n", missing_reading_words(&condition, &devices, hub.unit)))
         }
         _ => Err(Problem::failed(
             "routine_busy",
@@ -1429,8 +1436,8 @@ async fn run_routine<W: Write>(
 }
 
 /// Why a condition could not be checked: the hub has no reading for it, never "it isn't so".
-fn missing_reading_words(condition: &Value, devices: &[Device]) -> String {
-    let when = condition_words(condition, devices);
+fn missing_reading_words(condition: &Value, devices: &[Device], unit: TempUnit) -> String {
+    let when = condition_words(condition, devices, unit);
     if condition.get("kind").and_then(Value::as_str) == Some("sun") {
         format!(
             "it only runs when {when}, and the hub has no reading of the sun to tell. Add the \
@@ -2152,7 +2159,8 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
                 known.insert(key, device);
             }
             changed.map(|(device, added)| {
-                let summary = if added { format!("Added: {}", device.summary) } else { device.summary.clone() };
+                let summary = device_summary(&device, hub.unit);
+                let summary = if added { format!("Added: {summary}") } else { summary };
                 (
                     json!({
                         "type": "device",
@@ -2496,6 +2504,18 @@ mod tests {
     }
     use super::*;
 
+    #[test]
+    fn device_temperature_follows_the_display_unit_without_changing_other_readings() {
+        let mut sensor = lamp("/home/hall/sensor", None);
+        sensor.kind = DeviceKind::Sensor;
+        sensor.summary = "Motion, 20.2 °C, 43%".into();
+        sensor.state.insert("temperature_celsius".into(), json!(20.2));
+        assert_eq!(device_summary(&sensor, TempUnit::default()), "Motion, 68 °F, 43%");
+        assert_eq!(device_summary(&sensor, TempUnit::Celsius), "Motion, 20.2 °C, 43%");
+        sensor.summary = "Offline".into();
+        assert_eq!(device_summary(&sensor, TempUnit::default()), "Offline");
+    }
+
     fn device_named(path: &str, name: &str) -> Device {
         let mut device = lamp(path, None);
         device.name = name.to_owned();
@@ -2674,28 +2694,28 @@ mod tests {
     fn a_skipped_routine_says_which_hours_days_or_state_it_waits_for() {
         let time = |predicate: Value| json!({ "kind": "time", "predicate": predicate });
         assert_eq!(
-            condition_words(&time(json!({"op": "time_of_day", "hour": 22, "minute": 0, "end_hour": 6, "end_minute": 30})), &[]),
+            condition_words(&time(json!({"op": "time_of_day", "hour": 22, "minute": 0, "end_hour": 6, "end_minute": 30})), &[], TempUnit::default()),
             "it's between 10:00 PM and 6:30 AM"
         );
         assert_eq!(
-            condition_words(&time(json!({"op": "time_of_day", "hour": 7, "minute": 15})), &[]),
+            condition_words(&time(json!({"op": "time_of_day", "hour": 7, "minute": 15})), &[], TempUnit::default()),
             "it's 7:15 AM"
         );
         assert_eq!(
-            condition_words(&time(json!({"op": "day_of_week", "days": ["mon", "sat"]})), &[]),
+            condition_words(&time(json!({"op": "day_of_week", "days": ["mon", "sat"]})), &[], TempUnit::default()),
             "it's Monday or Saturday"
         );
         assert_eq!(
-            condition_words(&time(json!({"op": "day_of_week", "days": ["mon", "tue", "wed"]})), &[]),
+            condition_words(&time(json!({"op": "day_of_week", "days": ["mon", "tue", "wed"]})), &[], TempUnit::default()),
             "it's Monday, Tuesday or Wednesday"
         );
         let devices = vec![device_named("/home/hall/sensor", "Hall sensor")];
         let state = json!({"kind": "state", "path": "/home/hall/sensor",
             "predicate": {"op": "greater_than", "pointer": "percent", "threshold": 40.0}});
-        assert_eq!(condition_words(&state, &devices), "Hall sensor's percent is above 40");
+        assert_eq!(condition_words(&state, &devices, TempUnit::default()), "Hall sensor's percent is above 40");
         let state = json!({"kind": "state", "path": "/home/hall/sensor",
             "predicate": {"op": "field_equals", "pointer": "mode", "value": "away"}});
-        assert_eq!(condition_words(&state, &devices), "Hall sensor's mode is away");
+        assert_eq!(condition_words(&state, &devices, TempUnit::default()), "Hall sensor's mode is away");
     }
 
     fn protected(kind: &str, name: &str, state: Value) -> Device {
@@ -2938,14 +2958,14 @@ mod tests {
     #[test]
     fn conditions_read_as_a_few_plain_words() {
         let none: Vec<Device> = Vec::new();
-        assert_eq!(condition_words(&json!({"kind": "sun", "daytime": false}), &none), "it's dark");
-        assert_eq!(condition_words(&json!({"kind": "sun", "daytime": true}), &none), "it's daytime");
+        assert_eq!(condition_words(&json!({"kind": "sun", "daytime": false}), &none, TempUnit::default()), "it's dark");
+        assert_eq!(condition_words(&json!({"kind": "sun", "daytime": true}), &none, TempUnit::default()), "it's daytime");
         let locked = json!({"kind": "state", "path": "/home/hall/front-door", "schema": "lock@1",
             "predicate": {"op": "field_equals", "pointer": "locked", "value": true}});
-        assert_eq!(condition_words(&locked, &none), "Front Door is locked");
+        assert_eq!(condition_words(&locked, &none, TempUnit::default()), "Front Door is locked");
         let warm = json!({"kind": "state", "path": "/home/hall/thermo", "schema": "temperature@1",
             "predicate": {"op": "greater_than", "pointer": "celsius", "threshold": 25.0}});
-        assert_eq!(condition_words(&warm, &none), "Thermo is above 25°C");
+        assert_eq!(condition_words(&warm, &none, TempUnit::default()), "Thermo is above 77°F");
     }
 
     #[test]
@@ -2981,6 +3001,7 @@ mod tests {
                 config_problem: None,
             },
             json: false,
+            unit: TempUnit::default(),
         };
         let req = wrath_protocol::Event::request(
             wrath_protocol::ThingId::mint(),

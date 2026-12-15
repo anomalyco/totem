@@ -1228,7 +1228,7 @@ fn condition_row(s: &State, k: &Kit, dark: bool, index: usize, condition: &Routi
                 .justify_between()
                 .gap(10.0)
                 .child(
-                    text(condition.label())
+                    text(condition.label_in(s.devices.unit))
                         .key(format!("routine-condition-label-{index}"))
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_base)
