@@ -2302,7 +2302,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 bright_key.clone(),
                 pending(clamped as f32, json!({ "level": clamped })),
             );
-            // `switch@1` is a boolean, so its hold compares 1.0 / 0.0 — never a dimmer level,
+            // `switch@1` is a boolean, so its hold compares 1.0 / 0.0, never a dimmer level,
             // which could never confirm and would drop every real switch fact for the window.
             state.pending_sets.insert(
                 switch_key.clone(),
@@ -2328,7 +2328,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 let prev_bright = state.drag_origin.remove(&bright_key).flatten();
                 let prev_switch = state.drag_origin.remove(&switch_key).flatten();
                 if state.connection.is_connected() {
-                    // When dimming on (level > 0), send ONLY brightness@1 — never send a parallel
+                    // When dimming on (level > 0), send ONLY brightness@1; never send a parallel
                     // switch@1 { on: true }, which causes dimmers (e.g. Insteon via HA) to revert
                     // to their hardware default preset level.
                     // Both keys are rolled back: a dimmer write touches `switch@1` as well, and
@@ -4014,7 +4014,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
             rollback_inflight(state, &event.path);
         } else if is_adapter_error_response(&event) {
             // A safety-critical adapter answers a command it could not carry through with a
-            // correlated `adapter.error@1` response — a door that never reported its end state,
+            // correlated `adapter.error@1` response, as for a door that never reported its end state,
             // or reported an obstruction. That must never look like a successful move, so the
             // optimistic value is rolled back and the reason is shown.
             let code = event

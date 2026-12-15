@@ -1920,7 +1920,7 @@ mod tests {
     #[test]
     fn a_no_op_edit_of_a_hub_routine_keeps_every_action_in_place() {
         let mut s = connected();
-        // An unexpressible action sits *before* an editable one — the order that used to
+        // An unexpressible action sits *before* an editable one, the order that used to
         // misalign the two lists and silently drop the editable action.
         let spec = serde_json::json!({
             "id": "flow-mixed",

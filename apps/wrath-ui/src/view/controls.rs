@@ -56,7 +56,7 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
     // `d.data` is the level this pill rendered when the press landed: the escape hatch that puts
     // the thumb back if the gesture is cancelled. Rune keeps it in the pointer's drag state for
     // the whole gesture and hands it back on every later phase, so a re-render mid-drag cannot
-    // reset it — only `Phase::Down` writes it, and only from the level drawn right now.
+    // reset it: only `Phase::Down` writes it, and only from the level drawn right now.
     let mut track = el()
         .key(format!("dimmer-{path}"))
         .role("slider")
@@ -284,7 +284,7 @@ pub fn cover_position_pill(
     // `d.data` is the position this pill rendered when the press landed: the escape hatch that
     // puts the door back if the gesture is cancelled. Rune keeps it in the pointer's drag state
     // for the whole gesture and hands it back on every later phase, so a re-render mid-drag
-    // cannot reset it — only `Phase::Down` writes it, and only from the position drawn right now.
+    // cannot reset it: only `Phase::Down` writes it, and only from the position drawn right now.
     let mut track = el()
         .key(format!("cover-slider-{path}"))
         .role("slider")
