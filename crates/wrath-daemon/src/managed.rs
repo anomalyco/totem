@@ -101,6 +101,7 @@ macro_rules! single_sections {
 single_sections! {
     "weather" => weather,
     "sun" => sun,
+    "adaptive_lighting" => adaptive_lighting,
     "zwave" => zwave,
     "zigbee" => zigbee,
     "lifx" => lifx,

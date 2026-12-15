@@ -1732,11 +1732,31 @@
    "category": "lights",
    "summary": "Lights that follow the sun through the day.",
    "connection": "local",
-   "add": "config_file",
+   "add": "form",
    "state": "not_added",
-   "allowed": false,
-   "blocked_reason": "Adaptive lighting needs the lights and the daily curve for each group, so it is set up in the hub's wrath.toml file. Its guide shows how.",
-   "fields": [],
+   "allowed": true,
+   "fields": [
+    {
+     "key": "rooms",
+     "label": "Rooms",
+     "kind": "group",
+     "required": true,
+     "help": "Add one room per group. Turn on Sunrise and sunset to adjust the lights through the day.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Room name",
+       "kind": "text",
+       "required": true,
+       "help": "Use the name shown in Rooms. New lights in this room join automatically.",
+       "default": null
+      }
+     ],
+     "max_items": 64,
+     "add_label": "Add another room"
+    }
+   ],
    "steps": []
   },
   {

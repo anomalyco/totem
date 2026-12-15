@@ -4,8 +4,8 @@ Every built-in integration, with what it connects, how to add it, and a working 
 example. Addresses like `192.168.1.11` are placeholders for your own network.
 
 Most integrations can be added from **Settings > Integrations** in the app or with
-`wrath integrations add <id>` (run `wrath integrations available <id>` to list fields): 38 are
-added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 13
+`wrath integrations add <id>` (run `wrath integrations available <id>` to list fields): 39 are
+added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 12
 need settings better kept in `wrath.toml`, such as rules, people, or a cloud sign-in. Any
 integration can also be configured in `wrath.toml` (see
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file)).
@@ -25,7 +25,7 @@ checks this table against the hub's own list.
 
 | Integration | Id | Category | How it is added | Tested on |
 | --- | --- | --- | --- | --- |
-| [Adaptive lighting](#adaptive-lighting) | `adaptive_lighting` | Lights | Config file | Simulated devices |
+| [Adaptive lighting](#adaptive-lighting) | `adaptive_lighting` | Lights | Form | Simulated devices |
 | [Govee](#govee) | `govee` | Lights | Form | Simulated devices |
 | [Insteon](#insteon) | `insteon` | Lights | Form | Real equipment |
 | [LIFX](#lifx) | `lifx` | Lights | Form | Simulated devices |
@@ -577,8 +577,9 @@ wrathd vault seal-secret --adapter /adapters/fan --name tuya_fan_key --kind pass
 and cool at midday, dim and warm in the evening. Needs [Sunrise and sunset](#sunrise-and-sunset)
 turned on.
 
-**Add it:** in the configuration file, as below. Adaptive lighting needs the lights and the daily
-curve for each group.
+**Add it:** in **Settings > Integrations**, choose **Adaptive lighting** and enter each room
+name as shown in Rooms. New lights join automatically. For a zone with several rooms or
+individual lights, use `wrath.toml` instead.
 
 **You need:** lights that support brightness or color temperature, grouped into zones.
 
@@ -595,7 +596,8 @@ longitude = 4.90
 enabled = true
 
 [[adaptive_lighting.zones]]
-name = "living-room"
+name = "upstairs"
+rooms = ["Gästrum", "Office"]
 
 [[adaptive_lighting.zones.lights]]
 path = "/hue/rooms/living-room/floor-lamp"
@@ -603,7 +605,8 @@ path = "/hue/rooms/living-room/floor-lamp"
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `zones` | none | Groups of lights, each with a `name` and its `lights`. |
+| `zones` | none | Groups of lights, each with a `name` and `rooms`, `lights` or both. |
+| `zones.rooms` | none | Room names or stable room ids. Use ids to keep matching after a room is renamed and the hub restarts. An explicit light takes precedence. |
 | `zones.lights.path` | none | A light's full name in the hub, as listed by the API (`GET /v1/devices`, field `path`). |
 
 ## Hubs and bridges

@@ -242,7 +242,10 @@ impl FieldSpec {
             options,
             fields: group.then(|| self.items.iter().map(|item| item.form_field_with(serial_ports)).collect()),
             max_items: group.then_some(self.max_items),
-            add_label: group.then(|| ADD_ANOTHER_LABEL.to_string()),
+            add_label: group.then(|| match self.key {
+                "rooms" => "Add another room".to_string(),
+                _ => ADD_ANOTHER_LABEL.to_string(),
+            }),
             only_when: self.only_when.map(|(field, value)| wrath_protocol::OnlyWhen {
                 field: field.to_string(),
                 value: value.to_string(),
@@ -873,6 +876,18 @@ macro_rules! device_group {
 
 const SHELLY_FIELDS: &[FieldSpec] = device_group!(SHELLY_ITEMS, "One entry per Shelly device.");
 
+const ADAPTIVE_LIGHTING_FIELDS: &[FieldSpec] = &[group(
+    "rooms",
+    "Rooms",
+    "Add one room per group. Turn on Sunrise and sunset to adjust the lights through the day.",
+    &[text(
+        "name",
+        "Room name",
+        "Use the name shown in Rooms. New lights in this room join automatically.",
+    ).required()],
+    wrath_adapter_adaptive_lighting::config::MAX_ZONES as u32,
+)];
+
 /// A switch that lives in the hub is only a name; it is kept at `/helpers/<name>`.
 const HELPER_SWITCH_ITEMS: &[FieldSpec] = &[text(
     "name",
@@ -1125,6 +1140,7 @@ pub fn spec(id: &str) -> Option<Spec> {
         "unifi" => (Engine::Generic, UNIFI_FIELDS, &[]),
         "media" => (Engine::Generic, MEDIA_FIELDS, &[]),
         "calendar" => (Engine::Generic, CALENDAR_FIELDS, &[]),
+        "adaptive_lighting" => (Engine::Generic, ADAPTIVE_LIGHTING_FIELDS, &[]),
         "helpers" => (Engine::Generic, HELPERS_FIELDS, &[]),
         "ha_bridge" => (Engine::Flow(SetupFlowKind::HomeAssistantMirror), HA_FIELDS, &[]),
         "esphome" => (Engine::Flow(SetupFlowKind::EsphomeNode), ESPHOME_FIELDS, &[]),
@@ -1157,7 +1173,6 @@ fn config_file_reason(id: &str) -> &'static str {
         "energy" => "Energy needs to know which devices measure what, so it is set up in the hub's wrath.toml file. Its guide shows how.",
         "voice" => "Voice control needs speech services and a list of what it may control, so it is set up in the hub's wrath.toml file. Its guide shows how.",
         "alarm" => "An alarm needs its sensors, codes and sirens chosen one by one, so it is set up in the hub's wrath.toml file. Its guide shows how.",
-        "adaptive_lighting" => "Adaptive lighting needs the lights and the daily curve for each group, so it is set up in the hub's wrath.toml file. Its guide shows how.",
         "powercalc" => "Power estimates need a model for each device, so they are set up in the hub's wrath.toml file. Its guide shows how.",
         "scheduler" => "Schedules are made of your own times and days, so they are set up in the hub's wrath.toml file. Its guide shows how.",
         "room_presence" => "Room presence needs each Bluetooth scanner placed and measured in its room, so it is set up in the hub's wrath.toml file. Its guide shows how.",
@@ -2333,6 +2348,18 @@ pub fn build_section(
             put_str(&mut table, "secret_handle", handle("api_key")?);
             pin(&mut table);
         }
+        "adaptive_lighting" => {
+            let mut zones = Vec::new();
+            for room in values.items("rooms") {
+                let id = room.get("name")?.as_str()?;
+                let name = values.names.get(&format!("rooms.{id}"))?;
+                let mut zone = toml::Table::new();
+                put_str(&mut zone, "name", id.to_owned());
+                zone.insert("rooms".into(), strings(vec![name.clone()]));
+                zones.push(toml::Value::Table(zone));
+            }
+            table.insert("zones".into(), toml::Value::Array(zones));
+        }
         "helpers" => {
             let switches: Vec<toml::Value> = values
                 .items("switches")
@@ -3020,6 +3047,16 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             secrets.push(("token".into(), section.secret_handle.clone()));
             section.enabled
         }
+        "adaptive_lighting" => {
+            let section = config.adaptive_lighting.as_ref()?;
+            for zone in &section.zones {
+                for room in &zone.rooms {
+                    items.push(serde_json::json!({"name": room, ITEM_ID_KEY: zone.name}));
+                }
+            }
+            put(values, "rooms", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
         "helpers" => {
             let section = config.helpers.as_ref()?;
             let under = format!("{}/", section.owned_prefix.trim_end_matches('/'));
@@ -3495,6 +3532,7 @@ mod tests {
             "unifi" => json!({"host": "192.168.1.1", "api_key": "k"}),
             "media" => json!({"host": "192.168.1.79", "token": "t"}),
             "calendar" => json!({"host": "192.168.1.81", "feed_path": "/calendars/home.ics"}),
+            "adaptive_lighting" => json!({"rooms": [{"name": "Gästrum"}, {"name": "Kitchen"}]}),
             "helpers" => json!({"switches": [{"name": "Guest mode"}, {"name": "Porch light"}]}),
             other => panic!("no sample for {other}"),
         }
@@ -4467,6 +4505,9 @@ mod tests {
             let (again, renamed_section) = saved_again_with(id, &renamed, &kept);
             assert_eq!(renamed_section, {
                 let mut same = section.clone();
+                if id == "adaptive_lighting" {
+                    same["zones"][0]["rooms"][0] = toml::Value::String("Front Porch".into());
+                }
                 if id == "helpers" {
                     same["input_booleans"][0]["name"] = toml::Value::String("Front Porch".into());
                 }

@@ -291,3 +291,77 @@ async fn rooms_survive_a_restart_and_a_restore_and_deleting_one_frees_its_device
     .await;
     daemon.shutdown().await.expect("clean shutdown");
 }
+
+#[tokio::test]
+async fn scoped_rooms_discover_lights_when_assigned_to_a_named_room() {
+    let dir = TempDir::new();
+    let daemon = start(&dir.0).await;
+    let api = Api::new(&daemon);
+    let (code, created) = api
+        .call(Method::POST, "/v1/rooms", Some(json!({"name":"Gästrum"})))
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{created}");
+    let bus = daemon.bus();
+    bus.schemas()
+        .register(wrath_adapter_sdk::schemas::switch_schema())
+        .unwrap();
+    let status = SchemaName::parse("adaptive_lighting.zone@1").unwrap();
+    let zone = Path::new(format!(
+        "/adaptive_lighting/{}",
+        wrath_routines::rooms::name_id("Gästrum")
+    ))
+    .unwrap();
+    for i in 1..=2 {
+        let light = bus
+            .paths()
+            .register_owned(
+                Path::new(format!("/lights/lamp{i}")).unwrap(),
+                vec![SchemaName::parse("switch@1").unwrap()],
+                vec![SchemaName::parse("brightness@1").unwrap()],
+                wrath_core::PrincipalId::new("/adapters/lights").unwrap(),
+            )
+            .unwrap();
+        let (code, body) = api
+            .call(
+                Method::PUT,
+                &format!("/v1/devices/{}/room", light.id),
+                Some(json!({"room":created["room"]["id"]})),
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        if i == 1 {
+            let (code, added) = api
+                .call(
+                    Method::POST,
+                    "/v1/integrations/adaptive_lighting",
+                    Some(json!({"values":{"rooms":[{"name":"Gästrum"}]}})),
+                )
+                .await;
+            assert_eq!(code, StatusCode::CREATED, "{added}");
+            let (_, settings) = api
+                .call(
+                    Method::GET,
+                    "/v1/integrations/adaptive_lighting/settings",
+                    None,
+                )
+                .await;
+            assert_eq!(
+                settings["values"]["rooms"][0]["name"], "Gästrum",
+                "{settings}"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !bus
+                .paths()
+                .resolve(&zone)
+                .and_then(|id| bus.retained_event(id, &status))
+                .is_some_and(|e| e.payload["light_count"] == i)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    daemon.shutdown().await.unwrap();
+}
