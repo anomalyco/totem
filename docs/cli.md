@@ -384,6 +384,28 @@ setup passcode. `wrath matter share` opens a timed multi-admin commissioning win
 a pairing code and `MT:` QR payload to paste into Apple Home, Google Home or another Matter
 controller. `wrath matter remove` asks first at a terminal, or requires `--yes` in scripts.
 
+## Preview a move from Home Assistant
+
+Set `WRATH_HA_TOKEN` to a Home Assistant long-lived access token, then use your server's
+private IP address or `localhost`. You can also pass `--token <TOKEN>`. This command ignores
+`WRATH_URL` and `WRATH_TOKEN` and needs no Wrath hub.
+
+```sh
+wrath import ha --url http://192.168.1.20:8123
+wrath import ha --url http://192.168.1.20:8123 --json
+wrath import ha --url http://192.168.1.20:8123 --write-rooms ./rooms.toml
+```
+
+The command reads the registries and current states once. It never calls a service or
+changes Home Assistant. The report counts entities by room and suggests a built-in
+integration, a plugin or the HA Bridge for each platform. Check support for your models
+before pairing. Automations, scripts and scenes appear separately as a checklist to
+recreate by hand. An idle script can still be enabled.
+
+Review the starter `rooms.toml` in the preview. It lists rooms only; assign devices after
+pairing. Skipped areas need a new name or space within the room limit. `--write-rooms`
+saves the preview atomically (owner-only on Unix). Use `--force` to replace an existing file.
+
 ## For scripts
 
 Add `--json` to any command for JSON on standard output, errors included:
@@ -462,7 +484,11 @@ The token is wrong or was revoked.
 Each option of `wrath` and `wrathd`, command by command. `wrath <command> --help` and
 `wrathd <command> --help` say the same.
 
-**Every `wrath` command** takes these:
+**Home Assistant**
+
+- `wrath import ha --url <HA_URL> [--token <TOKEN>] [--write-rooms <PATH>] [--force] [--json]`: [preview a move from Home Assistant](#preview-a-move-from-home-assistant).
+
+**Hub commands** take these options:
 
 - `wrath --url <URL>`: the hub's address; `WRATH_URL` sets it once. Without it, the hub on this computer.
 - `wrath --token <TOKEN>`: an access token; `WRATH_TOKEN` sets it once. Without it, the hub's own token when the hub runs on this computer.

@@ -3,14 +3,12 @@
 //! Nothing here uploads or sends logs anywhere. All data stays on the hub or in the local
 //! file the user explicitly names with `--export`.
 
-use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use serde_json::json;
 use wrath_client::{ErrorLogEntry, ErrorLogsResponse};
-use uuid::Uuid;
 
 use crate::everyday::{json_out, print, Hub};
 use crate::format::{sanitize_terminal, write_json};
@@ -149,7 +147,9 @@ async fn export_logs<W: Write>(
         .await
         .map_err(|e| hub.problem(&e))?;
 
-    write_export_atomic(dest, resp.text.as_bytes())?;
+    crate::write_export_atomic(dest, resp.text.as_bytes(), true).map_err(|err| {
+        Problem::failed("export_failed", format!("Couldn't save the export to {}: {err}.", dest.display()))
+    })?;
 
     if hub.json {
         return json_out(
@@ -253,71 +253,6 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.1} MiB", bytes as f64 / MIB)
     }
-}
-
-/// Writes `content` to `dest` atomically via a private temporary file in the same directory.
-fn write_export_atomic(dest: &Path, content: &[u8]) -> Done {
-    if dest.is_dir() {
-        return Err(Problem::failed(
-            "export_failed",
-            format!(
-                "Cannot write the export to {}: that path is a folder. Choose a file path instead.",
-                dest.display()
-            ),
-        ));
-    }
-
-    let parent = match dest.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    if !parent.exists() {
-        return Err(Problem::failed(
-            "export_failed",
-            format!(
-                "Cannot write the export to {}: folder {} does not exist.",
-                dest.display(),
-                parent.display()
-            ),
-        ));
-    }
-
-    let tmp_name = format!(".wrath-error-logs-export-{}.tmp", Uuid::now_v7());
-    let tmp_path = parent.join(tmp_name);
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-
-    let mut file = opts.open(&tmp_path).map_err(|err| {
-        Problem::failed(
-            "export_failed",
-            format!("Couldn't create temporary export file {}: {err}.", tmp_path.display()),
-        )
-    })?;
-
-    if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(Problem::failed(
-            "export_failed",
-            format!("Couldn't write the export to {}: {err}.", dest.display()),
-        ));
-    }
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(Problem::failed(
-            "export_failed",
-            format!("Couldn't save the export to {}: {err}.", dest.display()),
-        ));
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

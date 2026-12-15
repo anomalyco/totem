@@ -30,12 +30,12 @@ Room/Name, in any case.";
     after_help = EXIT_CODES
 )]
 pub struct Cli {
-    /// The hub's address [default: the hub on this machine, or http://127.0.0.1:8787]
-    #[arg(long, env = "WRATH_URL", global = true, value_name = "URL")]
+    /// Server address (for hub commands: WRATH_URL or the hub on this machine)
+    #[arg(long, global = true, value_name = "URL")]
     pub url: Option<String>,
 
-    /// Access token [default: the hub's own token, when the hub runs on this machine]
-    #[arg(long, env = "WRATH_TOKEN", global = true, hide_env_values = true)]
+    /// Access token (for hub commands: WRATH_TOKEN or the local hub's token)
+    #[arg(long, global = true)]
     pub token: Option<String>,
 
     /// The hub's configuration file, used to find its address and token
@@ -136,8 +136,27 @@ example: wrath set \"House mode\" option away"
     /// Test, install, list and remove plugins: plugin.toml and codec.js (needs no hub)
     Plugins(crate::plugins::PluginsArgs),
 
+    /// Preview a migration to Wrath without changing either home
+    #[command(subcommand)]
+    Import(ImportCommand),
+
     /// Developer tools: the raw API, events, access rules and integration packages
     Dev(DevArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ImportCommand {
+    /// Inspect Home Assistant (read only). Give --url and set WRATH_HA_TOKEN or pass --token
+    #[command(override_usage = "wrath import ha --url <HA_URL> [--token <TOKEN>] [--write-rooms <PATH>] [--force] [--json]")]
+    Ha {
+        /// Save the starter rooms.toml to a local file
+        #[arg(long, value_name = "PATH")]
+        write_rooms: Option<PathBuf>,
+
+        /// Replace an existing file
+        #[arg(long, requires = "write_rooms")]
+        force: bool,
+    },
 }
 
 /// Arguments for `wrath devices`.

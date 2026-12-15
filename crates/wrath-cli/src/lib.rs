@@ -13,6 +13,7 @@ pub mod everyday;
 pub mod format;
 pub mod home;
 pub mod home_time;
+mod import;
 pub mod logs;
 pub mod matter;
 pub mod plugins;
@@ -96,16 +97,49 @@ fn capitalized(message: &str) -> String {
     home::text::capitalize(message)
 }
 
+/// Publish a complete private file in one step. The no-clobber operation checks for
+/// an existing destination at publication, without a check-then-rename race.
+fn write_export_atomic(
+    dest: &std::path::Path,
+    content: &[u8],
+    replace: bool,
+) -> std::io::Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(content)?;
+    file.as_file().sync_all()?;
+    if replace {
+        file.persist(dest)?;
+    } else {
+        file.persist_noclobber(dest)?;
+    }
+    Ok(())
+}
+
 /// Works out the hub's address and token for this run.
 pub fn connection(cli: &Cli) -> Connection {
-    let lookup = if cli.token.as_deref().is_none_or(|s| s.trim().is_empty()) {
+    // Only hub commands inherit Wrath credentials. An import contacts another server.
+    let hub_token = std::env::var("WRATH_TOKEN").ok();
+    let hub_url = std::env::var("WRATH_URL").ok();
+    let token = cli.token.as_deref().or(hub_token.as_deref());
+    let url = cli.url.as_deref().or(hub_url.as_deref());
+    let lookup = if token.is_none_or(|s| s.trim().is_empty()) {
         connect::discover(cli.config.as_deref(), connect::Lookup::AddressAndToken)
-    } else if cli.url.as_deref().is_none_or(|s| s.trim().is_empty()) {
+    } else if url.is_none_or(|s| s.trim().is_empty()) {
         connect::discover(cli.config.as_deref(), connect::Lookup::AddressOnly)
     } else {
         connect::HubLookup::default()
     };
-    connect::resolve(cli.url.as_deref(), cli.token.as_deref(), &lookup)
+    connect::resolve(url, token, &lookup)
 }
 
 fn client_for(conn: &Connection) -> Result<WrathClient, ClientError> {
@@ -136,6 +170,10 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         });
         return format::write_json(out, &document)
             .map_err(|e| Problem::failed("output_failed", format!("Couldn't write the output: {e}.")));
+    }
+
+    if let Command::Import(cli::ImportCommand::Ha { write_rooms, force }) = cli.command {
+        return import::run(cli.url.as_deref(), cli.token, write_rooms.as_deref(), force, json, out).await;
     }
 
     // `wrath plugins` works on folders, never on the hub.
@@ -244,7 +282,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             let interactive = !json && std::io::stdin().is_terminal();
             matter::run(&hub, &args.command, input, interactive, out, err).await
         }
-        Command::Completions(_) | Command::Dev(_) | Command::Plugins(_) => Err(Problem::new(
+        Command::Completions(_) | Command::Dev(_) | Command::Plugins(_) | Command::Import(_) => Err(Problem::new(
             Exit::Failed,
             "internal",
             "This command was handled earlier.",

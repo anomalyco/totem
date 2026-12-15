@@ -18,8 +18,10 @@ qrcode = { version = "=0.14.1", default-features = false }
 semver = { version = "1", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true
+wrath-adapter-ha-bridge = { path = "../wrath-adapter-ha-bridge" }
 wrath-client = { path = "../wrath-client" }
 wrath-core = { path = "../wrath-core" }
 wrath-daemon = { path = "../wrath-daemon" }
@@ -32,13 +34,14 @@ uuid.workspace = true
 [dev-dependencies]
 axum.workspace = true
 async-trait.workspace = true
+futures-util.workspace = true
 parking_lot.workspace = true
 rand_core = "0.10"
 wrath-adapter-hue = { path = "../wrath-adapter-hue" }
 wrath-adapter-matter = { path = "../wrath-adapter-matter" }
 wrath-adapter-setup = { path = "../wrath-adapter-setup" }
 wrath-adapter-vault = { path = "../wrath-adapter-vault" }
-tempfile = "3"
+tokio-tungstenite.workspace = true
 wrath-adapter-flow = { path = "../wrath-adapter-flow" }
 wrath-adapter-state = { path = "../wrath-adapter-state" }
 wrath-server = { path = "../wrath-server" }

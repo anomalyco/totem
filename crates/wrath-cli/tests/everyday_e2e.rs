@@ -721,3 +721,178 @@ async fn integration_scene_is_listed_and_activated_but_managed_at_its_source() {
     assert_eq!(both["scenes"][0]["source"], "saved");
     assert_eq!(both["scenes"][1]["source"], "integration");
 }
+
+const HA_TOKEN: &str = "fixture-ha-access-only";
+
+fn import_ha(dir: &Scratch) -> Command {
+    let mut cmd = Command::new(wrath_bin());
+    cmd.current_dir(&dir.0)
+        .env_clear()
+        .env("HOME", &dir.0)
+        .env("WRATH_TOKEN", "fixture-hub-only")
+        .env("WRATH_URL", "http://127.0.0.1:1")
+        .args(["import", "ha"]);
+    cmd
+}
+
+async fn inspect_ha(dir: &Scratch, args: &[&str], reject: bool) -> Output {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cmd = import_ha(dir);
+    cmd.env("WRATH_HA_TOKEN", HA_TOKEN)
+        .arg("--url")
+        .arg(format!("http://{}/", listener.local_addr().unwrap()));
+    let server = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let frame = |v: Value| Message::Text(v.to_string().into());
+        ws.send(frame(json!({"type":"auth_required"})))
+            .await
+            .unwrap();
+        let auth = ws.next().await.unwrap().unwrap();
+        let auth: Value = serde_json::from_str(auth.to_text().unwrap()).unwrap();
+        assert_eq!(auth["type"], "auth");
+        if reject {
+            assert_eq!(auth["access_token"], "fixture-explicit-rejected");
+            ws.send(frame(
+                json!({"type":"auth_invalid","message":auth["access_token"]}),
+            ))
+            .await
+            .unwrap();
+            return;
+        }
+        assert_eq!(auth["access_token"], HA_TOKEN);
+        ws.send(frame(json!({"type":"auth_ok"}))).await.unwrap();
+        // An exact transcript rejects service calls, subscriptions and any extra request.
+        for (expected, result) in [
+            ("get_config", json!({})),
+            (
+                "config/area_registry/list",
+                json!([{"area_id":"k","name":"Küche"}]),
+            ),
+            (
+                "config/device_registry/list",
+                json!([{"id":"d","area_id":"k"}]),
+            ),
+            (
+                "config/entity_registry/list",
+                json!([
+                    {"entity_id":"light.ceiling","device_id":"d","platform":"hue"},
+                    {"entity_id":"sensor.door","platform":"ring"},
+                    {"entity_id":"sensor.other","platform":"custom"}
+                ]),
+            ),
+            (
+                "get_states",
+                json!([
+                    {"entity_id":"light.ceiling","state":"on"},
+                    {"entity_id":"automation.night","state":"off","attributes":{"friendly_name":"Good night"}}
+                ]),
+            ),
+        ] {
+            let request = ws.next().await.unwrap().unwrap();
+            let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+            assert_eq!(request["type"], expected);
+            ws.send(frame(
+                json!({"type":"result","id":request["id"],"success":true,"result":result}),
+            ))
+            .await
+            .unwrap();
+        }
+        assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+    };
+    let (out, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(run(cmd, args), server)
+    })
+    .await
+    .expect("inspection finishes and disconnects");
+    for credential in [HA_TOKEN, "fixture-hub-only", "fixture-explicit-rejected"] {
+        assert!(!text(&out.stdout).contains(credential));
+        assert!(!text(&out.stderr).contains(credential));
+    }
+    out
+}
+
+#[tokio::test]
+async fn ha_import_only_reads_and_never_clobbers_rooms_without_force() {
+    let dir = Scratch::new();
+    let file = dir.0.join("rooms.toml");
+    let preview = inspect_ha(&dir, &[], false).await;
+    assert!(preview.status.success(), "{}", text(&preview.stderr));
+    let preview = text(&preview.stdout);
+    for expected in [
+        "Küche",
+        "hue",
+        "Plugin",
+        "ring",
+        "ha_bridge",
+        "Good night",
+        "Disabled",
+        "[[rooms]]",
+    ] {
+        assert!(preview.contains(expected), "{preview}");
+    }
+    assert!(!file.exists());
+    let save = ["--json", "--write-rooms", "rooms.toml"];
+    let out = inspect_ha(&dir, &save, false).await;
+    assert!(out.status.success(), "{}", text(&out.stdout));
+    let report = json_of(&out);
+    assert_eq!(report["entity_count"], 4);
+    assert_eq!(report["rooms"][0]["entity_count"], 1);
+    assert_eq!(report["platforms"][0]["wrath_support"], "BridgeOnly");
+    assert_eq!(report["checklist"][0]["enabled"], false);
+    let starter = report["rooms_toml"].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), starter);
+    assert!(preview.ends_with(starter));
+
+    std::fs::write(&file, "keep me").unwrap();
+    let refused = inspect_ha(&dir, &save, false).await;
+    assert!(!refused.status.success());
+    assert_eq!(json_of(&refused)["error"]["code"], "rooms_exist");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep me");
+    let forced = inspect_ha(&dir, &["--write-rooms", "rooms.toml", "--force"], false).await;
+    assert!(forced.status.success(), "{}", text(&forced.stderr));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), starter);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[tokio::test]
+async fn ha_import_rejects_remote_hosts_and_never_uses_hub_credentials_or_prints_auth_errors() {
+    let dir = Scratch::new();
+    for (args, code) in [
+        (vec!["--json", "--token", HA_TOKEN], "ha_url"),
+        (vec!["--json", "--url", "http://127.0.0.1:1"], "ha_token"),
+        (
+            vec![
+                "--json",
+                "--url",
+                "https://example.org",
+                "--token",
+                HA_TOKEN,
+            ],
+            "ha_url",
+        ),
+    ] {
+        let out = run(import_ha(&dir), &args).await;
+        assert!(!out.status.success());
+        assert_eq!(json_of(&out)["error"]["code"], code);
+        assert!(!text(&out.stdout).contains(HA_TOKEN));
+    }
+    let reject = inspect_ha(
+        &dir,
+        &["--json", "--token", "fixture-explicit-rejected"],
+        true,
+    )
+    .await;
+    assert_eq!(reject.status.code(), Some(4));
+    assert_eq!(json_of(&reject)["error"]["code"], "ha_auth");
+}
