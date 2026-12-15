@@ -175,22 +175,42 @@ jobs:
           persist-credentials: false
       - name: Free disk space
         run: .github/scripts/free-disk-space.sh
-      - name: Install pinned Rust toolchain
-        run: |
-          rustup toolchain install
-          rustup show active-toolchain
       - name: Download web bundle
         uses: ./.github/release/download
         with:
           pattern: build-web
           digests: build-web=${{ needs.build-web.outputs.digest }}
-      - name: Build release binaries
+      - &build-linux-binaries
+        name: Build release binaries on Debian 12 (Bookworm)
         run: |
-          cargo build --release --locked -p wrath-daemon -p wrath-cli -p wrath-mcp
+          rust_version=$(awk -F'"' '/^channel = / { print $2 }' rust-toolchain.toml)
+          grep -Fxq "ARG RUST_VERSION=$rust_version" Dockerfile || {
+            echo "::error::Dockerfile Rust version must match rust-toolchain.toml"
+            exit 1
+          }
+          mkdir -p target
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/build:ro" -v "$GITHUB_WORKSPACE/target:/build/target" -w /build \
+            -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \
+            -e CARGO_INCREMENTAL -e CARGO_NET_RETRY -e CARGO_TERM_COLOR -e WRATH_VERSION \
+            "rust:${rust_version}-slim-bookworm" \
+            cargo "+$rust_version" build --release --locked -p wrath-daemon -p wrath-cli -p wrath-mcp
           strip target/release/wrathd target/release/wrath target/release/wrath-mcp
           target/release/wrathd --version
           target/release/wrath --version
           target/release/wrath-mcp --version
+      - &verify-linux-glibc
+        name: Verify release binaries require at most GLIBC_2.36
+        run: |
+          for bin in wrathd wrath wrath-mcp; do
+            required=$(readelf --wide --dyn-syms "target/release/$bin" |
+              grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -V | tail -n 1)
+            echo "$bin requires $required"
+            if ! printf '%s\n' "$required" GLIBC_2.36 | sort -VC; then
+              echo "::error::$bin requires $required, newer than Debian 12's GLIBC_2.36"
+              exit 1
+            fi
+          done
       - name: Package release tarball
         run: |
           scripts/package-release.sh "$WRATH_VERSION" linux-x64 \
@@ -217,22 +237,13 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Install pinned Rust toolchain
-        run: |
-          rustup toolchain install
-          rustup show active-toolchain
       - name: Download web bundle
         uses: ./.github/release/download
         with:
           pattern: build-web
           digests: build-web=${{ needs.build-web.outputs.digest }}
-      - name: Build release binaries
-        run: |
-          cargo build --release --locked -p wrath-daemon -p wrath-cli -p wrath-mcp
-          strip target/release/wrathd target/release/wrath target/release/wrath-mcp
-          target/release/wrathd --version
-          target/release/wrath --version
-          target/release/wrath-mcp --version
+      - *build-linux-binaries
+      - *verify-linux-glibc
       - name: Package release tarball
         run: |
           scripts/package-release.sh "$WRATH_VERSION" linux-arm64 \
