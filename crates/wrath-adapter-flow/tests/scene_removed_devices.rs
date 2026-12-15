@@ -127,7 +127,7 @@ async fn a_scene_never_keeps_a_device_removed_before_it_was_saved_and_names_one_
     assert_eq!(listed.gone.get("before").map(Vec::as_slice), Some(&[REMOVED.to_string()][..]), "{listed:?}");
     assert!(!listed.gone.contains_key("after"), "{listed:?}");
 
-    // Activated, it names the removed switch and sets the rest.
+    // Activation still tries the remaining switch. No adapter answers for it in this test.
     let answer = bus
         .request(Event::request(
             flow,
@@ -141,7 +141,10 @@ async fn a_scene_never_keeps_a_device_removed_before_it_was_saved_and_names_one_
         .await
         .unwrap();
     let activated: SceneActivateResponse = serde_json::from_value(answer.payload).unwrap();
-    assert!(activated.ok, "{activated:?}");
+    assert!(!activated.ok, "{activated:?}");
+    assert_eq!(activated.confirmed, 0);
+    assert_eq!(activated.refused_paths, [KEPT], "{activated:?}");
+    assert!(activated.error.as_deref().is_some_and(|error| error.contains("could not be found")));
     assert_eq!(activated.unresolved_paths, [REMOVED], "{activated:?}");
     assert_eq!(activated.requested, 1, "the rest of the scene is still sent: {activated:?}");
 

@@ -103,9 +103,7 @@ pub fn scene_rename_response_schema_name() -> SchemaName {
     SchemaName::parse(SCENE_RENAME_RESPONSE_SCHEMA).expect("static schema valid")
 }
 
-/// Returns all Scene schema descriptors registered by the Flow Engine Adapter.
-/// Schema of the fact the engine publishes when a scene's device refused a setting, so the
-/// home's activity says which and why.
+/// Activity for a scene with settings that failed or went unanswered.
 pub const SCENE_RUN_SCHEMA: &str = "scene.run@1";
 
 /// The `scene.run@1` schema name.
@@ -128,6 +126,9 @@ pub fn scene_management_schemas() -> Vec<Schema> {
                 "properties": {
                     "scene_id": { "type": "string" },
                     "scene_name": { "type": "string" },
+                    "no_answer_paths": { "type": "array", "items": { "type": "string" } },
+                    "unresolved_paths": { "type": "array", "items": { "type": "string" } },
+                    "not_sent_paths": { "type": "array", "items": { "type": "string" } },
                     "refused": {
                         "type": "array",
                         "items": {
@@ -140,7 +141,7 @@ pub fn scene_management_schemas() -> Vec<Schema> {
             }),
         )
         .with_retained(false)
-        .with_description("A scene was activated and a device refused a setting: which, and why"),
+        .with_description("Scene settings that were refused, unanswered, not sent or missing a device"),
         Schema::new(
             scene_capture_request_schema_name(),
             json!({ "type": "object", "required": ["id", "name"] }),
@@ -484,6 +485,26 @@ pub struct SceneActivateResponse {
     pub refused: Vec<SceneRefused>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl SceneActivateResponse {
+    /// A missing answer is not a refusal: the device may already have applied the setting.
+    pub(crate) fn failure_activity(&self, name: &str) -> Option<Value> {
+        if self.rejected + self.no_answer + self.not_sent + self.unresolved == 0 {
+            return None;
+        }
+        let mut payload = scene_run_payload(&self.id, name, &self.refused);
+        for (key, paths) in [
+            ("no_answer_paths", &self.no_answer_paths),
+            ("not_sent_paths", &self.not_sent_paths),
+            ("unresolved_paths", &self.unresolved_paths),
+        ] {
+            if !paths.is_empty() {
+                payload[key] = json!(paths);
+            }
+        }
+        Some(payload)
+    }
 }
 
 /// A setting a device refused when a scene was activated, and why, in words.

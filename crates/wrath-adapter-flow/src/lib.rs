@@ -4314,46 +4314,47 @@ fn spawn_scene_activation(
             &mut shutdown,
         )
         .await;
-        if !outcome.refused_reasons.is_empty() {
-            // The home's activity says which device refused what, and why.
+        let ok = outcome.confirmed > 0 || requested + plan.unresolved == 0;
+        let error = (!ok).then(|| outcome.failure_summary(plan.unresolved));
+        let response = SceneActivateResponse {
+            ok,
+            id: scene_id,
+            requested,
+            confirmed: outcome.confirmed,
+            confirmed_paths: outcome.confirmed_paths,
+            rejected: outcome.refused,
+            unresolved: plan.unresolved,
+            no_answer: outcome.no_answer,
+            not_sent: outcome.not_sent,
+            refused_paths: outcome.refused_paths,
+            no_answer_paths: outcome.no_answer_paths,
+            not_sent_paths: outcome.not_sent_paths,
+            unresolved_paths: plan.unresolved_paths,
+            waiting_approval: outcome.waiting_approval,
+            waiting_approval_paths: outcome.waiting_approval_paths,
+            refused: outcome.refused_reasons,
+            error,
+        };
+        if let Some(payload) = response.failure_activity(&scene_display_name(&scene)) {
             let own = ctx.manifest().owned_prefix.clone();
             if let Some(thing) = session.as_ref().and_then(|s| s.resolve_path(&own)) {
                 let fact = Event::fact(
                     thing,
                     own,
                     scene::scene_run_schema_name(),
-                    scene::scene_run_payload(&scene_id, &scene_display_name(&scene), &outcome.refused_reasons),
+                    payload,
                     ctx.principal().clone(),
                     Origin::Adapter,
                 );
                 if let Err(err) = ctx.emit(fact) {
-                    tracing::debug!(scene = %scene_id, error = %err, "a scene's refusals could not be told");
+                    tracing::warn!(scene = %response.id, error = %err, "could not publish scene activity");
                 }
             }
         }
         let resp_ev = Event::response_to(
             &req,
             scene_activate_response_schema_name(),
-            serde_json::to_value(SceneActivateResponse {
-                ok: true,
-                id: scene_id,
-                requested,
-                confirmed: outcome.confirmed,
-                confirmed_paths: outcome.confirmed_paths,
-                rejected: outcome.refused,
-                unresolved: plan.unresolved,
-                no_answer: outcome.no_answer,
-                not_sent: outcome.not_sent,
-                refused_paths: outcome.refused_paths,
-                no_answer_paths: outcome.no_answer_paths,
-                not_sent_paths: outcome.not_sent_paths,
-                unresolved_paths: plan.unresolved_paths,
-                waiting_approval: outcome.waiting_approval,
-                waiting_approval_paths: outcome.waiting_approval_paths,
-                refused: outcome.refused_reasons,
-                error: None,
-            })
-            .unwrap_or_default(),
+            serde_json::to_value(response).unwrap_or_default(),
             ctx.principal().clone(),
             Origin::Adapter,
         );
@@ -4457,6 +4458,24 @@ struct SceneOutcome {
     waiting_approval_paths: Vec<String>,
     /// Each refused setting, by device path, with why in words.
     refused_reasons: Vec<SceneRefused>,
+}
+
+impl SceneOutcome {
+    fn failure_summary(&self, unresolved: usize) -> String {
+        let reasons = [
+            (self.no_answer, "did not answer"),
+            (self.refused, "refused"),
+            (unresolved, "could not be found"),
+            (self.not_sent, "were not sent"),
+            (self.waiting_approval, "awaiting approval"),
+        ];
+        let details = reasons.into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, reason)| format!("{count} {reason}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("No settings were confirmed: {details}.")
+    }
 }
 
 /// Why a device refused a setting, in words, from its answer: the integration's own message
