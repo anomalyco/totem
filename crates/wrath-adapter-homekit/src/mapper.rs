@@ -2484,6 +2484,7 @@ struct LiveService {
 struct LiveAccessory {
     aid: u64,
     thing_id: Option<ThingId>,
+    sibling_availability: Option<ThingId>,
     primary_path: Option<Path>,
     services: Vec<LiveService>,
 }
@@ -2696,6 +2697,7 @@ impl BridgeMapper {
         LiveAccessory {
             aid: BRIDGE_ROOT_AID,
             thing_id: None,
+            sibling_availability: None,
             primary_path: None,
             services: vec![info, proto],
         }
@@ -2725,6 +2727,7 @@ impl BridgeMapper {
         }
 
         let paths: HashSet<_> = records.iter().map(|r| r.primary_path.as_str()).collect();
+        let mut availability_by_parent = HashMap::new();
         let registry = Arc::clone(&self.registry);
         let mut eligible = Vec::new();
         for rec in sorted {
@@ -2734,6 +2737,13 @@ impl BridgeMapper {
                 continue;
             }
 
+            // Zigbee reports reachability on a sibling of the device's channels.
+            if let Some(parent) = path.strip_suffix("/availability") {
+                if rec.schemas_emitted.iter().any(|s| s.as_str() == "availability@1") {
+                    availability_by_parent.insert(parent, rec);
+                }
+            }
+
             let mut all_schemas: HashSet<SchemaName> = HashSet::new();
             all_schemas.extend(rec.schemas_emitted.iter().cloned());
             all_schemas.extend(rec.schemas_accepted.iter().cloned());
@@ -2741,8 +2751,11 @@ impl BridgeMapper {
             // A scene, environment feed or integration status is not an accessory.
             // A real device can also report these facts or be named "status".
             let status_path = path.ends_with("/status");
-            let device = all_schemas.iter().any(|schema| match schema.family() {
-                "scene" | "sun" | "weather" | "availability" | "name" | "identify" => false,
+            let mut device_schemas = all_schemas.iter().filter(|schema| {
+                !matches!(schema.family(), "availability" | "name" | "identify")
+            });
+            let device = device_schemas.clone().any(|schema| match schema.family() {
+                "scene" | "sun" | "weather" => false,
                 family if status_path => !matches!(
                     family.rsplit('.').next(),
                     Some("status" | "health" | "availability")
@@ -2760,7 +2773,7 @@ impl BridgeMapper {
                 // A dedicated battery monitor is a device. A channel below another
                 // Thing or named for its battery is only a part of that device.
                 let monitor = !status_path
-                    && all_schemas.iter().all(|s| s.as_str() == "battery@1")
+                    && device_schemas.all(|s| s.as_str() == "battery@1")
                     && path.rsplit_once('/').is_some_and(|(parent, leaf)| {
                         !paths.contains(parent)
                             && !leaf.split(['-', '_']).any(|part| part == "battery")
@@ -2774,10 +2787,9 @@ impl BridgeMapper {
 
         // Collect all currently active ThingIds BEFORE allocating so slot reclamation
         // can never steal a persisted AID from another active Thing later in the list.
-        let active_thing_ids: HashSet<ThingId> =
+        let mut active_thing_ids: HashSet<ThingId> =
             eligible.iter().map(|(rec, _)| rec.thing_id).collect();
 
-        self.unavailable.retain(|id| active_thing_ids.contains(id));
         let mut dropped_at_cap = 0usize;
 
         if self.mode.is_standalone() {
@@ -2785,7 +2797,9 @@ impl BridgeMapper {
             // the accessory at `AID = 1`. Everything else is counted as dropped so an
             // operator learns about it instead of losing it silently.
             if let Some((rec, rules)) = eligible.first() {
-                let mut acc = self.build_bridged_accessory(BRIDGE_ROOT_AID, rec, rules);
+                let mut acc = self.build_bridged_accessory(
+                    BRIDGE_ROOT_AID, rec, rules, &availability_by_parent,
+                );
                 // A standalone accessory is a complete HAP accessory, so it carries its own
                 // `Protocol Information` service in addition to `Accessory Information`.
                 let next_iid = acc
@@ -2839,11 +2853,14 @@ impl BridgeMapper {
                     }
                 };
 
-                let acc = self.build_bridged_accessory(aid, rec, rules);
+                let acc = self.build_bridged_accessory(aid, rec, rules, &availability_by_parent);
                 new_accessories.insert(aid, Arc::new(acc));
             }
         }
 
+        // Reachability sources need no accessory slot, but their facts survive a refresh.
+        active_thing_ids.extend(availability_by_parent.into_values().map(|rec| rec.thing_id));
+        self.unavailable.retain(|id| active_thing_ids.contains(id));
         self.dropped_things = dropped_at_cap;
         if dropped_at_cap > 0 {
             tracing::warn!(
@@ -2917,6 +2934,7 @@ impl BridgeMapper {
         aid: u64,
         rec: &ThingRecord,
         rules: &[&SchemaProjectionRule],
+        availability_by_parent: &HashMap<&str, &ThingRecord>,
     ) -> LiveAccessory {
         // The primary service determines the device kind.
         let kind = rules
@@ -3073,6 +3091,13 @@ impl BridgeMapper {
         LiveAccessory {
             aid,
             thing_id: Some(rec.thing_id),
+            sibling_availability: rec
+                .primary_path
+                .as_str()
+                .rsplit_once('/')
+                .and_then(|(parent, _)| availability_by_parent.get(parent))
+                .filter(|source| source.owner == rec.owner)
+                .map(|source| source.thing_id),
             primary_path: Some(rec.primary_path.clone()),
             services,
         }
@@ -3231,7 +3256,10 @@ impl BridgeMapper {
     pub fn read_characteristic(&self, aid: u64, iid: u64) -> Result<Value, HapStatus> {
         let (acc, service, ch) = self.characteristic(aid, iid)?;
         if service.hap_type != hap_uuid::ACCESSORY_INFORMATION
-            && acc.thing_id.is_some_and(|id| self.unavailable.contains(&id))
+            && [acc.thing_id, acc.sibling_availability]
+                .into_iter()
+                .flatten()
+                .any(|id| self.unavailable.contains(&id))
         {
             return Err(HapStatus::ServiceCommunicationFailure);
         }
@@ -3673,6 +3701,40 @@ mod tests {
     }
 
     #[test]
+    fn sibling_availability_follows_device_channels_across_refreshes() {
+        let tree = PathTree::new();
+        let register = |path, kind| {
+            tree.register(Path::new(path).unwrap(), vec![schema(kind)], vec![]).unwrap()
+        };
+        let source = register("/zigbee/plug/availability", "availability@1");
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.sync_things(&tree.list());
+        assert!(mapper.aid_for_thing(source).is_none());
+        let availability = schema("availability@1");
+        mapper.apply_wrath_event(source, &availability, &json!({"status": "down"}));
+        assert!(!mapper.sync_things(&tree.list()));
+
+        // The device can report reachability before its first capability appears.
+        let switch = register("/zigbee/plug/switch", "switch@1");
+        let temp = register("/zigbee/plug/temperature", "temperature@1");
+        let other = register("/zigbee/plug-2/switch", "switch@1");
+        mapper.sync_things(&tree.list());
+        let channels = [
+            mapper.find_characteristic(switch, hap_uuid::ON).unwrap(),
+            mapper.find_characteristic(temp, hap_uuid::CURRENT_TEMPERATURE).unwrap(),
+        ];
+        for (aid, iid) in channels {
+            assert_eq!(mapper.read_characteristic(aid, iid), Err(HapStatus::ServiceCommunicationFailure));
+        }
+        let (aid, iid) = mapper.find_characteristic(other, hap_uuid::ON).unwrap();
+        assert!(mapper.read_characteristic(aid, iid).is_ok());
+        mapper.apply_wrath_event(source, &availability, &json!({"status": "up"}));
+        for (aid, iid) in channels {
+            assert!(mapper.read_characteristic(aid, iid).is_ok());
+        }
+    }
+
+    #[test]
     fn non_devices_do_not_consume_accessory_ids() {
         let tree = PathTree::new();
         for (path, kind) in [
@@ -3893,8 +3955,8 @@ mod tests {
         let battery_id = tree
             .register(
                 Path::new("/rooms/entry/monitor").unwrap(),
-                vec![schema("battery@1")],
-                vec![],
+                vec![schema("battery@1"), schema("availability@1"), schema("name@1")],
+                vec![schema("identify@1")],
             )
             .unwrap();
 
