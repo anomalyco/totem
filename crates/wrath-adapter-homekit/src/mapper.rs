@@ -3573,7 +3573,7 @@ mod tests {
         let id = tree.register(
             Path::new("/rooms/hall/thermostat").unwrap(),
             vec![schema("thermostat@1")],
-            vec![schema("thermostat.request@1")],
+            vec![schema("thermostat@1")],
         ).unwrap();
         let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
         mapper.sync_things(&tree.list());
