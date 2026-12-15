@@ -107,6 +107,9 @@ pub const DEFAULT_LEAVE_AFTER_MS: i64 = 60_000;
 /// Consecutive console failures before availability is reported `down`.
 pub const AVAILABILITY_FAILURE_THRESHOLD: u32 = 3;
 
+/// Skip two scheduled polls after a credential refusal before probing Protect again.
+const PROTECT_AUTH_COOLDOWN: u8 = 2;
+
 /// Confidence reported for a confirmed Wi-Fi presence reading.
 ///
 /// One source can only ever be so sure, so this is a fixed documented constant rather than a
@@ -716,7 +719,8 @@ pub struct UnifiState {
     last_update_id: Option<String>,
     bootstrap_seen: bool,
     bootstrap_pending: bool,
-    protect_refused: bool,
+    // Some(0) means retry is due, but camera data is still stale until a valid snapshot.
+    protect_retry_ticks: Option<u8>,
     updates_open: bool,
 }
 
@@ -761,7 +765,7 @@ impl UnifiState {
             last_update_id: None,
             bootstrap_seen: false,
             bootstrap_pending: false,
-            protect_refused: false,
+            protect_retry_ticks: None,
             updates_open: false,
         }
     }
@@ -980,10 +984,24 @@ fn console_ok(next: &mut UnifiState, effects: &mut Vec<UnifiEffect>) {
         return;
     }
     next.console_available = Some(true);
+    report_availability(next, effects);
+}
+
+// Network can keep answering while Protect refuses the same credentials.
+// Keep that distinction visible until a fresh camera snapshot arrives.
+fn report_availability(next: &mut UnifiState, effects: &mut Vec<UnifiEffect>) {
+    let availability = if next.protect_retry_ticks.is_some() {
+        Availability {
+            status: "stale".to_string(),
+            reason: Some("UniFi Protect refused the credential; retrying".to_string()),
+        }
+    } else {
+        Availability::up()
+    };
     ensure_console(next, effects);
     effects.push(UnifiEffect::EmitFact {
         path: next.console_path.clone(),
-        fact: UnifiFact::Availability(Availability::up()),
+        fact: UnifiFact::Availability(availability),
     });
 }
 
@@ -1534,8 +1552,11 @@ fn plan_poll(next: &mut UnifiState, policy: &UnifiPolicy, effects: &mut Vec<Unif
     if policy.network_enabled {
         plan_network(next, policy, effects);
     }
+    if let Some(remaining) = next.protect_retry_ticks.and_then(|ticks| ticks.checked_sub(1)) {
+        next.protect_retry_ticks = Some(remaining);
+        return;
+    }
     if policy.protect_enabled
-        && !next.protect_refused
         && !next.updates_open
         && !next.bootstrap_seen
         && !next.bootstrap_pending
@@ -1605,6 +1626,10 @@ pub fn reduce(
             let snapshot = (body.len() <= MAX_BODY_BYTES)
                 .then(|| parse_snapshot(&body, policy.integration_api).ok()).flatten();
             if let Some(bootstrap) = snapshot {
+                let recovered = next.protect_retry_ticks.take().is_some();
+                if recovered && next.console_available == Some(true) {
+                    report_availability(&mut next, &mut effects);
+                }
                 if !policy.network_enabled {
                     console_ok(&mut next, &mut effects);
                 }
@@ -1618,10 +1643,20 @@ pub fn reduce(
         }
         UnifiInput::ProtectFailure { kind, .. } => {
             next.bootstrap_pending = false;
-            if policy.network_enabled {
-                next.protect_refused = kind == FailureKind::Unauthorized;
-            } else {
+            // A failed updates handshake also requires a new bootstrap.
+            next.bootstrap_seen = false;
+            next.updates_open = false;
+            if !policy.network_enabled {
                 console_failed(&mut next, kind, &mut effects);
+            }
+            if kind == FailureKind::Unauthorized {
+                let first = next
+                    .protect_retry_ticks
+                    .replace(PROTECT_AUTH_COOLDOWN)
+                    .is_none();
+                if first && next.console_available != Some(false) {
+                    report_availability(&mut next, &mut effects);
+                }
             }
         }
         UnifiInput::ProtectPacket { bytes, at_ms } => {
@@ -1838,6 +1873,69 @@ mod tests {
             )),
             "no presence change while the console is down"
         );
+    }
+
+    #[test]
+    fn transient_protect_refusal_cools_down_and_recovers_while_network_stays_up() {
+        let mut reducer = UnifiReducer::new(policy());
+        let bootstrap = |effects: &[UnifiEffect]| {
+            effects.iter().any(|effect| matches!(
+                effect,
+                UnifiEffect::HttpGet { request } if request.purpose == RequestPurpose::ProtectBootstrap
+            ))
+        };
+        let network = |at_ms| UnifiInput::NetworkBody {
+            body: client_body("aa:bb:cc:dd:ee:ff"),
+            at_ms,
+        };
+        assert!(bootstrap(
+            &reducer.reduce(UnifiInput::PollTick { at_ms: 0 })
+        ));
+        reducer.reduce(network(1));
+        let refused = reducer.reduce(UnifiInput::ProtectFailure {
+            at_ms: 2,
+            kind: FailureKind::Unauthorized,
+        });
+        for at_ms in 3..=4 {
+            let tick = reducer.reduce(UnifiInput::PollTick { at_ms });
+            assert!(!bootstrap(&tick));
+            assert!(tick.iter().any(|effect| matches!(
+                effect, UnifiEffect::HttpGet { request } if request.purpose == RequestPurpose::NetworkClients
+            )));
+            assert!(
+                !reducer.reduce(network(at_ms)).iter().any(|effect| matches!(
+                    effect,
+                    UnifiEffect::EmitFact {
+                        fact: UnifiFact::Availability(_),
+                        ..
+                    }
+                ))
+            );
+        }
+        assert!(bootstrap(
+            &reducer.reduce(UnifiInput::PollTick { at_ms: 5 })
+        ));
+        assert!(refused.iter().any(|effect| matches!(
+            effect, UnifiEffect::EmitFact { fact: UnifiFact::Availability(a), .. }
+                if a.status == "stale" && a.reason.as_deref().is_some_and(|s| s.contains("Protect"))
+        )));
+        let recovered = reducer.reduce(UnifiInput::ProtectBootstrapBody {
+            body: br#"{"cameras":[{"id":"cam","name":"Porch","state":1}]}"#.to_vec(),
+            at_ms: 6,
+        });
+        assert!(recovered
+            .iter()
+            .any(|e| matches!(e, UnifiEffect::OpenUpdates { .. })));
+        assert!(recovered.iter().any(|effect| matches!(
+            effect, UnifiEffect::EmitFact { fact: UnifiFact::Availability(a), .. } if a.status == "up"
+        )));
+        assert_eq!(
+            reducer.state().path_for_camera("cam"),
+            Some("/unifi/cameras/porch")
+        );
+        assert!(!bootstrap(
+            &reducer.reduce(UnifiInput::PollTick { at_ms: 7 })
+        ));
     }
 
     #[test]
