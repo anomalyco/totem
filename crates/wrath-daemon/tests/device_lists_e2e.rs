@@ -211,7 +211,8 @@ fn sample(field: &FieldSpec, n: u8, name: &str) -> Option<Value> {
             _ => format!("secret-{n}"),
         })),
         FieldKind::Text if field.required => Some(json!(match field.key {
-            "path" => format!("/home/unit{n}"),
+            "path" | "glob" => format!("/home/unit{n}"),
+            "url" => format!("http://10.255.255.{n}"),
             "speaker_id" => format!("RINCON_{n:0>12}01400"),
             _ => format!("unit{n}"),
         })),
@@ -374,6 +375,8 @@ fn changed_value(group: &FieldSpec, field: &FieldSpec, now: &Value, secrets: &[&
         FieldKind::Text => {
             let text = now.as_str().unwrap_or("unit");
             Some(json!(match field.key {
+                "wifi_macs" => "00:11:22:33:44:55".to_string(),
+                "url" => "http://10.255.255.1/updated".to_string(),
                 "speaker_id" => "RINCON_000000000077".to_string(),
                 _ => format!("{text}7"),
             }))
@@ -382,6 +385,16 @@ fn changed_value(group: &FieldSpec, field: &FieldSpec, now: &Value, secrets: &[&
             let _ = group;
             None
         }
+    }
+}
+
+fn sample_secret(key: &str) -> String {
+    match key {
+        "local_key" => "0123456789abcdef".to_string(),
+        // A printer's access code is 8 letters and numbers.
+        "access_code" => "alpha123".to_string(),
+        "webhook_secret" => "alpha-location-key-with-32-bytes-or-more".to_string(),
+        other => format!("{other}-of-alpha"),
     }
 }
 
@@ -402,12 +415,7 @@ async fn changes_keep_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<Stri
         .filter(|field| field.only_when.is_none_or(|(select, only)| option(select).as_deref() == Some(only)))
         .collect();
     for field in &secrets {
-        let value = match field.key {
-            "local_key" => "0123456789abcdef".to_string(),
-            // A printer's access code is 8 letters and numbers.
-            "access_code" => "alpha123".to_string(),
-            other => format!("{other}-of-alpha"),
-        };
+        let value = sample_secret(field.key);
         first[field.key] = json!(value);
         if let catalog::Seal::WithUser(user) = field.seal {
             first[user] = json!("alpha-user");
@@ -437,12 +445,19 @@ async fn changes_keep_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<Stri
             continue;
         };
         list[0][field.key] = value;
+        if id == "notify" && field.key == "kind" {
+            list[0].as_object_mut().unwrap().remove("topic");
+        }
         let (status, body) = api
             .call(reqwest::Method::PATCH, &format!("/v1/integrations/{id}"), Some(json!({ "values": { group.key: list } })))
             .await;
         // An option belonging to another type (such as MQTT on an Envoy) must be
         // refused by name and leave the same saved secrets in place.
-        if field.only_when.is_some_and(|(select, option)| item_option(group, select) != option) {
+        if id == "notify" && matches!(field.key, "kind" | "topic" | "url") {
+            // A saved token must never follow a changed destination.
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
+            assert_eq!(body["error"]["field"], "channels.0.secret");
+        } else if field.only_when.is_some_and(|(select, option)| item_option(group, select) != option) {
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id}: {body}");
             assert_eq!(body["error"]["field"], format!("{}.0.{}", group.key, field.key));
         } else if status != StatusCode::OK {
@@ -461,16 +476,12 @@ async fn changes_keep_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<Stri
     let (_, settings) = api.call(reqwest::Method::GET, &format!("/v1/integrations/{id}/settings"), None).await;
     let host = settings["values"][group.key][0]["host"].as_str().map(str::to_string);
     daemon.shutdown().await.expect("clean shutdown");
-    if !changed.contains(&"name") || !changed.contains(&"host") {
+    let has_host = group.items.iter().any(|field| field.key == "host");
+    if !changed.contains(&"name") || (has_host && !changed.contains(&"host")) {
         problems.push(format!("{id}: only {changed:?} were changed"));
     }
     for secret in &secrets {
-        let wanted = match secret.key {
-            "local_key" => "0123456789abcdef".to_string(),
-            // A printer's access code is 8 letters and numbers.
-            "access_code" => "alpha123".to_string(),
-            other => format!("{other}-of-alpha"),
-        };
+        let wanted = sample_secret(secret.key);
         match sealed_at(&dir.0, id, &key(secret.key)) {
             None => problems.push(format!("{id}: {} is gone from the vault", secret.key)),
             Some((value, hosts)) => {

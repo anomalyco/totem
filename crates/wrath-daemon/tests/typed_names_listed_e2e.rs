@@ -130,6 +130,7 @@ fn sample(field: &FieldSpec, n: u8, name: &str) -> Option<Value> {
             _ => format!("secret-{n}"),
         })),
         FieldKind::Text if field.required => Some(json!(match field.key {
+            "url" => format!("http://10.255.255.{n}"),
             "speaker_id" => format!("RINCON_{n:0>12}01400"),
             _ => format!("unit{n}"),
         })),
@@ -229,6 +230,15 @@ async fn listed(
         })
         .collect();
     assert_eq!(ids.len(), 2, "{id}: the settings keep both names as typed: {settings}");
+
+    if id == "alarm" && group.key == "users" {
+        // PIN users keep their names in settings and must never appear as devices.
+        for (user, _) in &ids {
+            assert!(mounted_for(&daemon, id, user).is_empty());
+        }
+        daemon.shutdown().await.expect("clean shutdown");
+        return (Vec::new(), Vec::new(), None);
+    }
 
     // What each device mounts before it reaches its device, with whatever it says about itself,
     // a few seconds at most.
