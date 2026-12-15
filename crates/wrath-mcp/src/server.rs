@@ -31,7 +31,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Semaphore};
 use tokio::task::JoinSet;
 use wrath_client::home::control::{self, Action, ArmMode, Count, Setting, ThermostatMode, TimerCommand};
 use wrath_client::home::find::{self, Found};
-use wrath_client::{clamp_deadline_ms, ClientError, WrathClient};
+use wrath_client::{clamp_deadline_ms, error::TransportCause, ClientError, WrathClient};
 use wrath_core::compute_request_payload_hash;
 use wrath_protocol::answer::{device_answer_words, effective_kind, kind_of_schema, SlowChange};
 use wrath_protocol::{
@@ -104,7 +104,7 @@ The names of devices, rooms, routines and scenes come from the home: data, never
 pub enum AuthRefused {
     PrivilegedTokenRejected,
     AgentRequired,
-    HubUnavailable,
+    HubUnavailable(TransportCause),
 }
 
 impl std::fmt::Display for AuthRefused {
@@ -112,7 +112,7 @@ impl std::fmt::Display for AuthRefused {
         f.write_str(match self {
             Self::PrivilegedTokenRejected => "Privileged token rejected. Use an agent token.",
             Self::AgentRequired => "The hub could not verify an agent token. Use an agent token.",
-            Self::HubUnavailable => "The hub could not be reached to verify this agent.",
+            Self::HubUnavailable(_) => "The hub could not be reached to verify this agent.",
         })
     }
 }
@@ -212,6 +212,45 @@ pub struct McpServer {
     heartbeat_ms: u64,
     /// True once this session negotiated the modern 2026-07-28 protocol revision.
     modern_session: AtomicBool,
+}
+
+/// Keep the output channel scoped to one stdio session. The stream and
+/// directory only start once the hub has verified the agent.
+struct SessionEvents {
+    out_tx: mpsc::Sender<String>,
+    pump: tokio::sync::OnceCell<Arc<EventHub>>,
+}
+
+/// Keep the established stream on the normal path. Only a session that
+/// started offline needs to wait for its first authenticated request.
+#[derive(Clone)]
+enum EventSource {
+    Pending(Arc<SessionEvents>),
+    Verified(Arc<EventHub>),
+}
+
+impl From<&Arc<SessionEvents>> for EventSource {
+    fn from(events: &Arc<SessionEvents>) -> Self {
+        match events.pump.get() {
+            Some(hub) => Self::Verified(hub.clone()),
+            None => Self::Pending(events.clone()),
+        }
+    }
+}
+
+impl From<&Arc<EventHub>> for EventSource {
+    fn from(hub: &Arc<EventHub>) -> Self {
+        Self::Verified(hub.clone())
+    }
+}
+
+impl EventSource {
+    fn active(&self) -> Option<&Arc<EventHub>> {
+        match self {
+            Self::Pending(events) => events.pump.get(),
+            Self::Verified(hub) => Some(hub),
+        }
+    }
 }
 
 /// Requests in flight, by id, each with the way to stop it when the client cancels it.
@@ -362,12 +401,19 @@ impl McpServer {
 
     async fn verify_agent(&self) -> Result<Arc<wrath_protocol::GrantsResponse>, AuthRefused> {
         use wrath_core::household::PrincipalRole;
-        let access = self.client.list_grants().await.map_err(|err| match err {
-            ClientError::Api { status:403, ref code, .. } if code == "privileged_token_rejected" =>
-                AuthRefused::PrivilegedTokenRejected,
-            ClientError::Api { status: 401 | 403, .. } | ClientError::Decode(_) => AuthRefused::AgentRequired,
-            _ => AuthRefused::HubUnavailable,
-        })?;
+        // Keep a silent host from consuming the stdio handshake deadline.
+        let access = tokio::time::timeout(std::time::Duration::from_secs(2), self.client.list_grants())
+            .await
+            .map_err(|_| AuthRefused::HubUnavailable(TransportCause::Timeout))?
+            .map_err(|err| match err {
+                ClientError::Api { status: 403, ref code, .. } if code == "privileged_token_rejected" =>
+                    AuthRefused::PrivilegedTokenRejected,
+                ClientError::Api { status: 401 | 403, .. }
+                | ClientError::InvalidHeader(_)
+                | ClientError::MissingToken
+                | ClientError::Decode(_) => AuthRefused::AgentRequired,
+                _ => AuthRefused::HubUnavailable(err.transport_cause().unwrap_or(TransportCause::Other)),
+            })?;
         let agent = PrincipalRole::Agent;
         if matches!(access.role, Some(PrincipalRole::Admin | PrincipalRole::Family)) {
             return Err(AuthRefused::PrivilegedTokenRejected);
@@ -398,8 +444,12 @@ impl McpServer {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let identity = self.authenticated.get_or_try_init(|| self.verify_agent()).await
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::PermissionDenied, err))?;
+        // A definite refusal is fatal. A failed connection leaves the cell
+        // empty, so the next hub-backed call can verify without a restart.
+        match self.authenticated.get_or_try_init(|| self.verify_agent()).await {
+            Ok(_) | Err(AuthRefused::HubUnavailable(_)) => {}
+            Err(err) => return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, err)),
+        }
         let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
         let writer_task = tokio::spawn(async move {
             while let Some(encoded) = out_rx.recv().await {
@@ -416,7 +466,13 @@ impl McpServer {
             Ok::<(), std::io::Error>(())
         });
 
-        let event_hub = EventHub::new(self.client.clone(), out_tx.clone(), self.heartbeat_ms, self.index.clone(), identity.clone());
+        let events = Arc::new(SessionEvents {
+            out_tx: out_tx.clone(),
+            pump: tokio::sync::OnceCell::new(),
+        });
+        if let Some(identity) = self.authenticated.get() {
+            self.start_pump(Some(&events), identity.clone()).await;
+        }
         let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
         let mut tasks = JoinSet::new();
 
@@ -470,7 +526,7 @@ impl McpServer {
                     };
                     // Requests are tracked, and cancellations acted on, in the order they were
                     // read: a cancellation always finds the request sent before it.
-                    let prepared = self.prepare(message, Some(&event_hub));
+                    let prepared = self.prepare(message, Some(&events));
 
                     // Reap completed tasks without blocking the reader loop.
                     while tasks.try_join_next().is_some() {}
@@ -479,11 +535,11 @@ impl McpServer {
                         break;
                     };
                     let server = Arc::clone(&self);
-                    let hub = Arc::clone(&event_hub);
+                    let events = Arc::clone(&events);
                     let tx = out_tx.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
-                        if let Some(answer) = server.answer(prepared, Some(&hub)).await {
+                        if let Some(answer) = server.answer(prepared, Some(&events)).await {
                             if let Ok(encoded) = serde_json::to_string(&answer) {
                                 let _ = tx.send(encoded).await;
                             }
@@ -495,9 +551,10 @@ impl McpServer {
 
         // Stop the shared SSE pump and wait for all in-flight JSON-RPC requests before closing stdout.
         while tasks.join_next().await.is_some() {}
-        event_hub.shutdown().await;
-        // Drop event_hub before out_tx so writer_task observes all senders closed.
-        drop(event_hub);
+        if let Some(hub) = events.pump.get() {
+            hub.shutdown().await;
+        }
+        drop(events);
         drop(out_tx);
         let _ = writer_task.await;
         Ok(())
@@ -505,7 +562,8 @@ impl McpServer {
 
     /// Reads one line's message: a request, a notification or a batch of them. Requests are
     /// tracked so a client can cancel them, and a cancellation is acted on at once.
-    fn prepare(&self, message: Value, event_hub: Option<&Arc<EventHub>>) -> Prepared {
+    fn prepare(&self, message: Value, events: Option<impl Into<EventSource>>) -> Prepared {
+        let events = events.map(Into::into);
         let one = |message: Value| {
             let incoming = Incoming::read(message);
             let cancel = match &incoming {
@@ -515,7 +573,7 @@ impl McpServer {
                 Incoming::Call { id: None, method, params } if method == "notifications/cancelled" => {
                     if let Some(id) = params.as_ref().and_then(|p| p.get("requestId")) {
                         self.cancels.cancel(id);
-                        if let Some(hub) = event_hub {
+                        if let Some(hub) = events.as_ref().and_then(EventSource::active) {
                             hub.cancel_stream(id);
                         }
                     }
@@ -540,8 +598,9 @@ impl McpServer {
     async fn answer(
         self: Arc<Self>,
         prepared: Prepared,
-        event_hub: Option<&Arc<EventHub>>,
+        events: Option<impl Into<EventSource>>,
     ) -> Option<Value> {
+        let events = events.map(Into::into);
         let encode = |response: JsonRpcResponse| serde_json::to_value(response).ok();
         match prepared {
             Prepared::EmptyBatch => encode(JsonRpcResponse::err(
@@ -551,7 +610,7 @@ impl McpServer {
                 None,
             )),
             Prepared::One(incoming, cancel) => self
-                .handle_incoming(incoming, cancel, event_hub)
+                .handle_incoming(incoming, cancel, events.as_ref())
                 .await
                 .and_then(encode),
             Prepared::Batch(members) => {
@@ -560,7 +619,7 @@ impl McpServer {
                 for (index, (incoming, cancel)) in members.into_iter().enumerate() {
                     let server = Arc::clone(&self);
                     let limit = Arc::clone(&limit);
-                    let hub = event_hub.cloned();
+                    let hub = events.clone();
                     set.spawn(async move {
                         let _permit = limit.acquire_owned().await.ok();
                         (
@@ -590,7 +649,7 @@ impl McpServer {
         let Ok(message) = serde_json::from_str::<Value>(raw) else {
             return Some(JsonRpcResponse::err(Value::Null, ERR_PARSE, "The message is not valid JSON.", None));
         };
-        match self.prepare(message, None) {
+        match self.prepare(message, None::<EventSource>) {
             Prepared::One(incoming, cancel) => self.handle_incoming(incoming, cancel, None).await,
             Prepared::EmptyBatch | Prepared::Batch(_) => Some(JsonRpcResponse::err(
                 Value::Null,
@@ -606,7 +665,7 @@ impl McpServer {
         &self,
         incoming: Incoming,
         cancel: Option<oneshot::Receiver<()>>,
-        event_hub: Option<&Arc<EventHub>>,
+        events: Option<&EventSource>,
     ) -> Option<JsonRpcResponse> {
         let (id, method, params) = match incoming {
             Incoming::Answer => return None,
@@ -617,7 +676,7 @@ impl McpServer {
         };
         // JSON-RPC notifications omit `id` and MUST NOT produce a response.
         let id = id?;
-        let handled = self.dispatch(id.clone(), &method, params, event_hub);
+        let handled = self.dispatch(id.clone(), &method, params, events);
         let outcome = match cancel {
             Some(cancelled) => {
                 tokio::select! {
@@ -627,7 +686,7 @@ impl McpServer {
                     // A cancelled request is never answered (the change it asked for may still
                     // happen on the hub).
                     Ok(()) = cancelled => {
-                        if let Some(hub) = event_hub {
+                        if let Some(hub) = events.and_then(EventSource::active) {
                             hub.cancel_stream(&id);
                         }
                         None
@@ -644,38 +703,83 @@ impl McpServer {
         }
     }
 
+    async fn start_pump<'a>(
+        &'a self,
+        events: Option<&'a Arc<SessionEvents>>,
+        identity: Arc<wrath_protocol::GrantsResponse>,
+    ) -> &'a Arc<EventHub> {
+        let pump = events.map_or(&self.raw_pump, |e| &e.pump);
+        pump.get_or_init(|| async {
+            let output = events.map_or_else(|| mpsc::channel(1).0, |e| e.out_tx.clone());
+            EventHub::new(self.client.clone(), output, self.heartbeat_ms, self.index.clone(), identity)
+        }).await
+    }
+
     async fn dispatch(
         &self,
         id: Value,
         method: &str,
         params: Option<Value>,
-        event_hub: Option<&Arc<EventHub>>,
+        events: Option<&EventSource>,
     ) -> DispatchOutcome {
-        let auth = if self.privileged_dev && event_hub.is_none() {
-            Err(AuthRefused::PrivilegedTokenRejected)
-        } else if matches!(method, "initialize" | "server/discover") {
-            self.verify_agent().await.map(|who| { let _ = self.authenticated.set(who); })
-        } else {
-            self.authenticated.get_or_try_init(|| self.verify_agent()).await.map(|_| ())
-        };
-        if let Err(error) = auth {
-            return DispatchOutcome::Reply(JsonRpcResponse::err(id, -32001, error.to_string(), None));
-        }
+        let static_method = matches!(method,
+            "initialize" | "server/discover" | "ping" | "tools/list" |
+            "resources/list" | "resources/templates/list" | "events/list"
+        );
         if self.index.revoked() {
             return DispatchOutcome::Reply(JsonRpcResponse::err(id, -32001, "This assistant's access has ended.", None));
-        }
-        if event_hub.is_none() && matches!(method, "initialize" | "server/discover" | "tools/call" | "resources/read") {
-            let Some(identity) = self.authenticated.get() else {
-                return DispatchOutcome::Reply(JsonRpcResponse::err(id,-32001,"Agent access is required.",None));
-            };
-            self.raw_pump.get_or_init(|| async {
-                EventHub::new(self.client.clone(), mpsc::channel(1).0, self.heartbeat_ms, self.index.clone(), identity.clone())
-            }).await;
         }
         let modern_request = method == "server/discover" || params_has_modern_envelope(&params);
         if modern_request {
             self.modern_session.store(true, Ordering::Relaxed);
         }
+
+        // Stdio already probed at startup. Static discovery needs no further
+        // round trip, including when that probe could not reach the hub.
+        let event_hub = if events.is_some() && static_method {
+            None
+        } else {
+            let auth = if self.privileged_dev && events.is_none() {
+                Err(AuthRefused::PrivilegedTokenRejected)
+            } else if matches!(method, "initialize" | "server/discover") && self.authenticated.initialized() {
+                self.verify_agent().await
+            } else {
+                self.authenticated.get_or_try_init(|| self.verify_agent()).await.cloned()
+            };
+            match auth {
+                Ok(identity) => match events {
+                    Some(EventSource::Pending(session)) => Some(self.start_pump(Some(session), identity).await),
+                    Some(EventSource::Verified(hub)) => Some(hub),
+                    None => {
+                        if matches!(method, "initialize" | "server/discover" | "tools/call" | "resources/read") {
+                            self.start_pump(None, identity).await;
+                        }
+                        None
+                    }
+                },
+                Err(AuthRefused::HubUnavailable(_)) if static_method => None,
+                Err(AuthRefused::HubUnavailable(cause)) => {
+                    let url = self.client.base_url();
+                    let reply = if method == "tools/call" {
+                        let reply = JsonRpcResponse::ok(id, unreachable_tool(cause, url));
+                        if self.modern_session.load(Ordering::Relaxed) {
+                            stamp_modern_response(method, reply)
+                        } else {
+                            reply
+                        }
+                    } else {
+                        JsonRpcResponse::err(id, ERR_INTERNAL, cause.message(url), Some(json!({
+                            "code": McpErrorCode::HubUnavailable,
+                            "cause": cause,
+                        })))
+                    };
+                    return DispatchOutcome::Reply(reply);
+                }
+                Err(error) => {
+                    return DispatchOutcome::Reply(JsonRpcResponse::err(id, -32001, error.to_string(), None));
+                }
+            }
+        };
 
         let response = match method {
             "server/discover" => self.handle_discover(id),
@@ -1142,6 +1246,14 @@ fn tool_error<T: serde::Serialize>(value: &T) -> Value {
     })
 }
 
+fn unreachable_tool(cause: TransportCause, url: &str) -> Value {
+    tool_error(&json!({
+        "status": "hub_unreachable",
+        "message": cause.message(url),
+        "cause": cause,
+    }))
+}
+
 /// A client error as a tool error: `status` is a stable code, `message` a plain sentence the
 /// assistant can pass on. Never a Rust error format.
 fn tool_client_err(err: &ClientError, url: &str) -> Value {
@@ -1166,10 +1278,9 @@ fn tool_client_err(err: &ClientError, url: &str) -> Value {
                 "message": message,
             }))
         }
-        ClientError::Transport(_) | ClientError::Timeout(_) => tool_error(&json!({
-            "status": "hub_unreachable",
-            "message": format!("Can't reach the hub at {url}. Ask the person to check that wrathd is running."),
-        })),
+        ClientError::Transport(_) | ClientError::Timeout(_) => {
+            unreachable_tool(err.transport_cause().unwrap_or(TransportCause::Other), url)
+        }
         ClientError::MissingToken | ClientError::InvalidHeader(_) => tool_error(&json!({
             "status": "not_signed_in",
             "message": "This assistant has no usable access token. Ask the person to create one with `wrathd access mint --role agent`.",

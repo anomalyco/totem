@@ -119,6 +119,7 @@ struct Driver {
     pub home: SimWorld,
     server: Arc<McpServer>,
     hub: Arc<EventHub>,
+    events: Arc<SessionEvents>,
     requests: Inbox,
     out: mpsc::Receiver<String>,
     feed: Feed,
@@ -141,17 +142,16 @@ impl Driver {
             .publish(&ticket, directory.unwrap(), &mut Pending::default())
             .unwrap();
         let (out_tx, out) = mpsc::channel(2049);
-        let hub = EventHub::new(
-            server.client.clone(),
+        let events = Arc::new(SessionEvents {
             out_tx,
-            DEFAULT_HEARTBEAT_MS,
-            server.index.clone(),
-            identity,
-        );
+            pump: tokio::sync::OnceCell::new(),
+        });
+        let hub = server.start_pump(Some(&events), identity).await.clone();
         Self {
             home,
             server: Arc::new(server),
             hub,
+            events,
             requests,
             out,
             feed: Feed::seeded(seed),
@@ -159,8 +159,8 @@ impl Driver {
     }
 
     async fn rpc(&mut self, message: Value) -> Option<Value> {
-        let prepared = self.server.prepare(message, Some(&self.hub));
-        let response = self.server.clone().answer(prepared, Some(&self.hub));
+        let prepared = self.server.prepare(message, Some(&self.events));
+        let response = self.server.clone().answer(prepared, Some(&self.events));
         drive(&mut self.home, &mut self.requests, response).await
     }
 

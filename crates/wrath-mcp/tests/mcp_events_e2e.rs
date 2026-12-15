@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
+use wrath_core::household::PrincipalRole;
 use wrath_core::{
     BusAction, DeliveryClass, Event, EventBus, Grant, GrantApprovalPayload, GrantAskPayload,
     GrantEffect, GrantEpoch, GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind,
@@ -154,6 +155,13 @@ struct TestHub {
 
 impl TestHub {
     async fn start() -> Self {
+        let (hub, socket) = Self::bound(PrincipalRole::Agent);
+        hub.listen(socket);
+        hub
+    }
+
+    // Keep the port reserved even when the hub is offline.
+    fn bound(role: PrincipalRole) -> (Self, TcpSocket) {
         let bus = EventBus::new("bus-mcp-events-e2e");
         for descriptor in [
             Schema::new(schema("switch@1"), json!({ "type": "object" })).with_retained(true),
@@ -191,7 +199,7 @@ impl TestHub {
         }
 
         let agent = principal("/principals/assistant");
-        bus.grants().register_household(agent.clone(), wrath_core::household::PrincipalRole::Agent);
+        bus.grants().register_household(agent.clone(), role);
         bus.grants()
             .add_grant(Grant::new(
                 agent.clone(),
@@ -223,20 +231,24 @@ impl TestHub {
             .encode_bearer()
             .unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let rooms = layout::Rooms(tokio::sync::watch::channel(Default::default()).0);
-        let server = Arc::new(ServerAdapter::with_listener(listener).unwrap().with_rooms(Arc::new(rooms)));
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
         let supervisor = Supervisor::new(Arc::clone(&bus));
-        supervisor.start_root_adapter(server).unwrap();
-
-        Self {
+        (Self {
             bus,
             supervisor,
             url: format!("http://{addr}"),
             agent_token,
             adapter,
-        }
+        }, socket)
+    }
+
+    fn listen(&self, socket: TcpSocket) {
+        let listener = socket.listen(128).unwrap();
+        let rooms = layout::Rooms(tokio::sync::watch::channel(Default::default()).0);
+        let server = Arc::new(ServerAdapter::with_listener(listener).unwrap().with_rooms(Arc::new(rooms)));
+        self.supervisor.start_root_adapter(server).unwrap();
     }
 
     fn register_device(&self, path: &str, schemas: &[&str], name: &str) -> ThingId {
@@ -283,6 +295,89 @@ fn assert_plain_sentence(error: &Value, context: &str) {
         "{context}: not a sentence: {msg:?}"
     );
     assert!(msg.ends_with('.'), "{context}: not a sentence: {msg:?}");
+}
+
+fn list_devices() -> Value {
+    json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_devices","arguments":{}}})
+}
+
+fn subscribe() -> Value {
+    json!({"jsonrpc":"2.0","id":4,"method":"events/stream","params":{"name":"device.changed"}})
+}
+
+#[tokio::test(start_paused = true)]
+async fn offline_start_recovers_on_the_next_call_and_streams() {
+    let (hub, socket) = TestHub::bound(PrincipalRole::Agent);
+    let mut session = Session::start(McpServer::new(&hub.url, &hub.agent_token));
+    let init = session.ask(json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "wrath-mcp");
+    let catalog = session.ask(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    assert_eq!(catalog["result"]["tools"].as_array().unwrap().len(), 13);
+    assert!(serde_json::to_vec(&catalog).unwrap().len().div_ceil(4) < 1300);
+
+    let reply = session.ask(list_devices()).await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["status"], "hub_unreachable");
+    assert_eq!(body["code"], "hub_unavailable");
+    // A bound socket without listen refuses connections on Linux and
+    // silently drops them on macOS.
+    let message = body["message"].as_str().unwrap();
+    match body["cause"]["kind"].as_str() {
+        Some("connection_refused") => assert!(message.contains("Connection refused")),
+        Some("timeout") => assert!(message.contains("did not answer in time")),
+        _ => panic!("unexpected failure: {body}"),
+    }
+    assert!(!reply.to_string().contains(&hub.agent_token));
+    let stream = session.ask(subscribe()).await;
+    assert_eq!(stream["error"]["data"]["code"], "hub_unavailable");
+    assert_eq!(stream["error"]["data"]["cause"], body["cause"]);
+    assert_eq!(stream["error"]["message"], body["message"]);
+
+    tokio::time::resume();
+    hub.listen(socket);
+    let reply = session.ask(list_devices()).await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    session.send(&subscribe()).await;
+    session.wait_for("active", |m| m["method"] == "notifications/events/active").await;
+    session.finish().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_invalid_token_stops_stdio_before_discovery_when_online() {
+    let hub = TestHub::start().await;
+    let server = Arc::new(McpServer::new(&hub.url, "invalid"));
+    let err = server.serve(tokio::io::empty(), tokio::io::sink()).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!err.to_string().contains("invalid"));
+    hub.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn offline_start_never_admits_human_or_invalid_tokens() {
+    for role in [PrincipalRole::Family, PrincipalRole::Admin, PrincipalRole::Guest, PrincipalRole::Agent] {
+        let (hub, socket) = TestHub::bound(role);
+        let token = if role == PrincipalRole::Agent { "invalid" } else { &hub.agent_token };
+        let mut session = Session::start(McpServer::new(&hub.url, token));
+        let init = session.ask(json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).await;
+        assert!(init["result"].is_object());
+        tokio::time::resume();
+        hub.listen(socket);
+        let refusal = match role {
+            PrincipalRole::Family | PrincipalRole::Admin => "Privileged token rejected. Use an agent token.",
+            _ => "The hub could not verify an agent token. Use an agent token.",
+        };
+        for call in [list_devices(), subscribe(), list_devices()] {
+            let reply = session.ask(call).await;
+            assert_eq!(reply["error"]["code"], -32001, "{reply}");
+            assert_eq!(reply["error"]["message"], refusal);
+            assert!(reply.get("result").is_none());
+        }
+        session.finish().await;
+        hub.shutdown().await;
+        tokio::time::pause();
+    }
 }
 
 #[tokio::test]
