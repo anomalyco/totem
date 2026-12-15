@@ -111,6 +111,7 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
 
 /// Quiet segmented control switching between Routines and Scenes.
 fn routines_tabs(s: &State, k: &Kit) -> El {
+    let tab_size = k.target_size(24.0);
     let mut tabs = row()
         .key("routines-tabs")
         .role("tablist")
@@ -118,7 +119,7 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
         .center_y()
         .gap(2.0)
         .padding(2.0)
-        .radius(14.0)
+        .radius(tab_size / 2.0 + 2.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted);
 
@@ -130,10 +131,10 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
                 .label(tab.label())
                 .checked(active)
                 .focusable(true)
-                .h(24.0)
+                .h(tab_size)
                 .px(10.0)
                 .center()
-                .radius(12.0)
+                .radius(tab_size / 2.0)
                 .fill(if active {
                     k.c.layer_03
                 } else {
@@ -2091,7 +2092,7 @@ fn step_card(k: &Kit, key: &str, eyebrow: &str, dark: bool) -> El {
 /// Quiet pill used for every choice: trigger, action kind, target state and brightness.
 ///
 /// The active segment is filled with the inverse surface so the current choice is unmistakable;
-/// every other option stays quiet — transparent fill, muted text and a muted border.
+/// every other option stays quiet: transparent fill, muted text and a muted border.
 pub(super) fn choice_chip(
     k: &Kit,
     dark: bool,
@@ -2100,6 +2101,7 @@ pub(super) fn choice_chip(
     selected: bool,
     msg: Msg,
 ) -> El {
+    let size = k.target_size(28.0);
     let quiet_border = if dark {
         k.c.border_muted
     } else {
@@ -2111,10 +2113,11 @@ pub(super) fn choice_chip(
         .label(label)
         .checked(selected)
         .focusable(true)
-        .h(28.0)
+        .h(size)
+        .min_w(size)
         .px(12.0)
         .center()
-        .radius(14.0)
+        .radius(size / 2.0)
         .fill(if selected {
             k.c.bg_inverse
         } else {
@@ -2161,14 +2164,15 @@ fn stepper(
     decrement_label: &str,
     increment_label: &str,
 ) -> El {
+    let height = k.target_size(26.0) + 6.0;
     row()
         .key(key)
         .self_start()
-        .h(32.0)
+        .h(height)
         .padding(2.0)
         .center_y()
         .gap(2.0)
-        .radius(16.0)
+        .radius(height / 2.0)
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_muted)
         .child(step_cap(
@@ -2204,13 +2208,14 @@ fn step_cap(
     label: &str,
     msg: Msg,
 ) -> El {
+    let size = k.target_size(26.0);
     el().key(format!("{key}-{side}"))
         .role("button")
         .label(label)
         .focusable(true)
-        .size(26.0, 26.0)
+        .size(size, size)
         .center()
-        .radius(13.0)
+        .radius(size / 2.0)
         .fill(k.c.layer_03)
         .border(1.0, k.c.border_muted)
         .hover(k.c.hover)

@@ -34,6 +34,20 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     pane.children(integrations)
 }
 
+/// On a phone the name and metadata have their own line above the action, even when
+/// the action grows from "Activate" to "Press again to activate".
+fn scene_layout(k: &Kit, gap: f32) -> El {
+    if k.narrow {
+        col().items_start().gap(8.0)
+    } else {
+        row().center_y().justify_between().gap(gap)
+    }
+}
+
+fn scene_text(k: &Kit, line: El) -> El {
+    if k.narrow { line.w_full().wrap() } else { line.truncate().shrink() }
+}
+
 /// Integration scenes are recalled in place. Only captured scenes have editable settings.
 pub(super) fn integration_scenes(s: &State, k: &Kit, dark: bool, room: Option<&str>) -> Option<El> {
     use crate::devices::command::DeviceAction;
@@ -71,11 +85,13 @@ pub(super) fn integration_scenes(s: &State, k: &Kit, dark: bool, room: Option<&s
             Some(room) => wrath_routines::rooms::room_and_name(&room, &name),
             None => name,
         };
+        let name = text(&title).font(ty_device_title()).color(k.c.text_base)
+            .key(format!("integration-scene-name-{path}"));
+        let name = if k.narrow { name } else { name.grow(1.0).min_w(0.0) };
         card = card.child(
-            row().key(format!("integration-scene-{path}"))
-                .w_full().center_y().gap(12.0).px(16.0).py(8.0)
-                .child(text(&title).font(ty_device_title()).color(k.c.text_base)
-                    .grow(1.0).min_w(0.0).truncate())
+            scene_layout(k, 12.0).key(format!("integration-scene-{path}"))
+                .w_full().px(16.0).py(8.0)
+                .child(scene_text(k, name))
                 .children((active && pending.is_none()).then(|| {
                     text("Active").font(k.ty.text_xsmall).color(k.c.text_muted)
                 }))
@@ -84,7 +100,7 @@ pub(super) fn integration_scenes(s: &State, k: &Kit, dark: bool, room: Option<&s
                     pending.as_deref().unwrap_or("Activate"), None, false,
                     pending.is_some() || s.showing_stale_state(),
                     controls_devices::send(path, DeviceAction::ActivateScene),
-                ).label(format!("Activate {title}"))),
+                ).min_h(k.target_size(30.0)).label(format!("Activate {title}"))),
         );
         if let Some(failure) = s.devices.failures.get(path) {
             card = card.child(controls_devices::failure_line(k, dark, path, failure));
@@ -237,17 +253,14 @@ fn scene_row(s: &State, k: &Kit, dark: bool, scene: &SceneSummary, open: bool, a
         None => things,
     };
 
-    // The name and what it holds are the row's Open button, and Activate is a button of its
-    // own beside it: a button inside a button is left out of the accessibility tree.
-    row()
+    // Keep Open and Activate as siblings in the accessibility tree.
+    let info = if k.narrow { col().w_full() } else { col().grow(1.0).min_w(0.0) };
+    scene_layout(k, 16.0)
         .key(format!("scene-row-{}", scene.id))
         .w_full()
         .min_h(64.0)
         .px(18.0)
         .py(12.0)
-        .center_y()
-        .justify_between()
-        .gap(16.0)
         .fill(if open {
             k.c.layer_02
         } else {
@@ -255,8 +268,7 @@ fn scene_row(s: &State, k: &Kit, dark: bool, scene: &SceneSummary, open: bool, a
         })
         .hover(k.c.hover)
         .child(
-            col()
-                .key(format!("scene-row-text-{}", scene.id))
+            info.key(format!("scene-row-text-{}", scene.id))
                 .role("button")
                 .label(format!("Open {}", scene.name))
                 .description(meta.clone())
@@ -265,25 +277,21 @@ fn scene_row(s: &State, k: &Kit, dark: bool, scene: &SceneSummary, open: bool, a
                 .on_press_tx(move |s: &mut State, tx| {
                     dispatch(s, Msg::InspectScene(inspect_id.clone()), tx);
                 })
-                .grow(1.0)
-                .min_w(0.0)
                 .gap(2.0)
-                .child(
+                .child(scene_text(
+                    k,
                     text(&scene.name)
                         .key(format!("scene-name-{}", scene.id))
                         .font(ty_device_title())
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink(),
-                )
-                .child(
+                        .color(k.c.text_base),
+                ))
+                .child(scene_text(
+                    k,
                     text(meta)
                         .key(format!("scene-meta-{}", scene.id))
                         .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink(),
-                ),
+                        .color(k.c.text_muted),
+                )),
         )
         .child(pill_action_button_compact(
             k,
@@ -304,6 +312,7 @@ fn scene_row(s: &State, k: &Kit, dark: bool, scene: &SceneSummary, open: bool, a
                 );
             },
         )
+        .min_h(k.target_size(30.0))
         // Every row has one: its name says which scene.
         .label(if armed {
             format!("Press again to activate {}", scene.name)
@@ -525,12 +534,8 @@ fn scene_entry_row(
 
 /// Checkbox-like include/exclude control for one entry.
 fn include_toggle(k: &Kit, index: usize, label: &str, included: bool) -> El {
-    el().key(format!("scene-entry-toggle-{index}"))
-        .role("checkbox")
-        .label(format!("Include {label} in this scene"))
-        .checked(included)
-        .focusable(true)
-        .size(20.0, 20.0)
+    let size = k.target_size(20.0);
+    let check = el().size(20.0, 20.0)
         .center()
         .radius(5.0)
         .fill(if included {
@@ -546,10 +551,19 @@ fn include_toggle(k: &Kit, index: usize, label: &str, included: bool) -> El {
                 k.c.border_base
             },
         )
+        .children(included.then(|| icon(&icons::CHECK, 12.0).color(k.c.icon_base).a11y_hidden()));
+    el().key(format!("scene-entry-toggle-{index}"))
+        .role("checkbox")
+        .label(format!("Include {label} in this scene"))
+        .checked(included)
+        .focusable(true)
+        .size(size, size)
+        .center()
+        .radius(5.0)
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::ToggleSceneEntry(index), tx))
-        .children(included.then(|| icon(&icons::CHECK, 12.0).color(k.c.icon_base).a11y_hidden()))
+        .child(check)
 }
 
 /// Delete behind a two-step confirm, Update from your home now, and Activate.

@@ -6,6 +6,7 @@
 use rune::{ColorScheme, TextEdit};
 use serde_json::json;
 
+use crate::protocol::{ThingId, ThingRecord};
 use crate::routine_edit::RoutineMsg;
 use crate::routine_model::{DeviceChange, TriggerSubject};
 use crate::state::{
@@ -216,6 +217,24 @@ pub const SCENES: &[RoutineScene] = &[
     ("scenes-activate-confirm-dark", true, WIDE, |s| {
         scenes(s, true);
         msg(s, Msg::ActivateScene { id: "scene-away".to_owned() });
+    }),
+    ("narrow-scenes-dark", true, PHONE, |s| {
+        scenes(s, true);
+        msg(s, Msg::ActivateScene { id: "scene-away".to_owned() });
+        let path = "/home/living/scenes/reading";
+        s.things.push(ThingRecord {
+            thing_id: ThingId { id: "0196a100-0000-7000-8000-000000000301".to_owned(), generation: 1 },
+            primary_path: path.to_owned(),
+            aliases: Vec::new(),
+            schemas_emitted: vec!["name@1".to_owned(), "scene@1".to_owned()],
+            schemas_accepted: vec!["scene@1".to_owned()],
+            owner: Some("/adapters/bridge".to_owned()),
+            created_at: "2026-12-01T08:00:00Z".to_owned(),
+            mount_timestamps: Default::default(),
+        });
+        s.values.insert((path.to_owned(), "name@1".to_owned()), json!({"name": "Evening reading by the fireplace"}));
+        s.values.insert((path.to_owned(), "scene@1".to_owned()), json!({"active": true}));
+        s.refresh_room_index();
     }),
     ("test-report-dark", true, WIDE, |s| {
         live_routines(s, true);
