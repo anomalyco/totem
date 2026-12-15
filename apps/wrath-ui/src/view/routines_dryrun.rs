@@ -1,4 +1,4 @@
-//! Test sub-view: replay a routine against what recently happened at home and read back exactly
+//! Saved routine actions: replay a routine against what recently happened at home and read back exactly
 //! what it would have done. Nothing is sent; the hub only simulates.
 //!
 //! The report is deliberately plain: which actions would have gone out, why each condition
@@ -10,10 +10,9 @@ use rune_theme_opencode::icons;
 
 use crate::protocol::summarize_payload;
 use crate::state::{
-    DryRunAction, DryRunReport, DryRunSuppressed, DryRunTrace, Msg, State, dispatch,
+    DryRunAction, DryRunReport, DryRunSuppressed, DryRunTrace, FlowSummary, Msg, State, dispatch,
 };
-use crate::view::controls::pill_action_button_compact;
-use crate::view::routines::choice_chip;
+use crate::routine_edit::RoutineMsg;
 use crate::view::{
     Kit, signal_danger, signal_ok, ty_device_title, ty_mono_sm, ty_overline, ty_section_title,
 };
@@ -21,40 +20,60 @@ use crate::view::{
 /// Rows rendered per report list before an "and N more" note takes over.
 const MAX_ROWS: usize = 50;
 
-/// Dry-run body: explainer, routine picker, run/clear actions, and the replay report.
-pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
-    let can_run = !s.dry_run.running && !s.flows.is_empty();
-
+/// Both buttons act on the saved version, not on an unfinished draft.
+pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
+    let checked_id = flow.id.clone();
+    let has_conditions = flow.spec.as_ref().is_some_and(|spec| !spec.conditions.is_empty())
+        || flow.raw_spec.as_ref().and_then(|raw| raw.get("conditions"))
+            .and_then(serde_json::Value::as_array).is_some_and(|conditions| !conditions.is_empty());
     let mut pane = col()
         .key("dryrun-pane")
         .w_full()
-        .gap(16.0)
-        .child(intro(k))
-        .child(picker(s, k, dark))
+        .gap(8.0)
         .child(
             row()
                 .key("dryrun-actions")
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(pill_action_button_compact(
-                    k,
-                    dark,
-                    "dryrun-run-btn".to_owned(),
-                    "Test routine",
-                    None,
-                    true,
-                    !can_run,
-                    |s: &mut State, tx| dispatch(s, Msg::RunDryRun, tx),
-                ))
-                .children(s.dry_run.report.is_some().then(|| {
+                .flex_wrap()
+                .child(
+                    Button::new("Dry run")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .disabled(s.dry_run.running)
+                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RunDryRun, tx))
+                        .build(k)
+                        .label(format!("Dry run {}", flow.name))
+                        .key("dryrun-run-btn"),
+                )
+                .children(has_conditions.then(|| {
+                    Button::new("Run if conditions met")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut State, tx| {
+                            dispatch(s, Msg::Routine(RoutineMsg::RunNowIfConditions(checked_id.clone())), tx);
+                        })
+                        .build(k)
+                        .label(format!("Run {} if its conditions are met", flow.name))
+                        .key(format!("routine-run-checked-{}", flow.id))
+                }))
+                .children((s.dry_run.report.is_some() || s.dry_run.error.is_some()).then(|| {
                     Button::new("Clear")
                         .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Regular)
+                        .control_size(ControlSize::Small)
                         .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ClearDryRun, tx))
                         .build(k)
                         .key("dryrun-clear-btn")
                 })),
+        )
+        .child(
+            text("Dry run replays recent activity against the saved routine without changing devices.")
+                .key("dryrun-explainer")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
         );
 
     if s.dry_run.running {
@@ -87,88 +106,6 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     }
 
     pane
-}
-
-/// What a dry-run is, in one calm line.
-fn intro(k: &Kit) -> El {
-    col()
-        .key("dryrun-intro")
-        .w_full()
-        .gap(6.0)
-        .child(
-            text("Test a routine")
-                .key("dryrun-title")
-                .font(ty_section_title())
-                .color(k.c.text_base),
-        )
-        .child(
-            text(
-                "Replays what just happened at home through a routine to show what it would have done, without touching a device.",
-            )
-            .key("dryrun-explainer")
-            .font(k.ty.text_xsmall)
-            .color(k.c.text_muted)
-            .w_full()
-            .wrap(),
-        )
-}
-
-/// One selectable chip per routine, or a calm empty state when there is nothing to replay.
-fn picker(s: &State, k: &Kit, dark: bool) -> El {
-    if s.flows.is_empty() {
-        return col()
-            .key("dryrun-empty")
-            .w_full()
-            .py(48.0)
-            .center()
-            .gap(4.0)
-            .child(
-                text("No routines to test yet")
-                    .key("dryrun-empty-title")
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_muted),
-            )
-            .child(
-                text("Add a routine, then test it here against what just happened at home.")
-                    .key("dryrun-empty-note")
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_faint)
-                    .w_full()
-                    .wrap(),
-            );
-    }
-
-    let mut chips = row()
-        .key("dryrun-flow-chips")
-        .role("radiogroup")
-        .label("Routine to test")
-        .w_full()
-        .gap(6.0)
-        .flex_wrap();
-
-    for flow in &s.flows {
-        let selected = s.dry_run.selected_flow_id.as_deref() == Some(flow.id.as_str());
-        chips = chips.child(choice_chip(
-            k,
-            dark,
-            format!("dryrun-flow-{}", flow.id),
-            &flow.name,
-            selected,
-            Msg::SelectDryRunFlow(flow.id.clone()),
-        ));
-    }
-
-    col()
-        .key("dryrun-picker")
-        .w_full()
-        .gap(8.0)
-        .child(
-            text("ROUTINE")
-                .key("dryrun-picker-label")
-                .font(ty_overline())
-                .color(k.c.text_muted),
-        )
-        .child(chips)
 }
 
 /// The complete, readable replay report.

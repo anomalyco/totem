@@ -327,6 +327,11 @@ pub fn apply_run_response(state: &mut State, payload: &Value) {
     let waits = spec
         .as_ref()
         .is_some_and(|spec| spec.actions().iter().any(|action| action.kind == ActionKind::Wait));
+    if ran && !waits && let Some(flow) = state.flows.iter_mut().find(|flow| flow.id == id) {
+        flow.last_run = Some(crate::state::LastRun::RanAt(state.clock_ms));
+        state.routine_ui.last_run = None;
+        return;
+    }
     let message = match unmet.as_deref() {
         // The hub has no reading to tell: never say the condition is false.
         Some(condition) if missing && !ran => format!(

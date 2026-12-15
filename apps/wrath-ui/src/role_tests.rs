@@ -76,9 +76,19 @@ fn only_the_owner_or_an_admin_is_offered_to_add_change_or_run_routines() {
         assert_eq!(s.may_manage_routines(), owner, "{role}");
         assert_eq!(
             shown(s, &keys),
-            [owner, owner, owner, !owner, owner],
-            "{role}: New routine, Run now, the switch, why not, Test"
+            [owner, owner, owner, !owner, false],
+            "{role}: New routine, Run now, the switch, why not, no Test tab"
         );
+        let mut s = signed_in_as(role);
+        let _ = update(&mut s, Msg::SelectSection(Section::Routines));
+        let _ = update(&mut s, Msg::EditRoutine(flow.clone()));
+        if !owner {
+            s.routine_builder.open = true;
+            s.routine_builder.editing_id = Some(flow.clone());
+            assert!(update(&mut s, Msg::RunDryRun).is_empty());
+            assert!(!s.dry_run.running);
+        }
+        assert_eq!(shown(s, &["dryrun-run-btn"]), [owner]);
     }
     // Asked anyway (a stale press), nothing is sent.
     let mut s = signed_in_as("family");

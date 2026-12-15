@@ -233,27 +233,24 @@ impl ConnectionStatus {
     }
 }
 
-/// Sub-tabs inside the Routines view (routine list, captured scenes, and dry-run).
+/// Sub-tabs inside the Routines view (routine list and captured scenes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RoutinesTab {
     #[default]
     Routines,
     Scenes,
-    DryRun,
 }
 
 impl RoutinesTab {
-    pub const ALL: [RoutinesTab; 3] = [
+    pub const ALL: [RoutinesTab; 2] = [
         RoutinesTab::Routines,
         RoutinesTab::Scenes,
-        RoutinesTab::DryRun,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Routines => "Routines",
             Self::Scenes => "Scenes",
-            Self::DryRun => "Test",
         }
     }
 
@@ -261,7 +258,6 @@ impl RoutinesTab {
         match self {
             Self::Routines => "routines-tab-routines",
             Self::Scenes => "routines-tab-scenes",
-            Self::DryRun => "routines-tab-dryrun",
         }
     }
 }
@@ -509,7 +505,28 @@ pub struct FlowSummary {
     /// routines that only ever lived on this computer.
     pub raw_spec: Option<Value>,
     /// How its last run went, in the hub's words ("Ran.", "Didn't finish: ..."), when it ran.
-    pub last_run: Option<String>,
+    pub last_run: Option<LastRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastRun {
+    RanAt(u64),
+    Message(String),
+}
+
+impl LastRun {
+    pub fn words(&self, now_ms: u64) -> String {
+        let minutes = match self {
+            Self::RanAt(at) => now_ms.saturating_sub(*at) / 60_000,
+            Self::Message(message) => return message.clone(),
+        };
+        match minutes {
+            0 => "Last ran just now".to_owned(),
+            1..60 => format!("Last ran {minutes}m ago"),
+            60..1440 => format!("Last ran {}h ago", minutes / 60),
+            _ => format!("Last ran {}d ago", minutes / 1440),
+        }
+    }
 }
 
 /// A routine removed optimistically, retained so a failed removal can restore it in place.
@@ -699,10 +716,9 @@ pub struct DryRunReport {
     pub error: Option<String>,
 }
 
-/// Dry-run sub-view state.
+/// Replay of the saved routine open in the editor.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DryRunState {
-    pub selected_flow_id: Option<String>,
     pub running: bool,
     pub report: Option<DryRunReport>,
     pub error: Option<String>,
@@ -983,7 +999,6 @@ pub enum Msg {
     ToggleAdapterExpanded(String),
     /// Opens or closes one table under Settings › Developer.
     ToggleDevPanel(DevPanel),
-    SelectDryRunFlow(String),
     RunDryRun,
     ClearDryRun,
     ManagementRequestFailed {
@@ -1202,7 +1217,7 @@ pub struct State {
     /// Scene id awaiting a second tap because activating it touches a `SafetyClass::Critical`
     /// schema.
     pub scene_activate_armed: Option<String>,
-    /// Dry-run sub-view state.
+    /// Replay of the saved routine open in the editor.
     pub dry_run: DryRunState,
     /// Run now, the two-step Delete, expanded lists and the scene re-capture confirm.
     pub routine_ui: crate::routine_edit::RoutineUi,
@@ -2913,33 +2928,25 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Msg::SelectDryRunFlow(flow_id) => {
-            state.dry_run.selected_flow_id = Some(flow_id);
-            Vec::new()
-        }
         Msg::ClearDryRun => {
-            state.dry_run.report = None;
-            state.dry_run.error = None;
-            state.dry_run.running = false;
+            state.dry_run = DryRunState::default();
             Vec::new()
         }
         Msg::RunDryRun => {
+            if let Some(refused) = owner_only(state) {
+                return refused;
+            }
+            if state.routines_not_allowed() || state.dry_run.running || !state.routine_builder.open {
+                return Vec::new();
+            }
+            let Some(flow_id) = state.routine_builder.editing_id.clone() else {
+                return Vec::new();
+            };
+            state.dry_run = DryRunState::default();
             if !state.connection.is_connected() {
-                state.dry_run.running = false;
                 state.dry_run.error = Some("Connect to your hub to test a routine.".to_owned());
                 return Vec::new();
             }
-            let selected = state
-                .dry_run
-                .selected_flow_id
-                .clone()
-                .or_else(|| state.flows.first().map(|f| f.id.clone()));
-            let Some(flow_id) = selected else {
-                state.dry_run.running = false;
-                state.dry_run.error = Some("Add a routine first.".to_owned());
-                return Vec::new();
-            };
-            state.dry_run.selected_flow_id = Some(flow_id.clone());
             let Some(flow) = state.flows.iter().find(|f| f.id == flow_id) else {
                 state.dry_run.running = false;
                 state.dry_run.error = Some("That routine is no longer on your hub.".to_owned());
@@ -2970,8 +2977,6 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .filter_map(|ev| serde_json::to_value(ev).ok())
                 .collect();
             state.dry_run.running = true;
-            state.dry_run.report = None;
-            state.dry_run.error = None;
             vec![management_effect(
                 FLOW_SIMULATE_REQUEST_SCHEMA,
                 json!({
@@ -3055,7 +3060,11 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::EditRoutine(flow_id) => {
+            if let Some(refused) = owner_only(state) {
+                return refused;
+            }
             if let Some(flow) = state.flows.iter().find(|f| f.id == flow_id) {
+                state.dry_run = DryRunState::default();
                 // A hub routine always carries a spec derived losslessly from its live FlowSpec,
                 // so editing never falls back to defaults and never drops engine-only fields.
                 let spec = flow.spec.clone().unwrap_or_default();
@@ -3075,6 +3084,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::CloseRoutineBuilder => {
+            state.dry_run = DryRunState::default();
             state.routine_ui.delete_armed = false;
             state.routine_builder.open = false;
             state.routine_builder.editing_id = None;
@@ -3409,9 +3419,6 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             if state.routine_builder.editing_id.as_deref() == Some(flow_id.as_str()) {
                 state.routine_builder.open = false;
                 state.routine_builder.editing_id = None;
-            }
-            if state.dry_run.selected_flow_id.as_deref() == Some(flow_id.as_str()) {
-                state.dry_run.selected_flow_id = None;
             }
             let Some((index, summary)) = removed else {
                 return Vec::new();
@@ -3977,8 +3984,12 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
         && matches!(event.kind, EventKind::Fact)
         && let Some(id) = event.payload.get("routine_id").and_then(Value::as_str)
         && let Some(flow) = state.flows.iter_mut().find(|f| f.id == id)
+        && let Some(run) = run_summary(Some(&event.payload))
     {
-        flow.last_run = run_summary(Some(&event.payload)).or(flow.last_run.take());
+        flow.last_run = Some(run);
+        if state.routine_ui.last_run.as_ref().is_some_and(|(running, _)| running == id) {
+            state.routine_ui.last_run = None;
+        }
     }
     if is_management_traffic(&event.path, &event.schema) {
         // Adapter management traffic never becomes thing state and never raises the banner.
@@ -4902,17 +4913,20 @@ pub(crate) fn management_effect(schema: &str, payload: Value) -> Effect {    Eff
     }
 }
 
-/// The two list requests that hydrate the Routines and Scenes sub-views.
-/// The hub's words for one routine's last run (`runs.<id>` of the routines list, or a
-/// `routine.run@1` fact).
-fn run_summary(run: Option<&Value>) -> Option<String> {
-    run?.get("summary")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|summary| !summary.is_empty())
-        .map(str::to_owned)
+/// Keep the instant, not the age, so a visible row follows the app clock. Preserve specific
+/// explanations for failed, missed, skipped and late runs.
+pub(crate) fn run_summary(run: Option<&Value>) -> Option<LastRun> {
+    let run = run?;
+    let summary = str_field(run, "summary").map(str::trim).filter(|s| !s.is_empty());
+    if (summary == Some("Ran.") || (summary.is_none() && str_field(run, "outcome") == Some("ran")))
+        && let Some(at) = str_field(run, "at").and_then(crate::approval_words::timestamp_ms)
+    {
+        return Some(LastRun::RanAt(at));
+    }
+    summary.map(|s| LastRun::Message(s.to_owned()))
 }
 
+/// The two list requests that hydrate the Routines and Scenes sub-views.
 fn routines_list_effects() -> Vec<Effect> {
     vec![
         management_effect(FLOW_LIST_REQUEST_SCHEMA, json!({})),
@@ -5142,10 +5156,10 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
                 refresh_scene_labels(state);
                 state.flow_rollback.clear();
                 state.flow_removed.clear();
-                if let Some(selected) = state.dry_run.selected_flow_id.clone()
-                    && !state.flows.iter().any(|f| f.id == selected)
+                if let Some(selected) = state.routine_builder.editing_id.as_ref()
+                    && !state.flows.iter().any(|f| &f.id == selected)
                 {
-                    state.dry_run.selected_flow_id = None;
+                    state.dry_run = DryRunState::default();
                 }
             } else {
                 state.routines_status = Some(
@@ -5200,9 +5214,6 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
                     // The hub refused a routine it never had: take the row away again.
                     state.flows.retain(|f| f.id != id);
                     state.flow_rollback.remove(&id);
-                    if state.dry_run.selected_flow_id.as_deref() == Some(id.as_str()) {
-                        state.dry_run.selected_flow_id = None;
-                    }
                     state.routines_status = Some(
                         "The hub didn't accept the new routine, so it wasn't added.".to_owned(),
                     );
@@ -5337,6 +5348,13 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
             crate::routine_edit::apply_rename_response(state, payload)
         }
         FLOW_SIMULATE_RESPONSE_SCHEMA => {
+            // A reply can arrive after the person has opened a different routine.
+            if !state.dry_run.running || !state.routine_builder.open
+                || str_field(payload, "flow_id").is_some_and(|id| !id.is_empty()
+                    && state.routine_builder.editing_id.as_deref() != Some(id))
+            {
+                return Vec::new();
+            }
             state.dry_run.running = false;
             let report = parse_dry_run_report(payload);
             if ok {
@@ -5381,8 +5399,8 @@ fn flow_summary_from_spec(state: &State, spec: &Value) -> Option<FlowSummary> {
             .unwrap_or_else(|| describe_trigger_spec(state, spec)),
         action_summary: read
             .as_ref()
-            .map(RoutineSpec::action_summary)
-            .unwrap_or_else(|| describe_emit_actions(spec)),
+            .map(|spec| spec.action_summary_in(state.devices.unit, Some(state)))
+            .unwrap_or_else(|| describe_emit_actions(state, spec)),
         spec: Some(read.unwrap_or_else(|| routine_spec_from_raw(state, spec))),
         raw_spec: Some(spec.clone()),
         last_run: None,
@@ -5614,6 +5632,7 @@ fn describe_trigger_spec(state: &State, spec: &Value) -> String {
         .unwrap_or_default();
     let predicates = array_field(spec, "filter_predicates");
 
+    let mut room = trigger_room(state, target_value);
     let mut summary = match schema_value {
         "sun@1" => {
             if predicate_equals_bool(predicates, "above_horizon", true) {
@@ -5636,10 +5655,13 @@ fn describe_trigger_spec(state: &State, spec: &Value) -> String {
             }
         }
         "occupancy@1" => {
+            let area = room.take().unwrap_or_else(|| "Area".to_owned());
             if predicate_equals_bool(predicates, "occupied", true) {
-                "Area becomes occupied".to_owned()
+                format!("{area} occupied")
+            } else if predicate_equals_bool(predicates, "occupied", false) {
+                format!("{area} clear")
             } else {
-                "Area becomes vacant".to_owned()
+                format!("{area} occupancy changes")
             }
         }
         other => {
@@ -5651,7 +5673,7 @@ fn describe_trigger_spec(state: &State, spec: &Value) -> String {
         }
     };
 
-    if let Some(room) = trigger_room(state, target_value) {
+    if let Some(room) = room {
         summary.push_str(" in ");
         summary.push_str(&room);
     }
@@ -5663,10 +5685,15 @@ fn describe_trigger_spec(state: &State, spec: &Value) -> String {
 }
 
 /// Plain-English action clause derived from `emit_actions` (never raw JSON).
-fn describe_emit_actions(spec: &Value) -> String {
+fn describe_emit_actions(state: &State, spec: &Value) -> String {
     let actions = array_field(spec, "emit_actions");
     if actions.is_empty() {
         return "No action".to_owned();
+    }
+    if let Some(steps) = actions.iter().map(routine_action_from_emit).collect::<Option<Vec<_>>>() {
+        let mut routine = RoutineSpec::default();
+        routine.set_actions(steps);
+        return routine.action_summary_in(state.devices.unit, Some(state));
     }
     let mut parts: Vec<String> = actions
         .iter()
@@ -7852,6 +7879,45 @@ mod tests {
     }
 
     #[test]
+    fn replay_targets_the_open_saved_routine_and_ignores_an_earlier_reply() {
+        let mut s = connected_state();
+        let _ = update(&mut s, Msg::EventReceived(Box::new(management_event(
+            "list-for-replay", FLOW_LIST_RESPONSE_SCHEMA, json!({
+                "ok": true, "flows": [sample_flow_spec("first", true), sample_flow_spec("second", true)]
+            }),
+        ))));
+        assert!(update(&mut s, Msg::RunDryRun).is_empty());
+        let _ = update(&mut s, Msg::EditRoutine("first".into()));
+        let _ = update(&mut s, Msg::RunDryRun);
+        let _ = update(&mut s, Msg::EditRoutine("second".into()));
+        let effects = update(&mut s, Msg::RunDryRun);
+        let [Effect::SendManagementRequest { body }] = effects.as_slice() else { panic!("one replay") };
+        assert_eq!(body.payload["spec"]["id"], "second");
+        let _ = update(&mut s, Msg::EventReceived(Box::new(management_event(
+            "earlier-replay", FLOW_SIMULATE_RESPONSE_SCHEMA, json!({ "ok": true, "flow_id": "first" }),
+        ))));
+        assert!(s.dry_run.running);
+        assert!(s.dry_run.report.is_none());
+    }
+
+    #[test]
+    fn live_occupancy_and_grouped_actions_use_room_names() {
+        let s = State::default();
+        let mut raw = sample_flow_spec("outside", true);
+        raw["trigger_route"]["filter"]["schema"]["value"] = json!("occupancy@1");
+        raw["filter_predicates"][0]["pointer"] = json!("occupied");
+        raw["emit_actions"] = Value::Array((0..6).map(|i| json!({
+            "kind": "emit_request", "target_path": format!("/home/outside/lamp-{i}"),
+            "schema": "switch@1", "payload_override": { "on": false }
+        })).collect());
+        let flow = flow_summary_from_spec(&s, &raw).unwrap();
+        assert_eq!(flow.trigger_summary, "Garage occupied");
+        assert_eq!(flow.action_summary, "Turn off 6 lights in Outside");
+        raw["filter_predicates"][0]["value"] = json!(false);
+        assert_eq!(flow_summary_from_spec(&s, &raw).unwrap().trigger_summary, "Garage clear");
+    }
+
+    #[test]
     fn simulate_response_parses_actions_traces_and_suppressions() {
         let mut s = connected_state();
         install_live_flow(
@@ -7860,6 +7926,7 @@ mod tests {
             sample_flow_spec("flow-garage-motion", true),
         );
 
+        let _ = update(&mut s, Msg::EditRoutine("flow-garage-motion".into()));
         let effects = update(&mut s, Msg::RunDryRun);
         assert_eq!(effects.len(), 1);
         match &effects[0] {
@@ -7878,10 +7945,7 @@ mod tests {
             other => panic!("expected SendManagementRequest, got {other:?}"),
         }
         assert!(s.dry_run.running);
-        assert_eq!(
-            s.dry_run.selected_flow_id.as_deref(),
-            Some("flow-garage-motion")
-        );
+        assert!(update(&mut s, Msg::RunDryRun).is_empty(), "one replay at a time");
 
         let _ = update(
             &mut s,
@@ -7958,6 +8022,8 @@ mod tests {
     #[test]
     fn dry_run_offline_reports_a_calm_message_and_sends_nothing() {
         let mut s = State::default();
+        let id = s.flows[0].id.clone();
+        let _ = update(&mut s, Msg::EditRoutine(id));
         let effects = update(&mut s, Msg::RunDryRun);
         assert!(effects.is_empty());
         assert!(!s.dry_run.running);

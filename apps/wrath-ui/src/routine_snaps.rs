@@ -1,4 +1,4 @@
-//! Headless snapshot scenes for Routines, Scenes, Test and Activity.
+//! Headless snapshot scenes for Routines, Scenes, replay and Activity.
 //!
 //! Each scene starts from the demo home and gets where it is through the same messages a press
 //! sends, so a snapshot shows what a person would actually see.
@@ -116,7 +116,7 @@ fn activity(s: &mut State, dark: bool) {
     recent_activity(s);
 }
 
-/// Every Routines, Scenes, Test and Activity state this pass changed.
+/// Every Routines, Scenes, replay and Activity state this pass changed.
 pub const SCENES: &[RoutineScene] = &[
     ("routines-list-dark", true, WIDE, |s| {
         live_routines(s, true);
@@ -219,14 +219,12 @@ pub const SCENES: &[RoutineScene] = &[
     }),
     ("test-report-dark", true, WIDE, |s| {
         live_routines(s, true);
-        s.routines_tab = RoutinesTab::DryRun;
-        s.dry_run.selected_flow_id = Some("flow-front-door-night".to_owned());
+        msg(s, Msg::EditRoutine("flow-front-door-night".to_owned()));
         s.dry_run.report = Some(sample_report());
     }),
     ("test-empty-light", false, WIDE, |s| {
         live_routines(s, false);
-        s.routines_tab = RoutinesTab::DryRun;
-        s.dry_run.selected_flow_id = Some("flow-studio-motion".to_owned());
+        msg(s, Msg::EditRoutine("flow-studio-motion".to_owned()));
         s.dry_run.report = Some(DryRunReport {
             flow_id: "flow-studio-motion".to_owned(),
             ..DryRunReport::default()

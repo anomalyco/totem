@@ -1,12 +1,11 @@
 //! Routines workspace: a calm list of household routines beside a sentence-shaped builder
-//! (`WHEN` → `ONLY IF` → `THEN`), plus the Scenes and Dry-run sub-views selected from the
-//! header tabs (the third is Test, a replay of recent activity through a routine).
+//! (`WHEN` → `ONLY IF` → `THEN`), plus Scenes. Replay lives in the saved routine’s editor.
 //!
 //! The builder is deliberately single-level: each clause shows one contextual control for the
 //! chosen trigger, condition or action, so a routine reads as a sentence instead of a form. A
 //! plain-English prompt bar sits at the top of the card; what it parses is only ever shown as a
 //! reviewable proposal and is never applied silently. Every value is edited through
-//! [`crate::state::Msg`] and previewed live in plain English. All three sub-views share this
+//! [`crate::state::Msg`] and previewed live in plain English. Both sub-views share this
 //! pane's header, gutter, padding and scroll behaviour.
 
 use rune::{Color, El, ScrollSpec, TextEdit, col, el, icon, row, text};
@@ -38,7 +37,6 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     let body = match s.routines_tab {
         RoutinesTab::Routines => routines_workspace(s, k, dark),
         RoutinesTab::Scenes => super::routines_scenes::view(s, k, dark),
-        RoutinesTab::DryRun => super::routines_dryrun::view(s, k, dark),
     };
 
     col()
@@ -52,7 +50,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
             header_controls(s, k, dark),
         ))
         .children(error_banner(s, k))
-        .child(status_strip(s, k))
+        .children(status_strip(s, k))
         .child(routines_body(s, k, body))
 }
 
@@ -77,7 +75,7 @@ fn routines_body(s: &State, k: &Kit, body: El) -> El {
 }
 
 /// Trailing header cluster: optional tab-local action on the left, with Refresh and the
-/// `Routines | Scenes | Dry-run` segmented tabs permanently anchored on the right edge so
+/// `Routines | Scenes` segmented tabs permanently anchored on the right edge so
 /// switching sub-views never shifts the tab control under the pointer.
 fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
     let mut controls = row()
@@ -111,7 +109,7 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
         .child(routines_tabs(s, k))
 }
 
-/// Quiet segmented control switching between Routines, Scenes and Dry-run.
+/// Quiet segmented control switching between Routines and Scenes.
 fn routines_tabs(s: &State, k: &Kit) -> El {
     let mut tabs = row()
         .key("routines-tabs")
@@ -124,8 +122,7 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted);
 
-    // Testing a routine is changing one: offered to those who may.
-    for tab in RoutinesTab::ALL.into_iter().filter(|tab| *tab != RoutinesTab::DryRun || s.may_manage_routines()) {
+    for tab in RoutinesTab::ALL {
         let active = s.routines_tab == tab;
         tabs = tabs.child(
             el().key(tab.key())
@@ -167,33 +164,33 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
     tabs
 }
 
-/// One quiet line under the header: where the data comes from, plus any soft status note.
-fn status_strip(s: &State, k: &Kit) -> El {
-    let live = s.routines_live && s.connection.is_connected();
-
-    // Where the list is from, then, on a line of its own, what just happened: one muted
-    // label and one sentence the person reads, never run together.
-    // A token the hub refuses routines to is told why, and nothing is loading.
-    let source = !s.routines_not_allowed() || s.preview_mode;
-    col()
+/// The live list needs no introduction. Explain samples, loading and stale lists.
+fn status_strip(s: &State, k: &Kit) -> Option<El> {
+    let source = if s.preview_mode {
+        Some("Sample routines and scenes in the demo home")
+    } else if s.routines_not_allowed() || (s.routines_live && s.connection.is_connected()) {
+        None
+    } else if s.connection.is_connected() {
+        Some("Loading from your hub")
+    } else {
+        Some("The hub is offline. This is the last list it sent.")
+    };
+    if source.is_none() && s.routines_status.is_none() {
+        return None;
+    }
+    Some(col()
         .key("routines-status-strip")
         .w_full()
         .px(k.page_gutter())
         .py(7.0)
         .gap(4.0)
-        .children(source.then(|| {
-            text(if s.preview_mode {
-                "Sample routines and scenes in the demo home"
-            } else if live {
-                "From your hub"
-            } else if s.connection.is_connected() {
-                "Loading from your hub"
-            } else {
-                "The hub is offline. This is the last list it sent."
-            })
-            .key("routines-live-affordance")
-            .font(k.ty.text_xsmall)
-            .color(k.c.text_muted)
+        .children(source.map(|line| {
+            text(line)
+                .key("routines-live-affordance")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap()
         }))
         .children(s.routines_status.as_deref().map(|status| {
             text(status)
@@ -202,7 +199,7 @@ fn status_strip(s: &State, k: &Kit) -> El {
                 .color(k.c.text_base)
                 .w_full()
                 .wrap()
-        }))
+        })))
 }
 
 /// Routines list beside the optional visual step builder.
@@ -341,7 +338,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
         Some(spec) if readable => format!(
             "{}, {}",
             spec.trigger_summary_in(unit),
-            crate::state::lowercase_first(&spec.action_summary_in(unit))
+            crate::state::lowercase_first(&spec.action_summary_in(unit, Some(s)))
         ),
         _ => format!(
             "{}, {}",
@@ -356,7 +353,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
         .filter(|(id, _)| id == &flow.id)
         .map(|(_, message)| message.clone())
         // How its last run went, as the hub tells it.
-        .or_else(|| flow.last_run.clone());
+        .or_else(|| flow.last_run.as_ref().map(|run| run.words(s.clock_ms)));
 
     // The name and summary are the row's Edit button: Run now and the switch beside them are
     // buttons of their own, and a button inside a button is left out of the accessibility tree.
@@ -405,12 +402,10 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
             })
             .font(k.ty.text_xsmall)
             .color(k.c.text_muted)
-            .truncate()
-            .shrink(),
+            .w_full()
+            .wrap(),
         );
-    let has_conditions = flow.spec.as_ref().is_some_and(|spec| !spec.conditions.is_empty());
-    let checked_id = flow.id.clone();
-    let mut run_button = row().key(format!("routine-run-wrap-{}", flow.id)).center_y().gap(2.0).child(
+    let run_button =
         Button::new("Run now")
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
@@ -420,21 +415,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
             .build(k)
             // Every row has one: its name says which routine runs.
             .label(format!("Run {} now", flow.name))
-            .key(format!("routine-run-{}", flow.id)),
-    );
-    if has_conditions {
-        run_button = run_button.child(
-            Button::new("Run if conditions met")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut State, tx| {
-                    dispatch(s, Msg::Routine(RoutineMsg::RunNowIfConditions(checked_id.clone())), tx);
-                })
-                .build(k)
-                .label(format!("Run {} if its conditions are met", flow.name))
-                .key(format!("routine-run-checked-{}", flow.id)),
-        );
-    }
+            .key(format!("routine-run-{}", flow.id));
     // A phone-width row keeps its summary readable: Run now sits under it instead of beside it.
     let narrow = k.narrow;
     let (inline_run, stacked_run) = if !manage {
@@ -444,18 +425,20 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
     } else {
         (Some(run_button), None)
     };
-    text_col = text_col.children(stacked_run.map(|button| row().pt(2.0).child(button)));
     if let Some(message) = ran {
         text_col = text_col.child(
             text(message)
                 .key(format!("routine-ran-{}", flow.id))
                 .font(k.ty.text_xsmall)
-                .color(k.c.text_base)
+                .color(k.c.text_muted)
                 .w_full()
                 .wrap(),
         );
     }
 
+    if let Some(button) = stacked_run {
+        text_col = col().grow(1.0).min_w(0.0).gap(2.0).child(text_col).child(button);
+    }
     let row_el = row()
         .key(format!("routine-row-{}", flow.id))
         .w_full()
@@ -570,6 +553,10 @@ fn builder_card(s: &State, k: &Kit, dark: bool) -> El {
                 .px(18.0)
                 .pb(12.0)
                 .gap(16.0)
+                .children(s.routine_builder.editing_id.as_deref()
+                    .filter(|_| s.may_manage_routines() && !s.routines_not_allowed())
+                    .and_then(|id| s.flows.iter().find(|flow| flow.id == id))
+                    .map(|flow| super::routines_dryrun::view(s, k, flow)))
                 .child(prompt_bar(s, k, dark))
                 .children(
                     s.routine_proposal

@@ -212,7 +212,7 @@ fn routines_with_runs(s: &mut State) {
     if flows.is_empty() {
         // The demo's routines carry no hub spec: their last runs are set as the list would.
         for flow in &mut s.flows {
-            flow.last_run = runs.get(&flow.id).and_then(|r| r.get("summary")).and_then(Value::as_str).map(str::to_owned);
+            flow.last_run = crate::state::run_summary(runs.get(&flow.id));
         }
     }
 }

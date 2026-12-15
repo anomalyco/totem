@@ -130,19 +130,21 @@ fn every_narrow_page_lines_up_with_its_header() {
 }
 
 #[test]
-fn what_just_happened_on_routines_is_its_own_line_not_part_of_where_the_list_is_from() {
-    // routines-list-dark read "From your hub  Warm the living room at 6:30 AM is off. ..." as
-    // one run-on line; scenes-activate-confirm-dark the same.
+fn live_routines_show_feedback_without_a_source_heading_or_a_test_tab() {
     for name in ["routines-list-dark", "scenes-activate-confirm-dark"] {
         let rt = render_scene(name);
-        let elements = rt.elements();
-        let rect = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect);
-        let source = rect("routines-live-affordance").expect("where the list is from");
-        let status = rect("routines-status-text").expect("what just happened");
-        assert!(
-            status[1] >= source[1] + source[3] - 0.5,
-            "{name}: the status {status:?} shares a line with {source:?}"
-        );
+        assert!(rt.find("routines-status-text").is_some());
+        assert!(rt.find("routines-live-affordance").is_none());
+        assert!(rt.find("routines-tab-routines").is_some());
+        assert!(rt.find("routines-tab-scenes").is_some());
+        assert!(rt.find("routines-tab-dryrun").is_none());
+        assert!(rt.find("dryrun-run-btn").is_none());
+    }
+    for name in ["test-report-dark", "test-empty-light"] {
+        let rt = render_scene(name);
+        assert!(rt.find("routine-builder-card").is_some());
+        assert!(rt.find("dryrun-report").is_some());
+        assert!(rt.find("dryrun-clear-btn").is_some());
     }
 }
 

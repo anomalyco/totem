@@ -78,9 +78,9 @@ Select **Add routine**. The switch beside each routine turns it on and off.
 
 ### Run a routine now
 
-Each routine has **Run now**, which runs its actions straight away, waits included. A routine
-with conditions also has **Run if conditions met**, which checks them first and does nothing if
-one is not met. A routine that is switched off can still be run this way.
+Each routine has **Run now**, which runs its actions straight away, waits included. Open a
+routine with conditions to choose **Run if conditions met**. This checks them first and does
+nothing if one is not met. A routine that is switched off can still be run this way.
 
 From a terminal, name the routine. Add `--check-conditions` to run it only if its conditions
 are met:
@@ -97,8 +97,8 @@ Weekday Sunrise 1 didn't run: it only runs when it's daytime, and right now that
 
 ### Test a routine
 
-**Routines > Test** replays what recently happened at home through a routine and shows what it
-would have done, without touching a device.
+Open a saved routine and select **Dry run**. Wrath replays recent activity against the saved
+version and shows what it would have done, without touching a device.
 
 ### Locks, garage doors and the alarm
 

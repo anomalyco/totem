@@ -556,29 +556,25 @@ impl RoutineSpec {
 
     /// Short action clause for routine rows and summaries (the whole cascade, comma-joined).
     pub fn action_summary(&self) -> String {
-        self.action_summary_in(crate::format::TempUnit::default())
+        self.action_summary_in(crate::format::TempUnit::default(), None)
     }
 
-    /// [`Self::action_summary`] with temperatures in `unit`.
-    pub fn action_summary_in(&self, unit: crate::format::TempUnit) -> String {
-        let mut parts: Vec<String> = self
-            .actions()
-            .iter()
-            .take(MAX_DESCRIBED_ACTIONS)
-            .enumerate()
-            .map(|(index, action)| {
-                let summary = action.summary_in(unit);
-                // "Turn on the porch light, then wait 5 min, then turn it off": one sentence.
-                if index == 0 {
-                    summary
-                } else {
-                    lowercase_first(&summary)
-                }
-            })
-            .collect();
-        let remaining = self.action_count().saturating_sub(MAX_DESCRIBED_ACTIONS);
-        if remaining > 0 {
-            parts.push(format!("{remaining} more"));
+    /// Group only consecutive identical commands to distinct devices in one room. The
+    /// editable steps and the full preview always retain their individual targets.
+    pub fn action_summary_in(&self, unit: crate::format::TempUnit, home: Option<&dyn crate::Home>) -> String {
+        let actions = self.actions();
+        let mut remaining = actions.as_slice();
+        let mut parts = Vec::new();
+        while let Some(first) = remaining.first() {
+            if parts.len() == MAX_DESCRIBED_ACTIONS {
+                let count = remaining.len();
+                parts.push(format!("{count} more {}", if count == 1 { "action" } else { "actions" }));
+                break;
+            }
+            let (summary, count) = group_actions(remaining, home, unit)
+                .unwrap_or_else(|| (first.summary_in(unit), 1));
+            parts.push(if parts.is_empty() { summary } else { lowercase_first(&summary) });
+            remaining = &remaining[count..];
         }
         parts.join(", then ")
     }
@@ -660,3 +656,81 @@ pub fn lowercase_first_word(sentence: &str) -> String {
     }
 }
 
+
+/// Look up the actual room, including explicit moves out of a suggested room. Never guess
+/// from a shared word in the names of the targets.
+fn group_actions(
+    actions: &[RoutineAction],
+    home: Option<&dyn crate::Home>,
+    unit: crate::format::TempUnit,
+) -> Option<(String, usize)> {
+    let first = actions.first()?;
+    if actions.len() < 2 || !first.kind.is_device() {
+        return None;
+    }
+    let room_of = |path: &str| {
+        if let Some(home) = home
+            && let Some(thing) = home.things().iter().find(|thing| thing.primary_path == path)
+        {
+            return crate::rooms::room_of(thing, home.layout());
+        }
+        crate::rooms::suggested_room(None, path)
+    };
+    let path = first.target_path.as_deref()?;
+    let room = room_of(path)?;
+    let mut seen = std::collections::BTreeSet::from([path]);
+    for action in &actions[1..] {
+        let Some(path) = action.target_path.as_deref() else { break };
+        if action.kind != first.kind || action.request != first.request
+            || action.turn_on != first.turn_on
+            || (first.turn_on && action.brightness_pct != first.brightness_pct)
+            || room_of(path).as_ref() != Some(&room) || !seen.insert(path)
+        {
+            break;
+        }
+    }
+    let count = seen.len();
+    if count < 2 {
+        return None;
+    }
+    let noun = match first.kind {
+        ActionKind::Light => "lights",
+        ActionKind::Lock => "locks",
+        ActionKind::Cover => "covers",
+        ActionKind::Device => match crate::names::device_family(&first.request.as_ref()?.schema) {
+            "switch" | "brightness" | "color" | "color_temp" => "lights",
+            "outlet" => "outlets",
+            "fan" => "fans",
+            "thermostat" => "thermostats",
+            _ => "devices",
+        },
+        _ => return None,
+    };
+    let mut grouped = first.clone();
+    grouped.target = format!("{count} {noun} in {room}");
+    Some((grouped.summary_in(unit), count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_room_actions_collapse_without_crossing_waits_rooms_or_repeated_targets() {
+        let off = |room: &str, n| {
+            let mut a = RoutineAction::at_path(ActionKind::Light, format!("Lamp {n}"), format!("/home/{room}/lamp-{n}"));
+            a.turn_on = false;
+            a
+        };
+        let mut spec = RoutineSpec::default();
+        let mut steps: Vec<_> = (1..=6).map(|n| off("outside", n)).collect();
+        spec.set_actions(steps.clone());
+        assert_eq!(spec.action_summary(), "Turn off 6 lights in Outside");
+        assert_eq!(spec.action_count(), 6);
+        steps.extend([RoutineAction::wait(60), off("hall", 1), off("hall", 1)]);
+        spec.set_actions(steps);
+        assert_eq!(spec.action_summary(), "Turn off 6 lights in Outside, then wait 1 min, then turn off Lamp 1, then 1 more action");
+        spec.set_actions(vec![off("hall", 1), off("outside", 2)]);
+        assert_eq!(spec.action_summary(), "Turn off Lamp 1, then turn off Lamp 2");
+    }
+}

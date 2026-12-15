@@ -50,8 +50,8 @@ fn flow(id: &str, name: &str) -> Value {
     })
 }
 
-fn last_run<'a>(s: &'a State, id: &str) -> Option<&'a str> {
-    s.flows.iter().find(|f| f.id == id).and_then(|f| f.last_run.as_deref())
+fn last_run(s: &State, id: &str) -> Option<String> {
+    s.flows.iter().find(|f| f.id == id).and_then(|f| f.last_run.as_ref()).map(|run| run.words(s.clock_ms))
 }
 
 #[test]
@@ -74,9 +74,14 @@ fn a_routines_last_run_is_listed_in_the_hubs_words() {
             }),
         ),
     );
-    assert_eq!(last_run(&s, "flow-porch"), Some("Ran."));
-    assert_eq!(last_run(&s, "flow-arm"), Some("Didn't finish: no one allowed the change to Panel in time."));
-    assert_eq!(last_run(&s, "flow-new"), None, "a routine that never ran says nothing");
+    s.clock_ms = crate::approval_words::timestamp_ms("2026-12-06T02:18:52Z").unwrap();
+    assert_eq!(last_run(&s, "flow-porch").as_deref(), Some("Last ran just now"));
+    s.clock_ms += 240_000;
+    assert_eq!(last_run(&s, "flow-porch").as_deref(), Some("Last ran 4m ago"));
+    s.clock_ms += 7_200_000;
+    assert_eq!(last_run(&s, "flow-porch").as_deref(), Some("Last ran 2h ago"));
+    assert_eq!(last_run(&s, "flow-arm").as_deref(), Some("Didn't finish: no one allowed the change to Panel in time."));
+    assert_eq!(last_run(&s, "flow-new").as_deref(), None, "a routine that never ran says nothing");
 
     // The hub tells a run that did not go as planned as it happens.
     let _ = update(
@@ -89,7 +94,7 @@ fn a_routines_last_run_is_listed_in_the_hubs_words() {
                     "summary": "Missed: the hub was not running at 7:00 AM.", "at": "2026-12-06T02:20:00Z" }),
         ),
     );
-    assert_eq!(last_run(&s, "flow-porch"), Some("Missed: the hub was not running at 7:00 AM."));
+    assert_eq!(last_run(&s, "flow-porch").as_deref(), Some("Missed: the hub was not running at 7:00 AM."));
 
     // Opening Routines asks the hub again, so a run since then is there.
     let effects = update(&mut s, Msg::SelectSection(Section::Routines));
@@ -161,7 +166,7 @@ fn a_screen_reader_hears_a_routines_last_run_with_what_it_does() {
     let mut s = State { section: Section::Routines, ..State::default() };
     let id = s.flows[0].id.clone();
     let name = s.flows[0].name.clone();
-    s.flows[0].last_run = Some("Didn't finish: no one allowed the change to Front Lock in time.".to_owned());
+    s.flows[0].last_run = Some(crate::state::LastRun::Message("Didn't finish: no one allowed the change to Front Lock in time.".to_owned()));
     let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
     rt.frame(0.0);
     let nodes: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
