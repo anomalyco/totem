@@ -85,7 +85,7 @@ pub fn condition_sources(state: &State) -> Vec<ConditionSource> {
                 states.push(cond("presence@1", "home", serde_json::json!(false)));
             }
             let people = !states.is_empty();
-            if !people && (!is_home_thing(thing) || is_namespace_noise(&thing.primary_path)) {
+            if !people && !has("weather@1") && (!is_home_thing(thing) || is_namespace_noise(&thing.primary_path)) {
                 return None;
             }
             if has("lock@1") {
@@ -106,9 +106,9 @@ pub fn condition_sources(state: &State) -> Vec<ConditionSource> {
                     break;
                 }
             }
-            if has("temperature@1") {
-                states.push(cond("temperature@1", "celsius", serde_json::json!({ "op": "gt", "threshold": 25.0 })));
-                states.push(cond("temperature@1", "celsius", serde_json::json!({ "op": "lt", "threshold": 18.0 })));
+            for schema in ["temperature@1", "weather@1"].into_iter().filter(|schema| has(schema)) {
+                states.push(cond(schema, "celsius", serde_json::json!({ "op": "gt", "threshold": 25.0 })));
+                states.push(cond(schema, "celsius", serde_json::json!({ "op": "lt", "threshold": 18.0 })));
             }
             if states.is_empty() {
                 return None;

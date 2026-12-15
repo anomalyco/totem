@@ -1218,10 +1218,10 @@ fn condition_words(condition: &Value, devices: &[Device], unit: TempUnit) -> Str
                 (Some("field_equals"), "state", Some(Value::String(s))) if s == "home" => {
                     format!("{name} is home")
                 }
-                (Some("greater_than"), "celsius", _) => {
+                (Some("greater_than"), "celsius" | "temperature_c", _) => {
                     format!("{name} is above {}", temp(threshold.unwrap_or_default(), unit))
                 }
-                (Some("less_than"), "celsius", _) => {
+                (Some("less_than"), "celsius" | "temperature_c", _) => {
                     format!("{name} is below {}", temp(threshold.unwrap_or_default(), unit))
                 }
                 (Some("field_equals"), pointer, Some(value)) if !pointer.is_empty() => {

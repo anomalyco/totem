@@ -787,6 +787,16 @@ mod tests {
     }
 
     #[test]
+    fn status_endpoints_are_not_devices_but_real_capabilities_win() {
+        let status = |schemas: &[&str]| record("/appletv/status", schemas, &[], None);
+        assert!(!is_device(&status(&["appletv.status@1", "name@1", "availability@1"])));
+        assert!(!is_device(&status(&["health@1", "adapter.health@1", "availability@1"])));
+        assert!(is_device(&status(&["appletv.status@1", "media_player@1"])));
+        assert!(is_device(&record("/home/hall/status", &["availability@1"], &["switch@1"], None)));
+        assert!(is_device(&record("/home/hall/panel", &["panel.status@1"], &[], None)));
+    }
+
+    #[test]
     fn the_sun_reports_where_it_is() {
         let sun = record("/astronomy/sun", &["sun@1", "sun.transition@1"], &[], None);
         let up = device(

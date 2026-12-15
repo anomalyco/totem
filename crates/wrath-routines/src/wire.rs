@@ -234,7 +234,8 @@ fn state_predicate(schema: &str, field: &str, value: &Value) -> Option<Value> {
         }),
         ("celsius", Value::Object(obj)) => {
             let threshold = obj.get("threshold")?.as_f64()?;
-            Some(compare("celsius", obj.get("op")?.as_str()?, threshold))
+            let pointer = if schema == "weather@1" { "temperature_c" } else { "celsius" };
+            Some(compare(pointer, obj.get("op")?.as_str()?, threshold))
         }
         ("level", Value::Object(obj)) => {
             let threshold = obj.get("threshold")?.as_f64()? / 100.0;
@@ -320,7 +321,7 @@ fn condition_from_value(value: &Value) -> Option<RoutineCondition> {
                     let pointer = predicate.get("pointer")?.as_str()?;
                     let threshold = predicate.get("threshold")?.as_f64()?;
                     let (field, shown) = match pointer {
-                        "celsius" => ("celsius", threshold),
+                        "celsius" | "temperature_c" => ("celsius", threshold),
                         "level" => ("level", (threshold * 100.0).round()),
                         "value" => ("value", threshold),
                         _ => return None,

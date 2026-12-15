@@ -139,6 +139,7 @@ pub fn stateless_button<'a>(schemas: impl Iterator<Item = &'a str>) -> bool {
 /// Scenes are recalled separately. A device that also offers a scene stays a device.
 pub fn listed_device<'a>(path: &str, schemas: impl Iterator<Item = &'a str>) -> bool {
     let path = path.to_ascii_lowercase();
+    let status_path = path.ends_with("/status");
     let mut scene = false;
     let mut metadata = false;
     let hardware = schemas.map(device_family).any(|family| {
@@ -146,6 +147,9 @@ pub fn listed_device<'a>(path: &str, schemas: impl Iterator<Item = &'a str>) -> 
             "adapter.health" | "adapter.error" | "clock.tick" | "state" | "command" => {}
             "name" | "availability" | "identify" => metadata = true,
             "scene" => scene = true,
+            // Status endpoints describe the integration, unless the same Thing also
+            // advertises a device capability (for example a switch named Status).
+            other if status_path && matches!(other.rsplit('.').next(), Some("status" | "health" | "availability")) => {}
             _ => return true,
         }
         false
@@ -156,7 +160,7 @@ pub fn listed_device<'a>(path: &str, schemas: impl Iterator<Item = &'a str>) -> 
             | "vault" | "recorder" | "flow" | "flows" | "principals" | "net" | "internal"
             | "diagnostics" | "backup" | "update" | "updates" | "automation" | "automations"))
         // A lone metadata report can still update a device in the live directory.
-        && (hardware || (metadata && !scene))
+        && (hardware || (metadata && !scene && !status_path))
 }
 
 /// Display labels in listing order. Channel numbers, inherited parent labels and
@@ -226,7 +230,17 @@ pub fn normalize_brightness_unit(raw: f64) -> f64 {
     }
 }
 
+/// Read-only context belongs to the whole home, not to an assignable room. It remains
+/// in the device directory for routines that check the sun or forecast.
+pub fn home_context(thing: &ThingRecord) -> bool {
+    thing.schemas_accepted.is_empty()
+        && thing.schemas_emitted.iter().any(|s| matches!(s.as_str(), "sun@1" | "weather@1"))
+}
+
 pub fn is_home_thing(thing: &ThingRecord) -> bool {
+    if home_context(thing) {
+        return false;
+    }
     // Home also supports generic state-only rows from older integrations.
     let schemas = thing.schemas_emitted.iter().chain(&thing.schemas_accepted);
     if !listed_device(&thing.primary_path, schemas.map(String::as_str))
