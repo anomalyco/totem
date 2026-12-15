@@ -127,9 +127,14 @@ fn phone_controls_have_room_for_a_finger() {
 fn phone_developer_rows_leave_room_for_identifiers() {
     use crate::state::{DevPanel, SystemTab};
 
-    for (panel, principal, detail) in [
-        (DevPanel::Parts, "/adapters/homekit-controller", "Local network only"),
-        (DevPanel::Grants, "/principals/home-agent", "/home/entry/front-lock"),
+    for (panel, fields) in [
+        (DevPanel::Parts, &["/adapters/homekit-controller", "Local network only"][..]),
+        (DevPanel::Paths, &[
+            paths::ALARM,
+            "security_system@1, alarm.event@1, security_system.request@1, alarm.control@1",
+            "/adapters/alarm",
+        ]),
+        (DevPanel::Grants, &["/principals/home-agent", "/home/entry/front-lock"]),
     ] {
         let mut s = demo();
         s.section = Section::System;
@@ -144,8 +149,10 @@ fn phone_developer_rows_leave_room_for_identifiers() {
             assert!(rect[2] >= 180.0 && rect[0] + rect[2] <= 376.0, "{label}: {rect:?}");
             rect
         };
-        let first = value(principal);
-        assert!(value(detail)[1] >= first[1] + first[3], "{detail} should follow {principal}");
+        for pair in fields.windows(2) {
+            let first = value(pair[0]);
+            assert!(value(pair[1])[1] >= first[1] + first[3], "{} should follow {}", pair[1], pair[0]);
+        }
     }
 }
 

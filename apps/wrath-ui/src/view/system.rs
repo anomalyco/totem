@@ -783,21 +783,19 @@ pub(super) fn hairline(k: &Kit, key: &str) -> El {
 }
 
 fn paths_table(s: &State, k: &Kit) -> El {
-    let header = row()
-        .w_full()
-        .h(34.0)
-        .px(18.0)
-        .center_y()
-        .gap(12.0)
-        .child(hdr_flex(k, "PATH", 1.1))
-        .child(hdr_flex(k, "SCHEMAS", 1.0))
-        .child(hdr_flex(k, "OWNER", 0.9));
-
-    let mut table = col()
-        .key("paths-table")
-        .w_full()
-        .child(header)
-        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden());
+    let mut table = col().key("paths-table").w_full();
+    if !k.narrow {
+        let header = row()
+            .w_full()
+            .h(34.0)
+            .px(18.0)
+            .center_y()
+            .gap(12.0)
+            .child(hdr_flex(k, "PATH", 1.1))
+            .child(hdr_flex(k, "SCHEMAS", 1.0))
+            .child(hdr_flex(k, "OWNER", 0.9));
+        table = table.child(header).child(hairline(k, "paths-header-sep"));
+    }
 
     for (idx, thing) in s.things.iter().enumerate() {
         let mut schemas: Vec<&str> = Vec::new();
@@ -810,9 +808,15 @@ fn paths_table(s: &State, k: &Kit) -> El {
                 schemas.push(sc.as_str());
             }
         }
-        table = table.child(
+        let schemas = schemas.join(", ");
+        let owner = thing.owner.as_deref().unwrap_or("Not reported");
+        let path = if k.narrow {
+            col().w_full().px(18.0).py(12.0).gap(6.0)
+                .child(developer_field(k, "Path", &thing.primary_path))
+                .child(developer_field(k, "Schemas", &schemas))
+                .child(developer_field(k, "Owner", owner))
+        } else {
             row()
-                .key(format!("sys-path-{}", thing.thing_id.id))
                 .w_full()
                 .h(42.0)
                 .px(18.0)
@@ -828,7 +832,7 @@ fn paths_table(s: &State, k: &Kit) -> El {
                         .shrink(),
                 )
                 .child(
-                    text(schemas.join(", "))
+                    text(schemas)
                         .font(ty_mono())
                         .color(k.c.text_muted)
                         .grow(1.0)
@@ -837,23 +841,18 @@ fn paths_table(s: &State, k: &Kit) -> El {
                         .shrink(),
                 )
                 .child(
-                    text(thing.owner.as_deref().unwrap_or("Not reported"))
+                    text(owner)
                         .font(ty_mono())
                         .color(k.c.text_muted)
                         .grow(0.9)
                         .min_w(0.0)
                         .truncate()
                         .shrink(),
-                ),
-        );
+                )
+        };
+        table = table.child(path.key(format!("sys-path-{}", thing.thing_id.id)));
         if idx + 1 < s.things.len() {
-            table = table.child(
-                el().key(format!("sys-path-sep-{}", thing.thing_id.id))
-                    .w_full()
-                    .h(1.0)
-                    .fill(k.c.border_muted)
-                    .a11y_hidden(),
-            );
+            table = table.child(hairline(k, &format!("sys-path-sep-{}", thing.thing_id.id)));
         }
     }
     table
