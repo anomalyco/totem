@@ -35,6 +35,9 @@ fn expand(s: &mut State, path: &str) {
     dev(s, DeviceMsg::ToggleExpanded(path.to_owned()));
 }
 
+const GARAGE: &str = "/home/garage/main-door";
+const OBSTRUCTED: &str = "devices-narrow-obstructed-dark";
+
 fn arm_away(s: &mut State) {
     dev(
         s,
@@ -141,6 +144,13 @@ pub const SCENES: &[DeviceScene] = &[
     }),
     ("devices-narrow-grid-dark", true, (420, 800), |s| home(s, true, HomeLayout::Grid, None)),
     ("devices-narrow-list-light", false, (420, 800), |s| home(s, false, HomeLayout::List, None)),
+    (OBSTRUCTED, true, (390, 844), |s| {
+        home(s, true, HomeLayout::List, Some("Garage"));
+        s.values.insert(
+            (GARAGE.to_owned(), "cover@1".to_owned()),
+            json!({ "state": "closing", "position": 0.5, "obstruction": true }),
+        );
+    }),
     ("devices-narrow-keypad-dark", true, (420, 800), |s| hallway_keypad(s, true)),
     ("devices-narrow-den-light", false, (420, 800), |s| den(s, false)),
     ("devices-narrow-bedroom-dark", true, (420, 800), |s| bedroom(s, true)),
@@ -173,6 +183,22 @@ mod tests {
                     .find(|e| e.key.as_deref() == Some(key))
                     .map(|e| e.rect)
             };
+            if *name == OBSTRUCTED {
+                let rect = |key: &str| rect_of(&format!("{key}-{GARAGE}")).expect("garage control");
+                let slot = rect("device-slot");
+                let subtitle = rect("device-subtitle");
+                assert!(slot[1] >= subtitle[1] + subtitle[3], "controls must sit below the status");
+                let mut right = slot[0];
+                for key in ["cover-control-badge", "cover-btn-open", "cover-btn-close"] {
+                    let [x, y, width, height] = rect(key);
+                    assert!(width >= 60.0 && y + height <= h, "{key} must be visible");
+                    assert!(
+                        x >= right - 0.5 && x + width <= slot[0] + slot[2] + 0.5,
+                        "{key} overlaps or clips: x={x}, width={width}, slot={slot:?}"
+                    );
+                    right = x + width;
+                }
+            }
             for e in &elements {
                 let Some(key) = e.key.as_deref() else { continue };
                 if !matches!(e.role, "button" | "radio" | "slider" | "group" | "radiogroup") {

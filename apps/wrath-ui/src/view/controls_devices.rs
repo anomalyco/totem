@@ -18,7 +18,7 @@ use crate::devices::ui::{DeviceMsg, Setpoint};
 use crate::protocol::ThingRecord;
 use crate::state::{Msg, State, dispatch};
 use crate::view::controls::{
-    CoverBadgeTone, PILL_HEIGHT, cover_status_badge_keyed, pill_action_button_compact,
+    CoverBadgeTone, cover_status_badge_keyed, pill_action_button_compact,
 };
 
 /// Numbers people read at a glance: tabular figures so digits never shift as they change.
@@ -103,14 +103,15 @@ fn icon_button(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
+    let size = k.target_size(30.0);
     let mut b = el()
         .key(key)
         .role("button")
         .label(label)
         .disabled(disabled)
         .focusable(!disabled)
-        .size(30.0, 30.0)
-        .radius(15.0)
+        .size(size, size)
+        .radius(size / 2.0)
         .center()
         .fill(if dark { k.c.layer_02 } else { k.c.white })
         .border(1.0, k.c.border_base)
@@ -142,6 +143,8 @@ fn stepper(
 ) -> El {
     let track_bg = if dark { k.c.layer_02 } else { k.c.layer_03 };
     let cap_bg = if dark { k.c.layer_03 } else { k.c.white };
+    let size = k.target_size(STEP_CAP);
+    let height = size + 4.0;
     let cap = |suffix: &str, label: String, glyph: &'static Icon| {
         let mut c = el()
             .key(format!("{key}-{suffix}"))
@@ -149,8 +152,8 @@ fn stepper(
             .label(label)
             .disabled(disabled)
             .focusable(!disabled)
-            .size(STEP_CAP, STEP_CAP)
-            .radius(STEP_CAP / 2.0)
+            .size(size, size)
+            .radius(size / 2.0)
             .center()
             .fill(cap_bg)
             .border(1.0, k.c.border_muted)
@@ -176,12 +179,12 @@ fn stepper(
         .key(key.clone())
         .role("group")
         .label(format!("{noun} {value}"))
-        .w(width)
-        .h(PILL_HEIGHT - 4.0)
+        .w(width + 2.0 * (size - STEP_CAP))
+        .h(height)
         .px(2.0)
         .center_y()
         .justify_between()
-        .radius((PILL_HEIGHT - 4.0) / 2.0)
+        .radius(height / 2.0)
         .fill(track_bg)
         .border(1.0, k.c.border_base)
         .child(dec)
@@ -198,15 +201,17 @@ fn stepper(
 
 /// A row of mutually exclusive choices; the active one is filled.
 fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>) -> El {
+    let size = k.target_size(24.0);
+    let group = if k.narrow { row().flex_wrap() } else { row() };
     options.into_iter().fold(
-        row()
+        group
             .key(key.clone())
             .role("radiogroup")
             .label(label)
             .center_y()
             .gap(2.0)
             .padding(2.0)
-            .radius(14.0)
+            .radius(size / 2.0 + 2.0)
             .fill(k.c.layer_01)
             .border(1.0, k.c.border_muted),
         |r, seg| {
@@ -217,10 +222,11 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>) -> El {
                 .checked(seg.active)
                 .disabled(seg.disabled)
                 .focusable(!seg.disabled)
-                .h(24.0)
-                .px(8.0)
+                .h(size)
+                .min_w(size)
+                .px(if k.narrow { 6.0 } else { 8.0 })
                 .center()
-                .radius(12.0)
+                .radius(size / 2.0)
                 .fill(if seg.active { k.c.layer_03 } else { Color::TRANSPARENT })
                 .hover(if seg.active { Color::TRANSPARENT } else { k.c.hover })
                 .child(
@@ -885,7 +891,11 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
                 body = body.child(labeled(k, "White", segmented(k, format!("light-white-{path}"), &format!("{name} white"), opts)));
             }
             if l.supports_color {
+                let size = k.target_size(22.0);
                 let mut swatches = row().key(format!("light-colors-{path}")).role("radiogroup").label(format!("{name} colour")).gap(8.0).flex_wrap();
+                if k.narrow {
+                    swatches = swatches.w_full();
+                }
                 for (label, hue, scale) in SWATCHES {
                     let active = l.color.is_some_and(|(h, sat)| sat >= 0.05 && crate::devices::model::color_name(h, sat) == label);
                     let mut sw = el()
@@ -894,10 +904,15 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
                         .label(label)
                         .checked(active)
                         .focusable(!busy)
-                        .size(22.0, 22.0)
-                        .radius(11.0)
-                        .fill(rune_theme_opencode::scale(scale, false, 9))
-                        .border(if active { 2.0 } else { 1.0 }, if active { k.c.text_base } else { k.c.border_muted });
+                        .size(size, size)
+                        .center()
+                        .child(
+                            el().size(22.0, 22.0)
+                                .radius(11.0)
+                                .fill(rune_theme_opencode::scale(scale, false, 9))
+                                .border(if active { 2.0 } else { 1.0 }, if active { k.c.text_base } else { k.c.border_muted })
+                                .a11y_hidden(),
+                        );
                     if !busy {
                         sw = sw.on_press_tx(send(path, DeviceAction::SetColor { hue, saturation: 1.0 }));
                     }

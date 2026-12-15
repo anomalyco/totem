@@ -14,10 +14,10 @@ use crate::state::{
     HomeLayout, Msg, PendingApproval, Section, State, dispatch,
 };
 use crate::view::controls::{
-    CoverBadgeTone, cover_position_pill, cover_status_badge_keyed, dimmer_pill,
+    CoverBadgeTone, PILL_HEIGHT, cover_position_pill, cover_status_badge_keyed, dimmer_pill,
     pill_action_button, pill_action_button_compact, thermostat_pill,
 };
-use crate::devices::model::{DeviceKind, Presence, Tone};
+use crate::devices::model::{CoverOffer, DeviceKind, Presence, Tone};
 use crate::view::controls_devices;
 use crate::view::{
     Kit, error_banner, signal_danger, signal_warn, ty_device_title, ty_mono_strong,
@@ -49,6 +49,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         && named_rooms > 1
         && window_w >= ONE_COLUMN_WIDTH;
 
+    let tab_size = k.target_size(24.0);
     let layout_toggle = HomeLayout::ALL.into_iter().fold(
         row()
             .key("home-layout-toggle")
@@ -57,7 +58,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
             .center_y()
             .gap(2.0)
             .padding(2.0)
-            .radius(14.0)
+            .radius(tab_size / 2.0 + 2.0)
             .fill(k.c.layer_01)
             .border(1.0, k.c.border_muted),
         |r, mode| {
@@ -68,10 +69,10 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
                     .label(mode.label())
                     .checked(active)
                     .focusable(true)
-                    .h(24.0)
+                    .h(tab_size)
                     .px(11.0)
                     .center()
-                    .radius(12.0)
+                    .radius(tab_size / 2.0)
                     .fill(if active {
                         k.c.layer_03
                     } else {
@@ -559,6 +560,7 @@ fn device_row(
     {
         let open = s.devices.expanded.contains(path.as_str());
         let toggle_path = path.clone();
+        let size = k.target_size(22.0);
         title = title.child(
             el().key(format!("device-more-{path}"))
                 .role("button")
@@ -573,8 +575,8 @@ fn device_row(
                 ))
                 .checked(open)
                 .focusable(true)
-                .size(22.0, 22.0)
-                .radius(11.0)
+                .size(size, size)
+                .radius(size / 2.0)
                 .center()
                 .hover(k.c.hover)
                 .press(k.c.pressed)
@@ -602,46 +604,43 @@ fn device_row(
         );
     }
 
+    // Reserve a full line for a door on phones. Its actions stay in place when a fault
+    // adds a second button alongside the status badge.
+    let stacked = k.narrow && view.kind == DeviceKind::GarageDoor;
+    let (main, info, slot) = if stacked {
+        (col().gap(8.0), col().w_full(), row().w_full())
+    } else {
+        (
+            row().center_y().justify_between().gap(14.0),
+            col().grow(1.0).min_w(0.0),
+            row().w(control_slot_w).max_w(control_slot_w).min_w(0.0).clip_rounded(0.0),
+        )
+    };
+    let info = info.gap(2.0).child(title).children(subtitle.map(|sub| {
+        text(sub)
+            .key(format!("device-subtitle-{path}"))
+            .font(k.ty.text_xsmall.features("'tnum' 1"))
+            .color(controls_devices::tone_color(k, dark, subtitle_tone))
+            .truncate()
+            .shrink()
+    }));
+    let slot = slot
+        .key(format!("device-slot-{path}"))
+        .center_y()
+        .justify_end()
+        .child(control);
+
     col()
         .key(format!("device-row-{path}"))
         .w_full()
         .child(
-            row()
-                .key(format!("device-row-main-{path}"))
+            main.key(format!("device-row-main-{path}"))
                 .w_full()
                 .min_h(58.0)
                 .px(16.0)
                 .py(11.0)
-                .center_y()
-                .justify_between()
-                .gap(14.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(title)
-                        .children(subtitle.map(|sub| {
-                            text(sub)
-                                .key(format!("device-subtitle-{path}"))
-                                .font(k.ty.text_xsmall.features("'tnum' 1"))
-                                .color(controls_devices::tone_color(k, dark, subtitle_tone))
-                                .truncate()
-                                .shrink()
-                        })),
-                )
-                // Strict uniform control slot so every slider, stepper, button, toggle, and readout shares one spine.
-                .child(inert(
-                    row()
-                        .key(format!("device-slot-{path}"))
-                        .w(control_slot_w)
-                        .max_w(control_slot_w)
-                        .min_w(0.0)
-                        .clip_rounded(0.0)
-                        .center_y()
-                        .justify_end()
-                        .child(control),
-                )),
+                .child(info)
+                .child(inert(slot)),
         )
         .children(confirm.map(inert))
         .children(strips.into_iter().map(inert))
@@ -793,7 +792,7 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
             .or(base_pos);
         if accepts_schema(thing, "cover") {
             // The adapter's own state words win over the position: a door that is closing is not
-            // "Open · 50%", and an obstruction or a fault is never a position at all.
+            // "Open, 50%", and an obstruction or a fault is never a position at all.
             return CoverLive::read(s, path).subtitle(pos);
         }
         return match (state, pos) {
@@ -1042,7 +1041,7 @@ fn project_consumer_control(
         return cover_position_pill(k, dark, path, name, pos, slot_w);
     }
 
-    // 5. Garage door (`cover@1`): one live status badge and ONE clean action button. Pressing it
+    // 5. Garage door (`cover@1`): a live status and one or two actions. A press
     //    only arms the inline two-step confirmation beneath the row; nothing is sent, and no
     //    slider thumb moves to a position the door has not reached.
     if accepts_schema(thing, "cover") {
@@ -1120,7 +1119,7 @@ fn project_consumer_control(
         .truncate()
 }
 
-/// Binary garage-door control: a live status badge and one crisp `Open` / `Close` button.
+/// Binary garage-door control: a live status and the available actions.
 ///
 /// `cover@1` is `SafetyClass::Critical`, so the button never actuates anything itself. It arms
 /// the inline confirm strip beneath the row, exactly like the lock control, and the door only
@@ -1128,8 +1127,8 @@ fn project_consumer_control(
 ///
 /// A door that stopped part way, reported an obstruction or a fault, or is somewhere unknown
 /// offers both `Open` and `Close`, so it can always be closed from the app. So does one whose
-/// last command failed, once nothing is in flight. The badge then
-/// makes room: the row's subtitle already says what is wrong.
+/// last command failed, once nothing is in flight. In a fixed desktop slot
+/// the subtitle carries the status to leave space for both buttons.
 fn cover_action_control(s: &State, k: &Kit, dark: bool, path: &str) -> El {
     let live = CoverLive::read(s, path);
     let (state, position) = cover_state_and_position(s, path);
@@ -1149,37 +1148,34 @@ fn cover_action_control(s: &State, k: &Kit, dark: bool, path: &str) -> El {
         pill_action_button(k, dark, key, label, None, true, pending, move |s: &mut State, tx| {
             dispatch(s, Msg::ArmCoverConfirm { path: path_arm.clone(), position: target }, tx);
         })
+        .min_h(k.target_size(PILL_HEIGHT))
     };
-    let (label, target) = match offer {
-        crate::devices::model::CoverOffer::Both => {
-            return row()
-                .key(format!("cover-action-{path}"))
-                .min_w(0.0)
-                .center_y()
-                .justify_end()
-                .gap(8.0)
-                .child(button(format!("cover-btn-open-{path}"), "Open", 1.0))
-                .child(button(format!("cover-btn-close-{path}"), "Close", 0.0));
-        }
-        crate::devices::model::CoverOffer::Close => ("Close", 0.0_f32),
-        crate::devices::model::CoverOffer::Open => ("Open", 1.0_f32),
-    };
-    let (status, tone) = live.status_badge(position);
-
-    row()
+    let mut actions = row()
         .key(format!("cover-action-{path}"))
         .min_w(0.0)
         .center_y()
         .justify_end()
-        .gap(8.0)
-        .child(cover_status_badge_keyed(
+        .gap(8.0);
+    if k.narrow {
+        actions = actions.w_full().flex_wrap();
+    }
+    if k.narrow || offer != CoverOffer::Both {
+        let (status, tone) = live.status_badge(position);
+        actions = actions.child(cover_status_badge_keyed(
             k,
             dark,
             format!("cover-control-badge-{path}"),
             &status,
             tone,
-        ))
-        .child(button(format!("cover-btn-{path}"), label, target))
+        ));
+    }
+    match offer {
+        CoverOffer::Both => actions
+            .child(button(format!("cover-btn-open-{path}"), "Open", 1.0))
+            .child(button(format!("cover-btn-close-{path}"), "Close", 0.0)),
+        CoverOffer::Close => actions.child(button(format!("cover-btn-{path}"), "Close", 0.0)),
+        CoverOffer::Open => actions.child(button(format!("cover-btn-{path}"), "Open", 1.0)),
+    }
 }
 
 /// HomeKit-style second step for a lock change: says what will happen, then asks for one

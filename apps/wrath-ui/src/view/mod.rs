@@ -104,7 +104,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
     };
 
     if s.home_switcher_open {
-        build_home_switcher_dialog(s, k, dark, &mut overlays);
+        build_home_switcher_dialog(s, k, dark, window_w, &mut overlays);
     }
 
     if k.narrow {
@@ -371,6 +371,11 @@ impl Kit {
     fn page_gutter(&self) -> f32 {
         if self.narrow { NARROW_GUTTER } else { GUTTER }
     }
+
+    /// Keep compact controls easy to tap on a phone.
+    fn target_size(&self, desktop: f32) -> f32 {
+        if self.narrow { desktop.max(36.0) } else { desktop }
+    }
 }
 
 /// The section bar along the bottom of a narrow window: the rail's four sections.
@@ -506,7 +511,7 @@ fn demo_tag(k: &Kit) -> El {
         )
 }
 
-fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec<El>) {
+fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, overlays: &mut Vec<El>) {
     let mut list = col()
         .key("home-switcher-list")
         .w_full()
@@ -734,7 +739,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
     Dialog::new("home-switcher", "Switch home")
         .open(true)
         .fit()
-        .width(420.0)
+        .width((window_w - 32.0).min(420.0))
         .description("Choose a hub, or add another one.")
         .on_close(|s: &mut State| {
             let _ = crate::state::update(s, Msg::CloseHomeSwitcher);
@@ -913,7 +918,7 @@ fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
         .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
 }
 
-/// The header of a narrow window: the app bar (brand, Demo tag, theme), then the page title,
+/// The header of a narrow window: the app bar (brand, Demo tag, home, theme), then the page title,
 /// which opens the room list wherever lists follow the selected room.
 fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
     let app_bar = row()
@@ -939,6 +944,17 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
                 )
                 .children(k.demo.then(|| demo_tag(k))),
         )
+        .child(el().grow(1.0))
+        .child(
+            Button::new("Switch home")
+                .icon(&icons::CHEVRON_DOWN)
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::OpenHomeSwitcher, tx))
+                .build(k)
+                .h(40.0)
+                .key("home-switcher-btn"),
+        )
         .child(
             IconButton::new(&icons::APPEARANCE)
                 .label(if k.dark {
@@ -960,7 +976,7 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
             .label(format!("{title}. Choose a room"))
             .expanded(k.room_picker_open)
             .focusable(true)
-            .h(30.0)
+            .h(40.0)
             .px(8.0)
             .ml(-8.0)
             .min_w(0.0)
