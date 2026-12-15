@@ -87,6 +87,69 @@ fn render_scene(name: &str) -> rune::Runtime<State> {
 }
 
 #[test]
+fn a_phone_can_switch_homes_from_the_header() {
+    let mut rt = render_scene("narrow-home-dark");
+    let (x, y) = rt.find("home-switcher-btn").expect("switch home in the header");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.home_switcher_open);
+    for key in ["home-switcher-body", "home-switcher-add-btn", "home-switcher-connect"] {
+        let [x, _, width, _] = rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
+        assert!(width > 0.0 && x >= 16.0 && x + width <= 374.0, "{key}: x={x}, width={width}");
+    }
+}
+
+#[test]
+fn phone_controls_have_room_for_a_finger() {
+    for (scene, keys) in [
+        ("devices-narrow-den-light", &[
+            "device-more-/home/den/floor-lamp",
+            "light-white-/home/den/floor-lamp-daylight",
+            "light-color-purple-/home/den/floor-lamp",
+        ][..]),
+        ("devices-narrow-bedroom-dark", &["fan-speed-/home/bedroom/ceiling-fan-off"]),
+        ("routine-sunrise-thermostat-dark", &["builder-trigger-Sunrise", "routine-sunset-steps-inc"]),
+        ("scenes-update-confirm-dark", &["scene-entry-toggle-0"]),
+    ] {
+        let mut rt = render_scene(scene);
+        rt.set_viewport((390.0, 844.0), 2.0);
+        rt.frame(2.0 / 60.0);
+        rt.frame(3.0 / 60.0);
+        for key in keys {
+            let [x, _, w, h] = rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
+            assert!(w >= 36.0 && h >= 36.0 && x >= 14.0 && x + w <= 376.0, "{key}: x={x}, size={w}x{h}");
+        }
+    }
+}
+
+#[test]
+fn phone_developer_rows_leave_room_for_identifiers() {
+    use crate::state::{DevPanel, SystemTab};
+
+    for (panel, principal, detail) in [
+        (DevPanel::Parts, "/adapters/homekit-controller", "Local network only"),
+        (DevPanel::Grants, "/principals/home-agent", "/home/entry/front-lock"),
+    ] {
+        let mut s = demo();
+        s.section = Section::System;
+        s.system_tab = SystemTab::Developer;
+        let _ = update(&mut s, Msg::ToggleDevPanel(panel));
+        let mut rt = rune::Runtime::new(s, crate::view::view, (390.0, 844.0), rune::Env::new(true, 2.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let value = |label: &str| {
+            let rect = elements.iter().find(|e| e.text.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label}")).rect;
+            assert!(rect[2] >= 180.0 && rect[0] + rect[2] <= 376.0, "{label}: {rect:?}");
+            rect
+        };
+        let first = value(principal);
+        assert!(value(detail)[1] >= first[1] + first[3], "{detail} should follow {principal}");
+    }
+}
+
+#[test]
 fn the_lock_confirm_scene_shows_the_confirm_on_screen() {
     // home-lock-confirm-dark showed Home with the lock's confirm below the fold.
     let rt = render_scene("home-lock-confirm-dark");
@@ -180,6 +243,24 @@ fn no_scene_shows_the_hubs_internal_words() {
     found.sort();
     found.dedup();
     assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn phone_scene_actions_fit_below_their_descriptions() {
+    let rt = render_scene("narrow-scenes-dark");
+    assert_eq!(rt.state.scene_activate_armed.as_deref(), Some("scene-away"));
+    let rect = |key: &str| rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
+    let nav = rect("bottom-nav");
+    for (info, action) in [
+        ("scene-row-text-scene-movie-night", "scene-activate-scene-movie-night"),
+        ("scene-row-text-scene-away", "scene-activate-scene-away"),
+        ("integration-scene-name-/home/living/scenes/reading", "integration-activate-/home/living/scenes/reading"),
+    ] {
+        let description = rect(info);
+        let [x, y, w, h] = rect(action);
+        assert!(y >= description[1] + description[3], "{action} must follow {info}");
+        assert!(x >= 14.0 && x + w <= 376.0 && y + h <= nav[1] && h >= 36.0, "{action}: {:?}", rect(action));
+    }
 }
 
 #[test]
