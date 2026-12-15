@@ -16,6 +16,7 @@ use crate::view::{
 pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El>) -> El {
     // Five tabs fit a phone-width window only with tighter padding.
     let tab_px = if k.narrow { 9.0 } else { 12.0 };
+    let tab_size = k.target_size(24.0);
     let tabs = SystemTab::ALL.into_iter().fold(
         row()
             .key("settings-tabs")
@@ -23,7 +24,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
             .center_y()
             .gap(2.0)
             .padding(2.0)
-            .radius(14.0)
+            .radius(tab_size / 2.0 + 2.0)
             .fill(k.c.layer_01)
             .border(1.0, k.c.border_muted),
         |r, tab| {
@@ -34,10 +35,10 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
                     .label(tab.label())
                     .checked(active)
                     .focusable(true)
-                    .h(24.0)
+                    .h(tab_size)
                     .px(tab_px)
                     .center()
-                    .radius(12.0)
+                    .radius(tab_size / 2.0)
                     .fill(if active {
                         k.c.layer_03
                     } else {
@@ -545,37 +546,45 @@ fn dev_toggle(k: &Kit, panel: DevPanel, title: &str, count: usize, open: bool) -
         )
 }
 
-fn adapters_table(s: &State, k: &Kit) -> El {
-    let header = row()
+/// Narrow tables repeat the field name beside each value, leaving identifiers room to wrap.
+fn developer_field(k: &Kit, label: &str, value: &str) -> El {
+    row()
         .w_full()
-        .h(34.0)
-        .px(18.0)
-        .center_y()
-        .gap(12.0)
-        .child(hdr_cell(k, "PART", 160.0))
-        .child(hdr_flex(k, "PRINCIPAL", 1.1))
-        .child(hdr_flex(k, "SANDBOX", 1.0))
-        .child(
-            text("PATHS")
-                .w(60.0)
-                .font(ty_overline())
-                .color(k.c.text_muted)
-                .align(Align::End),
-        )
-        .child(
-            text("PERMISSIONS")
-                .w(96.0)
-                .font(ty_overline())
-                .color(k.c.text_muted)
-                .align(Align::End),
-        )
-        .child(el().w(13.0).a11y_hidden());
+        .items_start()
+        .gap(8.0)
+        .child(text(label).w(80.0).font(k.ty.text_xsmall).color(k.c.text_muted))
+        .child(text(value).grow(1.0).min_w(0.0).font(ty_mono()).color(k.c.text_base).wrap())
+}
 
-    let mut table = col()
-        .key("adapters-table")
-        .w_full()
-        .child(header)
-        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden());
+fn adapters_table(s: &State, k: &Kit) -> El {
+    let mut table = col().key("adapters-table").w_full();
+    if !k.narrow {
+        let header = row()
+            .w_full()
+            .h(34.0)
+            .px(18.0)
+            .center_y()
+            .gap(12.0)
+            .child(hdr_cell(k, "PART", 160.0))
+            .child(hdr_flex(k, "PRINCIPAL", 1.1))
+            .child(hdr_flex(k, "SANDBOX", 1.0))
+            .child(
+                text("PATHS")
+                    .w(60.0)
+                    .font(ty_overline())
+                    .color(k.c.text_muted)
+                    .align(Align::End),
+            )
+            .child(
+                text("PERMISSIONS")
+                    .w(96.0)
+                    .font(ty_overline())
+                    .color(k.c.text_muted)
+                    .align(Align::End),
+            )
+            .child(el().w(13.0).a11y_hidden());
+        table = table.child(header).child(hairline(k, "adapters-header-sep"));
+    }
 
     for (idx, ad) in s.adapters.iter().enumerate() {
         let expanded = s.expanded_adapters.contains(&ad.principal);
@@ -600,14 +609,13 @@ fn adapters_table(s: &State, k: &Kit) -> El {
 fn adapter_row(k: &Kit, ad: &AdapterSummary, expanded: bool) -> El {
     let principal = ad.principal.clone();
 
-    row()
+    let button = row()
         .key(format!("adapter-row-{}", ad.principal))
         .role("button")
         .label(format!("Inspect {}", ad.name))
         .expanded(expanded)
         .focusable(true)
         .w_full()
-        .h(46.0)
         .px(18.0)
         .center_y()
         .gap(12.0)
@@ -620,62 +628,74 @@ fn adapter_row(k: &Kit, ad: &AdapterSummary, expanded: bool) -> El {
         .press(k.c.pressed)
         .on_press_tx(move |s: &mut State, tx| {
             dispatch(s, Msg::ToggleAdapterExpanded(principal.clone()), tx);
-        })
-        .child(
-            text(&ad.name)
-                .w(160.0)
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .truncate(),
+        });
+    let button = if k.narrow {
+        button.py(12.0).child(
+            col().grow(1.0).min_w(0.0).gap(6.0)
+                .child(text(&ad.name).w_full().font(k.ty.ui_medium).color(k.c.text_base).wrap())
+                .child(developer_field(k, "Principal", &ad.principal))
+                .child(developer_field(k, "Sandbox", &ad.sandbox))
+                .child(developer_field(k, "Paths", &ad.mounted_paths.to_string()))
+                .child(developer_field(k, "Permissions", &ad.grants.to_string())),
         )
-        .child(
-            text(&ad.principal)
-                .font(ty_mono())
-                .color(k.c.text_muted)
-                .grow(1.1)
-                .min_w(0.0)
-                .truncate()
-                .shrink(),
-        )
-        .child(
-            text(&ad.sandbox)
-                .font(ty_mono())
-                .color(k.c.text_muted)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .shrink(),
-        )
-        .child(
-            text(ad.mounted_paths.to_string())
-                .w(60.0)
-                .font(ty_mono_strong())
-                .color(k.c.text_base)
-                .align(Align::End),
-        )
-        .child(
-            text(ad.grants.to_string())
-                .w(96.0)
-                .font(ty_mono_strong())
-                .color(k.c.text_muted)
-                .align(Align::End),
-        )
-        .child(
-            icon(
-                if expanded {
-                    &icons::CHEVRON_DOWN
-                } else {
-                    &icons::CHEVRON_RIGHT
-                },
-                13.0,
+    } else {
+        button.h(46.0)
+            .child(
+                text(&ad.name)
+                    .w(160.0)
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .truncate(),
             )
-            .color(if expanded {
-                k.c.icon_base
+            .child(
+                text(&ad.principal)
+                    .font(ty_mono())
+                    .color(k.c.text_muted)
+                    .grow(1.1)
+                    .min_w(0.0)
+                    .truncate()
+                    .shrink(),
+            )
+            .child(
+                text(&ad.sandbox)
+                    .font(ty_mono())
+                    .color(k.c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .shrink(),
+            )
+            .child(
+                text(ad.mounted_paths.to_string())
+                    .w(60.0)
+                    .font(ty_mono_strong())
+                    .color(k.c.text_base)
+                    .align(Align::End),
+            )
+            .child(
+                text(ad.grants.to_string())
+                    .w(96.0)
+                    .font(ty_mono_strong())
+                    .color(k.c.text_muted)
+                    .align(Align::End),
+            )
+    };
+    button.child(
+        icon(
+            if expanded {
+                &icons::CHEVRON_DOWN
             } else {
-                k.c.icon_faint
-            })
-            .a11y_hidden(),
+                &icons::CHEVRON_RIGHT
+            },
+            13.0,
         )
+        .color(if expanded {
+            k.c.icon_base
+        } else {
+            k.c.icon_faint
+        })
+        .a11y_hidden(),
+    )
 }
 
 /// Inspector panel under an expanded adapter row: the exact paths and schemas it owns.
@@ -840,28 +860,32 @@ fn paths_table(s: &State, k: &Kit) -> El {
 }
 
 fn grants_table(s: &State, k: &Kit) -> El {
-    let header = row()
-        .w_full()
-        .h(34.0)
-        .px(18.0)
-        .center_y()
-        .gap(12.0)
-        .child(hdr_flex(k, "PRINCIPAL", 1.0))
-        .child(hdr_cell(k, "ACTION", 80.0))
-        .child(hdr_flex(k, "TARGET", 1.1))
-        .child(hdr_cell(k, "SCHEMA", 110.0))
-        .child(hdr_cell(k, "EFFECT", 72.0));
-
-    let mut table = col()
-        .key("grants-table")
-        .w_full()
-        .child(header)
-        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden());
+    let mut table = col().key("grants-table").w_full();
+    if !k.narrow {
+        let header = row()
+            .w_full()
+            .h(34.0)
+            .px(18.0)
+            .center_y()
+            .gap(12.0)
+            .child(hdr_flex(k, "PRINCIPAL", 1.0))
+            .child(hdr_cell(k, "ACTION", 80.0))
+            .child(hdr_flex(k, "TARGET", 1.1))
+            .child(hdr_cell(k, "SCHEMA", 110.0))
+            .child(hdr_cell(k, "EFFECT", 72.0));
+        table = table.child(header).child(hairline(k, "grants-header-sep"));
+    }
 
     for (idx, g) in s.grants.iter().enumerate() {
-        table = table.child(
+        let grant = if k.narrow {
+            col().w_full().px(18.0).py(12.0).gap(6.0)
+                .child(developer_field(k, "Principal", &g.principal))
+                .child(developer_field(k, "Action", &g.action))
+                .child(developer_field(k, "Target", &g.target.display()))
+                .child(developer_field(k, "Schema", g.schema.display()))
+                .child(developer_field(k, "Effect", g.effect.label()))
+        } else {
             row()
-                .key(format!("sys-grant-{}", g.id))
                 .w_full()
                 .h(42.0)
                 .px(18.0)
@@ -903,8 +927,9 @@ fn grants_table(s: &State, k: &Kit) -> El {
                         .w(72.0)
                         .font(ty_mono_strong())
                         .color(k.c.text_base),
-                ),
-        );
+                )
+        };
+        table = table.child(grant.key(format!("sys-grant-{}", g.id)));
         if idx + 1 < s.grants.len() {
             table = table.child(
                 el().key(format!("sys-grant-sep-{}", g.id))
