@@ -49,7 +49,7 @@ impl Health {
     pub fn label(self) -> &'static str {
         match self {
             Self::Starting => "Starting",
-            Self::Working => "Working",
+            Self::Working => "Connected",
             Self::PartlyWorking => "Partly working",
             Self::NotWorking => "Not working",
             Self::TurnedOff => "Turned off",
@@ -380,7 +380,7 @@ mod tests {
         );
         let fine = read(json!({ "state": "running", "retry_at_ms": 30_000 }));
         assert_eq!(fine.detail(0), None, "working says nothing more");
-        for (state, word) in [("starting", "Starting"), ("running", "Working"), ("failed", "Not working"),
+        for (state, word) in [("starting", "Starting"), ("running", "Connected"), ("failed", "Not working"),
             ("retrying", "Not working"), ("stopped", "Turned off"), ("degraded", "No data")] {
             assert_eq!(read(json!({ "state": state })).health().label(), word);
         }

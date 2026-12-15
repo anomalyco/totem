@@ -1,7 +1,7 @@
 //! Settings > Integrations: what the hub runs, what it found on the network, and the catalog
 //! picker. The add flow, details and the Apple Home panel live in `integrations_add`.
 
-use rune::{Color, El, Tx, col, icon, row, text};
+use rune::{Color, El, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Spinner, TextInput};
 use rune_theme_opencode::icons;
 
@@ -12,7 +12,7 @@ use crate::manage::{Load, ManageMsg, Page, not_addable_reason};
 use crate::state::{ConnectionStatus, Msg, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 use crate::view::system::{card, hairline, section_heading};
-use crate::view::{Kit, integrations_add, signal_danger, ty_mono_sm, ty_overline};
+use crate::view::{Kit, integrations_add, signal_danger, signal_ok, ty_mono_sm, ty_overline};
 
 /// Sends one [`ManageMsg`] from a press.
 pub(super) fn send(msg: ManageMsg) -> impl Fn(&mut State, &mut Tx) + 'static {
@@ -59,7 +59,7 @@ pub(super) fn back_link(k: &Kit, key: &str, label: &str, msg: ManageMsg) -> El {
 pub(super) fn state_color(k: &Kit, health: Health) -> Color {
     match health {
         Health::NotWorking | Health::PartlyWorking => signal_danger(k),
-        Health::Working => k.c.text_base,
+        Health::Working => signal_ok(k),
         Health::Starting | Health::TurnedOff | Health::NoData => k.c.text_muted,
     }
 }
@@ -266,6 +266,9 @@ fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
             row()
                 .center_y()
                 .gap(8.0)
+                .children((status.health() == Health::Working).then(|| {
+                    el().w(6.0).h(6.0).radius(3.0).fill(signal_ok(k)).a11y_hidden()
+                }))
                 .child(
                     text(status.health().label())
                         .key(format!("integration-state-{}", status.id))
