@@ -251,33 +251,41 @@ async fn a_new_address_is_followed_not_mounted_twice() {
 }
 
 #[tokio::test]
-async fn slow_polls_space_out_consecutive_failures_even_when_deferred() {
+async fn consecutive_failures_back_off_even_when_deferred() {
     let (lab, script) = wiz_lab();
     lab.lock().remove("192.168.1.11");
-    let mut derived = derive_local("wiz", &[]);
-    derived.poll.every_secs = 180;
-    derived.discovery.every_secs = 3600;
-    let mut engine = core(
-        derived,
-        Arc::new(WizCodec::default()),
-        &MemoryKv::new(),
-        vec![],
-    );
-    tick(&mut engine, script.as_ref()).await;
+    for (interval, expected) in [
+        (1, &[0, 2, 6, 14, 30, 62, 122][..]),
+        (5, &[0, 2, 6, 14, 26]),
+        (180, &[0, 2, 6, 14, 22]),
+        (300, &[0, 2, 6, 12, 18]),
+        (3600, &[0, 1, 2, 3]),
+    ] {
+        let mut derived = derive_local("wiz", &[]);
+        derived.poll.every_secs = interval;
+        derived.discovery.every_secs = 86_400;
+        let mut engine = core(
+            derived,
+            Arc::new(WizCodec::default()),
+            &MemoryKv::new(),
+            vec![],
+        );
+        tick(&mut engine, script.as_ref()).await;
 
-    let mut attempts = Vec::new();
-    for i in 0..=14 {
-        if let TickPlan::Poll(jobs) = engine.plan_tick() {
-            attempts.push(i);
-            for job in &jobs {
-                engine.apply_poll(job, Err(TransportError::Timeout));
-            }
-            if i == 2 {
-                engine.defer(&jobs);
+        let mut attempts = Vec::new();
+        for i in 0..=*expected.last().unwrap() {
+            if let TickPlan::Poll(jobs) = engine.plan_tick() {
+                attempts.push(i);
+                for job in &jobs {
+                    engine.apply_poll(job, Err(TransportError::Timeout));
+                }
+                if i == 2 {
+                    engine.defer(&jobs);
+                }
             }
         }
+        assert_eq!(attempts, expected, "poll interval: {interval}s");
     }
-    assert_eq!(attempts, [0, 2, 6, 14]);
 }
 
 #[tokio::test]

@@ -18,7 +18,8 @@
 //! - **Polling** round-robin, `polls_per_tick` devices a tick; identical requests in one tick
 //!   (channels of one device, locks behind one bridge) sent once; a tick ends after two
 //!   timeouts and the skipped devices go first next time.
-//! - **Retries**: a missing device is retried after 2, 4, then 8 ticks (up to 30 minutes), and
+//! - **Retries**: the delay doubles from two ticks. Its cap is eight ticks, raised to at
+//!   least a minute for fast polls and limited to 30 minutes for slow polls (one tick minimum).
 //!   `availability@1` says `down` after `stale_after` misses and `up` at the next answer.
 //! - **Dedup**: a fact is published only when it changed; `color` and `color_temp` are one mode,
 //!   so leaving white for the same colour publishes the colour again.
@@ -78,9 +79,9 @@ pub const CONFIRM_READS: usize = 2;
 pub const SETTLE_READS: u32 = 10;
 /// Successful polls an unconfirmed write's causal link waits for before expiring.
 const UNCONFIRMED_CAUSE_READS: u32 = 3;
-/// The longest a missing device is skipped.
+/// Upper bound on the retry delay, rounded down to whole ticks with a minimum of one.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
-const MAX_BACKOFF_TICKS: u64 = 8;
+const MIN_BACKOFF_CAP: Duration = Duration::from_secs(60);
 /// How long a broadcast collects replies.
 pub const DISCOVERY_WAIT: Duration = Duration::from_millis(2_000);
 /// The store key the engine remembers devices under.
@@ -1351,8 +1352,10 @@ impl EngineCore {
     }
 
     fn max_backoff_ticks(&self) -> u64 {
-        (MAX_BACKOFF.as_secs() / u64::from(self.derived.poll.every_secs))
-            .clamp(1, MAX_BACKOFF_TICKS)
+        let interval = u64::from(self.derived.poll.every_secs);
+        let minute = MIN_BACKOFF_CAP.as_secs().div_ceil(interval);
+        let longest = (MAX_BACKOFF.as_secs() / interval).max(1);
+        8_u64.clamp(minute, longest)
     }
 
     fn missed(&mut self, slug: &str) -> Vec<EngineEvent> {
