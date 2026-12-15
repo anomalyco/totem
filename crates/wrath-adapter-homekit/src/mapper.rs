@@ -2724,7 +2724,9 @@ impl BridgeMapper {
             new_accessories.insert(BRIDGE_ROOT_AID, Arc::new(self.build_root_accessory()));
         }
 
-        let mut eligible: Vec<(&ThingRecord, HashSet<SchemaName>)> = Vec::new();
+        let paths: HashSet<_> = records.iter().map(|r| r.primary_path.as_str()).collect();
+        let registry = Arc::clone(&self.registry);
+        let mut eligible = Vec::new();
         for rec in sorted {
             // The system and adapter namespaces describe the hub, not its devices.
             let path = rec.primary_path.as_str();
@@ -2740,17 +2742,34 @@ impl BridgeMapper {
             // A real device can also report these facts or be named "status".
             let status_path = path.ends_with("/status");
             let device = all_schemas.iter().any(|schema| match schema.family() {
-                "scene" | "sun" | "weather" | "availability" | "name" | "identify" | "battery" => false,
+                "scene" | "sun" | "weather" | "availability" | "name" | "identify" => false,
                 family if status_path => !matches!(
                     family.rsplit('.').next(),
                     Some("status" | "health" | "availability")
                 ),
                 _ => true,
             });
-            if !device || !self.registry.project(&all_schemas).iter().any(|r| can_be_primary(&r.service_type)) {
+            if !device {
                 continue;
             }
-            eligible.push((rec, all_schemas));
+            let rules = registry.project(&all_schemas);
+            if rules.is_empty() {
+                continue;
+            }
+            if !rules.iter().any(|r| can_be_primary(&r.service_type)) {
+                // A dedicated battery monitor is a device. A channel below another
+                // Thing or named for its battery is only a part of that device.
+                let monitor = !status_path
+                    && all_schemas.iter().all(|s| s.as_str() == "battery@1")
+                    && path.rsplit_once('/').is_some_and(|(parent, leaf)| {
+                        !paths.contains(parent)
+                            && !leaf.split(['-', '_']).any(|part| part == "battery")
+                    });
+                if !monitor {
+                    continue;
+                }
+            }
+            eligible.push((rec, rules));
         }
 
         // Collect all currently active ThingIds BEFORE allocating so slot reclamation
@@ -2765,9 +2784,8 @@ impl BridgeMapper {
             // A standalone accessory IS the Thing: exactly one projectable Thing becomes
             // the accessory at `AID = 1`. Everything else is counted as dropped so an
             // operator learns about it instead of losing it silently.
-            if let Some((rec, all_schemas)) = eligible.first() {
-                let matched_rules = self.registry.project(all_schemas);
-                let mut acc = self.build_bridged_accessory(BRIDGE_ROOT_AID, rec, &matched_rules);
+            if let Some((rec, rules)) = eligible.first() {
+                let mut acc = self.build_bridged_accessory(BRIDGE_ROOT_AID, rec, rules);
                 // A standalone accessory is a complete HAP accessory, so it carries its own
                 // `Protocol Information` service in addition to `Accessory Information`.
                 let next_iid = acc
@@ -2800,7 +2818,7 @@ impl BridgeMapper {
             }
             dropped_at_cap = eligible.len().saturating_sub(1);
         } else {
-            for (index, (rec, all_schemas)) in eligible.iter().enumerate() {
+            for (index, (rec, rules)) in eligible.iter().enumerate() {
                 let aid = match self.thing_to_aid.get(&rec.thing_id).copied() {
                     Some(existing) => existing,
                     None => {
@@ -2821,8 +2839,7 @@ impl BridgeMapper {
                     }
                 };
 
-                let matched_rules = self.registry.project(all_schemas);
-                let acc = self.build_bridged_accessory(aid, rec, &matched_rules);
+                let acc = self.build_bridged_accessory(aid, rec, rules);
                 new_accessories.insert(aid, Arc::new(acc));
             }
         }
@@ -3656,6 +3673,7 @@ mod tests {
         let tree = PathTree::new();
         for (path, kind) in [
             ("/rooms/entry/battery", "battery@1"),
+            ("/rooms/hall/sensor/power", "battery@1"),
             ("/rooms/entry/evening", "scene@1"),
             ("/rooms/entry/sun", "sun@1"),
             ("/rooms/entry/weather", "weather@1"),
@@ -3870,8 +3888,8 @@ mod tests {
             .unwrap();
         let battery_id = tree
             .register(
-                Path::new("/rooms/entry/sensor").unwrap(),
-                vec![schema("contact@1"), schema("battery@1")],
+                Path::new("/rooms/entry/monitor").unwrap(),
+                vec![schema("battery@1")],
                 vec![],
             )
             .unwrap();
