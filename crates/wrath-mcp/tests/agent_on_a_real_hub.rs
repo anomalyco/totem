@@ -498,6 +498,23 @@ async fn assistant_replays_visible_history_and_stages_a_review_only() {
     });
     let daemon = DaemonRuntime::start(config).await.unwrap();
     start_home(&daemon).await;
+    // The home is ready once it emits the physical switch fact. The recorder
+    // consumes it asynchronously, so wait for that exact fact before replay.
+    let store = daemon.recorder_handle().unwrap().recorder().store();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let recorded = store.query(&Default::default()).unwrap();
+            if recorded.events.iter().any(|event| {
+                event.path.as_str() == PORCH_ONE && event.schema.as_str() == "switch@1"
+                    && event.kind == EventKind::Fact
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the recorder persisted the porch switch");
     let token = daemon
         .state_store()
         .mint_principal(
