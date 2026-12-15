@@ -1551,15 +1551,15 @@ fn register_television(reg: &mut ProjectionRegistry) {
 fn register_thermostat_extras(reg: &mut ProjectionRegistry) {
     let state = schema("thermostat@1");
     let request = schema("thermostat.request@1");
-    // Devices that advertise the separate request schema use its original extension
-    // keys. Native thermostat@1 requests use explicit Celsius and percent fields.
+    // Native setpoint writes use the fields checked by the shared home safety ranges.
+    // The separate request schema keeps its original extension keys.
     for (name, required, excluded, cooling, heating, humidity) in [
         (
             "thermostat_thresholds",
             vec![state.clone()],
             vec![request.clone()],
-            "cooling_threshold_celsius",
-            "heating_threshold_celsius",
+            "cool_setpoint_celsius",
+            "heat_setpoint_celsius",
             "target_humidity_percent",
         ),
         (
@@ -1583,7 +1583,12 @@ fn register_thermostat_extras(reg: &mut ProjectionRegistry) {
                     hap_uuid::COOLING_THRESHOLD_TEMPERATURE,
                     &state,
                     &request,
-                    &["cooling_threshold_celsius", "cool_celsius", "cooling_threshold"],
+                    &[
+                        "cool_setpoint_celsius",
+                        "cooling_threshold_celsius",
+                        "cool_celsius",
+                        "cooling_threshold",
+                    ],
                     cooling,
                     10.0,
                     38.0,
@@ -1594,7 +1599,12 @@ fn register_thermostat_extras(reg: &mut ProjectionRegistry) {
                     hap_uuid::HEATING_THRESHOLD_TEMPERATURE,
                     &state,
                     &request,
-                    &["heating_threshold_celsius", "heat_celsius", "heating_threshold"],
+                    &[
+                        "heat_setpoint_celsius",
+                        "heating_threshold_celsius",
+                        "heat_celsius",
+                        "heating_threshold",
+                    ],
                     heating,
                     10.0,
                     38.0,

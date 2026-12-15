@@ -3597,7 +3597,9 @@ mod tests {
         mapper.apply_wrath_event(id, &schema("thermostat@1"), &json!({
             "current_celsius": 20.5, "target_celsius": 22.0, "mode": "heat", "hvac_action": "idle",
             "current_temp": 10, "target_temp": 11, "current_mode": 2, "target_mode": 3,
-            "heating_threshold_celsius": 18.5, "cooling_threshold_celsius": 25.0,
+            "heat_setpoint_celsius": 18.5, "cool_setpoint_celsius": 25.0,
+            "heating_threshold": 16.0, "cooling_threshold": 27.0,
+            "target_humidity_percent": 45.0,
             "display_units": "fahrenheit"
         }));
         for (kind, expected) in [
@@ -3608,14 +3610,16 @@ mod tests {
             (hap_uuid::TEMPERATURE_DISPLAY_UNITS, json!(1)),
             (hap_uuid::HEATING_THRESHOLD_TEMPERATURE, json!(18.5)),
             (hap_uuid::COOLING_THRESHOLD_TEMPERATURE, json!(25.0)),
+            (hap_uuid::TARGET_RELATIVE_HUMIDITY, json!(45.0)),
         ] {
             let (aid, iid) = mapper.find_characteristic(id, kind).unwrap();
             assert_eq!(mapper.read_characteristic(aid, iid), Ok(expected), "{kind}");
         }
         for (kind, key) in [
             (hap_uuid::TARGET_TEMPERATURE, "target_celsius"),
-            (hap_uuid::HEATING_THRESHOLD_TEMPERATURE, "heating_threshold_celsius"),
-            (hap_uuid::COOLING_THRESHOLD_TEMPERATURE, "cooling_threshold_celsius"),
+            (hap_uuid::HEATING_THRESHOLD_TEMPERATURE, "heat_setpoint_celsius"),
+            (hap_uuid::COOLING_THRESHOLD_TEMPERATURE, "cool_setpoint_celsius"),
+            (hap_uuid::TARGET_RELATIVE_HUMIDITY, "target_humidity_percent"),
         ] {
             assert_eq!(write_payload(&mapper, id, kind, json!(23.0)), json!({key: 23.0}));
         }
