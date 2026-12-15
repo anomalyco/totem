@@ -1300,7 +1300,8 @@ sounds sirens when it is armed and something opens.
 which actions require a PIN, the entry and exit delays, and the lockout after failed attempts.
 The hub saves PINs in the vault. To connect sirens or notification targets, use the file below.
 
-**You need:** sensors from another integration, and a PIN for each person, saved in the vault.
+**You need:** at least one sensor or user. For each action that requires a PIN, give at least
+one user permission to perform it.
 
 **Devices that appear:** an alarm panel with Away, Home, Night and Disarmed, exit and entry
 delays, and a keypad in the app. Turn on **Require PIN to disarm** to protect disarming.

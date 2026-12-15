@@ -2011,7 +2011,7 @@
      "key": "users",
      "label": "Users",
      "kind": "group",
-     "required": true,
+     "required": false,
      "help": "Give each person their own PIN.",
      "default": null,
      "fields": [

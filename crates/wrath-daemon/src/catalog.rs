@@ -3581,6 +3581,18 @@ mod tests {
     }
 
     #[test]
+    fn an_alarm_can_watch_sensors_without_pin_slots_until_a_pin_is_required() {
+        let mut form = json!({"sensors": sample("alarm")["sensors"]});
+        let checked = check("alarm", form.clone()).expect("a sensor-only panel");
+        let (saved, _) = saved_again("alarm", &checked);
+        assert!(saved.handles.is_empty());
+        assert_eq!(saved.values["users"], json!([]));
+        form["require_pin_to_disarm"] = json!(true);
+        assert!(check("alarm", form).is_err());
+        assert!(check("alarm", json!({})).is_err());
+    }
+
+    #[test]
     fn household_forms_refuse_invalid_input_before_saving() {
         for (id, key, bad) in [
             ("energy", "import_rate_per_kwh", json!(-1)),

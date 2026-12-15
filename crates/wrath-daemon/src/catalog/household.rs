@@ -73,39 +73,42 @@ pub(super) const ENERGY: &[FieldSpec] = &[
 ];
 
 pub(super) const ALARM: &[FieldSpec] = &[
-    group(
-        "users",
-        "Users",
-        "Give each person their own PIN.",
-        &[
-            text("name", "Name", "Who uses this PIN.").required(),
-            secret(
-                "pin",
-                "PIN",
-                "Use 4 to 32 characters without spaces. Saved in the hub's vault.",
-            )
-            .required(),
-            toggle(
-                "can_arm",
-                "Can arm",
-                "Allow this PIN to arm the panel.",
-                true,
-            ),
-            toggle(
-                "can_disarm",
-                "Can disarm",
-                "Allow this PIN to disarm or silence the panel.",
-                true,
-            ),
-            toggle(
-                "can_panic",
-                "Can trigger panic",
-                "Allow this PIN to trigger the panic alarm.",
-                true,
-            ),
-        ],
-        alarm::MAX_USERS as u32,
-    ),
+    FieldSpec {
+        required: false,
+        ..group(
+            "users",
+            "Users",
+            "Give each person their own PIN.",
+            &[
+                text("name", "Name", "Who uses this PIN.").required(),
+                secret(
+                    "pin",
+                    "PIN",
+                    "Use 4 to 32 characters without spaces. Saved in the hub's vault.",
+                )
+                .required(),
+                toggle(
+                    "can_arm",
+                    "Can arm",
+                    "Allow this PIN to arm the panel.",
+                    true,
+                ),
+                toggle(
+                    "can_disarm",
+                    "Can disarm",
+                    "Allow this PIN to disarm or silence the panel.",
+                    true,
+                ),
+                toggle(
+                    "can_panic",
+                    "Can trigger panic",
+                    "Allow this PIN to trigger the panic alarm.",
+                    true,
+                ),
+            ],
+            alarm::MAX_USERS as u32,
+        )
+    },
     FieldSpec {
         required: false,
         ..group(
@@ -273,12 +276,20 @@ pub(super) fn check(
             }
         }
         "alarm" => {
+            let users = values.items("users");
+            let sensors = values.items("sensors");
+            if sensors.is_empty() && users.is_empty() {
+                return Err(FieldError::invalid(
+                    "sensors",
+                    "An alarm needs its sensors or at least one user with a PIN.",
+                ));
+            }
             for key in ["exit_secs", "entry_secs", "max_failures", "lockout_secs"] {
                 if values.f64(key).is_some_and(|n| n.fract() != 0.0) {
                     return Err(FieldError::invalid(key, "Enter a whole number."));
                 }
             }
-            for (i, item) in values.items("sensors").iter().enumerate() {
+            for (i, item) in sensors.iter().enumerate() {
                 if wrath_core::Path::new(item["path"].as_str().unwrap_or_default()).is_err() {
                     return Err(FieldError::invalid(
                         "path",
@@ -302,10 +313,7 @@ pub(super) fn check(
                 ("require_pin_to_panic", "can_panic"),
             ] {
                 if values.toggle(required) == Some(true)
-                    && !values
-                        .items("users")
-                        .iter()
-                        .any(|user| user[permission] == true)
+                    && !users.iter().any(|user| user[permission] == true)
                 {
                     return Err(FieldError::invalid(
                         required,
@@ -619,14 +627,18 @@ pub(super) fn settings(
         }
         "alarm" => {
             let s = config.alarm.as_ref()?;
-            let users:Vec<_>=s.users.iter().map(|user|{
-                let name = user.name.as_deref().unwrap_or(&user.slot_id);
-                secrets.push((format!("users.{name}.pin"), user.pin_secret_handle.clone()));
-                json!({
-                    "name": name, "can_arm": user.can_arm,
-                    "can_disarm": user.can_disarm, "can_panic": user.can_panic
+            let users: Vec<_> = s
+                .users
+                .iter()
+                .map(|user| {
+                    let name = user.name.as_deref().unwrap_or(&user.slot_id);
+                    secrets.push((format!("users.{name}.pin"), user.pin_secret_handle.clone()));
+                    json!({
+                        "name": name, "can_arm": user.can_arm,
+                        "can_disarm": user.can_disarm, "can_panic": user.can_panic
+                    })
                 })
-            }).collect();
+                .collect();
             (
                 s.enabled,
                 json!({"users":users,"sensors":s.sensors,"entry_secs":s.delays.entry_secs,"exit_secs":s.delays.exit_secs,
@@ -651,12 +663,16 @@ pub(super) fn settings(
                     person
                 })
                 .collect();
-            let zones: Vec<_> = s.zones.iter().map(|zone| {
-                json!({
-                    "name": zone.name, "latitude": number_value(zone.lat),
-                    "longitude": number_value(zone.lon), "radius_m": number_value(zone.radius_m)
+            let zones: Vec<_> = s
+                .zones
+                .iter()
+                .map(|zone| {
+                    json!({
+                        "name": zone.name, "latitude": number_value(zone.lat),
+                        "longitude": number_value(zone.lon), "radius_m": number_value(zone.radius_m)
+                    })
                 })
-            }).collect();
+                .collect();
             (
                 s.enabled,
                 json!({"people":people,"zones":zones,"webhook_bind":s.webhook_bind}),
