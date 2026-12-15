@@ -26,7 +26,8 @@ use crate::clip::{
     color_temp_to_mirek, extract_state_facts, hue_brightness_to_level, level_to_hue_brightness,
     mirek_to_color_temp_state, short_id_suffix, slugify_segment, ClipColor, ClipColorTemperature,
     ClipDevice, ClipDeviceIdentifyUpdate, ClipDimming, ClipEventContainer, ClipEventItem,
-    ClipLight, ClipLightUpdate, ClipMirekSchema, ClipOn, ClipRoom, ClipSceneUpdate, ClipStatus,
+    ClipLight, ClipLightUpdate, ClipMirekSchema, ClipOn, ClipResourceRef, ClipResponse, ClipRoom,
+    ClipSceneUpdate, ClipStatus,
 };
 use crate::color::{hs_to_xy, srgb_to_hs, xy_to_hs, ColorGamut, HueSaturation, Mirek};
 use crate::readings::{
@@ -282,6 +283,23 @@ pub enum HueResourceType {
 }
 
 impl HueResourceType {
+    /// A bridge may accept a write but report that a light did not answer.
+    pub(crate) fn check_update(self, response: ClipResponse<ClipResourceRef>) -> Result<(), SdkError> {
+        if response.errors.iter().any(|error| {
+            error.description.to_ascii_lowercase().contains("has communication issues")
+        }) {
+            let subject = match self {
+                Self::GroupedLight | Self::Scene => "A light in this group",
+                Self::Light | Self::Device => "This light",
+            };
+            return Err(SdkError::plain(
+                "hue_unreachable",
+                format!("{subject} is not answering the Hue bridge. Check that its wall switch is on."),
+            ));
+        }
+        response.into_data().map(|_| ())
+    }
+
     /// Returns the CLIP v2 path segment for this resource collection.
     pub fn as_path_segment(self) -> &'static str {
         match self {

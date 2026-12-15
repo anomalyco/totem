@@ -50,12 +50,24 @@ pub enum SdkError {
 
     #[error("handler error ({code}): {message}")]
     Handler { code: String, message: String },
+
+    #[error("{message}")]
+    Plain { code: String, message: String },
 }
 
 impl SdkError {
     /// Creates a structured request-handler error that maps cleanly to an `adapter.error@1` response.
     pub fn handler(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Handler {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    /// A request refusal already worded for a person. The reply carries the code
+    /// separately, so the message needs no diagnostic prefix.
+    pub fn plain(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Plain {
             code: code.into(),
             message: message.into(),
         }
@@ -74,7 +86,7 @@ impl SdkError {
     /// Returns a concise machine-readable error code for correlated error responses.
     pub fn error_code(&self) -> &str {
         match self {
-            Self::Handler { code, .. } => code.as_str(),
+            Self::Handler { code, .. } | Self::Plain { code, .. } => code.as_str(),
             Self::Core(CoreError::Denied(_)) => "denied",
             Self::Core(CoreError::RateLimited { .. }) => "rate_limited",
             Self::Core(CoreError::PathNotFound(_)) => "path_not_found",

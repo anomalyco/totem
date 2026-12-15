@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::schemas::{
-    self, AdapterErrorPayload, BrightnessState, ColorTempState, SwitchState, TemperatureReading,
+    self, BrightnessState, ColorTempState, SwitchState, TemperatureReading,
 };
 use wrath_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, SseConfig,
@@ -603,8 +603,7 @@ impl HueShell {
             resource.as_path_segment()
         );
         let resp: ClipResponse<ClipResourceRef> = self.http.put_json(&url, update).await?;
-        resp.into_data()?;
-        Ok(())
+        resource.check_update(resp)
     }
 }
 
@@ -653,11 +652,6 @@ async fn handle_request(
         };
         if let Err(err) = result {
             tracing::warn!(path = %req.path(), code = err.error_code(), "Hue command failed");
-            if let SdkError::Handler { code, message } = &err {
-                if code == "hue_unreachable" {
-                    return HandlerResponse::typed(&AdapterErrorPayload::new(code, message));
-                }
-            }
             return Err(err);
         }
     }

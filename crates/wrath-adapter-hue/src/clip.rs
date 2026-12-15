@@ -29,14 +29,6 @@ pub struct ClipResponse<T> {
 impl<T> ClipResponse<T> {
     /// Converts any non-empty CLIP v2 `errors` array into a structured [`SdkError`].
     pub fn into_data(self) -> SdkResult<Vec<T>> {
-        if self.errors.iter().any(|err| {
-            err.description.to_ascii_lowercase().contains("has communication issues")
-        }) {
-            return Err(SdkError::handler(
-                "hue_unreachable",
-                "This light is not answering the Hue bridge. Check that its wall switch is on.",
-            ));
-        }
         if !self.errors.is_empty() {
             let joined = self
                 .errors
@@ -680,6 +672,27 @@ fn sanitize_ascii_slug(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn communication_issues_name_the_light_or_group_without_a_handler_prefix() {
+        use crate::pure_codec::HueResourceType::{GroupedLight, Light, Scene};
+
+        for (target, subject) in [
+            (Light, "This light"),
+            (GroupedLight, "A light in this group"),
+            (Scene, "A light in this group"),
+        ] {
+            let response = ClipResponse::<ClipResourceRef> {
+                errors: vec![ClipError { description: "device has communication issues".into() }],
+                data: vec![],
+            };
+            let error = target.check_update(response).unwrap_err();
+            assert_eq!(error.error_code(), "hue_unreachable");
+            assert_eq!(error.to_string(), format!(
+                "{subject} is not answering the Hue bridge. Check that its wall switch is on."
+            ));
+        }
+    }
 
     #[test]
     fn mirek_and_kelvin_conversions_clamp_and_round_cleanly() {
