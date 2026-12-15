@@ -1152,8 +1152,9 @@ async fn e2e_scene_activate_reports_unresolved_entries_and_never_substitutes_a_t
         .unwrap();
     let activated: wrath_adapter_flow::SceneActivateResponse =
         serde_json::from_value(activate_resp.payload).unwrap();
-    assert!(activated.ok, "activate failed: {:?}", activated.error);
-    assert!(activated.unresolved >= 1);
+    assert!(!activated.ok, "a missing target cannot confirm the scene");
+    assert!(activated.error.as_deref().is_some_and(|error| error.contains("could not be found")));
+    assert_eq!(activated.unresolved, 1);
     assert_eq!(activated.requested, 0);
     assert_eq!(activated.confirmed, 0);
     assert_eq!(activated.rejected, 0);
@@ -1167,6 +1168,8 @@ async fn e2e_scene_activate_reports_unresolved_entries_and_never_substitutes_a_t
         !seen.is_empty(),
         "the management request/response traffic must be observable"
     );
+    assert!(seen.iter().any(|event| event.schema.as_str() == "scene.run@1"
+        && event.payload["unresolved_paths"] == json!(["/sensors/zone-a"])));
     for event in &seen {
         assert_eq!(
             event.path.as_str(),
