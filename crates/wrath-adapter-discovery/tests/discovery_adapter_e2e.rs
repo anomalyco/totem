@@ -331,6 +331,30 @@ async fn third_party_catalog_matching_coalescing_and_ttl_expiry() {
     );
     assert!(found.matched_adapters[0].third_party);
 
+    // An additional address is news, but a later partial answer is not a removal.
+    let mut dual = found.addresses.clone();
+    dual.push(std::net::Ipv6Addr::LOCALHOST.to_string());
+    let announce = |addresses, port| wrath_adapter_discovery::DiscoveryObservation::from_mdns_record(
+        "eth0",
+        MdnsServiceRecord {
+            service_type: found.service_type.clone(),
+            instance_name: found.instance_name.clone(),
+            host: found.host.clone(),
+            port,
+            addresses,
+            txt: found.properties.clone(),
+            ttl_secs: 1,
+        },
+    );
+    mock_listener.push(announce(dual.clone(), found.port));
+    let added = recv_event(&sub, Duration::from_secs(2)).await;
+    assert_eq!(added.payload["addresses"], serde_json::json!(dual));
+    mock_listener.push(announce(found.addresses.clone(), found.port));
+    mock_listener.push(announce(dual.clone(), Some(8081)));
+    let changed = recv_event(&sub, Duration::from_secs(2)).await;
+    assert_eq!(changed.payload["port"], 8081, "partial answer must be silent");
+    assert_eq!(changed.payload["addresses"], serde_json::json!(dual));
+
     // Ensure no duplicate discovery.found@1 arrived from the identical re-announcement.
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(sub.try_recv().is_none(), "duplicate announcement should be coalesced");
@@ -675,5 +699,33 @@ async fn active_mdns_search_queries_responder_and_receives_hue_bridge() {
             assert_eq!(cand.addresses, vec!["192.168.1.60".to_string()]);
         }
         other => panic!("expected Announce, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn short_ssdp_leases_survive_the_next_announcement_unless_capped() {
+    for (max_ttl_secs, expected) in [(3600, 300), (2, 2)] {
+        let bus = EventBus::new("discovery-short-lease");
+        let sup = Supervisor::new(bus);
+        let listener = MockDiscoveryListener::new("lan");
+        let adapter = Arc::new(DiscoveryAdapter::new(
+            DiscoveryAdapterConfig { max_ttl_secs, ..Default::default() },
+            vec![listener.clone()],
+        ));
+        sup.start_root_adapter(adapter.clone()).unwrap();
+        listener.push_ssdp_bytes(
+            b"HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\nUSN: uuid:bridge\r\nCACHE-CONTROL: max-age=100\r\n\r\n",
+            None,
+        ).unwrap();
+        let found = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(found) = adapter.active_candidates().pop() {
+                    break found;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!((found.expires_at - found.last_seen).num_seconds(), expected);
+        sup.shutdown_all();
     }
 }

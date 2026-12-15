@@ -34,6 +34,10 @@ pub const DEFAULT_MAX_CANDIDATES_PER_SOURCE_IP: usize = 64;
 /// Default maximum clamped TTL for any LAN discovery candidate (1 hour).
 pub const DEFAULT_MAX_TTL_SECS: u32 = 3600;
 
+// Some SSDP devices renew just after their advertised lease runs out.
+const MIN_SSDP_TTL_SECS: u32 = 300;
+const MAX_ADDRESSES: usize = 16;
+
 /// Configuration for [`DiscoveryAdapter`].
 #[derive(Debug, Clone)]
 pub struct DiscoveryAdapterConfig {
@@ -219,7 +223,7 @@ impl DiscoveryAdapter {
         &self,
         ctx: &AdapterContext,
         observer_thing_id: ThingId,
-        cand: RawCandidate,
+        mut cand: RawCandidate,
     ) {
         let now = Utc::now();
         let fp = compute_fingerprint(
@@ -235,7 +239,11 @@ impl DiscoveryAdapter {
             &cand.properties,
         );
         let max_ttl = self.config.max_ttl_secs.max(1);
-        let ttl = cand.ttl_secs.clamp(1, max_ttl);
+        let floor = match cand.transport {
+            DiscoveryTransport::Ssdp => MIN_SSDP_TTL_SECS,
+            DiscoveryTransport::Mdns => 1,
+        };
+        let ttl = cand.ttl_secs.max(floor).min(max_ttl);
         let expires_at = now + ChronoDuration::seconds(ttl as i64);
         let source_key = cand
             .source_ip
@@ -246,6 +254,19 @@ impl DiscoveryAdapter {
         let mut lost_on_cap: Vec<(DiscoveryFoundPayload, LostReason)> = Vec::new();
         let should_emit = {
             let mut active = self.active.write();
+            // A and AAAA answers can arrive separately. Keep the union for this host
+            // until withdrawal or expiry, with a stable order even at the cap.
+            if cand.transport == DiscoveryTransport::Mdns {
+                if let Some(entry) = active.entries.get(&fp) {
+                    let previous = &entry.payload;
+                    if previous.host == cand.host && previous.expires_at > now {
+                        cand.addresses.extend(previous.addresses.iter().cloned());
+                    }
+                }
+                cand.addresses.sort_unstable();
+                cand.addresses.dedup();
+                cand.addresses.truncate(MAX_ADDRESSES);
+            }
             if let Some(entry) = active.entries.get_mut(&fp) {
                 let existing = &mut entry.payload;
                 let material_change = existing.host != cand.host
