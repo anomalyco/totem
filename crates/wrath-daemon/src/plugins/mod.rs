@@ -31,7 +31,7 @@ use wrath_plugin_host::package::{load_plugin, LoadedPlugin};
 use wrath_plugin_host::tcp::{TcpLanBroker, TcpLanPolicy};
 use wrath_plugin_host::transport::HostTransport;
 use wrath_plugin_host::udp::{UdpLanBroker, UdpLanPolicy};
-use wrath_plugin_host::{FileKv, PsychoScriptCodec};
+use wrath_plugin_host::{FileKv, PsychoScriptCodec, ScriptAdapter, ScriptPackage};
 use wrath_protocol::{
     AddMethod, CatalogEntry, CatalogState, FieldKind, FormField, IntegrationConnection,
     SelectOption,
@@ -74,7 +74,12 @@ pub struct PluginNetwork {
 /// One plugin the hub loaded.
 pub struct Installed {
     pub derived: Derived,
-    pub codec: Arc<PsychoScriptCodec>,
+    program: Program,
+}
+
+enum Program {
+    Legacy(Arc<PsychoScriptCodec>),
+    Script(Box<ScriptPackage>),
 }
 
 // One outcome per id, so a loaded plugin can never also be refused.
@@ -269,7 +274,7 @@ impl Plugins {
         self.publish(name, || {
             Arc::new(Installed {
                 derived: loaded.derived,
-                codec: loaded.codec,
+                program: Program::Legacy(loaded.codec),
             })
         });
         Ok(())
@@ -578,10 +583,19 @@ pub fn check_form(
     Ok(checked)
 }
 
-/// The addresses a secret may be sent to: the cloud's host, or every address typed in the form.
+/// The addresses a secret may be sent to: the declared API hosts or the addresses entered on the form.
 pub fn secret_hosts(derived: &Derived, values: &Map<String, Value>) -> Vec<String> {
     match &derived.transport {
-        Transport::CloudHttp { host, .. } => vec![host.clone()],
+        Transport::CloudHttp { host, .. } => derived
+            .capabilities
+            .iter()
+            .find_map(|cap| match cap {
+                wrath_core::SandboxCapability::Egress(wrath_core::EgressRule::HostPattern {
+                    hosts,
+                }) => Some(hosts.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| vec![host.clone()]),
         _ => Target::from_settings(derived, &Value::Object(values.clone()))
             .into_iter()
             .map(|t| t.host)
@@ -707,7 +721,59 @@ impl IntegrationDriver for Installed {
     ) -> Result<Vec<Arc<dyn Adapter>>, String> {
         let derived = &self.derived;
         let vault = ctx.vault;
-        let targets = Target::from_settings(derived, &Value::Object(settings.values.clone()));
+        if !derived.secret_fields.is_empty() && vault.is_none() {
+            return Err(format!("{} keeps a secret, and the hub's vault is turned off; turn on [vault] in wrath.toml", derived.name));
+        }
+        let broker = Arc::new(match vault {
+            Some(store) => EgressBroker::with_http_oauth(Arc::clone(store)),
+            None => EgressBroker::new(Arc::new(VaultStore::in_memory())),
+        });
+        for key in &settings.secrets {
+            if derived
+                .http
+                .oauth
+                .as_ref()
+                .is_some_and(|plan| plan.uses_secret(key))
+            {
+                continue;
+            }
+            let store =
+                vault.ok_or_else(|| "Turn on the vault to use saved secrets.".to_string())?;
+            if store
+                .get(&derived.principal(), key)
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                return Err(format!("Save {key} in the vault for {}.", derived.name));
+            }
+        }
+        if let Some(plan) = &derived.http.oauth {
+            let hosts = secret_hosts(derived, &settings.values);
+            let saved = broker
+                .oauth()
+                .load_persisted_bundle(&derived.principal(), OAUTH_ACCESS)
+                .map_err(|e| e.to_string())?;
+            if saved.is_none_or(|cred| !same_service(plan, &cred, &hosts)) {
+                return Err(format!(
+                    "Sign in to {} again from its settings.",
+                    derived.name
+                ));
+            }
+        }
+
+        let store = Arc::new(FileKv::new(state_file(ctx.data_dir, self.id())));
+        let values = Value::Object(settings.values);
+        let codec = match &self.program {
+            Program::Script(script) => {
+                let mut adapter = ScriptAdapter::new((**script).clone(), broker, store, values);
+                if let Some(network) = ctx.network {
+                    adapter = adapter.with_udp_network(network.bind, network.broadcast);
+                }
+                return Ok(vec![Arc::new(adapter)]);
+            }
+            Program::Legacy(codec) => codec.clone(),
+        };
+        let targets = Target::from_settings(derived, &values);
         let transport = if derived.tcp.is_some() {
             let policy = TcpLanPolicy::from_derived(derived).map_err(|e| e.to_string())?;
             HostTransport::tcp(Arc::new(TcpLanBroker::new(policy)))
@@ -727,60 +793,19 @@ impl IntegrationDriver for Installed {
                     }
                     HostTransport::udp(Arc::new(broker))
                 }
-                Transport::LanHttp { .. } | Transport::CloudHttp { .. } => {
-                    if !derived.secret_fields.is_empty() && vault.is_none() {
-                        return Err(format!("{} keeps a secret, and the hub's vault is turned off; turn on [vault] in wrath.toml", derived.name));
-                    }
-                    let broker = match vault {
-                        Some(store) => EgressBroker::with_http_oauth(Arc::clone(store)),
-                        None => EgressBroker::new(Arc::new(VaultStore::in_memory())),
-                    };
-                    for key in &settings.secrets {
-                        if derived
-                            .http
-                            .oauth
-                            .as_ref()
-                            .is_some_and(|plan| plan.uses_secret(key))
-                        {
-                            continue;
-                        }
-                        let store = vault
-                            .ok_or_else(|| "Turn on the vault to use saved secrets.".to_string())?;
-                        if store
-                            .get(&derived.principal(), key)
-                            .map_err(|e| e.to_string())?
-                            .is_none()
-                        {
-                            return Err(format!("Save {key} in the vault for {}.", derived.name));
-                        }
-                    }
-                    if let Some(plan) = &derived.http.oauth {
-                        let hosts = secret_hosts(derived, &settings.values);
-                        let saved = broker
-                            .oauth()
-                            .load_persisted_bundle(&derived.principal(), OAUTH_ACCESS)
-                            .map_err(|e| e.to_string())?;
-                        if saved.is_none_or(|cred| !same_service(plan, &cred, &hosts)) {
-                            return Err(format!(
-                                "Sign in to {} again from its settings.",
-                                derived.name
-                            ));
-                        }
-                    }
-                    HostTransport::http(
-                        Arc::new(broker),
-                        derived.adapter_manifest(env!("CARGO_PKG_VERSION")),
-                        derived.egress_options(),
-                    )
-                }
+                Transport::LanHttp { .. } | Transport::CloudHttp { .. } => HostTransport::http(
+                    broker,
+                    derived.adapter_manifest(env!("CARGO_PKG_VERSION")),
+                    derived.egress_options(),
+                ),
             }
         };
         let adapter = PluginAdapter::new(
             derived.clone(),
             env!("CARGO_PKG_VERSION"),
-            Arc::clone(&self.codec) as Arc<dyn wrath_plugin_host::CodecRunner>,
+            codec,
             Arc::new(transport),
-            Arc::new(FileKv::new(state_file(ctx.data_dir, self.id()))),
+            store,
             targets,
         )
         .map_err(|e| e.to_string())?;

@@ -2,26 +2,20 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use wrath_plugin_host::{PluginManifest, PsychoScriptCodec};
+use wrath_plugin_host::ScriptPackage;
 
-use super::Installed;
+use super::{Installed, Program};
 
 struct Bundle {
     id: &'static str,
-    manifest: &'static str,
-    codec: &'static str,
+    source: &'static str,
 }
 
 macro_rules! bundle {
     ($id:literal) => {
         Bundle {
             id: $id,
-            manifest: include_str!(concat!(
-                "../../../../examples/plugins/",
-                $id,
-                "/plugin.toml"
-            )),
-            codec: include_str!(concat!("../../../../examples/plugins/", $id, "/codec.js")),
+            source: include_str!(concat!("../../../../integrations/", $id, "/index.js")),
         }
     };
 }
@@ -44,23 +38,14 @@ const BUNDLES: &[Bundle] = &[
 
 impl Bundle {
     fn load(&self, ranges: Option<&[&str]>) -> Result<Installed, String> {
-        let manifest = PluginManifest::parse(self.manifest).map_err(|err| err.to_string())?;
-        let mut derived = match ranges {
-            Some(ranges) => manifest.derive_with_lan_ranges(ranges),
-            None => manifest.derive(),
-        }
-        .map_err(|err| err.to_string())?;
+        let script = ScriptPackage::compile(self.source, ranges).map_err(|err| err.to_string())?;
+        let derived = script.derived();
         if derived.id != self.id || crate::integrations::static_id(self.id).is_some() {
             return Err("the plugin id does not match its folder or is already in use".into());
         }
-        let codec =
-            PsychoScriptCodec::compile(self.codec, &derived).map_err(|err| err.to_string())?;
-        if self.id == "ring" {
-            derived.summary = "Button presses, motion and battery levels from Ring devices.".into();
-        }
         Ok(Installed {
-            derived,
-            codec: Arc::new(codec),
+            derived: derived.clone(),
+            program: Program::Script(Box::new(script)),
         })
     }
 }
@@ -93,7 +78,7 @@ mod tests {
             );
         }
 
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations");
         let mut folders = Vec::new();
         for entry in fs::read_dir(root).unwrap() {
             let entry = entry.unwrap();
