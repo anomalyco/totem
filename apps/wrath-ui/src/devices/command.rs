@@ -67,12 +67,15 @@ pub enum DeviceAction {
     },
     /// Speed in percent; zero turns the fan off.
     SetFanSpeed(f64),
+    SetEco(bool),
+    RunFan,
     SetThermostatMode(ThermoMode),
     SetThermostatTarget(f64),
     SetThermostatRange {
         heat: f64,
         cool: f64,
     },
+    MediaSetMuted(bool),
     MediaPlay,
     MediaPause,
     MediaNext,
@@ -183,6 +186,10 @@ impl DeviceAction {
             Self::SetThermostatTarget(_) | Self::SetThermostatRange { .. } => {
                 "Setting temperature…".to_owned()
             }
+            Self::SetEco(_) => "Changing Eco mode…".to_owned(),
+            Self::RunFan => "Starting the fan…".to_owned(),
+            Self::MediaSetMuted(true) => "Muting…".to_owned(),
+            Self::MediaSetMuted(false) => "Unmuting…".to_owned(),
             Self::MediaPlay => "Starting playback…".to_owned(),
             Self::MediaPause => "Pausing…".to_owned(),
             Self::MediaNext => "Skipping…".to_owned(),
@@ -249,6 +256,8 @@ impl DeviceAction {
                 | Self::SetThermostatMode(_)
                 | Self::SetThermostatTarget(_)
                 | Self::SetThermostatRange { .. }
+                | Self::SetEco(_)
+                | Self::MediaSetMuted(_)
                 | Self::MediaPlay
                 | Self::MediaPause
                 | Self::MediaSetVolume(_)
@@ -344,6 +353,12 @@ pub fn build_request(t: &Target<'_>, action: &DeviceAction, pin: Option<&str>) -
             } else {
                 req(schema, json!({ "on": true, "speed": speed }))
             }
+        }
+        DeviceAction::SetEco(eco) => req(t.pick("thermostat")?, json!({ "eco": eco })),
+        DeviceAction::RunFan => req(t.pick("thermostat")?, json!({ "fan_timer_seconds": 900 })),
+        DeviceAction::MediaSetMuted(muted) => {
+            let action = if *muted { "mute" } else { "unmute" };
+            req(t.pick("media_player")?, json!({ "action": action }))
         }
         DeviceAction::SetThermostatMode(mode) => {
             req(t.pick("thermostat")?, json!({ "mode": mode.wire() }))
@@ -666,7 +681,13 @@ pub fn expected_facts(t: &Target<'_>, action: &DeviceAction) -> Vec<(String, Val
             }
             out.push(("thermostat@1".to_owned(), merged(current, patch)));
         }
-        DeviceAction::SetThermostatTarget(_) | DeviceAction::SetThermostatRange { .. } => {
+        DeviceAction::RunFan => {
+            out.push(("thermostat@1".to_owned(), merged(t.get("thermostat@1"), json!({"fan_timer_mode":"on"}))));
+        }
+        DeviceAction::MediaSetMuted(muted) => {
+            out.push(("media_player@1".to_owned(), merged(t.get("media_player@1"), json!({"muted":muted}))));
+        }
+        DeviceAction::SetEco(_) | DeviceAction::SetThermostatTarget(_) | DeviceAction::SetThermostatRange { .. } => {
             if let Some(req) = build_request(t, action, None) {
                 out.push(("thermostat@1".to_owned(), merged(t.get("thermostat@1"), req.payload)));
             }
@@ -1049,6 +1070,20 @@ mod tests {
             build_request(&target(&ct, &[]), &DeviceAction::SetColorTemp(2700), None).unwrap().payload,
             json!({ "kelvin": 2700 })
         );
+    }
+
+    #[test]
+    fn optional_media_and_thermostat_controls_send_exact_payloads() {
+        let acc = strings(&["media_player@1", "thermostat@1"]);
+        let t = target(&acc, &[]);
+        for (action, payload) in [
+            (DeviceAction::MediaSetMuted(true), json!({"action":"mute"})),
+            (DeviceAction::MediaSetMuted(false), json!({"action":"unmute"})),
+            (DeviceAction::SetEco(true), json!({"eco":true})),
+            (DeviceAction::RunFan, json!({"fan_timer_seconds":900})),
+        ] {
+            assert_eq!(build_request(&t, &action, None).unwrap().payload, payload);
+        }
     }
 
     #[test]

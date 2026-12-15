@@ -195,6 +195,7 @@ pub fn classify(f: &DeviceFacts<'_>, name: &str) -> DeviceKind {
         "power@1",
         "energy@1",
         "energy.summary@1",
+        "energy.kwh@1",
         "energy_price@1",
         "weather@1",
     ];
@@ -344,6 +345,8 @@ impl RangeKeys {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThermostatView {
+    pub eco: Option<bool>,
+    pub fan_timer_mode: Option<bool>,
     pub mode: Option<ThermoMode>,
     /// A mode outside Off / Heat / Cool / Auto (dry, fan), already humanised.
     pub other_mode: Option<String>,
@@ -534,6 +537,7 @@ pub struct LockView {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Detail {
     None,
+    Sensor,
     Light(LightView),
     Fan(FanView),
     Thermostat(ThermostatView),
@@ -877,7 +881,7 @@ fn presence(f: &DeviceFacts<'_>, kind: DeviceKind, detail: &Detail, button: bool
     .iter()
     .any(|schema| bool_at(f.get(schema), "online") == Some(false));
     let camera_offline = matches!(detail, Detail::Camera(c) if c.online == Some(false));
-    if down || offline_flag || camera_offline {
+    if down || bool_at(availability, "available") == Some(false) || offline_flag || camera_offline {
         return Presence::Unavailable {
             last_seen: f.last_seen.map(|ts| at_home(f, ts)),
         };
@@ -970,6 +974,7 @@ fn detail_for(kind: DeviceKind, f: &DeviceFacts<'_>) -> Detail {
         DeviceKind::Switch | DeviceKind::Outlet => Detail::Switch {
             on: bool_at(f.get("switch@1"), "on").or_else(|| bool_at(f.get("outlet@1"), "on")),
         },
+        DeviceKind::Sensor => Detail::Sensor,
         DeviceKind::Other => helper_view(f).map_or(Detail::None, Detail::Helper),
         _ => Detail::None,
     }
@@ -1051,6 +1056,12 @@ fn thermostat_view(f: &DeviceFacts<'_>) -> ThermostatView {
         .or_else(|| f64_at(v, "target_temp"))
         .or(side);
     ThermostatView {
+        eco: bool_at(v, "eco"),
+        fan_timer_mode: match str_at(v, "fan_timer_mode") {
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            _ => None,
+        },
         mode,
         other_mode,
         action,
@@ -1492,7 +1503,7 @@ fn describe(
             };
             (join(&parts), readout, hazard)
         }
-        Detail::None => {
+        Detail::Sensor | Detail::None => {
             // Read-only sensors: the readings are the hero, in the control slot.
             let mut parts = readings;
             parts.extend(energy);

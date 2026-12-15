@@ -115,6 +115,22 @@ pub fn run_effects(
                 let _ = crate::store::save_preferences(&prefs);
             }
             Effect::Admin(call) => spawn_admin(handle.clone(), config.clone(), call),
+            Effect::LoadStatistics { path, bucket, metric, generation } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let now = chrono::Utc::now().timestamp_millis() as u64;
+                #[cfg(target_arch = "wasm32")]
+                let now = js_sys::Date::now() as u64;
+                let body = statistics_body(&path, bucket, metric, now);
+                spawn_statistics(handle.clone(), config.clone(), path, body, generation);
+            }
+            Effect::LoadCameraSnapshot { path, device_id, generation } => {
+                if is_safe_path_segment(&device_id) {
+                    let url = format!("{}/v1/devices/{device_id}/snapshot", config.base_url.trim_end_matches('/'));
+                    spawn_camera(handle.clone(), config.clone(), path, url, generation);
+                } else {
+                    deliver_still(handle, path, generation, None);
+                }
+            }
             Effect::LoadErrorLogs { generation } => {
                 spawn_error_logs(
                     handle.clone(),
@@ -151,6 +167,38 @@ pub fn run_effects(
             Effect::FindLocalHub | Effect::ConnectLocalHub => {}
         }
     }
+}
+
+const MAX_STILL: usize = 4 * 1024 * 1024;
+
+fn statistics_body(path: &str, bucket: &str, metric: Option<&str>, now: u64) -> Value {
+    let (step, count) = crate::devices::history::resolution(bucket);
+    // The API selects bucket starts in a half-open window. Include the current bucket.
+    let from = (now / step).saturating_sub(count as u64 - 1) * step;
+    let stamp = |ms| {
+        let (y, m, d) = crate::activity::today(ms, 0);
+        let hour = ms / 3_600_000 % 24;
+        format!("{y:04}-{m:02}-{d:02}T{hour:02}:00:00Z")
+    };
+    serde_json::json!({"path":path, "bucket":bucket, "metric":metric,
+        "from":stamp(from), "to":stamp(from + step * count as u64)})
+}
+
+fn statistics_answer(path: String, generation: u64, result: Result<crate::devices::history::Statistics, HubError>) -> Msg {
+    match result {
+        Ok(result) if result.path == path => Msg::StatisticsLoaded { generation, result },
+        _ => Msg::StatisticsFailed { path, generation },
+    }
+}
+
+fn deliver_still(handle: &AppHandle<State>, path: String, generation: u64, bytes: Option<Vec<u8>>) {
+    let image = bytes.filter(|b| b.len() <= MAX_STILL && b.starts_with(&[0xff, 0xd8, 0xff])).map(|b| {
+        let wake = handle.clone();
+        let cache = rune::ImageCache::new(std::sync::Arc::new(move || wake.update(|_, tx| tx.instant())));
+        cache.load_scaled_with_limits(b, 960.0, 1.0,
+            rune::ImageLimits::new().with_max_pixels(16_777_216).with_max_alloc(64 * 1024 * 1024))
+    });
+    deliver_msg(handle, Msg::CameraSnapshotLoaded { path, generation, image }, true);
 }
 
 /// Which `/v1/admin/error-logs*` call to run on native or wasm32.
@@ -373,6 +421,29 @@ mod native {
             .timeout_connect(Duration::from_secs(4))
             .timeout_read(read_timeout)
             .build()
+    }
+
+    pub fn spawn_statistics(handle: AppHandle<State>, config: ConnectionConfig, path: String, body: Value, generation: u64) {
+        let _ = rune::task::spawn("wrath-history", move || {
+            let url = format!("{}/v1/statistics", config.base_url.trim_end_matches('/'));
+            let result = post_json(&agent(Duration::from_secs(20)), &url, config.token.as_deref(), &body);
+            deliver_msg(&handle, statistics_answer(path, generation, result), true);
+        });
+    }
+
+    pub fn spawn_camera(handle: AppHandle<State>, config: ConnectionConfig, path: String, url: String, generation: u64) {
+        let _ = rune::task::spawn("wrath-still", move || {
+            let bytes = (|| {
+                let http = agent(Duration::from_secs(20));
+                let response = http.get(&url).set("Accept", "image/jpeg")
+                    .set("Authorization", &format!("Bearer {}", config.token.as_deref()?)).call().ok()?;
+                if response.status() != 200 || response.content_type() != "image/jpeg" { return None; }
+                let mut bytes = Vec::new();
+                response.into_reader().take(MAX_STILL as u64 + 1).read_to_end(&mut bytes).ok()?;
+                Some(bytes)
+            })();
+            deliver_still(&handle, path, generation, bytes);
+        });
     }
 
     fn transport_error(t: &ureq::Transport) -> HubError {
@@ -802,15 +873,47 @@ mod web {
         classify_transport_text(&text)
     }
 
-    async fn fetch_json<T: serde::de::DeserializeOwned>(
-        method: &str,
-        url: &str,
-        token: Option<&str>,
-        body: Option<String>,
-    ) -> Result<T, HubError> {
+    pub fn spawn_statistics(handle: AppHandle<State>, config: ConnectionConfig, path: String, body: Value, generation: u64) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let url = format!("{}/v1/statistics", config.base_url.trim_end_matches('/'));
+            let result = fetch_json("POST", &url, config.token.as_deref(), Some(body.to_string())).await;
+            deliver_msg(&handle, statistics_answer(path, generation, result), true);
+        });
+    }
+
+    pub fn spawn_camera(handle: AppHandle<State>, config: ConnectionConfig, path: String, url: String, generation: u64) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let bytes = fetch_still(&url, config.token.as_deref()).await;
+            deliver_still(&handle, path, generation, bytes);
+        });
+    }
+
+    async fn fetch_still(url: &str, token: Option<&str>) -> Option<Vec<u8>> {
+        let response = fetch_response("GET", url, token, None, "image/jpeg").await.ok()?;
+        if response.status() != 200 || response.headers().get("Content-Type").ok()?? != "image/jpeg" {
+            return None;
+        }
+        let reader = response.body()?.get_reader().dyn_into::<web_sys::ReadableStreamDefaultReader>().ok()?;
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = JsFuture::from(reader.read()).await.ok()?;
+            if js_sys::Reflect::get(&chunk, &"done".into()).ok()?.as_bool()? { return Some(bytes); }
+            let data = js_sys::Reflect::get(&chunk, &"value".into()).ok()?.dyn_into::<js_sys::Uint8Array>().ok()?;
+            let len = data.length() as usize;
+            if len > MAX_STILL - bytes.len() {
+                let _ = reader.cancel();
+                return None;
+            }
+            let start = bytes.len();
+            bytes.resize(start + len, 0);
+            data.copy_to(&mut bytes[start..]);
+        }
+    }
+
+    async fn fetch_response(method: &str, url: &str, token: Option<&str>, body: Option<String>, accept: &str) -> Result<web_sys::Response, HubError> {
         let window = web_sys::window().ok_or(HubError::Unreachable)?;
         let headers = web_sys::Headers::new().map_err(js_error)?;
-        headers.set("Accept", "application/json").map_err(js_error)?;
+        headers.set("Accept", accept).map_err(js_error)?;
         if body.is_some() {
             headers
                 .set("Content-Type", "application/json")
@@ -833,6 +936,16 @@ mod web {
             .map_err(js_error)?
             .dyn_into()
             .map_err(|_| HubError::UnexpectedReply)?;
+        Ok(resp)
+    }
+
+    async fn fetch_json<T: serde::de::DeserializeOwned>(
+        method: &str,
+        url: &str,
+        token: Option<&str>,
+        body: Option<String>,
+    ) -> Result<T, HubError> {
+        let resp = fetch_response(method, url, token, body, "application/json").await?;
         let status = resp.status();
         let text_promise = resp.text().map_err(js_error)?;
         let text = JsFuture::from(text_promise)
@@ -853,30 +966,7 @@ mod web {
         token: Option<&str>,
         body: Option<String>,
     ) -> Result<(u16, String), HubError> {
-        let window = web_sys::window().ok_or(HubError::Unreachable)?;
-        let headers = web_sys::Headers::new().map_err(js_error)?;
-        headers.set("Accept", "application/json").map_err(js_error)?;
-        if body.is_some() {
-            headers
-                .set("Content-Type", "application/json")
-                .map_err(js_error)?;
-        }
-        if let Some(tok) = token {
-            headers
-                .set("Authorization", &format!("Bearer {tok}"))
-                .map_err(js_error)?;
-        }
-        let init = web_sys::RequestInit::new();
-        init.set_method(method);
-        init.set_headers(&headers);
-        if let Some(payload) = body {
-            init.set_body(&wasm_bindgen::JsValue::from_str(&payload));
-        }
-        let resp: web_sys::Response = JsFuture::from(window.fetch_with_str_and_init(url, &init))
-            .await
-            .map_err(js_error)?
-            .dyn_into()
-            .map_err(|_| HubError::UnexpectedReply)?;
+        let resp = fetch_response(method, url, token, body, "application/json").await?;
         let status = resp.status();
         let text = JsFuture::from(resp.text().map_err(js_error)?)
             .await
@@ -1181,12 +1271,12 @@ mod web {
 
 #[cfg(not(target_arch = "wasm32"))]
 use native::{
-    schedule_clock, schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap,
+    spawn_camera, spawn_statistics, schedule_clock, schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap,
     spawn_error_logs, spawn_load_approvals, spawn_management_request, spawn_request, spawn_sse,
 };
 #[cfg(target_arch = "wasm32")]
 use web::{
-    schedule_clock, schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap,
+    spawn_camera, spawn_statistics, schedule_clock, schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap,
     spawn_error_logs, spawn_load_approvals, spawn_management_request, spawn_request, spawn_sse,
 };
 
@@ -1194,6 +1284,20 @@ use web::{
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn chart_windows_include_the_current_hour_or_day() {
+        let now = crate::approval_words::timestamp_ms("2026-01-03T12:20:00Z").unwrap();
+        for (bucket, from, to) in [
+            ("1h", "2026-01-02T13:00:00Z", "2026-01-03T13:00:00Z"),
+            ("1d", "2025-12-28T00:00:00Z", "2026-01-04T00:00:00Z"),
+        ] {
+            let query = statistics_body("/home/meter", bucket, Some("kwh"), now);
+            assert_eq!(query["from"], from);
+            assert_eq!(query["to"], to);
+            assert_eq!(query["metric"], "kwh");
+        }
+    }
 
     #[test]
     fn health_is_read_from_old_and_new_hub_shapes() {

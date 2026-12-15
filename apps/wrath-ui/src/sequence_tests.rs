@@ -288,3 +288,143 @@ fn every_scene_row_can_be_opened_and_activated_by_name_from_the_accessibility_tr
     }
     assert!(!buttons.contains(&"Activate"), "{buttons:?}");
 }
+
+#[test]
+fn live_device_details_load_history_and_camera_only_on_open() {
+    use crate::state::Effect;
+    let mut s = State { preview_mode: false, ..demo() };
+    let mut toggle = |path: &str| update(&mut s, Msg::Device(DeviceMsg::ToggleExpanded(path.to_owned())));
+    assert!(matches!(toggle(paths::UPSTAIRS).as_slice(), [Effect::LoadStatistics { bucket: "1h", .. }]));
+    assert!(toggle(paths::UPSTAIRS).is_empty());
+    assert!(matches!(toggle(paths::DRIVEWAY).as_slice(), [Effect::LoadCameraSnapshot { .. }]));
+    assert!(toggle(paths::DRIVEWAY).is_empty());
+}
+
+#[test]
+fn maintenance_filters_the_home_and_disappears_when_healthy() {
+    let mut s = demo();
+    assert!(crate::devices::maintenance(&s).low > 0);
+    let mut rt = rune::Runtime::new(demo(), crate::view::view, (390.0, 844.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    let (x, y) = rt.find("home-maintenance").expect("a phone offers a maintenance filter");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.maintenance_only);
+    update(&mut s, Msg::ToggleMaintenance);
+    assert!(s.grouped_things().iter().flat_map(|(_, things)| things).any(|t| t.primary_path == paths::SINK_LEAK));
+    assert!(!s.grouped_things().iter().flat_map(|(_, things)| things).any(|t| t.primary_path == paths::TV));
+    update(&mut s, Msg::ToggleMaintenance);
+    s.things.retain(|t| t.primary_path == paths::SINK_LEAK);
+    let battery = (paths::SINK_LEAK.to_owned(), "battery@1".to_owned());
+    s.values.insert(battery.clone(), serde_json::json!({"level":20,"low":false}));
+    assert_eq!(crate::devices::maintenance(&s).low, 1);
+    s.values.insert(battery, serde_json::json!({"level":21}));
+    assert!(crate::devices::maintenance(&s).names.is_empty());
+    s.values.insert((paths::SINK_LEAK.to_owned(), "availability@1".to_owned()), serde_json::json!({"available":false}));
+    assert_eq!(crate::devices::maintenance(&s).unavailable, 1);
+}
+
+#[test]
+fn newer_detail_requests_win_and_closing_drops_frames() {
+    use crate::state::Effect;
+    let mut s = State { preview_mode: false, ..demo() };
+    let path = paths::DRIVEWAY.to_owned();
+    expand(&mut s, &path);
+    let effects = update(&mut s, Msg::RefreshCamera(path.clone()));
+    let [Effect::LoadCameraSnapshot { generation, .. }] = effects.as_slice() else { panic!("refresh"); };
+    let image = rune::ImageCache::new(std::sync::Arc::new(|| {})).rgba(1, 1, vec![255; 4]);
+    image.wait().unwrap();
+    update(&mut s, Msg::CameraSnapshotLoaded { path: path.clone(), generation: generation - 1, image: Some(image.clone()) });
+    assert!(s.snapshots[&path].image.is_none());
+    update(&mut s, Msg::CameraSnapshotLoaded { path: path.clone(), generation: *generation, image: Some(image) });
+    s.thing_search = TextEdit::new("Driveway");
+    s.preview_mode = true;
+    let mut rt = rune::Runtime::new(s, crate::view::view, (390.0, 844.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(rt.presented(&format!("camera-frame-{path}")).is_some());
+    assert!(rt.presented(&format!("camera-refresh-{path}")).is_some());
+    expand(&mut rt.state, &path);
+    assert!(!rt.state.snapshots.contains_key(&path));
+}
+
+#[test]
+fn history_switches_windows_discards_stale_answers_and_draws_counter_gaps() {
+    use crate::state::Effect;
+    let mut s = State { preview_mode: false, ..demo() };
+    let path = paths::WASHER.to_owned();
+    s.thing_search = TextEdit::new("Washer");
+    expand(&mut s, &path);
+    let effects = update(&mut s, Msg::SelectHistory { path: path.clone(), bucket: "1d" });
+    let [Effect::LoadStatistics { generation, metric: Some("kwh"), .. }] = effects.as_slice() else { panic!("history") };
+    update(&mut s, Msg::StatisticsFailed { path: path.clone(), generation: generation - 1 });
+    let history = &s.statistics[&path];
+    assert!(history.loading);
+    let result = serde_json::from_value(serde_json::json!({
+        "path":path, "device_id":history.device_id, "bucket":"1d","from":"2026-10-01T00:00:00Z",
+        "series":[{"schema_name":"energy@1","metric":"kwh","buckets":[
+            {"start":"2026-10-01T00:00:00Z","mean":101,"min":100,"max":102,"delta":2},
+            {"start":"2026-10-03T00:00:00Z","mean":104,"min":102,"max":106,"delta":4}
+        ]}]
+    })).unwrap();
+    update(&mut s, Msg::StatisticsLoaded { result, generation: *generation });
+    let chart = s.statistics[&path].chart.as_ref().unwrap();
+    assert_eq!(&chart.values[..3], &[Some(2.0), None, Some(4.0)]);
+    assert_eq!(chart.total, Some(6.0));
+    s.preview_mode = true;
+    let mut rt = rune::Runtime::new(s, crate::view::view, (390.0, 844.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    for key in ["history-range-/home/laundry/washer-24h", "history-range-/home/laundry/washer-7d",
+        "history-chart-/home/laundry/washer"] {
+        let [x, _, width, _] = rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
+        assert!(x >= 0.0 && width > 0.0 && x + width <= 390.0);
+    }
+}
+
+#[test]
+fn optional_controls_follow_the_reported_capabilities() {
+    let phone = |mut s: State, path: &str| {
+        s.thing_search = TextEdit::new(s.device_name(path));
+        expand(&mut s, path);
+        let mut rt = rune::Runtime::new(s, crate::view::view, (390.0, 844.0), rune::Env::new(false, 2.0));
+        rt.frame(0.0);
+        rt
+    };
+    let t = paths::UPSTAIRS;
+    let mut s = demo();
+    let before = phone(demo(), t);
+    assert!(before.presented(&format!("thermo-eco-{t}")).is_none());
+    let report = s.values.get_mut(&(t.to_owned(), "thermostat@1".to_owned())).unwrap();
+    report["eco"] = serde_json::json!(false);
+    report["fan_timer_mode"] = serde_json::json!("off");
+    let after = phone(s, t);
+    for key in ["thermo-eco", "thermo-fan"] {
+        assert!(after.presented(&format!("{key}-{t}")).is_some(), "{key}");
+    }
+    let player = phone(demo(), paths::SPEAKER);
+    assert!(player.presented(&format!("media-mute-{}", paths::SPEAKER)).is_some());
+}
+
+#[test]
+fn sensor_history_keeps_means_and_extrema_and_drops_late_replies() {
+    use crate::state::Effect;
+    let mut s = State { preview_mode: false, ..demo() };
+    let path = paths::HALL_SENSOR.to_owned();
+    let effects = update(&mut s, Msg::Device(DeviceMsg::ToggleExpanded(path.clone())));
+    let [Effect::LoadStatistics { generation, metric: Some("celsius"), .. }] = effects.as_slice() else { panic!("temperature") };
+    let result = serde_json::from_value(serde_json::json!({
+        "path":path, "device_id":s.statistics[&path].device_id, "bucket":"1h", "from":"2026-01-01T00:00:00Z",
+        "series":[{"schema_name":"temperature@1","metric":"celsius","buckets":[
+            {"start":"2026-01-01T03:00:00Z","mean":19.5,"min":18,"max":21}
+        ]}]
+    })).unwrap();
+    let reply = Msg::StatisticsLoaded { generation: *generation, result };
+    update(&mut s, reply.clone());
+    let chart = s.statistics[&path].chart.as_ref().unwrap();
+    assert_eq!(chart.values.len(), 24);
+    assert_eq!(chart.values[3], Some(19.5));
+    assert_eq!((chart.low, chart.high, chart.total), (18.0, 21.0, None));
+    expand(&mut s, &path);
+    update(&mut s, reply);
+    assert!(!s.statistics.contains_key(&path));
+}

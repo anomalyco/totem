@@ -862,6 +862,8 @@ pub struct RoomNode {
 /// Side effects emitted by [`update`] and executed by the platform transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
+    LoadStatistics { path: String, bucket: &'static str, metric: Option<&'static str>, generation: u64 },
+    LoadCameraSnapshot { path: String, device_id: String, generation: u64 },
     Bootstrap,
     StartSse,
     SendRequest {
@@ -914,6 +916,12 @@ pub enum Effect {
 /// Messages driving every state transition in `wrath-ui`.
 #[derive(Debug, Clone)]
 pub enum Msg {
+    ToggleMaintenance,
+    SelectHistory { path: String, bucket: &'static str },
+    StatisticsLoaded { generation: u64, result: crate::devices::history::Statistics },
+    StatisticsFailed { path: String, generation: u64 },
+    RefreshCamera(String),
+    CameraSnapshotLoaded { path: String, generation: u64, image: Option<rune::Image> },
     SelectSection(Section),
     SelectRoom(Option<String>),
     SetHomeLayout(HomeLayout),
@@ -1168,6 +1176,10 @@ pub enum Msg {
 
 /// Complete UI application state.
 pub struct State {
+    pub maintenance_only: bool,
+    pub detail_generation: u64,
+    pub statistics: BTreeMap<String, crate::devices::history::History>,
+    pub snapshots: BTreeMap<String, crate::devices::history::Snapshot>,
     pub config: ConnectionConfig,
     /// The home's time zone, as the hub says it: Activity's days and times are read in it.
     pub home_zone: Option<crate::activity::HomeZone>,
@@ -1343,6 +1355,10 @@ impl State {
             token: config.token.clone(),
         };
         let mut state = Self {
+            maintenance_only: false,
+            detail_generation: 0,
+            statistics: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
             config,
             home_zone: None,
             app_handle: None,
@@ -1523,6 +1539,9 @@ impl State {
         let mut groups: BTreeMap<Option<String>, Vec<&ThingRecord>> = BTreeMap::new();
         for thing in &self.things {
             if !self.is_home_row(thing) {
+                continue;
+            }
+            if self.maintenance_only && !crate::devices::needs_maintenance(self, thing) {
                 continue;
             }
             let room = self.room_id_for(thing);
@@ -1939,6 +1958,40 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
     crate::devices::ui::tick(state);
     match msg {
         Msg::Device(msg) => crate::devices::ui::update(state, msg),
+        Msg::ToggleMaintenance => {
+            state.maintenance_only = !state.maintenance_only;
+            state.selected_room = None;
+            state.thing_search = TextEdit::new("");
+            Vec::new()
+        }
+        Msg::SelectHistory { path, bucket } => crate::devices::history::load(state, path, bucket),
+        Msg::RefreshCamera(path) => crate::devices::history::load(state, path, "1h"),
+        Msg::StatisticsLoaded { generation, result } => {
+            if let Some(history) = state.statistics.get_mut(&result.path)
+                && history.generation == generation
+            {
+                history.loading = false;
+                history.chart = history.chart(result);
+            }
+            Vec::new()
+        }
+        Msg::StatisticsFailed { path, generation } => {
+            if let Some(history) = state.statistics.get_mut(&path)
+                && history.generation == generation
+            {
+                history.loading = false;
+            }
+            Vec::new()
+        }
+        Msg::CameraSnapshotLoaded { path, generation, image } => {
+            if let Some(snapshot) = state.snapshots.get_mut(&path)
+                && snapshot.generation == generation
+            {
+                snapshot.loading = false;
+                snapshot.image = image;
+            }
+            Vec::new()
+        }
         Msg::Manage(msg) => crate::manage::update(state, msg),
         Msg::Routine(msg) => crate::routine_edit::update(state, msg),
         Msg::Rooms(msg) => crate::rooms::update(state, msg),
@@ -1969,6 +2022,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::SelectRoom(room) => {
+            state.maintenance_only = false;
             state.room_picker_open = false;
             // Accept a room id, a room's name or a path prefix, so callers can pass whichever
             // they hold; a room the home doesn't have selects every room.
@@ -3499,6 +3553,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             demo.utc_offset_minutes = state.utc_offset_minutes;
             demo.color_scheme = state.color_scheme;
             demo.reconnect.generation = state.reconnect.generation + 1;
+            demo.detail_generation = state.detail_generation;
             demo.persist_connection = state.persist_connection;
             demo.devices.unit = state.devices.unit;
             demo.connect.address = std::mem::replace(&mut state.connect.address, TextEdit::new(""));
@@ -3712,6 +3767,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 grant_epoch: snap.grants.grant_epoch,
             };
             state.things = snap.paths.paths;
+            state.statistics.clear();
+            state.snapshots.clear();
+            state.maintenance_only = false;
             state.schemas = snap
                 .schemas
                 .schemas
@@ -3754,6 +3812,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.selected_event_id = None;
             state.error_logs.clear_hub_state();
             let mut effects = vec![Effect::StartSse];
+            for path in state.devices.expanded.clone() {
+                effects.extend(crate::devices::history::load(state, path, "1h"));
+            }
             let rooms = crate::rooms::on_connected(state);
             if let Some(selected) = state.selected_room.as_deref()
                 && !state.rooms().iter().any(|r| r.key == selected)
@@ -4480,6 +4541,9 @@ fn clear_hub_derived_state(state: &mut State) {
     state.cover_confirm = None;
     state.drag_origin.clear();
     state.cover_drag.clear();
+    state.statistics.clear();
+    state.snapshots.clear();
+    state.maintenance_only = false;
     state.devices.clear_hub_state();
     state.manage.clear_hub_state();
     state.rooms.clear_hub_state();

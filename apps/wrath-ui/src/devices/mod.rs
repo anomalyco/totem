@@ -7,6 +7,7 @@
 //! - [`demo`] adds one of every device kind to the demo home.
 
 pub mod command;
+pub mod history;
 pub mod demo;
 pub use wrath_routines::format;
 pub mod model;
@@ -131,4 +132,34 @@ pub(crate) fn is_folded_with_parents(
 ) -> bool {
     let path = thing.primary_path.as_str();
     SIBLING_LEAVES.contains(&leaf(path)) && parents.contains(&parent_prefix(path))
+}
+
+#[derive(Default)]
+pub struct Maintenance {
+    pub low: usize,
+    pub unavailable: usize,
+    pub names: Vec<String>,
+}
+
+fn maintenance_flags(view: &DeviceView) -> (bool, bool) {
+    let low = view.battery.is_some_and(|b| b.low || b.level.is_some_and(|n| n <= model::LOW_BATTERY_PERCENT));
+    (low, !view.operable())
+}
+
+pub fn needs_maintenance(s: &State, thing: &ThingRecord) -> bool {
+    let (low, unavailable) = maintenance_flags(&view_for(s, thing));
+    low || unavailable
+}
+
+pub fn maintenance(s: &State) -> Maintenance {
+    let mut summary = Maintenance::default();
+    for thing in s.things.iter().filter(|t| s.is_home_row(t)) {
+        let (low, unavailable) = maintenance_flags(&view_for(s, thing));
+        summary.low += usize::from(low);
+        summary.unavailable += usize::from(unavailable);
+        if (low || unavailable) && summary.names.len() < 3 {
+            summary.names.push(s.device_name(&thing.primary_path));
+        }
+    }
+    summary
 }

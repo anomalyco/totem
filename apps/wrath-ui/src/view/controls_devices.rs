@@ -309,7 +309,7 @@ pub(super) fn has_details(view: &DeviceView) -> bool {
     match &view.detail {
         Detail::Light(l) => l.supports_ct || l.supports_color,
         Detail::Thermostat(_) => true,
-        Detail::Media(m) => m.volume.is_some() || !m.sources.is_empty(),
+        Detail::Media(m) => m.muted.is_some() || m.volume.is_some() || !m.sources.is_empty(),
         Detail::Valve(_) => true,
         Detail::Printer(_) => true,
         _ => false,
@@ -613,7 +613,7 @@ pub(super) fn slot_control(
             view.readout.as_deref().unwrap_or(""),
             Tone::Neutral,
         )),
-        Detail::None if matches!(view.kind, DeviceKind::Sensor | DeviceKind::Other) => {
+        Detail::Sensor | Detail::None if matches!(view.kind, DeviceKind::Sensor | DeviceKind::Other) => {
             let tone = view.alert.as_ref().map_or(Tone::Neutral, |a| a.tone);
             Some(readout(
                 k,
@@ -654,12 +654,101 @@ pub(super) fn strips(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, view: 
         if has_details(view) {
             out.extend(details(s, k, dark, path, name, view));
         }
+        if matches!(view.detail, Detail::Camera(_)) {
+            out.push(camera_strip(s, k, dark, thing));
+        } else if crate::devices::history::supports_history(view.kind, thing) {
+            out.push(history_strip(s, k, thing));
+        }
         out.push(super::rooms::device_strip(s, k, dark, thing));
     }
     if let Some(failure) = s.devices.failures.get(path) {
         out.push(failure_line(k, dark, path, failure));
     }
     out
+}
+
+fn chart_summary(chart: &crate::devices::history::Chart, unit: format::TempUnit) -> String {
+    let number = |n| match chart.metric.as_str() {
+        "celsius" | "current_celsius" | "current_temp" => format::temp(n, unit),
+        "percent" => format::percent(n),
+        "watts" | "power_watts" => format::power(n),
+        "lux" => format::lux(n),
+        "ppm" => format::ppm(n),
+        "kwh" | "energy_kwh" | "grid_import_kwh" => format!("{n:.2} kWh"),
+        _ => format!("{n:.2}"),
+    };
+    let mut summary = format!("Min {}   Max {}", number(chart.low), number(chart.high));
+    if let Some(total) = chart.total {
+        summary.push_str(&format!("   Total {}", number(total)));
+    }
+    summary
+}
+
+fn history_strip(s: &State, k: &Kit, thing: &ThingRecord) -> El {
+    let path = &thing.primary_path;
+    let history = s.statistics.get(path).filter(|h| h.device_id == thing.thing_id.id);
+    let active = history.map_or("1h", |h| h.bucket);
+    let options = [("24h", "1h"), ("7d", "1d")].into_iter().map(|(label, bucket)| {
+        let path = path.clone();
+        let mut option = Segment::new(label, bucket == active, move |s, tx| {
+            dispatch(s, Msg::SelectHistory { path: path.clone(), bucket }, tx);
+        });
+        option.disabled = s.preview_mode && history.is_none();
+        option
+    }).collect();
+    let chart = history.and_then(|h| h.chart.as_ref());
+    let label = match chart.map(|c| c.metric.as_str()) {
+        Some("current_temp" | "current_celsius" | "celsius") => "Temperature".to_owned(),
+        Some("kwh" | "energy_kwh") => "Energy".to_owned(),
+        Some("grid_import_kwh") => "Grid import".to_owned(),
+        Some("power_watts" | "watts") => "Power".to_owned(),
+        Some(metric) => crate::devices::model::humanize_word(metric),
+        None => "History".to_owned(),
+    };
+    let body = strip(format!("history-{path}"), "Reading history")
+        .child(row().w_full().center_y().gap(8.0)
+            .child(text(label).font(ty_value()).color(k.c.text_base).min_w(0.0).grow(1.0).truncate())
+            .child(segmented(k, format!("history-range-{path}"), "Time range", options)));
+    let Some(chart) = chart else {
+        let message = if history.is_some_and(|h| h.loading) { "Loading history…" } else { "No history available" };
+        return body.child(text(message).font(ty_label()).color(k.c.text_muted));
+    };
+    let summary = chart_summary(chart, s.devices.unit);
+    let floor = if chart.total.is_some() { 0.0 } else { chart.low };
+    let span = chart.high - floor;
+    let mut bars = row().key(format!("history-chart-{path}")).role("img").label(summary.clone())
+        .w_full().h(48.0).gap(3.0);
+    for value in &chart.values {
+        let mut slot = col().h(48.0).grow(1.0).min_w(0.0).justify_end().a11y_hidden();
+        if let Some(n) = value {
+            let fraction = if span > 0.0 { ((n - floor) / span).clamp(0.0, 1.0) as f32 }
+                else if chart.total.is_some() { 0.0 } else { 0.5 };
+            slot = slot.child(el().w_full().h(2.0 + 46.0 * fraction).radius(2.0).fill(k.c.icon_base));
+        }
+        bars = bars.child(slot);
+    }
+    body.child(bars).child(text(summary).font(ty_label()).color(k.c.text_muted).w_full().wrap().a11y_hidden())
+}
+
+fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
+    let path = thing.primary_path.clone();
+    let snapshot = s.snapshots.get(&path).filter(|entry| entry.device_id == thing.thing_id.id);
+    let image = snapshot.and_then(|entry| entry.image.as_ref());
+    let loading = snapshot.is_some_and(|entry| entry.loading)
+        || image.is_some_and(|image| !image.is_ready() && image.error().is_none());
+    let body = strip(format!("camera-{path}"), "Camera snapshot");
+    let body = if let Some(image) = image.filter(|i| i.size().is_some()) {
+        body.child(el().key(format!("camera-frame-{path}")).w_full().h(176.0).radius(k.radius.md)
+            .role("img").label(format!("{} snapshot", s.device_name(&path)))
+            .pixels_fit(image.pixels(), rune::SurfaceFit::Fit))
+    } else { body };
+    let label = if loading { "Loading snapshot…" }
+        else if image.is_some_and(|i| i.size().is_some()) { "Snapshot" }
+        else { "No snapshot available" };
+    body.child(row().w_full().center_y().gap(8.0)
+        .child(text(label).font(ty_label()).color(k.c.text_muted).min_w(0.0).grow(1.0).wrap())
+        .child(button(k, dark, format!("camera-refresh-{path}"), "Refresh", false, loading || s.preview_mode,
+            move |s, tx| dispatch(s, Msg::RefreshCamera(path.clone()), tx))))
 }
 
 fn alarm_actions(s: &State, k: &Kit, dark: bool, path: &str, name: &str) -> El {
@@ -931,6 +1020,15 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
                 })
                 .collect();
             body = body.child(labeled(k, "Mode", segmented(k, format!("thermo-mode-{path}"), &format!("{name} mode"), modes)));
+            if let Some(eco) = t.eco {
+                body = body.child(labeled(k, "Eco", button(k, dark, format!("thermo-eco-{path}"),
+                    if eco { "Turn off" } else { "Turn on" }, eco, busy, send(path, DeviceAction::SetEco(!eco)))));
+            }
+            if let Some(running) = t.fan_timer_mode {
+                body = body.child(labeled(k, if running { "Fan on" } else { "Fan" },
+                    button(k, dark, format!("thermo-fan-{path}"), "Run for 15 min", false, busy,
+                        send(path, DeviceAction::RunFan))));
+            }
             if let Some((h, c)) = t.range {
                 for (label, which, value) in [("Heat to", Setpoint::Heat, h), ("Cool to", Setpoint::Cool, c)] {
                     let slug = label.split(' ').next().unwrap_or("").to_ascii_lowercase();
@@ -953,6 +1051,10 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
             }
         }
         Detail::Media(m) => {
+            if let Some(muted) = m.muted {
+                body = body.child(labeled(k, "Sound", button(k, dark, format!("media-mute-{path}"),
+                    if muted { "Unmute" } else { "Mute" }, false, busy, send(path, DeviceAction::MediaSetMuted(!muted)))));
+            }
             if let Some(v) = m.volume {
                 let pct = (v * 100.0).round();
                 let step = |d: f64| send(path, DeviceAction::MediaSetVolume(((pct + d) / 100.0).clamp(0.0, 1.0)));
@@ -1044,7 +1146,7 @@ pub(super) fn disclosure_label(kind: DeviceKind) -> &'static str {
     match kind {
         DeviceKind::Light => "Colour",
         DeviceKind::Thermostat => "Mode",
-        DeviceKind::Media => "Volume",
+        DeviceKind::Media => "Sound",
         DeviceKind::Valve => "Run length",
         DeviceKind::Printer => "Temperatures",
         _ => "More",

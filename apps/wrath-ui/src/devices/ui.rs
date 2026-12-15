@@ -167,6 +167,8 @@ pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
     match msg {
         DeviceMsg::ToggleExpanded(path) => {
             if state.devices.expanded.remove(&path) {
+                state.snapshots.remove(&path);
+                state.statistics.remove(&path);
                 // Closing a device closes what was open inside it, so opening it again never
                 // starts mid-choice.
                 if state.rooms.picker.as_ref().is_some_and(|p| p.path == path) {
@@ -176,7 +178,8 @@ pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
                     state.rooms.rename = None;
                 }
             } else {
-                state.devices.expanded.insert(path);
+                state.devices.expanded.insert(path.clone());
+                return super::history::load(state, path, "1h");
             }
             Vec::new()
         }
