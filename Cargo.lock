@@ -4184,6 +4184,7 @@ dependencies = [
  "tokio",
  "tracing",
  "wrath-adapter-sdk",
+ "wrath-routines",
 ]
 
 [[package]]

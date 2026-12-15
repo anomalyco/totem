@@ -280,9 +280,10 @@ fn the_public_configuration_builds() {
 
 #[tokio::test]
 async fn scoped_rooms_follow_a_non_ascii_room_and_late_mounts() {
+    use wrath_adapter_sdk::layout::{HomeLayout, LAYOUT_PATH, LAYOUT_SCHEMA};
     use wrath_adapter_sdk::wrath_core::{Schema, SchemaName};
+    use wrath_routines::rooms::{assign_room, create_room};
     let harness = TestHarness::new();
-    use wrath_adapter_sdk::layout::{HomeLayout, LayoutRoom, LAYOUT_PATH, LAYOUT_SCHEMA};
     let layout = SchemaName::parse(LAYOUT_SCHEMA).unwrap();
     let path = LAYOUT_PATH;
     harness
@@ -292,12 +293,9 @@ async fn scoped_rooms_follow_a_non_ascii_room_and_late_mounts() {
         .register_thing(path, vec![layout.clone()], vec![])
         .unwrap();
     let mut home = HomeLayout::default();
-    home.rooms.push(LayoutRoom {
-        id: "guest".into(),
-        name: "Gästrum".into(),
-    });
+    let room = create_room(&mut home, &[], "Gästrum").unwrap();
     for lamp in [LAMP_A, "/late/lamp"] {
-        home.device_rooms.insert(lamp.into(), Some("guest".into()));
+        assign_room(&mut home, &[], lamp, Some(&room.id)).unwrap();
     }
     harness.emit(path, layout.clone(), json!(home)).unwrap();
     let (app, first, owner) = common::stub_lights("first", "/lights", &[LAMP_A, LAMP_B]).unwrap();
@@ -319,7 +317,7 @@ async fn scoped_rooms_follow_a_non_ascii_room_and_late_mounts() {
     late.wait_for("/late/lamp", "color_temp@1", 1).await;
     assert_eq!(first.count(LAMP_B, "brightness@1"), 0);
     home.rooms[0].name = "Office".into();
-    home.device_rooms.insert(LAMP_A.into(), None);
+    assign_room(&mut home, &[], LAMP_A, None).unwrap();
     harness.emit(path, layout, json!(home)).unwrap();
     common::fact_where(&harness, ZONE, schemas::zone(), |p| {
         p["light_count"] == 1 && p["active_lights"] == 1

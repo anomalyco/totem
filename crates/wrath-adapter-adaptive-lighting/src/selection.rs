@@ -116,16 +116,13 @@ mod tests {
         schemas,
         wrath_core::{Path, PathTree},
     };
+    use wrath_routines::rooms::{assign_room, create_room};
 
     #[test]
     fn mixed_selection_keeps_explicit_limits_and_follows_only_controllable_lights() {
         let tree = PathTree::new();
         let mut layout = HomeLayout::default();
-        let room = layout::LayoutRoom {
-            id: "office".into(),
-            name: "Office".into(),
-        };
-        layout.rooms.push(room.clone());
+        let room = create_room(&mut layout, &[], "Office").unwrap();
         let mut zone = ZoneConfig::new(
             "desk",
             vec![LightConfig::new("/lights/task").with_color_temp(Capability::No)],
@@ -144,9 +141,7 @@ mod tests {
         ] {
             tree.register(Path::new(path).unwrap(), vec![schemas::switch()], accepted)
                 .unwrap();
-            layout
-                .device_rooms
-                .insert(path.into(), Some(room.id.clone()));
+            assign_room(&mut layout, &[], path, Some(&room.id)).unwrap();
         }
         let glob = PathGlob::new("/lights/**").unwrap();
         let (selected, old) = select(&config, &layout, tree.list(), &glob);
@@ -172,9 +167,7 @@ mod tests {
             Path::new(renamed).unwrap(),
         )
         .unwrap();
-        layout
-            .device_rooms
-            .insert(renamed.into(), Some(room.id.clone()));
+        assign_room(&mut layout, &[], renamed, Some(&room.id)).unwrap();
         let (selected, new) = select(&config, &layout, tree.list(), &glob);
         reconcile(&mut state, &old, &new, &selected);
         assert!(!state.lights.contains_key("/lights/strip"));
