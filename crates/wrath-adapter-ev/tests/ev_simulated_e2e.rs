@@ -61,26 +61,6 @@ async fn await_fact_where(
     panic!("no fact on {path} satisfied the expectation");
 }
 
-async fn free_port() -> u16 {
-    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-        .await
-        .expect("bind an ephemeral port");
-    let port = listener.local_addr().expect("a local address").port();
-    drop(listener);
-    port
-}
-
-async fn connect_with_retry(port: u16) -> TcpStream {
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    for _ in 0..100 {
-        if let Ok(stream) = TcpStream::connect(addr).await {
-            return stream;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("the adapter never accepted a connection on port {port}");
-}
-
 /// A fake charge point: a WebSocket client that speaks OCPP-J.
 struct FakeChargePoint {
     stream: TcpStream,
@@ -89,11 +69,11 @@ struct FakeChargePoint {
 }
 
 impl FakeChargePoint {
-    async fn connect(port: u16, identity: &str) -> (Self, String) {
-        let mut stream = connect_with_retry(port).await;
+    async fn connect(addr: SocketAddr, identity: &str) -> (Self, String) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect to OCPP");
         let key = base64::encode(&[7u8; 16]);
         let request = format!(
-            "GET /{identity} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n\
+            "GET /{identity} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
              Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Protocol: ocpp1.6\r\n\r\n"
         );
@@ -220,15 +200,22 @@ impl FakeChargePoint {
     }
 }
 
-fn ocpp_config(port: u16) -> EvConfig {
-    EvConfig::ocpp("127.0.0.1")
+async fn mount_ocpp() -> (TestHarness, SocketAddr) {
+    let (tx, bound) = tokio::sync::watch::channel(None);
+    let mut config = EvConfig::ocpp("127.0.0.1")
         .expect("loopback is a LAN bind address")
-        .with_port(port)
+        .with_port(0)
         .with_name("ev-sim")
         .with_owned_prefix("/ev-sim")
         .with_charge_point_id("CP-001")
         .with_amp_bounds(6, 32)
-        .with_request_timeout(Duration::from_secs(5))
+        .with_request_timeout(Duration::from_secs(5));
+    config.bound_addr = Some(tx);
+    let app = build_ev_adapter(config).expect("build the adapter");
+    let harness = TestHarness::new();
+    harness.mount_app(app).await.expect("mount the adapter");
+    let addr = bound.borrow().expect("OCPP bound before readiness");
+    (harness, addr)
 }
 
 // --- A fake OpenEVSE unit ----------------------------------------------------------------------
@@ -556,12 +543,9 @@ fn openevse_config(port: u16) -> EvConfig {
 
 #[tokio::test]
 async fn an_ocpp_charge_point_boots_reports_and_is_remote_controlled() {
-    let port = free_port().await;
-    let app = build_ev_adapter(ocpp_config(port)).expect("build the adapter");
-    let harness = TestHarness::new();
-    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+    let (harness, addr) = mount_ocpp().await;
 
-    let (mut cp, head) = FakeChargePoint::connect(port, "CP-001").await;
+    let (mut cp, head) = FakeChargePoint::connect(addr, "CP-001").await;
     assert!(
         head.starts_with("HTTP/1.1 101 Switching Protocols"),
         "{head}"
@@ -729,12 +713,9 @@ async fn an_ocpp_charge_point_boots_reports_and_is_remote_controlled() {
 
 #[tokio::test]
 async fn a_limit_outside_the_envelope_never_reaches_the_charge_point() {
-    let port = free_port().await;
-    let app = build_ev_adapter(ocpp_config(port)).expect("build the adapter");
-    let harness = TestHarness::new();
-    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+    let (harness, addr) = mount_ocpp().await;
 
-    let (mut cp, _) = FakeChargePoint::connect(port, "CP-001").await;
+    let (mut cp, _) = FakeChargePoint::connect(addr, "CP-001").await;
     cp.send_call(
         "1",
         ocpp::STATUS_NOTIFICATION,
@@ -769,10 +750,7 @@ async fn a_limit_outside_the_envelope_never_reaches_the_charge_point() {
 
 #[tokio::test]
 async fn a_command_without_a_session_is_refused() {
-    let port = free_port().await;
-    let app = build_ev_adapter(ocpp_config(port)).expect("build the adapter");
-    let harness = TestHarness::new();
-    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+    let (harness, _) = mount_ocpp().await;
 
     // No charge point ever connected, so the adapter has mounted nothing. The thing is registered
     // here so the Request can be routed; what is under test is the refusal, not the routing.
@@ -792,15 +770,14 @@ async fn a_command_without_a_session_is_refused() {
 
 #[tokio::test]
 async fn a_second_charge_point_is_refused_while_a_session_is_open() {
-    let port = free_port().await;
-    let app = build_ev_adapter(ocpp_config(port)).expect("build the adapter");
-    let harness = TestHarness::new();
-    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+    let (_harness, addr) = mount_ocpp().await;
 
-    let (_first, head) = FakeChargePoint::connect(port, "CP-001").await;
+    let (_first, head) = FakeChargePoint::connect(addr, "CP-001").await;
     assert!(head.starts_with("HTTP/1.1 101"));
 
-    let mut second = connect_with_retry(port).await;
+    let mut second = TcpStream::connect(addr)
+        .await
+        .expect("connect a second charge point");
     let key = base64::encode(&[9u8; 16]);
     let request = format!(
         "GET /CP-001 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -830,12 +807,9 @@ async fn a_second_charge_point_is_refused_while_a_session_is_open() {
 
 #[tokio::test]
 async fn an_unexpected_charge_point_identity_is_closed_after_the_handshake() {
-    let port = free_port().await;
-    let app = build_ev_adapter(ocpp_config(port)).expect("build the adapter");
-    let harness = TestHarness::new();
-    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+    let (_harness, addr) = mount_ocpp().await;
 
-    let (mut cp, head) = FakeChargePoint::connect(port, "OTHER").await;
+    let (mut cp, head) = FakeChargePoint::connect(addr, "OTHER").await;
     assert!(head.starts_with("HTTP/1.1 101"));
 
     let frame = tokio::time::timeout(WAIT, cp.next_frame())

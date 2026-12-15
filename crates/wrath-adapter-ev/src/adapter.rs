@@ -55,7 +55,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use wrath_adapter_sdk::pure::{SchemaTag, ThingKey};
 use wrath_adapter_sdk::wrath_core::{PrincipalId, SafetyClass, Schema, SchemaName};
 use wrath_adapter_sdk::{
@@ -154,6 +154,9 @@ pub struct EvConfig {
     ///
     /// Unused by the OpenEVSE transport.
     pub bind: String,
+    /// Report the actual OCPP address on each bind. With a receiver for
+    /// this address, OCPP can ask the OS to choose a port by setting it to 0.
+    pub bound_addr: Option<watch::Sender<Option<SocketAddr>>>,
     /// Accept only this charge point identity, when set.
     pub charge_point_id: Option<String>,
     /// Identifier sent with a remote start.
@@ -219,6 +222,7 @@ impl EvConfig {
             host: "127.0.0.1".to_string(),
             port: transport.default_port(),
             bind: "127.0.0.1".to_string(),
+            bound_addr: None,
             charge_point_id: None,
             id_tag: "wrath".to_string(),
             min_amps: crate::codec::MIN_AMPS,
@@ -398,8 +402,13 @@ impl EvConfig {
                 "owned_prefix must be an absolute non-root path",
             ));
         }
-        net_policy::validate_port(self.port)
-            .map_err(|err| SdkError::handler("invalid_port", err.to_string()))?;
+        let ephemeral = self.transport == EvTransport::Ocpp16j
+            && self.port == 0
+            && self.bound_addr.is_some();
+        if !ephemeral {
+            net_policy::validate_port(self.port)
+                .map_err(|err| SdkError::handler("invalid_port", err.to_string()))?;
+        }
         match self.transport {
             EvTransport::OpenEvse => {
                 net_policy::validate_host(&self.host)
@@ -1490,12 +1499,14 @@ pub fn build_ev_adapter_with_vault(
     let run_shared = Arc::clone(&shared);
     let transport = config.transport;
     let bind = config.bind.clone();
+    let bound_addr = config.bound_addr;
     let port = config.port;
     let poll_interval = config.poll_interval;
     let app = builder
         .on_init(move |rt| {
             let shared = Arc::clone(&init_shared);
             let bind = bind.clone();
+            let bound_addr = bound_addr.clone();
             async move {
                 match transport {
                     EvTransport::OpenEvse => {
@@ -1521,8 +1532,12 @@ pub fn build_ev_adapter_with_vault(
                             port,
                         );
                         let listener = TcpListener::bind(addr).await.map_err(SdkError::Io)?;
+                        let addr = listener.local_addr().map_err(SdkError::Io)?;
                         tracing::info!(address = %addr, "OCPP central system listening");
                         *shared.listener.lock() = Some(listener);
+                        if let Some(tx) = bound_addr {
+                            tx.send_replace(Some(addr));
+                        }
                         Ok(())
                     }
                 }
@@ -1647,6 +1662,14 @@ mod tests {
             .with_charge_point_id("bad identity")
             .validate()
             .is_err());
+    }
+
+    #[test]
+    fn only_an_ocpp_listener_can_request_an_ephemeral_port() {
+        let (tx, _rx) = watch::channel(None);
+        let mut device = EvConfig::openevse("127.0.0.1").unwrap().with_port(0);
+        device.bound_addr = Some(tx);
+        assert!(device.validate().is_err());
     }
 
     #[test]
