@@ -203,6 +203,56 @@ async fn next_request(home: &mut Home) -> (String, Value, Origin) {
 }
 
 #[tokio::test]
+async fn garage_control_narrows_the_name_before_checking_permission() {
+    for two_doors in [false, true] {
+        let mut home = start_home().await;
+        let owner = PrincipalId::new("/adapters/demo").unwrap();
+        let bus = &home.bus;
+        for (family, safety) in [
+            ("cover@1", SafetyClass::Critical),
+            ("occupancy@1", SafetyClass::Standard),
+            ("brightness@1", SafetyClass::Standard),
+        ] {
+            bus.schemas().register(Schema::new(schema(family), json!({})).with_safety(safety)).unwrap();
+        }
+        let mount = |name: &str, family: &str| {
+            let path = p(&format!("/home/garage/{name}"));
+            let commands = if family == "occupancy@1" { vec![] } else { vec![schema(family)] };
+            bus.paths().register_owned(path, vec![schema(family)], commands, owner.clone()).unwrap()
+        };
+        let door = mount("garage-door", "cover@1");
+        mount("garage-occupancy", "occupancy@1");
+        mount("garage-overheads", "brightness@1");
+        if two_doors {
+            mount("second-door", "cover@1");
+        }
+        let assistant = home.assistant(GrantEffect::Allow);
+        let (failed, reply) = call(&assistant, "control_device", json!({
+            "device": "Garage", "action": "close", "dry_run": true,
+        })).await;
+        assert!(failed, "{reply}");
+        if two_doors {
+            assert_eq!(reply["code"], "ambiguous_device", "{reply}");
+            let choices = reply["did_you_mean"].as_array().unwrap();
+            assert_eq!(choices.len(), 2, "{reply}");
+            for label in ["Garage/Garage Door", "Garage/Second Door"] {
+                assert!(choices.iter().any(|c| c["label"] == label), "{reply}");
+            }
+        } else {
+            assert_eq!(reply["target"]["id"], json!(door.id), "{reply}");
+            assert_eq!(reply["status"], "denied", "{reply}");
+        }
+        let (failed, reply) = call(&assistant, "control_device", json!({
+            "device": "Garage", "action": "lock",
+        })).await;
+        assert_eq!(reply["code"], "unsupported_action_for_device", "{reply}");
+        assert!(failed && reply["message"].as_str().unwrap().contains("can be locked"), "{reply}");
+        assert!(reply.get("did_you_mean").is_none());
+        assert!(home.received.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn the_hub_refuses_a_critical_ask_and_holds_an_ordinary_one_for_the_owner() {
     let mut home = start_home().await;
     let assistant = home.assistant(GrantEffect::Ask);

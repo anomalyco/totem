@@ -6,7 +6,7 @@ use wrath_core::safety::{ActionGate, HazardClass, HumanOverrideLease};
 use wrath_protocol::{Device, DeviceKind, PendingApproval, Room};
 use uuid::Uuid;
 
-use super::{control_action, echo, json_text, same_named, sample_for, CONTROL_ACTIONS};
+use super::{control_action, echo, json_text, sample_for, CONTROL_ACTIONS};
 use crate::index::Inventory;
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -80,7 +80,11 @@ impl McpError {
     }
 }
 
-pub(super) fn resolve<'a>(devices: &'a [Device], query: &str) -> Result<&'a Device, McpError> {
+pub(super) fn resolve<'a>(
+    inventory: &'a Inventory,
+    query: &str,
+    action: Option<&control::Action>,
+) -> Result<&'a Device, McpError> {
     use find::Found;
     if query.len() > 512 {
         return Err(McpError::new(
@@ -88,16 +92,12 @@ pub(super) fn resolve<'a>(devices: &'a [Device], query: &str) -> Result<&'a Devi
             "Use a shorter device name or an id.".into(),
         ));
     }
-    let found = match find::find_device(devices, query) {
-        Found::One(device) => {
-            let same = same_named(devices, device, query);
-            if same.len() <= 1 {
-                return Ok(device);
-            }
-            Found::Many(same)
-        }
-        other => other,
-    };
+    let mut found = find::find_device(&inventory.devices, query);
+    if let Some(action) = action {
+        found = found.for_action(action, |d| inventory.schemas(d)).map_err(|cannot| {
+            McpError::new(McpErrorCode::UnsupportedActionForDevice, cannot.0)
+        })?;
+    }
     let (code, message, close) = match found {
         Found::Many(list) => (
             McpErrorCode::AmbiguousDevice,

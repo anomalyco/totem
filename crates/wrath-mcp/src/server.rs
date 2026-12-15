@@ -963,18 +963,6 @@ fn answered_failure(outcome: &Event) -> bool {
         || outcome.payload.get("ok").and_then(Value::as_bool) == Some(false)
 }
 
-/// Every device named exactly as `query` asks, when `found` is one of them.
-fn same_named<'a>(devices: &'a [Device], found: &'a Device, query: &str) -> Vec<&'a Device> {
-    let wanted = find::normalize(query);
-    if find::normalize(&found.name) != wanted {
-        return vec![found];
-    }
-    devices
-        .iter()
-        .filter(|d| find::normalize(&d.name) == wanted)
-        .collect()
-}
-
 /// What is wrong with a tool's arguments, as a sentence an assistant can act on. Never a Rust
 /// type name.
 fn argument_problem(tool: &str, args: &Value) -> String {

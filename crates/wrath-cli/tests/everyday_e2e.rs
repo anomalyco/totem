@@ -382,6 +382,41 @@ async fn a_refused_or_unanswered_change_is_never_done_and_never_exits_0() {
 }
 
 #[tokio::test]
+async fn garage_control_only_offers_devices_that_can_do_it() {
+    let home = start_home().await;
+    let owner = PrincipalId::new(OWNER).unwrap();
+    for family in ["cover@1", "occupancy@1", "brightness@1"] {
+        home.bus.schemas().register(Schema::new(schema(family), json!({}))).unwrap();
+    }
+    let mount = |name: &str, family: &str| {
+        let path = p(&format!("/home/garage/{name}"));
+        let commands = if family == "occupancy@1" { vec![] } else { vec![schema(family)] };
+        home.bus.paths().register_owned(path, vec![schema(family)], commands, owner.clone()).unwrap()
+    };
+    mount("garage-occupancy", "occupancy@1");
+    mount("garage-overheads", "brightness@1");
+    let door = mount("garage-door", "cover@1");
+    let confirm = run(home.wrath(), &["close", "Garage"]).await;
+    assert!(text(&confirm.stderr).contains("--yes"), "{}", text(&confirm.stderr));
+    let sent = json_of(&run(home.wrath(), &["--json", "close", "Garage", "--yes"]).await);
+    assert_eq!(sent["device"]["id"], json!(door.id), "{sent}");
+
+    mount("second-door", "cover@1");
+    let both = run(home.wrath(), &["close", "Garage", "--yes"]).await;
+    assert_eq!(both.status.code(), Some(2));
+    let said = text(&both.stderr);
+    assert!(said.contains("Garage/Garage Door") && said.contains("Garage/Second Door"), "{said}");
+    for other in ["Overheads", "Occupancy", "Heater"] {
+        assert!(!said.contains(other), "{said}");
+    }
+    let none = run(home.wrath(), &["lock", "Garage", "--yes"]).await;
+    assert_eq!(none.status.code(), Some(1));
+    assert!(text(&none.stderr).contains("None of the matching devices can be locked"));
+    let exact = run(home.wrath(), &["close", "Garage/Garage Overheads", "--yes"]).await;
+    assert!(text(&exact.stderr).contains("Garage Overheads can't close"));
+}
+
+#[tokio::test]
 async fn ambiguous_and_unknown_names_and_every_failure_have_their_exit_code() {
     let home = start_home().await;
 

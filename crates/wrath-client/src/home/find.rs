@@ -13,6 +13,8 @@ use wrath_protocol::{Device, Room};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
+use super::control::{self, Action, CannotDo};
+
 /// Whether `c` takes no space on screen (a zero-width space or joiner, a direction mark, a
 /// soft hyphen): such characters never tell two names apart.
 pub fn is_invisible(c: char) -> bool {
@@ -106,6 +108,28 @@ pub enum Found<'a, T> {
     Many(Vec<&'a T>),
     /// Nothing matched; the closest names, best first (possibly empty).
     None(Vec<&'a T>),
+}
+
+impl Found<'_, Device> {
+    /// Narrow only a tie, using the commands the devices accept, never their current
+    /// state or the caller's permission. A single match keeps its own planning error.
+    pub fn for_action(
+        self,
+        action: &Action,
+        schemas: impl Fn(&Device) -> Vec<String>,
+    ) -> Result<Self, CannotDo> {
+        let Self::Many(mut candidates) = self else {
+            return Ok(self);
+        };
+        candidates.retain(|d| control::plan(d, &schemas(d), action.clone()).is_ok());
+        if candidates.is_empty() {
+            return Err(CannotDo(format!(
+                "None of the matching devices can be {}.",
+                control::done_words(action)
+            )));
+        }
+        Ok(one_or_many(candidates))
+    }
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -344,6 +368,31 @@ pub(crate) mod tests {
         assert_eq!(name(find_device(&devices, "/home/kitchen/counter-light")), "Kitchen/Counter Light");
         let id = devices[2].id.to_string();
         assert_eq!(name(find_device(&devices, &id)), "Kitchen/Counter Light");
+    }
+
+    #[test]
+    fn garage_control_keeps_only_capable_matches_but_respects_exact_names() {
+        let mut devices = vec![
+            device("Garage", "Garage Door", DeviceKind::GarageDoor),
+            device("Garage", "Garage Occupancy", DeviceKind::Sensor),
+            device("Garage", "Garage Overheads", DeviceKind::Light),
+        ];
+        let schemas = |d: &Device| match d.kind {
+            DeviceKind::GarageDoor => vec!["cover@1".into()],
+            DeviceKind::Light => vec!["switch@1".into()],
+            _ => vec![],
+        };
+        let close = |query: &str, devices: &[Device]| {
+            name(find_device(devices, query).for_action(&Action::Close, schemas).unwrap())
+        };
+        assert_eq!(close("Garage", &devices), "Garage/Garage Door");
+        assert!(find_device(&devices, "Garage").for_action(&Action::Lock, schemas).is_err());
+        devices.push(device("Garage", "Second Door", DeviceKind::GarageDoor));
+        assert_eq!(close("Garage", &devices), "many: Garage/Garage Door, Garage/Second Door");
+        devices.push(device("Garage", "Garage", DeviceKind::Light));
+        for query in ["Garage", "Garage/Garage", &devices[4].id.to_string(), devices[4].path.as_str()] {
+            assert_eq!(close(query, &devices), "Garage/Garage");
+        }
     }
 
     #[test]

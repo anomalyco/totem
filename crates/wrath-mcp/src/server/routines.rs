@@ -246,7 +246,7 @@ impl McpServer {
                         Ok(v) => v,
                         Err(e) => return JsonRpcResponse::ok(id, self.client_err(&e)),
                     };
-                    let path = match discovery::resolve(&inventory.devices, query) {
+                    let path = match discovery::resolve(&inventory, query, None) {
                         Ok(d) => d.path.clone(),
                         Err(e) => return JsonRpcResponse::ok(id, tool_error(&e)),
                     };

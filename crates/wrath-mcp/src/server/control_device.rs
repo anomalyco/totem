@@ -280,8 +280,7 @@ impl McpServer {
             Ok(list) => list,
             Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
         };
-        let only = &inventory.devices;
-        let device = match discovery::resolve(only, &parsed.device) {
+        let device = match discovery::resolve(&inventory, &parsed.device, Some(&action)) {
             Ok(device) => device.clone(),
             Err(error) => return JsonRpcResponse::ok(id,tool_error(&error)),
         };
@@ -428,7 +427,7 @@ impl McpServer {
             Sent::Reply(_) if group.is_some() => {
                 let group = group.unwrap_or(control::GroupOutcome { changed: Vec::new(), not_done: Vec::new() });
                 let message = group.words(&device.name, done_words, |path| {
-                    only.iter().find(|d| d.path.as_str() == path).map(|d| d.name.clone())
+                    inventory.get(path).map(|d| d.name.clone())
                 });
                 tool_error(&json!({
                     "outcome":if group.changed.is_empty() { ActionOutcome::Refused } else { ActionOutcome::Partial },

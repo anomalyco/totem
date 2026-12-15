@@ -325,7 +325,7 @@ impl McpServer {
             return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a device id, path or name.", None);
         };
         let result = match self.index.read().await {
-            Ok(inventory) => match discovery::resolve(&inventory.devices, query) {
+            Ok(inventory) => match discovery::resolve(&inventory, query, None) {
                 Ok(d) => tool_ok(&inventory.detail(d)),
                 Err(err) => tool_error(&err),
             },

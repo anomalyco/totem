@@ -15,7 +15,7 @@ use wrath_core::compute_request_payload_hash;
 use wrath_protocol::answer::{device_answer_words, effective_kind, Refusal, RefusalWords, SlowChange};
 use wrath_protocol::deadlines;
 use wrath_protocol::{
-    Device, DeviceKind, EventKind, EventStreamQuery, GrantAskPayload, IntegrationStatus, Path,
+    Device, DeviceKind, DevicePolicy, EventKind, EventStreamQuery, GrantAskPayload, IntegrationStatus, Path,
     PendingApproval, PrincipalId, RejectionReason, RequestResponse, SchemaName, StreamControl,
     SubmitRequestBody,
 };
@@ -63,24 +63,10 @@ impl Hub {
             .map_err(|e| self.problem(&e))
     }
 
-    async fn accepted(&self, device: &Device) -> Result<Vec<String>, Problem> {
-        let paths = self
-            .client
-            .list_paths()
-            .await
-            .map_err(|e| self.problem(&e))?;
-        Ok(paths
-            .paths
-            .into_iter()
-            .find(|record| record.thing_id.id == device.id)
-            .map(|record| {
-                record
-                    .schemas_accepted
-                    .iter()
-                    .map(|s| s.as_str().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default())
+    /// Match names, accepted commands and confirmation rules from one hub snapshot.
+    async fn inventory(&self) -> Result<(Vec<Device>, BTreeMap<uuid::Uuid, DevicePolicy>), Problem> {
+        let list = self.client.device_policies().await.map_err(|e| self.problem(&e))?;
+        Ok((list.devices, list.policies.into_iter().map(|p| (p.id, p)).collect()))
     }
 }
 
@@ -105,12 +91,11 @@ fn quoted_list(labels: &[String]) -> String {
 }
 
 /// Resolves the device a person named, or explains which ones they might mean.
-fn pick_device<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Result<&'a Device, Problem> {
-    let query = words.join(" ");
-    if find::normalize(&query).is_empty() {
+fn pick_device<'a>(found: Found<'a, Device>, query: &str, verb: &str) -> Result<&'a Device, Problem> {
+    if find::normalize(query).is_empty() {
         return Err(crate::rooms::empty_name("device", "Kitchen/Lamp"));
     }
-    match find::find_device(devices, &query) {
+    match found {
         Found::One(device) => Ok(device),
         Found::Many(list) => {
             let labels: Vec<String> = find::telling_labels(&list);
@@ -671,13 +656,29 @@ fn needs_confirmation(device: &Device) -> bool {
 
 async fn run_action<W: Write, E: Write>(
     hub: &Hub,
-    device: &Device,
+    (words, verb): (&[String], &str),
     action: Action,
     wait: &crate::cli::WaitArgs,
     confirm: &mut Confirm<'_>,
     out: &mut W,
     err: &mut E,
 ) -> Done {
+    let (devices, policies) = hub.inventory().await?;
+    let schemas = |device: &Device| -> Vec<String> {
+        policies.get(&device.id).into_iter()
+            .flat_map(|p| &p.commands)
+            .map(|command| command.schema.to_string())
+            .collect()
+    };
+    let device = if words.is_empty() && matches!(action, Action::Arm(_) | Action::Disarm) {
+        alarm(&devices, verb)?
+    } else {
+        let query = words.join(" ");
+        let found = find::find_device(&devices, &query)
+            .for_action(&action, schemas)
+            .map_err(|cannot| Problem::failed("not_supported", cannot.0))?;
+        pick_device(found, &query, verb)?
+    };
     // A lock, door or the alarm may wait for approval and then for the device to confirm it.
     let deadline_ms = wait
         .wait
@@ -685,7 +686,7 @@ async fn run_action<W: Write, E: Write>(
     // A change to a lock, garage door, cover, valve or the alarm is always sent, never
     // skipped on the state the hub holds: that state is stale while an earlier change is still
     // on its way, and the device has the last word (`docs/security.md`).
-    let accepted = hub.accepted(device).await?;
+    let accepted = schemas(device);
     let done_words = control::done_words(&action);
     let asked = action.clone();
     let plan = control::plan(device, &accepted, action)
@@ -852,9 +853,7 @@ pub async fn control<W: Write, E: Write>(
     out: &mut W,
     err: &mut E,
 ) -> Done {
-    let devices = hub.devices().await?;
-    let device = pick_device(&devices, &args.device, verb)?;
-    run_action(hub, device, action, &args.wait, confirm, out, err).await
+    run_action(hub, (&args.device, verb), action, &args.wait, confirm, out, err).await
 }
 
 /// Asks a physical device to blink, flash or beep so a person can find it.
@@ -866,10 +865,8 @@ pub async fn identify<W: Write, E: Write>(
     out: &mut W,
     err: &mut E,
 ) -> Done {
-    let devices = hub.devices().await?;
-    let chosen = pick_device(&devices, device, "devices identify")?;
     let wait = crate::cli::WaitArgs { wait: None, yes: true };
-    run_action(hub, chosen, Action::Identify { seconds }, &wait, confirm, out, err).await
+    run_action(hub, (device, "devices identify"), Action::Identify { seconds }, &wait, confirm, out, err).await
 }
 
 /// The settings `wrath set` knows, for messages.
@@ -969,15 +966,10 @@ pub async fn set<W: Write, E: Write>(
     }
     let (device_words, tail) = args.words.split_at(n - 2);
     let action = set_action(&tail[0], &tail[1], &device_words.join(" "))?;
-    let devices = hub.devices().await?;
-    let device = pick_device(&devices, device_words, "set")?;
-    run_action(hub, device, action, &args.wait, confirm, out, err).await
+    run_action(hub, (device_words, "set"), action, &args.wait, confirm, out, err).await
 }
 
-fn alarm<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Result<&'a Device, Problem> {
-    if !words.is_empty() {
-        return pick_device(devices, words, verb);
-    }
+fn alarm<'a>(devices: &'a [Device], verb: &str) -> Result<&'a Device, Problem> {
     let alarms: Vec<&Device> = devices.iter().filter(|d| d.kind == DeviceKind::Alarm).collect();
     match alarms.as_slice() {
         [one] => Ok(one),
@@ -1012,10 +1004,8 @@ pub async fn arm<W: Write, E: Write>(
         CliArmMode::Away => ArmMode::Away,
         CliArmMode::Night => ArmMode::Night,
     };
-    let devices = hub.devices().await?;
     let verb = format!("arm {}", mode.word());
-    let device = alarm(&devices, &args.device, &verb)?;
-    run_action(hub, device, Action::Arm(mode), &args.wait, confirm, out, err).await
+    run_action(hub, (&args.device, &verb), Action::Arm(mode), &args.wait, confirm, out, err).await
 }
 
 pub async fn disarm<W: Write, E: Write>(
@@ -1025,9 +1015,7 @@ pub async fn disarm<W: Write, E: Write>(
     out: &mut W,
     err: &mut E,
 ) -> Done {
-    let devices = hub.devices().await?;
-    let device = alarm(&devices, &args.device, "disarm")?;
-    run_action(hub, device, Action::Disarm, &args.wait, confirm, out, err).await
+    run_action(hub, (&args.device, "disarm"), Action::Disarm, &args.wait, confirm, out, err).await
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2560,12 +2548,12 @@ mod tests {
     #[test]
     fn a_name_two_devices_share_is_ambiguous_and_both_are_listed() {
         let devices = vec![lamp("/helpers/lamp", None), lamp("/home/kitchen/lamp", Some("Kitchen"))];
-        let problem = pick_device(&devices, &["lamp".to_string()], "on").expect_err("ambiguous");
+        let problem = pick_device(find::find_device(&devices, "lamp"), "lamp", "on").expect_err("ambiguous");
         let said = format!("{problem:?}");
         assert!(said.contains("ambiguous_device"), "{said}");
         // "Lamp" would name both again, so the lamp in no room is offered by its path.
         assert!(said.contains("could be /helpers/lamp, Kitchen/Lamp"), "{said}");
-        let found = pick_device(&devices, &["Kitchen/Lamp".to_string()], "on").expect("one");
+        let found = pick_device(find::find_device(&devices, "Kitchen/Lamp"), "Kitchen/Lamp", "on").expect("one");
         assert_eq!(found.path.as_str(), "/home/kitchen/lamp");
     }
 
@@ -2578,7 +2566,7 @@ mod tests {
         let mut slashed = lamp("/helpers/room-name", None);
         slashed.name = "Room/Name".to_owned();
         let devices = vec![in_room, slashed];
-        let problem = pick_device(&devices, &["Room/Name".to_string()], "off").expect_err("ambiguous");
+        let problem = pick_device(find::find_device(&devices, "Room/Name"), "Room/Name", "off").expect_err("ambiguous");
         let said = problem.message;
         assert!(!said.contains("devices called Name, all in Room"), "{said}");
         assert!(said.contains("Name in Room (/helpers/counter)"), "{said}");
@@ -2591,7 +2579,7 @@ mod tests {
     #[test]
     fn two_devices_with_one_name_in_no_room_are_told_apart_by_path_with_how() {
         let devices = vec![lamp("/helpers/hallway", None), lamp("/shelly/hallway/switch/0", None)];
-        let problem = pick_device(&devices, &["lamp".to_string()], "on").expect_err("ambiguous");
+        let problem = pick_device(find::find_device(&devices, "lamp"), "lamp", "on").expect_err("ambiguous");
         let said = format!("{problem:?}");
         assert!(said.contains("/helpers/hallway, /shelly/hallway/switch/0"), "{said}");
         assert!(said.contains("in no room"), "{said}");
