@@ -321,9 +321,10 @@ impl EgressBroker {
         // Retry only a read, from its original placeholders, through all authorization,
         // redirect and redaction checks. A second 401 still expires the rejected token.
         let retry = matches!(request.method.trim(), "GET" | "HEAD").then(|| request.clone());
-        let (response, unauthorized) = self.execute_attempt(manifest, request, options).await?;
-        if let Some(request) = retry.filter(|_| unauthorized) {
-            let (response, _) = self.execute_attempt(manifest, request, options).await?;
+        let (response, rejected) = self.execute_attempt(manifest, request, options, &[]).await?;
+        if let Some(request) = retry.filter(|_| !rejected.is_empty()) {
+            // An origin may echo either token in its final answer.
+            let (response, _) = self.execute_attempt(manifest, request, options, &rejected).await?;
             return Ok(response);
         }
         Ok(response)
@@ -334,7 +335,8 @@ impl EgressBroker {
         manifest: &AdapterManifest,
         request: EgressRequest,
         options: &EgressOptions,
-    ) -> Result<(EgressResponse, bool), VaultError> {
+        previous: &[SecretValue],
+    ) -> Result<(EgressResponse, Vec<SecretValue>), VaultError> {
         // 1. Always enforce Exfiltration Triangle invariant on the manifest first.
         if let Err(err) = manifest.validate() {
             let verr = VaultError::from(err);
@@ -634,7 +636,7 @@ impl EgressBroker {
         let secret_slices: Vec<&[u8]> = injected_secrets
             .iter()
             .map(|entry| entry.value.as_bytes())
-            .chain(basic_encoded.as_ref().map(SecretValue::as_bytes))
+            .chain(basic_encoded.iter().chain(previous).map(SecretValue::as_bytes))
             .collect();
 
         match result {
@@ -649,7 +651,7 @@ impl EgressBroker {
                 Err(deny(redacted, primary_secret_name))
             }
             Ok(Ok(mut response)) => {
-                let mut unauthorized = false;
+                let mut rejected = Vec::new();
                 if response.status == StatusCode::UNAUTHORIZED.as_u16()
                     && current_url.origin() == initial_origin
                 {
@@ -661,10 +663,9 @@ impl EgressBroker {
                                 name,
                                 "OAuth access rejected (401)",
                             );
-                            unauthorized |= self
-                                .oauth
-                                .unauthorized(sent)
-                                .map_err(|err| deny(err, Some(name)))?;
+                            if self.oauth.unauthorized(sent).map_err(|err| deny(err, Some(name)))? {
+                                rejected.push(sent.value.clone());
+                            }
                         }
                     }
                 }
@@ -692,7 +693,7 @@ impl EgressBroker {
                     primary_secret_name,
                     None,
                 );
-                Ok((response, unauthorized))
+                Ok((response, rejected))
             }
         }
     }

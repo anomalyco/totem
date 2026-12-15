@@ -189,9 +189,9 @@ async fn early_oauth_401_retries_reads_once_and_invalidates_every_rejected_token
                 seen.fetch_add(1, Ordering::SeqCst);
                 async move {
                     if !always_refuse && headers["authorization"] == "Bearer access_rotated_1" {
-                        StatusCode::OK
+                        (StatusCode::OK, "revoked access_rotated_1")
                     } else {
-                        StatusCode::UNAUTHORIZED
+                        (StatusCode::UNAUTHORIZED, "unauthorized")
                     }
                 }
             }),
@@ -249,6 +249,9 @@ async fn early_oauth_401_retries_reads_once_and_invalidates_every_rejected_token
             .await
             .unwrap();
         assert_eq!(response.status, expected_status, "{method}");
+        if expected_status == 200 {
+            assert_eq!(response.body, b"[REDACTED] [REDACTED]");
+        }
         assert_eq!(requests.load(Ordering::SeqCst), attempts);
         assert_eq!(refresher.calls.load(Ordering::SeqCst), attempts - 1);
         oauth
