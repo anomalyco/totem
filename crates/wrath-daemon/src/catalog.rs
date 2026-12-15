@@ -2349,6 +2349,7 @@ pub fn build_section(
             pin(&mut table);
         }
         "adaptive_lighting" => {
+            put_str(&mut table, "name", id.replace('_', "-"));
             let mut zones = Vec::new();
             for room in values.items("rooms") {
                 let id = room.get("name")?.as_str()?;
