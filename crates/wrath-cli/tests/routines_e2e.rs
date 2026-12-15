@@ -138,6 +138,7 @@ async fn start_hub_with(more: Vec<FlowSpec>) -> Hub {
         filter_predicates: vec![FilterPredicate::at_time_utc(3, 33)],
         transform: TransformSpec::Identity,
         conditions: vec![StateCondition::Sun { daytime: false }],
+        condition_mode: Default::default(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p("/home/den/lamp"),
             schema: schema("switch@1"),
@@ -261,6 +262,7 @@ fn attic_fan() -> FlowSpec {
         filter_predicates: vec![FilterPredicate::at_time_utc(4, 44)],
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p("/home/attic/fan"),
             schema: schema("switch@1"),

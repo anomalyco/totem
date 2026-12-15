@@ -369,6 +369,7 @@ fn save_routine() -> Value {
         filter_predicates: Vec::new(),
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![
             EmitAction::EmitRequest {
                 target_path: p(LIGHT),

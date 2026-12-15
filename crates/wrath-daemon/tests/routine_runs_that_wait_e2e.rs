@@ -121,6 +121,7 @@ fn desk_for_a_while(id: &str, name: &str, wait_ms: u64) -> FlowSpec {
             steps: vec![switch_request(DESK, true), ScriptStep::Delay { ms: wait_ms }, switch_request(DESK, false)],
         },
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: Vec::new(),
     }
 }
@@ -136,6 +137,7 @@ fn plain(id: &str, when: &str, on: bool, then: &str, to: bool) -> FlowSpec {
         filter_predicates,
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p(then),
             schema: schema("switch@1"),

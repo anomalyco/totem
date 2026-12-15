@@ -273,6 +273,7 @@ async fn a_device_that_does_not_answer_is_told_as_such_everywhere_for_each_way_t
         filter_predicates: Vec::new(),
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: DEVICES
             .iter()
             .map(|(_, name)| EmitAction::EmitRequest {

@@ -721,6 +721,7 @@ fn default_simulated_flows() -> Result<Vec<FlowSpec>, CoreError> {
             }],
             transform: TransformSpec::Identity,
             conditions: Vec::new(),
+            condition_mode: Default::default(),
             emit_actions: vec![EmitAction::EmitRequest {
                 target_path: Path::new("/simulated/rooms/living-room/ceiling-lamp")?,
                 schema: switch_schema.clone(),
@@ -743,6 +744,7 @@ fn default_simulated_flows() -> Result<Vec<FlowSpec>, CoreError> {
             }],
             transform: TransformSpec::Identity,
             conditions: Vec::new(),
+            condition_mode: Default::default(),
             emit_actions: vec![EmitAction::EmitRequest {
                 target_path: Path::new("/simulated/rooms/patio/patio-light")?,
                 schema: switch_schema,

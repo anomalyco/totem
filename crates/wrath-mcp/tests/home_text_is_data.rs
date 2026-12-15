@@ -286,6 +286,7 @@ async fn hostile_names_reach_the_assistant_only_as_data_in_every_tool() {
                     filter_predicates: Vec::new(),
                     transform: TransformSpec::Identity,
                     conditions: Vec::new(),
+                    condition_mode: Default::default(),
                     emit_actions: vec![EmitAction::EmitRequest {
                         target_path: p("/house/four"),
                         schema: schema("switch@1"),

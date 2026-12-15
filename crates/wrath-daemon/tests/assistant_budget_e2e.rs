@@ -185,6 +185,7 @@ fn when_on_turn_on(id: &str, when: &str, then: &str) -> FlowSpec {
         filter_predicates: vec![FilterPredicate::FieldEquals { pointer: "on".into(), value: json!(true) }],
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p(then),
             schema: schema("switch@1"),

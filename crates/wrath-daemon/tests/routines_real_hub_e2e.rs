@@ -402,6 +402,7 @@ fn when_unlocked() -> FlowSpec {
         }],
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![switch_on(HALL_LIGHT)],
     }
 }
@@ -426,6 +427,7 @@ fn motion_if_locked() -> FlowSpec {
                 value: json!(true),
             },
         }],
+        condition_mode: Default::default(),
         emit_actions: vec![switch_on(PORCH_LIGHT)],
     }
 }
@@ -443,6 +445,7 @@ fn unlock_by_hand() -> FlowSpec {
         filter_predicates: Vec::new(),
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p(FRONT_DOOR),
             schema: schema("lock@1"),
@@ -601,6 +604,7 @@ fn set_hall_scene() -> FlowSpec {
             }],
         },
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: Vec::new(),
     }
 }

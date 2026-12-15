@@ -519,6 +519,7 @@ async fn every_role_against_every_protected_device_on_a_real_hub() {
         filter_predicates: Vec::new(),
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: p(lock),
             schema: schema(lock_schema),
@@ -685,6 +686,7 @@ async fn an_admin_does_what_the_owner_does_and_others_see_routines_and_scenes() 
                 filter_predicates: Vec::new(),
                 transform: TransformSpec::Identity,
                 conditions: Vec::new(),
+                condition_mode: Default::default(),
                 emit_actions: vec![EmitAction::EmitRequest {
                     target_path: p(LIGHT),
                     schema: schema("switch@1"),

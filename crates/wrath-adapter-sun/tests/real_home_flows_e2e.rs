@@ -401,6 +401,7 @@ async fn real_home_flows_e2e_all_five_patterns() {
         }],
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: Path::new("/areas/exterior/lights/main").unwrap(),
             schema: schemas::switch(),
@@ -422,6 +423,7 @@ async fn real_home_flows_e2e_all_five_patterns() {
         filter_predicates: vec![FilterPredicate::at_time_utc(22, 0)],
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: Path::new("/areas/exterior/lights/main").unwrap(),
             schema: schemas::switch(),
@@ -446,6 +448,7 @@ async fn real_home_flows_e2e_all_five_patterns() {
         }],
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: Path::new("/areas/garage/lights/overhead").unwrap(),
             schema: schemas::switch(),
@@ -475,6 +478,7 @@ async fn real_home_flows_e2e_all_five_patterns() {
             retrigger: false,
         },
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![EmitAction::EmitRequest {
             target_path: Path::new("/areas/garage/lights/overhead").unwrap(),
             schema: schemas::switch(),

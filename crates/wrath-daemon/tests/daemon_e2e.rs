@@ -362,6 +362,7 @@ fn sun_flow(lamp_schema: &SchemaName) -> FlowSpec {
         filter_predicates: Vec::new(),
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: path("/rooms/office/lamp"),
             schema: lamp_schema.clone(),
@@ -384,6 +385,7 @@ fn restart_flow(lamp_schema: &SchemaName) -> FlowSpec {
         filter_predicates: Vec::new(),
         transform: TransformSpec::Identity,
         conditions: Vec::new(),
+        condition_mode: Default::default(),
         emit_actions: vec![EmitAction::EmitFact {
             target_path: path("/rooms/office/lamp"),
             schema: lamp_schema.clone(),
