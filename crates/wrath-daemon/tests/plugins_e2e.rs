@@ -283,9 +283,27 @@ async fn bundled_plugins_are_offered_before_install_and_start_on_add() {
         field["kind"] == "secret" && field["help"].as_str().is_some_and(|s| s.contains("unencrypted"))
     ));
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-    let (status, added) = api.call(
+    let (status, refused) = api.call(
         ROOT_TOKEN, reqwest::Method::POST, "/v1/integrations/yeelight",
-        Some(json!({"values":{"lights":[{"name":"Desk","host":"127.0.0.1"}]}})),
+        Some(json!({"values":{"lights":[{"name":"Desk","host":"invalid"}]}})),
+    ).await;
+    assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    let retry = api.get("/v1/integrations/catalog").await;
+    assert_eq!(entry(&retry, "yeelight"), entry(&catalog, "yeelight"));
+
+    // A failure after validation must also leave the bundle available for a retry.
+    let blocked = dir.path().join("plugin-settings/yeelight.json.new");
+    std::fs::create_dir_all(&blocked).unwrap();
+    let values = json!({"values":{"lights":[{"name":"Desk","host":"127.0.0.1"}]}});
+    let (status, refused) = api.call(
+        ROOT_TOKEN, reqwest::Method::POST, "/v1/integrations/yeelight", Some(values.clone()),
+    ).await;
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    std::fs::remove_dir(blocked).unwrap();
+    let (status, added) = api.call(
+        ROOT_TOKEN, reqwest::Method::POST, "/v1/integrations/yeelight", Some(values),
     ).await;
     assert_eq!(status, reqwest::StatusCode::CREATED, "{added}");
     assert_eq!(added["integration"]["state"], "running", "{added}");

@@ -21,7 +21,7 @@ use wrath_protocol::{
 };
 use wrath_server::{AdminError, AdminResult};
 
-use super::{check_form, secret_hosts, FormProblem, Installed, PluginSettings};
+use super::{bundled, check_form, secret_hosts, FormProblem, Installed, PluginSettings};
 use crate::integrations::{IntegrationState, IntegrationStatus};
 use crate::runtime::IntegrationRuntime;
 
@@ -239,7 +239,8 @@ fn forget_secrets(vault: Option<&Arc<VaultStore>>, installed: &Installed, keys: 
 
 async fn apply(
     runtime: &IntegrationRuntime,
-    installed: &Installed,
+    installed: &Arc<Installed>,
+    staged: Option<bundled::StagedBundle>,
     settings: &PluginSettings,
     submitted: &BTreeMap<String, String>,
 ) -> AdminResult<IntegrationChangeResponse> {
@@ -269,6 +270,11 @@ async fn apply(
         .plugins()
         .keep_settings(id, settings)
         .map_err(not_kept)?;
+    // Publish last so a refused Add never appears as a local install to a concurrent scan.
+    if let Some(bundle) = staged {
+        bundle.install().map_err(not_kept)?;
+        runtime.plugins().publish(id, || Arc::clone(installed));
+    }
     runtime.stop(id).await;
     runtime.retire_things(id);
     let status = if settings.enabled {
@@ -298,7 +304,8 @@ async fn apply(
 /// Adds the plugin with the form's values.
 pub(crate) async fn add(
     runtime: &IntegrationRuntime,
-    installed: &Installed,
+    installed: &Arc<Installed>,
+    staged: Option<bundled::StagedBundle>,
     request: AddIntegrationRequest,
     watch: bool,
 ) -> AdminResult<IntegrationChangeResponse> {
@@ -342,7 +349,7 @@ pub(crate) async fn add(
         values: checked.values,
         secrets: sealed.clone(),
     };
-    let result = apply(runtime, installed, &settings, &checked.secrets).await;
+    let result = apply(runtime, installed, staged, &settings, &checked.secrets).await;
     if result.is_err() {
         forget_secrets(vault.as_ref(), installed, &sealed);
         let _ = runtime.plugins().forget(installed.id);
@@ -353,7 +360,7 @@ pub(crate) async fn add(
 /// Changes the plugin's settings, turns it on or off, or forgets saved secrets.
 pub(crate) async fn change(
     runtime: &IntegrationRuntime,
-    installed: &Installed,
+    installed: &Arc<Installed>,
     request: ChangeIntegrationRequest,
     watch: bool,
 ) -> AdminResult<IntegrationChangeResponse> {
@@ -412,7 +419,7 @@ pub(crate) async fn change(
         values: checked.values,
         secrets: secrets.into_iter().collect(),
     };
-    apply(runtime, installed, &settings, &checked.secrets).await
+    apply(runtime, installed, None, &settings, &checked.secrets).await
 }
 
 /// Removes the plugin's settings, secrets and devices. Its folder stays installed.

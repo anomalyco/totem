@@ -55,8 +55,8 @@ impl Bundle {
     }
 }
 
-// Validate the embedded sources once per hub. The normal loader checks the actual files
-// again after installation, including any edits made by the owner.
+// Validate the embedded sources once per hub. The normal loader checks the staged files
+// before installation and any local edits on the next start.
 pub(super) fn catalog() -> BTreeMap<&'static str, Derived> {
     BUNDLES
         .iter()
@@ -72,6 +72,49 @@ pub(super) fn catalog() -> BTreeMap<&'static str, Derived> {
 
 /// Publishes both files together. Existing folders, files and symbolic links stay untouched.
 pub fn install_bundled_plugin(data_dir: &Path, id: &str) -> io::Result<PathBuf> {
+    stage(data_dir, id)?.install()
+}
+
+pub(crate) struct StagedBundle {
+    pub(super) dir: PathBuf,
+    pub(super) target: PathBuf,
+    pub(super) id: &'static str,
+}
+
+impl StagedBundle {
+    pub fn install(self) -> io::Result<PathBuf> {
+        // Another installer may have claimed the name while the form was being saved.
+        let root = self.target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        plain_dir(root).map_err(io::Error::other)?;
+        require_absent(&self.target)?;
+        fs::rename(&self.dir, &self.target)?;
+        if let Ok(dir) = fs::File::open(root) {
+            let _ = dir.sync_all();
+        }
+        Ok(self.target.clone())
+    }
+}
+
+impl Drop for StagedBundle {
+    fn drop(&mut self) {
+        // Only the private staging path belongs to this attempt.
+        if let Err(err) = fs::remove_dir_all(&self.dir) {
+            if err.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(plugin = self.id, %err, "Could not remove the staged plugin");
+            }
+        }
+    }
+}
+
+fn require_absent(target: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn stage(data_dir: &Path, id: &str) -> io::Result<StagedBundle> {
     let bundle = BUNDLES
         .iter()
         .find(|bundle| bundle.id == id)
@@ -91,28 +134,19 @@ pub fn install_bundled_plugin(data_dir: &Path, id: &str) -> io::Result<PathBuf> 
         Err(err) => return Err(err),
     }
     let target = root.join(bundle.id);
-    match fs::symlink_metadata(&target) {
-        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
+    require_absent(&target)?;
 
     // Scans skip dot folders. A rename cannot replace another writer's populated folder.
-    let staging = root.join(format!(".install-{}", uuid::Uuid::now_v7()));
-    builder.create(&staging)?;
-    let result = (|| {
-        crate::managed::write_private(&staging.join(MANIFEST_FILE), bundle.manifest.as_bytes())?;
-        crate::managed::write_private(&staging.join(CODEC_FILE), bundle.codec.as_bytes())?;
-        fs::rename(&staging, &target)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&staging);
-    }
-    result?;
-    if let Ok(dir) = fs::File::open(root) {
-        let _ = dir.sync_all();
-    }
-    Ok(target)
+    let dir = root.join(format!(".install-{}", uuid::Uuid::now_v7()));
+    builder.create(&dir)?;
+    let staged = StagedBundle {
+        dir,
+        target,
+        id: bundle.id,
+    };
+    crate::managed::write_private(&staged.dir.join(MANIFEST_FILE), bundle.manifest.as_bytes())?;
+    crate::managed::write_private(&staged.dir.join(CODEC_FILE), bundle.codec.as_bytes())?;
+    Ok(staged)
 }
 
 #[cfg(test)]
@@ -125,7 +159,9 @@ mod tests {
         for id in ["shelly", "wiz", "../ring", "other"] {
             assert!(install_bundled_plugin(data.path(), id).is_err());
         }
+        let pending = stage(data.path(), "ring").unwrap();
         let dir = install_bundled_plugin(data.path(), "ring").unwrap();
+        assert!(pending.install().is_err());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

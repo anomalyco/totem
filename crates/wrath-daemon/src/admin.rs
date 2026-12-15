@@ -1338,23 +1338,17 @@ impl AdminActor {
 
     async fn form_add(&mut self, id: &str, request: AddIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
         let watch = Self::watch_only(&self.runtime.config());
-        let mut plugin = self.plugin(id);
-        if plugin.is_none() {
-            let plugins = self.runtime.plugins();
-            if let Some(bundle) = plugins.available_bundle(id) {
-                if watch && bundle.controls_devices {
-                    return Err(watch_only());
-                }
-                crate::plugins::install_bundled_plugin(&self.runtime.config().daemon.data_dir, id)
-                    .map_err(|err| not_kept(&plugins.folder(), err))?;
-                plugin = self.plugin(id);
-                if plugin.is_none() {
-                    return Err(internal("The installed plugin could not be loaded."));
-                }
-            }
+        let plugins = self.runtime.plugins();
+        if let Some(plugin) = self.plugin(id) {
+            return crate::plugins::manage::add(&self.runtime, &plugin, None, request, watch).await;
         }
-        if let Some(plugin) = plugin {
-            return crate::plugins::manage::add(&self.runtime, &plugin, request, watch).await;
+        if let Some(bundle) = plugins.available_bundle(id) {
+            if watch && bundle.controls_devices {
+                return Err(watch_only());
+            }
+            let (plugin, staged) = plugins.stage_bundle(id)
+                .map_err(|err| not_kept(&plugins.folder(), err))?;
+            return crate::plugins::manage::add(&self.runtime, &plugin, Some(staged), request, watch).await;
         }
         let (spec, _) = spec_or_404(id)?;
         let config = self.runtime.config();

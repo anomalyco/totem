@@ -37,7 +37,7 @@ use wrath_plugin_host::engine::{PluginAdapter, Target};
 use wrath_plugin_host::manifest::{
     Derived, FieldKind as PluginFieldKind, FieldSpec, OAuthPlan, Transport, OAUTH_ACCESS,
 };
-use wrath_plugin_host::package::load_plugin;
+use wrath_plugin_host::package::{load_plugin, LoadedPlugin};
 use wrath_plugin_host::tcp::{TcpLanBroker, TcpLanPolicy};
 use wrath_plugin_host::transport::HostTransport;
 use wrath_plugin_host::udp::{UdpLanBroker, UdpLanPolicy};
@@ -287,37 +287,68 @@ impl Plugins {
         self.snapshot.send_if_modified(|plugins| Arc::make_mut(plugins).builtins.remove(id));
     }
 
-    fn load_one(&self, name: &str, set_up: &dyn Fn(&str) -> bool) -> Result<(), String> {
-        let dir = self.folder().join(name);
+    fn read_one(
+        &self,
+        dir: &Path,
+        name: &str,
+        set_up: &dyn Fn(&str) -> bool,
+    ) -> Result<LoadedPlugin, String> {
         let ranges: Option<Vec<&str>> = self
             .network
             .as_ref()
             .map(|n| n.lan_ranges.iter().map(String::as_str).collect());
-        let loaded = load_plugin(&dir, ranges.as_deref()).map_err(|e| e.to_string())?;
-        let id = loaded.derived.id.clone();
+        let loaded = load_plugin(dir, ranges.as_deref()).map_err(|e| e.to_string())?;
+        let id = &loaded.derived.id;
         if id != name {
             return Err(format!("the folder '{name}' holds the plugin '{id}'; a plugin's folder is named after its id"));
         }
-        if let Some(problem) = id_problem(&id, set_up(&id)) {
+        if let Some(problem) = id_problem(id, set_up(id)) {
             return Err(problem);
         }
-        let title = loaded.derived.name.clone();
+        Ok(loaded)
+    }
+
+    fn load_one(&self, name: &str, set_up: &dyn Fn(&str) -> bool) -> Result<(), String> {
+        let dir = self.folder().join(name);
+        let loaded = self.read_one(&dir, name, set_up)?;
+        self.publish(name, || {
+            Arc::new(Installed {
+                id: Box::leak(name.to_owned().into_boxed_str()),
+                dir,
+                derived: loaded.derived,
+                codec: loaded.codec,
+            })
+        });
+        Ok(())
+    }
+
+    /// Run the same loader without making the bundle visible until Add succeeds.
+    pub(crate) fn stage_bundle(
+        &self,
+        id: &str,
+    ) -> std::io::Result<(Arc<Installed>, bundled::StagedBundle)> {
+        let staged = bundled::stage(&self.data_dir, id)?;
+        // The bundle catalog excludes all built-in ids.
+        let loaded = self.read_one(&staged.dir, id, &|_| false).map_err(std::io::Error::other)?;
+        let plugin = Arc::new(Installed {
+            id: staged.id,
+            dir: staged.target.clone(),
+            derived: loaded.derived,
+            codec: loaded.codec,
+        });
+        Ok((plugin, staged))
+    }
+
+    fn publish(&self, name: &str, plugin: impl FnOnce() -> Arc<Installed>) {
         if self.snapshot.send_if_modified(|plugins| {
             if plugins.builtins.contains(name) || matches!(plugins.entries.get(name), Some(Ok(_))) {
                 return false;
             }
-            let installed = Installed {
-                id: Box::leak(id.into_boxed_str()),
-                dir,
-                derived: loaded.derived,
-                codec: loaded.codec,
-            };
-            Arc::make_mut(plugins).entries.insert(name.to_owned(), Ok(Arc::new(installed)));
+            Arc::make_mut(plugins).entries.insert(name.to_owned(), Ok(plugin()));
             true
         }) {
-            tracing::info!(plugin = %name, "loaded the plugin {title}");
+            tracing::info!(plugin = %name, "loaded the plugin");
         }
-        Ok(())
     }
 
     /// The plugin `id`, when it is loaded.
