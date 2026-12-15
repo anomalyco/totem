@@ -1138,7 +1138,40 @@ pub struct RecorderHandle {
     query: Arc<RecorderQueryAdapter>,
 }
 
+/// In-process authority to read only numeric rollups. The host gives this to
+/// its HTTP server, never to the bearer or to a bus subscriber.
+#[derive(Clone)]
+pub struct StatisticsGrant(Arc<RecorderStore>);
+
+impl StatisticsGrant {
+    /// Query one mounted identity at one path within an explicit schema allowlist.
+    pub async fn query(
+        &self,
+        request: RecorderStatsQueryRequest,
+        schemas: Vec<SchemaName>,
+    ) -> Result<StatsQueryResult, CoreError> {
+        let (Some(id), Some(_), Some(_), Some(_)) =
+            (request.thing_id, &request.path, request.from, request.to)
+        else {
+            return Err(CoreError::Denied("Statistics need a device and a time window".into()));
+        };
+        let scope = QueryScope::restricted(
+            vec![GrantTarget::Thing(id)],
+            schemas.into_iter().map(SchemaPattern::Exact).collect(),
+        );
+        let store = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || store.query_stats_scoped(&request, &scope))
+            .await
+            .map_err(|err| CoreError::Adapter(err.to_string()))?
+    }
+}
+
 impl RecorderHandle {
+    /// Grant access to rollups without granting any raw query or event access.
+    pub fn grant_statistics(&self) -> StatisticsGrant {
+        StatisticsGrant(Arc::clone(self.recorder.store()))
+    }
+
     pub fn recorder(&self) -> &Arc<RecorderAdapter> {
         &self.recorder
     }

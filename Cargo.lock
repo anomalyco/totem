@@ -5733,6 +5733,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "wrath-adapter-recorder",
  "wrath-adapter-sdk",
  "wrath-core",
  "wrath-protocol",

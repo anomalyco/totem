@@ -11,6 +11,7 @@ pub mod integration_admin;
 pub mod integrations;
 pub mod listen;
 pub mod rooms;
+mod statistics;
 pub mod ui;
 
 use std::collections::BTreeMap;
@@ -428,6 +429,7 @@ fn build_router_inner(
         .route("/v1/grants", get(handle_list_grants))
         .route("/v1/integrations", get(handle_list_integrations))
         .route("/v1/devices", get(handle_list_devices))
+        .route("/v1/statistics", post(statistics::handle))
         .route("/v1/rooms", get(handle_list_rooms))
         .route("/v1/approvals", get(handle_list_approvals).post(handle_request_approval))
         .route("/v1/approvals/{id}", post(handle_submit_approval))

@@ -25,8 +25,10 @@ impl McpServer {
                     "available":boolean,"has_issue":boolean,"overridden":boolean,"query":string,
                     "include_actions":boolean,"limit":{"type":"integer","default":40},"cursor":string
                 }}}),
-            json!({"name":"get_device","description":"Inspect actions and limits by id, path, name or Room/Name.",
-                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"device":string},"required":["device"]}}),
+            json!({"name":"get_device","description":"Actions, limits and history by id, path or name.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{
+                    "device":string,"history":{"enum":["5m","1h","1d"]},"from":{"type":"string","format":"date-time"}
+                },"required":["device"]}}),
             json!({"name":"control_device","description":"Preview or change one device. Units: Celsius, kelvin, percent.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["device","action"],"properties":{
                     "device":string,"action":{"type":"string","enum":CONTROL_ACTIONS},
@@ -321,17 +323,51 @@ impl McpServer {
     }
 
     async fn exec_get_device(&self, id: Value, args: Value) -> JsonRpcResponse {
-        let Some(query) = args.get("device").and_then(Value::as_str).filter(|_|args.as_object().is_some_and(|m|m.len()==1)) else {
-            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a device id, path or name.", None);
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            device: String,
+            history: Option<wrath_protocol::StatisticsBucket>,
+            from: Option<chrono::DateTime<chrono::Utc>>,
+        }
+        let Ok(args) = serde_json::from_value::<Args>(args) else {
+            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a device, optional history (5m, 1h or 1d) and an RFC3339 start time.", None);
         };
-        let result = match self.index.read().await {
-            Ok(inventory) => match discovery::resolve(&inventory, query, None) {
-                Ok(d) => tool_ok(&inventory.detail(d)),
-                Err(err) => tool_error(&err),
-            },
-            Err(err) => self.client_err(&err),
+        if args.from.is_some() && args.history.is_none() {
+            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Choose a history interval with from.", None);
+        }
+        let inventory = match self.index.read().await {
+            Ok(inventory) => inventory,
+            Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
         };
-        JsonRpcResponse::ok(id,result)
+        let d = match discovery::resolve(&inventory, &args.device, None) {
+            Ok(d) => d,
+            Err(err) => return JsonRpcResponse::ok(id, tool_error(&err)),
+        };
+        let mut detail = inventory.detail(d);
+        if let Some(bucket) = args.history {
+            let request = wrath_protocol::DeviceStatisticsRequest {
+                device_id: Some(d.id), path: None, bucket, from: args.from, to: None, metric: None,
+            };
+            detail["history"] = match self.client.device_statistics(&request).await {
+                Ok(mut history) => {
+                    // Keep responses small even for meters with dozens of fields.
+                    let limit = (800 / history.series.len().max(1)).max(1);
+                    for series in &mut history.series {
+                        if series.buckets.len() > limit {
+                            series.buckets.drain(..series.buckets.len() - limit);
+                            history.truncated = true;
+                        }
+                    }
+                    json!(history)
+                }
+                Err(err) if err.api_code() == Some("recorder_disabled") => {
+                    json!({"note":"The recorder is disabled."})
+                }
+                Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
+            };
+        }
+        JsonRpcResponse::ok(id, tool_ok(&detail))
     }
 
     async fn exec_list_approvals(&self, id: Value) -> JsonRpcResponse {

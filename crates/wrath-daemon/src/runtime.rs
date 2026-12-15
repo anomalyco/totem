@@ -1880,6 +1880,7 @@ impl DaemonRuntime {
             .with_host_policy(config.daemon.host_policy()?)
             .with_integration_admin(admin.clone())
             .with_rooms(hub_rooms)
+            .with_statistics(recorder_handle.as_ref().map(RecorderHandle::grant_statistics))
             .with_error_log_store(Arc::clone(&error_log_store)),
         );
         let mut bound_addr = http_adapter.bound_addr_watcher();
@@ -6029,6 +6030,7 @@ pub struct DaemonHttpAdapter {
     ui: UiAssets,
     integration_admin: Option<Arc<dyn wrath_server::IntegrationAdmin>>,
     rooms: Option<Arc<wrath_server::RoomsActor>>,
+    statistics: Option<wrath_adapter_recorder::StatisticsGrant>,
     error_log_store: Option<Arc<crate::error_log::LocalErrorLogStore>>,
     host_policy: wrath_server::HostPolicy,
     bound_addr_tx: watch::Sender<Option<SocketAddr>>,
@@ -6036,6 +6038,11 @@ pub struct DaemonHttpAdapter {
 }
 
 impl DaemonHttpAdapter {
+    fn with_statistics(mut self, grant: Option<wrath_adapter_recorder::StatisticsGrant>) -> Self {
+        self.statistics = grant;
+        self
+    }
+
     fn new(
         bind_addr: SocketAddr,
         bus: Arc<EventBus>,
@@ -6076,6 +6083,7 @@ impl DaemonHttpAdapter {
             ui: UiAssets::None,
             integration_admin: None,
             rooms: None,
+            statistics: None,
             error_log_store: None,
             host_policy: wrath_server::HostPolicy::loopback_only(),
             bound_addr_tx,
@@ -6162,6 +6170,10 @@ impl Adapter for DaemonHttpAdapter {
             self.rooms.clone(),
             error_logs,
         );
+        let router = match &self.statistics {
+            Some(grant) => router.layer(axum::Extension(grant.clone())),
+            None => router,
+        };
         let router = router
             .layer(axum::middleware::from_fn_with_state(auth_state, authorize_request))
             .layer(ConcurrencyLimitLayer::new(256));

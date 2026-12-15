@@ -31,6 +31,7 @@ fn openapi_spec_is_valid_3_1_with_all_endpoints_and_core_schemas() {
         "/v1/hub",
         "/v1/integrations",
         "/v1/devices",
+        "/v1/statistics",
         "/v1/rooms",
         "/v1/approvals",
     ] {
@@ -69,6 +70,8 @@ fn openapi_spec_is_valid_3_1_with_all_endpoints_and_core_schemas() {
         "PendingApproval",
         "Device",
         "DeviceKind",
+        "DeviceStatisticsRequest",
+        "DeviceStatisticsResponse",
         "Room",
     ] {
         assert!(

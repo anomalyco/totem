@@ -336,3 +336,85 @@ async fn each_refusal_says_what_was_refused() {
     assert!(!message.contains("token"), "{message}");
     assert!(message.contains("integration"), "{message}");
 }
+
+#[tokio::test]
+async fn scoped_statistics_check_visibility_and_span_before_recorder_access() {
+    let hub = start().await;
+    let route = "/v1/statistics";
+    let body = r#"{"path":"/helpers/only","bucket":"1h"}"#;
+    assert_eq!(
+        send(hub.addr, "POST", route, None, Some(body)).await.status,
+        401
+    );
+    for (bucket, to) in [
+        ("5m", "2026-01-02"),
+        ("1h", "2026-01-08"),
+        ("1d", "2026-04-01"),
+    ] {
+        let query = json!({"path":"/helpers/only","bucket":bucket,
+            "from":"2026-01-01T00:00:00Z","to":format!("{to}T00:00:01Z")});
+        let reply = send(
+            hub.addr,
+            "POST",
+            route,
+            Some(&hub.root),
+            Some(&query.to_string()),
+        )
+        .await;
+        assert_eq!(reply.status, 400, "{}", reply.body);
+    }
+    let agent = PrincipalId::new("/principals/limited").unwrap();
+    hub.bus.grants().register_principal(
+        agent.clone(),
+        PrincipalKind::LlmAgent,
+        SubscriberClass::Agent,
+    );
+    let lock = SchemaName::parse("lock@1").unwrap();
+    let battery = SchemaName::parse("battery@1").unwrap();
+    hub.bus
+        .schemas()
+        .register(
+            Schema::new(lock.clone(), json!({})).with_safety(wrath_core::SafetyClass::Critical),
+        )
+        .unwrap();
+    hub.bus
+        .schemas()
+        .register(Schema::new(battery.clone(), json!({})))
+        .unwrap();
+    let door = hub
+        .bus
+        .paths()
+        .register_owned(
+            Path::new("/helpers/door").unwrap(),
+            vec![lock, battery.clone()],
+            vec![],
+            PrincipalId::new(OWNER).unwrap(),
+        )
+        .unwrap();
+    hub.bus
+        .grants()
+        .add_grant(Grant::new(
+            agent.clone(),
+            BusAction::Receive,
+            GrantTarget::Thing(door),
+            SchemaPattern::Exact(battery),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    let token = token_for(&hub.bus, &agent);
+    let protected = send(
+        hub.addr,
+        "POST",
+        route,
+        Some(&token),
+        Some(r#"{"path":"/helpers/door","bucket":"1d"}"#),
+    )
+    .await;
+    assert_eq!(protected.status, 404, "{}", protected.body);
+    let hidden = send(hub.addr, "POST", route, Some(&token), Some(body)).await;
+    assert_eq!(hidden.status, 404);
+    assert!(!hidden.body.to_string().contains("/helpers/only"));
+    let disabled = send(hub.addr, "POST", route, Some(&hub.root), Some(body)).await;
+    assert_eq!(disabled.body["error"]["code"], "recorder_disabled");
+}

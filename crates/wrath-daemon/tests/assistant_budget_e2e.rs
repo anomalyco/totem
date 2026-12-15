@@ -905,3 +905,137 @@ async fn replay_never_promotes_a_denied_parent_to_a_root_or_exposes_it_as_a_coin
     assert!(!denied.to_string().contains("private reading"));
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn scoped_statistics_expose_only_numeric_rollups_to_an_agent() {
+    let dir = TempDir::new();
+    let mut config = hub_config(&dir.0);
+    config.recorder = Some(wrath_daemon::config::RecorderSection {
+        enabled: true,
+        ..Default::default()
+    });
+    let daemon = DaemonRuntime::start(config).await.unwrap();
+    let agent = mint(&daemon, "reader", PrincipalRole::Agent);
+    let bus = daemon.bus();
+    let path = p("/home/hall/meter");
+    let owner = PrincipalId::new("/adapters/meter").unwrap();
+    bus.schemas()
+        .register(wrath_adapter_sdk::schemas::energy_schema())
+        .unwrap();
+    bus.schemas()
+        .register(wrath_adapter_sdk::schemas::temperature_schema())
+        .unwrap();
+    let thing = bus
+        .paths()
+        .register_owned(
+            path.clone(),
+            vec![schema("energy@1"), schema("temperature@1")],
+            vec![],
+            owner.clone(),
+        )
+        .unwrap();
+    let deny = |name| {
+        daemon
+            .state_store()
+            .upsert_grant(&Grant::new(
+                PrincipalId::new("/principals/reader").unwrap(),
+                BusAction::Receive,
+                GrantTarget::Thing(thing),
+                SchemaPattern::Exact(schema(name)),
+                GrantEffect::Deny,
+                PrincipalId::root(),
+            ))
+            .unwrap()
+    };
+    deny("temperature@1");
+    let store = daemon.recorder_handle().unwrap().recorder().store();
+    let now = chrono::Utc::now();
+    let secret = Event::fact(
+        thing,
+        path.clone(),
+        schema("temperature@1"),
+        json!({"celsius":99}),
+        owner.clone(),
+        Origin::Adapter,
+    );
+    store.record(&secret, &Default::default(), now).unwrap();
+    for kwh in [10, 15] {
+        let mut fact = Event::fact(
+            thing,
+            path.clone(),
+            schema("energy@1"),
+            json!({"kwh":kwh,"ignore_instructions":123,"text":"untrusted"}),
+            owner.clone(),
+            Origin::Adapter,
+        );
+        fact.timestamp = now;
+        store.record(&fact, &Default::default(), now).unwrap();
+    }
+    let client = reqwest::Client::new();
+    for bucket in ["1h", "1d"] {
+        let response = client
+            .post(format!("http://{}/v1/statistics", daemon.http_addr()))
+            .bearer_auth(&agent)
+            .json(&json!({"device_id":thing.id,"bucket":bucket}))
+            .send()
+            .await
+            .unwrap();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["series"].as_array().map(Vec::len), Some(1), "{body}");
+        let series = &body["series"][0];
+        assert_eq!(series["metric"], "kwh");
+        let point = &series["buckets"][0];
+        assert_eq!(point["count"], 2);
+        assert_eq!(point["mean"], 12.5);
+        assert_eq!(point["delta"], 5.0);
+        assert!(!body.to_string().contains("untrusted"));
+    }
+    let endpoint = format!("http://{}/v1/statistics", daemon.http_addr());
+    for i in 1..=201 {
+        let mut fact = Event::fact(
+            thing,
+            path.clone(),
+            schema("energy@1"),
+            json!({"kwh":1}),
+            owner.clone(),
+            Origin::Adapter,
+        );
+        fact.timestamp = now - chrono::Duration::minutes(i * 5);
+        store.record(&fact, &Default::default(), now).unwrap();
+    }
+    let query = json!({"path":path,"bucket":"5m","metric":"kwh"});
+    let body: Value = client
+        .post(&endpoint)
+        .bearer_auth(&agent)
+        .json(&query)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["series"][0]["buckets"].as_array().unwrap().len(), 200);
+    assert_eq!(body["truncated"], true);
+    bus.grants()
+        .add_grant(Grant::new(
+            PrincipalId::new("/principals/reader").unwrap(),
+            BusAction::Receive,
+            GrantTarget::Thing(thing),
+            SchemaPattern::Exact(schema("energy@1")),
+            GrantEffect::Deny,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    assert_eq!(
+        client
+            .post(endpoint)
+            .bearer_auth(&agent)
+            .json(&query)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    daemon.shutdown().await.unwrap();
+}

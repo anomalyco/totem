@@ -23,6 +23,7 @@ subtle.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tower.workspace = true
+wrath-adapter-recorder = { path = "../wrath-adapter-recorder" }
 wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
 wrath-core = { path = "../wrath-core" }
 wrath-protocol = { path = "../wrath-protocol" }

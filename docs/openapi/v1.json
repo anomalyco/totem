@@ -971,6 +971,99 @@
         ],
         "type": "object"
       },
+      "DeviceStatisticsRequest": {
+        "additionalProperties": false,
+        "description": "Supply exactly one of device_id and path. Select bucket starts in [from, to).\nThe default end is now and the default start is one maximum window before it.",
+        "properties": {
+          "bucket": {
+            "$ref": "#/components/schemas/StatisticsBucket"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metric": {
+            "description": "Exact numeric property name, such as kwh or import_cost.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Path"
+              }
+            ]
+          },
+          "to": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "bucket"
+        ],
+        "type": "object"
+      },
+      "DeviceStatisticsResponse": {
+        "properties": {
+          "bucket": {
+            "$ref": "#/components/schemas/StatisticsBucket"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "from": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "path": {
+            "$ref": "#/components/schemas/Path"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/MetricSeries"
+            },
+            "type": "array"
+          },
+          "to": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "truncated": {
+            "description": "True if older buckets were omitted.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "device_id",
+          "path",
+          "bucket",
+          "from",
+          "to",
+          "series",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "DevicesResponse": {
         "description": "Response returned by `GET /v1/devices`.",
         "properties": {
@@ -2263,6 +2356,75 @@
         ],
         "type": "object"
       },
+      "MetricBucket": {
+        "properties": {
+          "count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "delta": {
+            "description": "Observed range of a cumulative counter within this bucket.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "end": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "max": {
+            "format": "double",
+            "type": "number"
+          },
+          "mean": {
+            "format": "double",
+            "type": "number"
+          },
+          "min": {
+            "format": "double",
+            "type": "number"
+          },
+          "start": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "count",
+          "min",
+          "max",
+          "mean"
+        ],
+        "type": "object"
+      },
+      "MetricSeries": {
+        "properties": {
+          "buckets": {
+            "description": "Up to 200 most recent populated buckets in chronological order.",
+            "items": {
+              "$ref": "#/components/schemas/MetricBucket"
+            },
+            "type": "array"
+          },
+          "metric": {
+            "type": "string"
+          },
+          "schema_name": {
+            "$ref": "#/components/schemas/SchemaName"
+          }
+        },
+        "required": [
+          "schema_name",
+          "metric",
+          "buckets"
+        ],
+        "type": "object"
+      },
       "OnlyWhen": {
         "description": "The type a field applies to: the select `field` beside it set to `value`.",
         "properties": {
@@ -3443,6 +3605,15 @@
           "state_rev"
         ],
         "type": "object"
+      },
+      "StatisticsBucket": {
+        "description": "UTC resolution. Maximum windows are 24 hours, 7 days and 90 days respectively.",
+        "enum": [
+          "5m",
+          "1h",
+          "1d"
+        ],
+        "type": "string"
       },
       "StreamCapabilityToken": {
         "description": "Short-lived capability token bound to `(principal, grant_epoch, target, schema, expires_at)` (Invariant 10).\n\nRevoking any grant for `principal` increments their `GrantEpoch` and immediately\ninvalidates all previously minted tokens and active streams.",
@@ -7025,6 +7196,111 @@
         ],
         "tags": [
           "discovery"
+        ]
+      }
+    },
+    "/v1/statistics": {
+      "post": {
+        "operationId": "device_statistics",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceStatisticsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceStatisticsResponse"
+                }
+              }
+            },
+            "description": "Numeric rollups from readable device metrics"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid device selector, metric or time window; `invalid_json`: the body is not valid JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Device unavailable to this caller"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Recording disabled or unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "home"
         ]
       }
     }

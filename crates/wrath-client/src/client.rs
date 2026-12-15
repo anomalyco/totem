@@ -601,6 +601,14 @@ impl WrathClient {
         self.get_json("/v1/integrations").await
     }
 
+    /// Reads numeric history for one visible device.
+    pub async fn device_statistics(
+        &self,
+        request: &wrath_protocol::DeviceStatisticsRequest,
+    ) -> Result<wrath_protocol::DeviceStatisticsResponse, ClientError> {
+        self.post_json("/v1/statistics", request).await
+    }
+
     /// Calls `GET /v1/devices`.
     pub async fn list_devices(&self) -> Result<DevicesResponse, ClientError> {
         self.get_json("/v1/devices").await

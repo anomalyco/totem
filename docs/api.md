@@ -33,6 +33,7 @@ Errors always come back the same way, with a plain sentence:
 | `GET /v1/health` | `ok` or `degraded`, and how many integrations are working. No token needed. |
 | `GET /v1/openapi.json` | The OpenAPI document that describes every address. No token needed. |
 | `GET /v1/devices` | Every device with its name, room, kind, state in words and full name (`path`). |
+| `POST /v1/statistics` | Numeric history for one readable device. Give `device_id` or `path`, a `bucket` of `5m`, `1h` or `1d`, and optionally a `metric` and RFC3339 `from` and `to`. |
 | `GET /v1/rooms` | Every room, empty ones included, and how many devices each has. |
 | `GET /v1/integrations` | Each integration's state. Agents receive names and states without diagnostic messages or endpoints. For a token that may not see them the list is empty and `hidden` is `true`. |
 | `GET /v1/approvals` | Requests waiting for your approval. |
@@ -111,6 +112,10 @@ identity and grant epoch. A grant revocation ends access; reconnect with a new t
    values clamp to 1 through 100. Large rows shorten the page. `include_actions: true`
    adds the available action names under `can`. Use `get_device` with a device id, path,
    name or `Room/Name` for attributes, health, limits and action gates.
+   Add `"history":"1h"` and optionally `from` to see hourly readings, or use `5m` or `1d`.
+   The windows are at most 7 days, 24 hours and 90 days respectively. Each series shows
+   count, minimum, maximum, mean and, for counters, the range within each UTC bucket.
+   Check `truncated` before adding up the results. Recording must be enabled.
    Each action's `clamps` use its input field and units. For example, set brightness
    with `value` in percent, set temperature in Celsius, and identify with `seconds`.
 3. Preview a change with `control_device` and

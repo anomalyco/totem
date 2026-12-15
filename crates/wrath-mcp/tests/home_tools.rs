@@ -421,6 +421,9 @@ async fn instructions_and_tool_list_speak_the_homes_language() {
         "undo_action","request_approval","list_routines","get_routine","simulate_routine",
         "propose_routine","explain_causality"
     ]);
+    let properties = &catalog[2]["inputSchema"]["properties"];
+    assert_eq!(properties["history"]["enum"], json!(["5m", "1h", "1d"]));
+    assert_eq!(properties["from"]["format"], "date-time");
     assert!(catalog[12]["inputSchema"]["properties"]["at_or_window"].is_object());
     for name in ["request_approval", "undo_action"] {
         assert!(catalog.iter().any(|t|t["name"]==name));
@@ -682,4 +685,21 @@ async fn late_device_confirmation_upgrades_a_retry_without_resending() {
     assert!(!failed,"{report}");
     assert_eq!(report["reverted"][0]["id"],json!(id.id));
     assert!(call(&agent,"undo_action",undo).await.0);
+}
+
+#[tokio::test]
+async fn scoped_statistics_are_optional_when_recording_is_off() {
+    let home = start_home().await;
+    let agent = home.assistant(GrantEffect::Allow);
+    let (failed, detail) = call(&agent, "get_device", json!({"device":LAMP,"history":"1h"})).await;
+    assert!(!failed, "{detail}");
+    assert!(detail["history"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("disabled"));
+    assert!(call(&agent, "get_device", json!({"device":LAMP}))
+        .await
+        .1
+        .get("history")
+        .is_none());
 }

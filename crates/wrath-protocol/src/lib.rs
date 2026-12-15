@@ -21,6 +21,8 @@ pub use error_logs::*;
 pub mod readings;
 pub mod safety;
 pub mod rooms;
+pub mod statistics;
+pub use statistics::*;
 pub use rooms::*;
 
 // Re-export core primitives directly so consumers use one canonical vocabulary.
@@ -625,6 +627,20 @@ mod openapi_paths {
     pub fn list_devices() {}
 
     #[utoipa::path(
+        post, path = "/v1/statistics", tag = "home",
+        security(("bearer_capability" = [])),
+        request_body = DeviceStatisticsRequest,
+        responses(
+            (status = 200, description = "Numeric rollups from readable device metrics", body = DeviceStatisticsResponse),
+            (status = 400, description = "Invalid device selector, metric or time window", body = ApiErrorEnvelope),
+            (status = 401, description = "Missing, expired or revoked access token", body = ApiErrorEnvelope),
+            (status = 404, description = "Device unavailable to this caller", body = ApiErrorEnvelope),
+            (status = 503, description = "Recording disabled or unavailable", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn device_statistics() {}
+
+    #[utoipa::path(
         get,
         path = "/v1/rooms",
         tag = "home",
@@ -852,6 +868,7 @@ impl Modify for BearerSecurityAddon {
         openapi_paths::get_health,
         openapi_paths::list_integrations,
         openapi_paths::list_devices,
+        openapi_paths::device_statistics,
         openapi_paths::list_rooms,
         rooms::paths::create_room,
         rooms::paths::rename_room,
@@ -900,6 +917,11 @@ impl Modify for BearerSecurityAddon {
         DeviceKind,
         Device,
         DevicesResponse,
+        DeviceStatisticsRequest,
+        DeviceStatisticsResponse,
+        StatisticsBucket,
+        MetricSeries,
+        MetricBucket,
         Room,
         RoomsResponse,
         RoomSource,
