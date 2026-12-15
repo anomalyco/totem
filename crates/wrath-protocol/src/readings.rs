@@ -922,6 +922,7 @@ fn project_readings(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
             p.part(format!("{} kWh", number_text(kwh)));
         }
     }
+    project_energy(facts, p, lead);
     // Only typed, bounded radio readings become part of the home view.
     for (field, min, max) in [("lqi", 0, 255), ("rssi_dbm", -127, 20)] {
         if let Some(value) = ["link_quality", "signal", "battery"]
@@ -944,10 +945,71 @@ fn project_readings(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
     }
 }
 
+/// Keep only the scalar display inputs. Per-source totals can be large and
+/// contain paths outside the viewer's scope.
+fn project_energy(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
+    for family in ["energy.summary", "energy_price"] {
+        let Some(payload) = facts.get(family) else { continue };
+        let (numbers, strings): (&[&str], &[&str]) = if family == "energy.summary" {
+            (&[
+                "grid_import_kwh", "grid_export_kwh", "solar_kwh", "net_cost",
+                "current_import_price_per_kwh", "current_export_price_per_kwh",
+            ], &["currency"])
+        } else {
+            (&["import_price_per_kwh", "export_price_per_kwh"], &["currency", "start", "end"])
+        };
+        for key in numbers {
+            if let Some(value) = facts.num(family, key) {
+                p.set(key, value);
+            }
+        }
+        for key in strings {
+            if let Some(value) = facts.str(family, key) {
+                p.set(key, value);
+            }
+        }
+        if lead {
+            if let Some(text) = wrath_routines::payload::energy_reading(family, payload) {
+                p.part(text);
+            }
+        }
+    }
+}
+
 /// Whether the device itself says it is unreachable.
 fn reports_offline(facts: &mut Facts<'_>) -> bool {
     facts.bool("camera.status", "online") == Some(false)
         || facts
             .str("availability", "status")
             .is_some_and(|status| ["down", "offline", "stale"].iter().any(|s| status.eq_ignore_ascii_case(s)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn energy_device_seeds_only_display_fields_and_preserves_price_intervals() {
+        let kind = DeviceKind::Sensor;
+        let price = json!({
+            "start": "2026-01-01T10:00:00Z", "end": "2026-01-01T11:00:00Z",
+            "currency": "SEK", "import_price_per_kwh": 2.963, "export_price_per_kwh": -0.25
+        });
+        let retained = seed(kind, BTreeMap::from([("energy_price".into(), price.clone())]));
+        let reading = project(kind, Some(&retained), None, false);
+        assert_eq!(reading.summary, "2.96 SEK/kWh");
+        assert_eq!(Value::Object(reading.state), price);
+
+        let summary = json!({
+            "grid_import_kwh": 1.24, "solar_kwh": 4.04, "grid_export_kwh": 0.5,
+            "currency": "SEK", "net_cost": 0.0, "current_import_price_per_kwh": 0.0,
+            "current_export_price_per_kwh": 0.0, "sources": {"meter": {}}
+        });
+        let retained = seed(kind, BTreeMap::from([("energy.summary".into(), summary)]));
+        let reading = project(kind, Some(&retained), None, false);
+        assert_eq!(reading.summary, "Today 1.2 kWh bought, 4.0 kWh produced, 0.5 kWh sold");
+        assert_eq!(reading.state["current_export_price_per_kwh"], 0.0);
+        assert!(retained["energy.summary"].get("sources").is_none());
+    }
 }

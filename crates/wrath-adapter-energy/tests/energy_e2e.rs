@@ -68,7 +68,7 @@ where
     for _ in 0..40 {
         let event = harness
             .next_fact_matching(
-                "/adapters/energy/summary",
+                "/energy/summary",
                 energy_summary(),
                 Duration::from_millis(500),
             )
@@ -273,7 +273,7 @@ async fn multi_source_flows_emit_and_answer_exact_totals() {
 
     let response = harness
         .request(
-            "/adapters/energy/summary",
+            "/energy/summary",
             energy_summary_request(),
             json!({ "include_sources": true }),
         )
@@ -285,7 +285,7 @@ async fn multi_source_flows_emit_and_answer_exact_totals() {
 
     let lean = harness
         .request(
-            "/adapters/energy/summary",
+            "/energy/summary",
             energy_summary_request(),
             json!({ "include_sources": false }),
         )
@@ -650,7 +650,7 @@ async fn external_untrusted_readings_taint_summaries_and_responses() {
 
     let response = harness
         .request(
-            "/adapters/energy/summary",
+            "/energy/summary",
             energy_summary_request(),
             json!({}),
         )
@@ -677,7 +677,7 @@ async fn external_untrusted_readings_taint_summaries_and_responses() {
     harness
         .assert_request_denied(
             &stranger,
-            "/adapters/energy/summary",
+            "/energy/summary",
             energy_summary_request(),
             json!({}),
         )
@@ -1022,6 +1022,29 @@ fn counter_jitter_out_of_order_and_real_resets_are_handled() {
 }
 
 #[tokio::test]
+async fn energy_device_has_a_name_and_reports_the_latest_meter_rate() {
+    let h = TestHarness::new();
+    let config = replay_config(peak_off_peak_tariff())
+        .with_binding("/grid", EnergyRole::GridImport).unwrap();
+    assert_eq!(config.summary_path().unwrap().as_str(), "/energy/summary");
+    let (app, engine) = build_energy_app(config).unwrap();
+    assert!(serde_json::to_value(engine.summary(false)).unwrap()
+        .get("current_import_price_per_kwh").is_none());
+    h.mount_app(app).await.unwrap();
+    let name = h.next_fact_matching("/energy/summary", wrath_adapter_sdk::names::name(),
+        Duration::from_secs(2)).await.unwrap();
+    assert_eq!(name.emitter.as_str(), "/adapters/energy");
+    assert_eq!(name.payload, json!({"name": "Energy"}));
+    h.register_thing("/grid", vec![power()], vec![]).unwrap();
+    for (hour, rate) in [(15, 0.1), (16, 0.4)] {
+        emit_power(&h, "/grid", 1000.0, at(hour, 0));
+        let (event, _) = await_summary_where(&h, |s| s.updated_at == at(hour, 0)).await;
+        assert_eq!(event.payload["current_import_price_per_kwh"], rate);
+        assert_eq!(event.payload["current_export_price_per_kwh"], 0.05);
+    }
+}
+
+#[tokio::test]
 async fn dated_prices_use_only_the_selected_path_and_currency_and_fill_gaps_from_tariff() {
     let h = TestHarness::new();
     let mut config = replay_config(peak_off_peak_tariff()).with_subscribe_glob("/meters/**").unwrap()
@@ -1049,7 +1072,9 @@ async fn dated_prices_use_only_the_selected_path_and_currency_and_fill_gaps_from
         h.emit(path, schema.clone(), json!({"currency":currency,"start":start,"end":end,
             "import_price_per_kwh":rate,"export_price_per_kwh":-0.02})).unwrap();
     }
-    await_summary_where(&h, |s| s.active_import_rate_per_kwh == -0.1).await;
+    let (_, dynamic) = await_summary_where(&h, |s| s.active_import_rate_per_kwh == -0.1).await;
+    assert_eq!(dynamic.current_import_price_per_kwh, Some(-0.1));
+    assert_eq!(dynamic.current_export_price_per_kwh, Some(-0.02));
     counter(at(16, 30), 14.0);
     emit_power(&h, "/meters/load", 4000.0, at(16, 30));
     let (_, s) = await_summary_where(&h, |s| s.grid_import_kwh == 8.0).await;

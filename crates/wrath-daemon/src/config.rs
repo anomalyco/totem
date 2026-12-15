@@ -6256,7 +6256,7 @@ impl Default for EnergySection {
     fn default() -> Self {
         Self {
             enabled: false,
-            owned_prefix: "/adapters/energy".to_string(),
+            owned_prefix: wrath_adapter_energy::DEFAULT_OWNED_PREFIX.to_string(),
             subscribe_glob: "/**".to_string(),
             currency: "USD".to_string(),
             price_source: None,
@@ -13372,6 +13372,7 @@ radius_m = 150.0
         let home = config.daemon.home_zone().expect("a zone");
         let energy = config.energy.expect("energy");
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-05T12:00:00Z").unwrap().to_utc();
+        assert_eq!(energy.owned_prefix, "/energy");
         assert_eq!(energy.day_offset_minutes(&home, now), 330);
         let set = EnergySection { utc_offset_minutes: Some(60), ..energy };
         assert_eq!(set.day_offset_minutes(&home, now), 60);
@@ -13408,6 +13409,7 @@ role = "grid_net"
         let config =
             DaemonConfig::from_toml_str_with_env(&valid, |_| None).expect("valid energy config");
         let energy = config.energy.expect("energy section");
+        assert_eq!(energy.owned_prefix, "/adapters/energy");
         assert_eq!(energy.bindings.len(), 2);
         assert_eq!(energy.price_source.as_deref(), Some("/prices/day-ahead"));
         let glob = valid.replace("/prices/day-ahead", "/prices/**");

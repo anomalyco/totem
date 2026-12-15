@@ -43,7 +43,7 @@ use wrath_adapter_sdk::wrath_core::{
     RouteFilter, SchemaPattern, ThingId,
 };
 use wrath_adapter_sdk::{
-    AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, TypedSchema,
+    names, AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, TypedSchema,
 };
 
 pub use integrator::{
@@ -59,7 +59,7 @@ pub use schemas::{
 pub use tariff::{DayFilter, TariffRule, TariffSchedule, TariffSegment, TariffTier};
 
 /// Default prefix owned by the Adapter when the caller does not override it.
-pub const DEFAULT_OWNED_PREFIX: &str = "/adapters/energy";
+pub const DEFAULT_OWNED_PREFIX: &str = "/energy";
 
 /// Largest value accepted for a timestamp-window setting (100 years).
 pub const MAX_SKEW_SECS: i64 = 100 * 365 * 86_400;
@@ -472,6 +472,7 @@ pub fn build_energy_app(config: EnergyConfig) -> SdkResult<(Arc<AdapterApp>, Arc
         app = app.allow_receive(path.as_str(), SchemaPattern::Exact(energy_price()))?;
     }
     let app = app
+        .register_schema(names::name_schema())
         .register_schema(EnergyPrice::schema_descriptor())
         .register_schema(PowerReading::schema_descriptor())
         .register_schema(EnergyReading::schema_descriptor())
@@ -487,7 +488,7 @@ pub fn build_energy_app(config: EnergyConfig) -> SdkResult<(Arc<AdapterApp>, Arc
         )?
         .mount_thing(
             &summary_path_str,
-            vec![schemas::energy_summary()],
+            vec![schemas::energy_summary(), names::name()],
             vec![schemas::energy_summary_request()],
         )?
         .on_request_typed::<EnergySummaryRequest, _, _>(&request_path, move |req, request| {
@@ -622,6 +623,7 @@ async fn run_ingest_loop(
             "energy summary thing '{summary_path}' is not mounted"
         )));
     };
+    names::publish(&summary_thing, "Energy")?;
     let target = SummaryTarget {
         thing_id: summary_thing.id(),
         path: summary_path,

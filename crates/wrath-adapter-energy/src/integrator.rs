@@ -544,6 +544,10 @@ impl EnergyTracker {
         let reference = self.ledger.updated_at.unwrap_or_else(Utc::now);
         let window_start = self.ledger.window_start.unwrap_or(reference);
         let active_tier = self.rate_at(reference);
+        let import_rate = finite_or_zero(active_tier.import_rate_per_kwh);
+        let export_rate = finite_or_zero(active_tier.export_rate_per_kwh);
+        // Idle rollover advances updated_at to midnight without a meter reading.
+        let has_reading = self.ledger.sources.values().any(|source| source.samples > 0);
         let grid_import_kwh = finite_or_zero(self.ledger.grid_import_kwh);
         let grid_export_kwh = finite_or_zero(self.ledger.grid_export_kwh);
         let solar_kwh = finite_or_zero(self.ledger.solar_kwh);
@@ -598,8 +602,10 @@ impl EnergyTracker {
             net_cost: finite_or_zero(import_cost - export_credit),
             currency: self.tariff.currency.clone(),
             active_tariff_tier: active_tier.name.clone(),
-            active_import_rate_per_kwh: finite_or_zero(active_tier.import_rate_per_kwh),
-            active_export_rate_per_kwh: finite_or_zero(active_tier.export_rate_per_kwh),
+            active_import_rate_per_kwh: import_rate,
+            active_export_rate_per_kwh: export_rate,
+            current_import_price_per_kwh: has_reading.then_some(import_rate),
+            current_export_price_per_kwh: has_reading.then_some(export_rate),
             tier_breakdown,
             sources,
         }

@@ -243,6 +243,8 @@ pub fn derive_kind(record: &ThingRecord) -> DeviceKind {
         "battery",
         "power",
         "energy",
+        "energy.summary",
+        "energy_price",
         "air_quality",
         "sensor",
         "binary_sensor",
@@ -536,6 +538,33 @@ mod tests {
 
     fn device(rec: &ThingRecord, entries: &[(&str, Value)]) -> Device {
         derive_device(rec, Some(&facts(entries)))
+    }
+
+    #[test]
+    fn energy_devices_list_the_daily_totals_and_the_price_source() {
+        let energy = record("/energy/summary", &["name@1", "energy.summary@1"],
+            &["energy.summary.request@1"], Some("/adapters/energy"));
+        let price = record("/prices/spot", &["energy_price@1"], &[], None);
+        let retained = RetainedState::from([
+            (energy.thing_id, facts(&[
+                ("name", json!({"name": "Energy"})),
+                ("energy.summary", json!({"grid_import_kwh": 46.32, "currency": "SEK",
+                    "net_cost": 128.83, "current_import_price_per_kwh": 2.96})),
+            ])),
+            (price.thing_id, facts(&[("energy_price", json!({
+                "currency": "SEK", "import_price_per_kwh": 2.96, "export_price_per_kwh": 1.02,
+                "start": "2026-01-01T10:00:00Z", "end": "2026-01-01T11:00:00Z"
+            }))])),
+        ]);
+        let devices = derive_devices(&[energy, price], &retained, &NotAnswering::new(),
+            &[], &HomeLayout::default());
+        assert_eq!(devices.len(), 2);
+        assert!(devices.iter().all(|d| d.available && d.kind == DeviceKind::Sensor));
+        let energy = devices.iter().find(|d| d.name == "Energy").unwrap();
+        assert_eq!(energy.summary, "Today 46.3 kWh, 128.83 SEK, now 2.96 SEK/kWh");
+        let price = devices.iter().find(|d| d.path.as_str() == "/prices/spot").unwrap();
+        assert_eq!(price.summary, "2.96 SEK/kWh");
+        assert_eq!(price.state["export_price_per_kwh"], 1.02);
     }
 
     #[test]

@@ -143,6 +143,8 @@ pub fn energy_summary_schema() -> Schema {
                 "active_tariff_tier": { "type": "string" },
                 "active_import_rate_per_kwh": { "type": "number" },
                 "active_export_rate_per_kwh": { "type": "number" },
+                "current_import_price_per_kwh": { "type": "number" },
+                "current_export_price_per_kwh": { "type": "number" },
                 "tier_breakdown": { "type": "object" },
                 "sources": { "type": "object" }
             }
@@ -283,6 +285,12 @@ pub struct EnergySummary {
     pub active_tariff_tier: String,
     pub active_import_rate_per_kwh: f64,
     pub active_export_rate_per_kwh: f64,
+    /// Import price at the latest reading, absent until this window has a sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_import_price_per_kwh: Option<f64>,
+    /// Export price at the same reading, in the summary currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_export_price_per_kwh: Option<f64>,
     pub tier_breakdown: BTreeMap<String, TierTotals>,
     pub sources: BTreeMap<String, SourceTotals>,
 }

@@ -12,6 +12,43 @@ pub fn title_case_word(raw: &str) -> String {
     }
 }
 
+/// Daily totals or a dated tariff, shared by device snapshots and live readouts.
+pub fn energy_reading(family: &str, fields: &serde_json::Map<String, Value>) -> Option<String> {
+    let number = |key: &str| fields.get(key)?.as_f64();
+    let currency = fields.get("currency").and_then(Value::as_str)
+        .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()));
+    if family == "energy_price" {
+        return Some(format!("{:.2} {}/kWh", number("import_price_per_kwh")?, currency?));
+    }
+    if family != "energy.summary" {
+        return None;
+    }
+
+    let bought = crate::format::energy(number("grid_import_kwh")?);
+    let produced = number("solar_kwh").filter(|v| *v > 0.0);
+    let sold = number("grid_export_kwh").filter(|v| *v > 0.0);
+    let mut parts = vec![if produced.is_some() || sold.is_some() {
+        format!("Today {bought} bought")
+    } else {
+        format!("Today {bought}")
+    }];
+    if let Some(kwh) = produced {
+        parts.push(format!("{} produced", crate::format::energy(kwh)));
+    }
+    if let Some(kwh) = sold {
+        parts.push(format!("{} sold", crate::format::energy(kwh)));
+    }
+    if let Some(code) = currency {
+        if let Some(cost) = number("net_cost").filter(|v| *v != 0.0) {
+            parts.push(format!("{cost:.2} {code}"));
+        }
+        if let Some(rate) = number("current_import_price_per_kwh").filter(|v| *v != 0.0) {
+            parts.push(format!("now {rate:.2} {code}/kWh"));
+        }
+    }
+    Some(parts.join(", "))
+}
+
 /// Human-readable one-line summary of a JSON payload for event rows and generic schemas.
 pub fn summarize_payload(schema: &str, payload: &Value, unit: TempUnit) -> String {
     match schema {
@@ -94,6 +131,9 @@ pub fn summarize_payload(schema: &str, payload: &Value, unit: TempUnit) -> Strin
             Some(watts) => format!("{watts:.0} W"),
             None => human_fallback_value(payload, unit),
         },
+        "energy.summary@1" | "energy_price@1" => payload.as_object()
+            .and_then(|fields| energy_reading(crate::names::schema_family(schema), fields))
+            .unwrap_or_else(|| human_fallback_value(payload, unit)),
         "energy@1" => match payload.get("kwh").and_then(Value::as_f64) {
             Some(kwh) => format!("{kwh:.1} kWh"),
             None => human_fallback_value(payload, unit),

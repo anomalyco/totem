@@ -194,6 +194,8 @@ pub fn classify(f: &DeviceFacts<'_>, name: &str) -> DeviceKind {
         "battery@1",
         "power@1",
         "energy@1",
+        "energy.summary@1",
+        "energy_price@1",
         "weather@1",
     ];
     if SENSORS.iter().any(|s| f.has(s)) {
@@ -1617,10 +1619,17 @@ fn sensor_readings(f: &DeviceFacts<'_>) -> (Vec<String>, Option<Alert>) {
     (parts, alert)
 }
 
-/// Power and energy, from `power@1` / `energy@1`. A whole-home meter reports both inside one
+/// Daily totals, prices and meter readings. A whole-home meter reports both units inside one
 /// `energy@1` fact (`power_watts`, `energy_kwh`), so both spellings are read.
 fn energy_parts(f: &DeviceFacts<'_>) -> Vec<String> {
     let mut parts = Vec::new();
+    for schema in ["energy.summary@1", "energy_price@1"] {
+        if let Some(payload) = f.get(schema).and_then(Value::as_object) {
+            parts.extend(wrath_routines::payload::energy_reading(
+                wrath_routines::names::schema_family(schema), payload,
+            ));
+        }
+    }
     let energy = f.get("energy@1");
     if let Some(w) = f64_at(f.get("power@1"), "watts").or_else(|| f64_at(energy, "power_watts")) {
         parts.push(format::power(w));
@@ -1879,6 +1888,23 @@ mod tests {
             .view("Window");
         assert_eq!(healthy.subtitle.as_deref(), Some("Battery 82%"));
         assert_eq!(healthy.alert, None);
+    }
+
+    #[test]
+    fn energy_devices_show_daily_totals_and_live_prices() {
+        let energy = Fixture::new(&["energy.summary@1"], &["energy.summary.request@1"])
+            .with("energy.summary@1", json!({
+                "grid_import_kwh": 46.32, "currency": "SEK", "net_cost": 128.83,
+                "current_import_price_per_kwh": 2.96
+            })).view("Energy");
+        assert_eq!(energy.kind, DeviceKind::Sensor);
+        assert_eq!(energy.readout.as_deref(), Some("Today 46.3 kWh, 128.83 SEK, now 2.96 SEK/kWh"));
+
+        let price = Fixture::new(&["energy_price@1"], &[])
+            .with("energy_price@1", json!({"currency": "SEK", "import_price_per_kwh": -0.05}))
+            .view("Spot price");
+        assert_eq!(price.kind, DeviceKind::Sensor);
+        assert_eq!(price.readout.as_deref(), Some("-0.05 SEK/kWh"));
     }
 
     #[test]

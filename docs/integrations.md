@@ -1162,7 +1162,8 @@ prices. It reads what other integrations report and talks to no device.
 **You need:** at least one integration that reports power or energy, and your electricity
 prices.
 
-**Devices that appear:** daily totals of energy bought, sold, produced and used, with cost.
+**Devices that appear:** Energy shows today's totals for electricity bought, produced and
+sold, with net cost and the import price at the latest reading.
 
 ```toml
 [energy]
@@ -1183,6 +1184,7 @@ role = "solar"
 
 | Setting | Default | What it does |
 | --- | --- | --- |
+| `owned_prefix` | `"/energy"` | The summary appears at `/energy/summary`. Set `"/adapters/energy"` to keep the old internal path. |
 | `currency` | `"USD"` | Your currency code. |
 | `utc_offset_minutes` | the home's time zone | A fixed offset in minutes. Leave it out to follow `[daemon] time_zone`, including daylight saving. |
 | `default_import_rate`, `default_export_rate` | `0.15`, `0.05` | Price per kWh bought and sold when no dated price applies. |
