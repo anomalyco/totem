@@ -948,6 +948,9 @@ fn run_token(flag: Option<&Path>, args: TokenArgs) -> CliResult {
         "Sign-in link   {}",
         banner::sign_in_link(config.daemon.bind_addr, &token.token)
     );
+    if let Some(addr) = banner::lan_address(config.daemon.bind_addr) {
+        println!("On your LAN    {}", banner::sign_in_link(addr, &token.token));
+    }
     eprintln!("Anyone with this token can control your home. Keep it private.");
     Ok(())
 }

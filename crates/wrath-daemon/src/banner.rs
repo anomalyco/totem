@@ -8,7 +8,7 @@
 //!   Problem   hue: could not reach the bridge at 192.0.2.5 (retrying in 30s)
 //! ```
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 
 use crate::integrations::{IntegrationState, IntegrationStatus};
@@ -26,6 +26,18 @@ pub fn open_url(addr: SocketAddr) -> String {
         IpAddr::V4(ip) => format!("http://{ip}:{}", addr.port()),
         IpAddr::V6(ip) => format!("http://[{ip}]:{}", addr.port()),
     }
+}
+
+/// Ask the OS which local address it would use for an external destination.
+/// Connecting a UDP socket selects a route without sending a datagram.
+pub fn lan_address(bind: SocketAddr) -> Option<SocketAddr> {
+    if !bind.ip().is_unspecified() {
+        return None;
+    }
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 80)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then(|| SocketAddr::new(ip, bind.port()))
 }
 
 /// What to say when the hub listens beyond this computer (any address but loopback): that
@@ -113,6 +125,9 @@ pub struct BannerInput<'a> {
 pub fn render(input: &BannerInput<'_>) -> String {
     let mut out = format!("Wrath {} is running\n", input.version);
     out.push_str(&format!("  {:<10}{}\n", "Open", open_url(input.http_addr)));
+    if let Some(addr) = lan_address(input.http_addr) {
+        out.push_str(&format!("  {:<10}{}\n", "On LAN", open_url(addr)));
+    }
     if let Some([reach, plain]) = network_notice(input.http_addr) {
         out.push_str(&format!("  {:<10}{reach}\n", "Network"));
         out.push_str(&format!("  {:<10}{plain}\n", ""));
@@ -215,6 +230,21 @@ mod tests {
         });
         assert!(!text.contains("0 integrations"), "{text}");
         assert!(text.contains("  Starting  Device discovery (each says here when it works, or what is wrong)\n"), "{text}");
+    }
+
+    #[test]
+    fn only_wildcards_offer_an_additional_lan_link() {
+        for bind in ["127.0.0.1:9000", "[::1]:9000", "192.0.2.5:9000"] {
+            assert_eq!(lan_address(bind.parse().unwrap()), None);
+        }
+        for bind in ["0.0.0.0:9000", "[::]:9000"] {
+            let bind = bind.parse().unwrap();
+            assert_eq!(open_url(bind), "http://127.0.0.1:9000");
+            if let Some(lan) = lan_address(bind) {
+                assert!(lan.is_ipv4() && !lan.ip().is_loopback() && !lan.ip().is_unspecified());
+                assert_eq!(lan.port(), bind.port());
+            }
+        }
     }
 
     #[test]
