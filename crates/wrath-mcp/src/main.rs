@@ -68,7 +68,7 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     // The address only: an assistant never uses the hub's own token.
-    let lookup = connect::discover(args.config.as_deref());
+    let lookup = connect::discover(args.config.as_deref(), connect::Lookup::AddressOnly);
     let found = connect::resolve(args.url.as_deref(), None, &lookup);
     if let Some(problem) = &found.config_problem {
         let _ = writeln!(io::stderr(), "{}", problem.message);

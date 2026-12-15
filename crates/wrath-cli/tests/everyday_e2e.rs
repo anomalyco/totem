@@ -206,6 +206,7 @@ impl Home {
         command
             .env_remove("WRATH_URL")
             .env_remove("WRATH_TOKEN")
+            .env_remove("WRATH_ROOT_TOKEN")
             .env_remove("WRATH_CONFIG")
             .env("HOME", &self.scratch.0)
             .current_dir(&self.scratch.0)
@@ -454,6 +455,32 @@ async fn zero_flags_find_the_hubs_address_and_token_like_wrathd_does() {
     let said = text(&human.stdout);
     assert!(said.contains("Hub           Wrath"), "{said}");
     assert!(said.contains("5 devices in 5 rooms"), "{said}");
+}
+
+#[tokio::test]
+async fn sibling_environment_supplies_a_local_token_after_flags_and_process_variables() {
+    let home = start_home().await;
+    let dir = home.scratch.0.join(".config/wrath");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = format!("[daemon]\nbind_addr = \"{}\"\ndata_dir = \"data\"\n", home.addr);
+    std::fs::write(dir.join("wrath.toml"), &config).unwrap();
+    let file = dir.join("wrath.env");
+    std::fs::write(&file, format!("export WRATH_ROOT_TOKEN='{}'\n", home.root_token)).unwrap();
+    let listed = run(home.bare(), &["devices"]).await;
+    assert!(listed.status.success());
+    assert!(!text(&listed.stderr).contains(&home.root_token));
+    std::fs::write(dir.join("wrath.toml"), format!("{config}root_token = \"${{WRATH_ROOT_TOKEN}}\"\n")).unwrap();
+    assert!(run(home.bare(), &["devices"]).await.status.success());
+
+    std::fs::write(&file, "WRATH_TOKEN=wrong\nWRATH_ROOT_TOKEN=wrong\n").unwrap();
+    for key in ["WRATH_TOKEN", "WRATH_ROOT_TOKEN"] {
+        let mut command = home.bare();
+        command.env(key, &home.root_token);
+        assert!(run(command, &["devices"]).await.status.success(), "{key}");
+    }
+    let mut command = home.bare();
+    command.env("WRATH_TOKEN", "wrong").env("WRATH_ROOT_TOKEN", "wrong");
+    assert!(run(command, &["--token", &home.root_token, "devices"]).await.status.success());
 }
 
 #[tokio::test]

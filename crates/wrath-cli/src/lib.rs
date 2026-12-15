@@ -98,10 +98,10 @@ fn capitalized(message: &str) -> String {
 
 /// Works out the hub's address and token for this run.
 pub fn connection(cli: &Cli) -> Connection {
-    let need_lookup = cli.url.as_deref().is_none_or(str::is_empty)
-        || cli.token.as_deref().is_none_or(str::is_empty);
-    let lookup = if need_lookup {
-        connect::discover(cli.config.as_deref())
+    let lookup = if cli.token.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        connect::discover(cli.config.as_deref(), connect::Lookup::AddressAndToken)
+    } else if cli.url.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        connect::discover(cli.config.as_deref(), connect::Lookup::AddressOnly)
     } else {
         connect::HubLookup::default()
     };
@@ -109,7 +109,7 @@ pub fn connection(cli: &Cli) -> Connection {
 }
 
 fn client_for(conn: &Connection) -> Result<WrathClient, ClientError> {
-    WrathClient::new(&conn.url, conn.token.clone())
+    WrathClient::new(&conn.url, conn.token.as_deref().map(str::to_owned))
 }
 
 /// Runs a parsed command. `input` answers interactive prompts (`wrath dev approve`, and the

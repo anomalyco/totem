@@ -2,16 +2,18 @@
 //! lookup `wrath` and `wrath-mcp` both use.
 //!
 //! Address: `--url`, `$WRATH_URL`, the address in the hub's configuration, then
-//! `http://127.0.0.1:8787`. Access token: `--token`, `$WRATH_TOKEN`, then the hub's own
-//! token, found exactly the way `wrathd` finds its configuration and data folder
+//! `http://127.0.0.1:8787`. Access token: `--token`, `$WRATH_TOKEN`, then local credentials:
+//! `$WRATH_ROOT_TOKEN`, `wrath.env` beside the configuration, then the hub's own
+//! token, found the way `wrathd` finds its configuration and data folder
 //! ([`crate::locate`]). A configuration file named with `--config` or `$WRATH_CONFIG` is used,
 //! or the command stops: it never falls back to another hub.
 //!
 //! The hub's own token is only ever sent to a hub on this machine (a loopback address, or the
 //! address its configuration names), never to an address someone typed for another hub.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::locate::{self, Located};
 use crate::{access, banner, config_report, DaemonConfig};
@@ -19,11 +21,31 @@ use crate::{access, banner, config_report, DaemonConfig};
 /// The address used when nothing else names one.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8787";
 
+/// An access token is never part of a lookup or connection's diagnostic output.
+#[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
+pub struct Token(String);
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl std::ops::Deref for Token {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Where the access token came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenSource {
     /// `--token` or `$WRATH_TOKEN`.
     Given,
+    /// The local hub's `$WRATH_ROOT_TOKEN`.
+    RootEnvironment,
     /// The hub's token file.
     HubFile(PathBuf),
     /// `root_token` in the hub's configuration file.
@@ -38,7 +60,7 @@ pub struct HubLookup {
     /// The address the hub listens on, as a URL.
     pub url: Option<String>,
     /// The hub's own access token and where it was read.
-    pub token: Option<(String, TokenSource)>,
+    pub token: Option<(Token, TokenSource)>,
     /// Why the hub's own token could not be used, as a sentence.
     pub problem: Option<String>,
     /// The hub's configuration file did not load: the same report `wrathd check` shows.
@@ -65,7 +87,7 @@ pub struct ConfigProblem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection {
     pub url: String,
-    pub token: Option<String>,
+    pub token: Option<Token>,
     pub source: Option<TokenSource>,
     /// Why no token is available, when that is known.
     pub problem: Option<String>,
@@ -156,7 +178,7 @@ pub fn resolve(given_url: Option<&str>, given_token: Option<&str>, hub: &HubLook
     if let Some(token) = non_empty(given_token) {
         return Connection {
             url,
-            token: Some(token),
+            token: Some(Token(token)),
             source: Some(TokenSource::Given),
             problem: None,
             config_problem,
@@ -190,9 +212,22 @@ pub fn resolve(given_url: Option<&str>, given_token: Option<&str>, hub: &HubLook
     }
 }
 
+/// Callers with credentials of their own need only the address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    AddressOnly,
+    AddressAndToken,
+}
+
 /// Reads the hub's configuration on this machine, the same way `wrathd` finds it.
-pub fn discover(config_flag: Option<&Path>) -> HubLookup {
+pub fn discover(config_flag: Option<&Path>, wanted: Lookup) -> HubLookup {
     let mut lookup = HubLookup::default();
+    if wanted == Lookup::AddressAndToken {
+        if let Ok(root) = std::env::var("WRATH_ROOT_TOKEN") {
+            let root = Zeroizing::new(root);
+            lookup.token = non_empty(Some(&root)).map(|s| (Token(s), TokenSource::RootEnvironment));
+        }
+    }
     let (path, origin) = match locate::locate_from_env(config_flag) {
         Ok(Located::Found(path, origin)) => (path, origin),
         Ok(Located::Missing { .. }) => {
@@ -209,7 +244,20 @@ pub fn discover(config_flag: Option<&Path>) -> HubLookup {
     };
     lookup.named = origin != locate::Origin::Default;
     lookup.config = Some(path.clone());
-    let config = match DaemonConfig::load(&path) {
+    if wanted == Lookup::AddressAndToken && lookup.token.is_none() {
+        let file = path.with_file_name("wrath.env");
+        lookup.token = environment_token(&file).map(|token| (token, TokenSource::HubFile(file)));
+    }
+    let need_token = wanted == Lookup::AddressAndToken && lookup.token.is_none();
+    let config = match DaemonConfig::load_with_env(&path, |key| {
+        // The address lookup must still work with root_token = "${WRATH_ROOT_TOKEN}".
+        // Keep credentials out of interpolation, including validation errors for other fields.
+        if !need_token && matches!(key, "WRATH_TOKEN" | "WRATH_ROOT_TOKEN") {
+            Some("[redacted]".to_owned())
+        } else {
+            std::env::var(key).ok()
+        }
+    }) {
         Ok(config) => config,
         Err(err) => {
             lookup.config_problem = Some(config_report::render(&path, &err));
@@ -219,7 +267,9 @@ pub fn discover(config_flag: Option<&Path>) -> HubLookup {
                 if let Some(url) = locate::running_hub_address(&guess.data_dir) {
                     lookup.url = Some(url);
                     lookup.found_running = true;
-                    read_token_file(&mut lookup, &guess.data_dir, guess.token_file);
+                    if need_token {
+                        read_token_file(&mut lookup, &guess.data_dir, guess.token_file);
+                    }
                     return lookup;
                 }
             }
@@ -232,6 +282,9 @@ pub fn discover(config_flag: Option<&Path>) -> HubLookup {
         }
     };
     lookup.url = Some(banner::open_url(config.daemon.bind_addr));
+    if !need_token {
+        return lookup;
+    }
     match access::access_token_file(&config) {
         None => {
             let token = config.daemon.root_token.as_deref().unwrap_or("").trim();
@@ -241,7 +294,7 @@ pub fn discover(config_flag: Option<&Path>) -> HubLookup {
                         .to_owned(),
                 );
             } else if !token.is_empty() {
-                lookup.token = Some((token.to_owned(), TokenSource::HubConfig(path)));
+                lookup.token = Some((Token(token.to_owned()), TokenSource::HubConfig(path)));
             }
         }
         Some(file) => read_token_file(&mut lookup, &config.daemon.data_dir, file),
@@ -249,12 +302,50 @@ pub fn discover(config_flag: Option<&Path>) -> HubLookup {
     lookup
 }
 
+/// Read only simple token assignments. Never source the file or expand its contents.
+fn environment_token(path: &Path) -> Option<Token> {
+    const LIMIT: usize = 64 * 1024;
+    if !path.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(LIMIT + 1));
+    if file.take((LIMIT + 1) as u64).read_to_end(&mut bytes).ok()? > LIMIT {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    for key in ["WRATH_TOKEN", "WRATH_ROOT_TOKEN"] {
+        let value = text.lines().rev().find_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            let name = name.trim();
+            let name = name
+                .strip_prefix("export")
+                .filter(|s| s.starts_with(char::is_whitespace))
+                .map_or(name, str::trim_start);
+            (name == key).then(|| value.trim())
+        });
+        let Some(value) = value else { continue };
+        let (token, rest) = match value.chars().next() {
+            Some(quote @ ('\'' | '"')) => {
+                let Some(parts) = value[1..].split_once(quote) else { continue };
+                parts
+            }
+            _ => value.split_once(char::is_whitespace).unwrap_or((value, "")),
+        };
+        let token = token.trim();
+        if !token.is_empty() && (rest.trim().is_empty() || rest.trim_start().starts_with('#')) {
+            return Some(Token(token.to_owned()));
+        }
+    }
+    None
+}
+
 /// Reads the hub's token file into `lookup`, or says why it could not.
 ///
 /// While a hub runs with `data_dir`, its token is the one it started with: a token file that
 /// was deleted or replaced since is said plainly instead of being sent and refused.
 fn read_token_file(lookup: &mut HubLookup, data_dir: &Path, file: PathBuf) {
-    let text = std::fs::read_to_string(&file);
+    let text = std::fs::read_to_string(&file).map(Zeroizing::new);
     let current = text.as_ref().ok().map(|text| text.trim()).filter(|text| !text.is_empty());
     let missing = matches!(&text, Err(err) if err.kind() == ErrorKind::NotFound);
     if current.is_some() || missing {
@@ -265,7 +356,7 @@ fn read_token_file(lookup: &mut HubLookup, data_dir: &Path, file: PathBuf) {
     }
     match text {
         Ok(text) if !text.trim().is_empty() => {
-            lookup.token = Some((text.trim().to_owned(), TokenSource::HubFile(file)));
+            lookup.token = Some((Token(text.trim().to_owned()), TokenSource::HubFile(file)));
         }
         Ok(_) => {
             lookup.problem = Some(format!("The hub's token file {} is empty.", file.display()));
@@ -340,11 +431,35 @@ mod tests {
             config: Some(PathBuf::from("wrath.toml")),
             url: Some(url.to_owned()),
             token: Some((
-                "wrath_root_example".to_owned(),
+                Token("wrath_root_example".to_owned()),
                 TokenSource::HubFile(PathBuf::from("access-token")),
             )),
             ..HubLookup::default()
         }
+    }
+
+    #[test]
+    fn sibling_environment_is_bounded_local_and_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("wrath.env");
+        assert!(environment_token(&file).is_none());
+        std::fs::write(
+            &file,
+            "\n export WRATH_TOKEN = \"test#only=\" # local\nWRATH_ROOT_TOKEN='other'\n# WRATH_TOKEN=ignored\n",
+        ).unwrap();
+        let lookup = HubLookup {
+            token: environment_token(&file).map(|t| (t, TokenSource::HubFile(file.clone()))),
+            ..HubLookup::default()
+        };
+        let local = resolve(None, None, &lookup);
+        assert!(local.token.as_deref() == Some("test#only="));
+        assert!(!format!("{lookup:?} {local:?}").contains("test#only="));
+        let remote = resolve(Some("http://192.0.2.10:8787"), None, &lookup);
+        assert!(remote.token.is_none());
+        std::fs::write(&file, "WRATH_TOKEN='unfinished\nWRATH_ROOT_TOKEN=plain\n").unwrap();
+        assert!(environment_token(&file).as_deref() == Some("plain"));
+        std::fs::write(&file, format!("WRATH_TOKEN=ignored\n{}", "x".repeat(65_536))).unwrap();
+        assert!(environment_token(&file).is_none());
     }
 
     #[test]
