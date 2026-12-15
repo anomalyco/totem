@@ -1,0 +1,43 @@
+# Preserve the string ID even when it exceeds JavaScript's safe integer range.
+[[identify]]
+reply = '{"response":[{"id_s":"9007199254740993","vin":"AAAAAAAAAAAAAAAAA","display_name":"Car"}]}'
+found = [{ id = "9007199254740993", profile = "vehicle", name = "Car", data = { vin = "AAAAAAAAAAAAAAAAA" } }]
+
+[[state]]
+profile = "vehicle"
+reply = '{"response":{"vin":"AAAAAAAAAAAAAAAAA","vehicle_state":{"locked":true},"charge_state":{"charging_state":"Charging","battery_level":68},"climate_state":{"inside_temp":19.5}}}'
+facts = { lock = { locked = true, state = "locked" }, switch = { on = true }, battery = { level = 68 }, temperature = { celsius = 19.5 } }
+
+[[state]]
+profile = "vehicle"
+reply = '{"response":{"vehicle_state":{"locked":false},"charge_state":{"charging_state":"Complete","battery_level":100}}}'
+facts = { lock = { locked = false, state = "unlocked" }, switch = { on = false }, battery = { level = 100 } }
+
+[[state]]
+profile = "vehicle"
+reply = '{"response":{"state":"asleep"}}'
+facts = { availability = { status = "down" } }
+
+[[poll]]
+profile = "vehicle"
+sends = { path = "/api/1/vehicles/AAAAAAAAAAAAAAAAA/vehicle_data", query = { endpoints = "vehicle_state;charge_state;climate_state" } }
+
+[[command]]
+profile = "vehicle"
+request = { schema = "lock@1", payload = { locked = true } }
+sends = { method = "POST", path = "/api/1/vehicles/AAAAAAAAAAAAAAAAA/command/door_lock", body = {} }
+
+[[command]]
+profile = "vehicle"
+request = { schema = "lock@1", payload = { locked = false } }
+sends = { method = "POST", path = "/api/1/vehicles/AAAAAAAAAAAAAAAAA/command/door_unlock", body = {} }
+
+[[command]]
+profile = "vehicle"
+request = { schema = "switch@1", payload = { on = true } }
+sends = { method = "POST", path = "/api/1/vehicles/AAAAAAAAAAAAAAAAA/command/charge_start", body = {} }
+
+[[command]]
+profile = "vehicle"
+request = { schema = "switch@1", payload = { on = false } }
+sends = { method = "POST", path = "/api/1/vehicles/AAAAAAAAAAAAAAAAA/command/charge_stop", body = {} }

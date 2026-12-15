@@ -37,8 +37,9 @@ function decodeState(dev, reply) {
 function encodeCommand(dev, cmd) {
   const controller = dev.data?.controller, p = cmd.payload;
   if (cmd.trait !== "valve" || !validId(controller) || !validId(dev.id) || !p) return null;
-  const active = p.active === undefined ? p.on : p.active;
-  if (typeof active !== "boolean" || (p.on !== undefined && p.on !== active)) return null;
+  // Valve commands can use either spelling, but both must agree when supplied.
+  const { on, active = on } = p;
+  if (typeof active !== "boolean" || (on !== undefined && on !== active)) return null;
   // Rachio stops the entire controller, even when a different zone is running.
   if (!active) return { method: "PUT", path: "/device/stop_water", body: { id: controller } };
   if (dev.data.enabled !== true) return null;

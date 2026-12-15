@@ -1,0 +1,58 @@
+[[identify]]
+reply = '{"id":"account"}'
+found = [{ id = "account", ask = { path = "/person/account" } }]
+
+[[identify]]
+asked = { id = "account" }
+reply = '{"id":"account","devices":[{"id":"garden","on":true,"zones":[{"id":"lawn","name":"Lawn","enabled":true},{"id":"beds","name":"Beds","enabled":false}]}]}'
+found = [
+  { id = "lawn", profile = "zone", name = "Lawn", data = { controller = "garden", enabled = true } },
+  { id = "beds", profile = "zone", name = "Beds", data = { controller = "garden", enabled = false } },
+]
+
+[[state]]
+profile = "zone"
+reply = '{"deviceId":"garden","zoneId":"lawn"}'
+facts = { valve = { active = true, in_use = true, on = true, valve_type = "irrigation", disabled = false } }
+
+[[state]]
+profile = "zone"
+device = { id = "beds", data = { controller = "garden", enabled = false } }
+reply = '{"deviceId":"garden","zoneId":"lawn"}'
+facts = { valve = { active = false, in_use = false, on = false, valve_type = "irrigation", disabled = true } }
+
+[[state]]
+profile = "zone"
+reply = '{}'
+facts = { valve = { active = false, in_use = false, on = false, valve_type = "irrigation", disabled = false } }
+
+[[poll]]
+profile = "zone"
+sends = { path = "/device/garden/current_schedule" }
+
+[[command]]
+profile = "zone"
+request = { schema = "valve@1", payload = { on = true } }
+sends = { method = "PUT", path = "/zone/start", body = { id = "lawn", duration = 600 } }
+
+[[command]]
+profile = "zone"
+request = { schema = "valve@1", payload = { active = true, set_duration_secs = 3600 } }
+sends = { method = "PUT", path = "/zone/start", body = { id = "lawn", duration = 1800 } }
+
+# Stopping targets the controller, even when the request names one zone.
+[[command]]
+profile = "zone"
+request = { schema = "valve@1", payload = { active = false } }
+sends = { method = "PUT", path = "/device/stop_water", body = { id = "garden" } }
+
+[[command]]
+profile = "zone"
+device = { id = "beds", data = { controller = "garden", enabled = false } }
+request = { schema = "valve@1", payload = { on = true } }
+unsupported = true
+
+[[command]]
+profile = "zone"
+request = { schema = "valve@1", payload = { active = true, on = false } }
+unsupported = true

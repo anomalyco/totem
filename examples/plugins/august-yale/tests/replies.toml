@@ -1,0 +1,32 @@
+[[identify]]
+reply = '{"front":{"LockName":"Front Door"},"../bad":{"LockName":"Invalid"}}'
+found = [{ id = "front", profile = "lock", name = "Front Door" }]
+
+[[state]]
+profile = "lock"
+reply = '{"LockID":"front","LockStatus":{"status":"locked","doorState":"closed"},"battery":0.735}'
+facts = { lock = { locked = true, state = "locked" }, contact = { open = false }, battery = { level = 74 } }
+
+[[state]]
+profile = "lock"
+reply = '{"LockStatus":{"status":"jammed","doorState":"open"}}'
+facts = { lock = { locked = false, state = "jammed" }, contact = { open = true } }
+
+[[state]]
+profile = "lock"
+reply = '{"LockID":"back","LockStatus":{"status":"unlocked"}}'
+none = true
+
+[[poll]]
+profile = "lock"
+sends = { path = "/locks/front" }
+
+[[command]]
+profile = "lock"
+request = { schema = "lock@1", payload = { locked = true } }
+sends = { method = "PUT", path = "/remoteoperate/front/lock" }
+
+[[command]]
+profile = "lock"
+request = { schema = "lock@1", payload = { locked = false } }
+sends = { method = "PUT", path = "/remoteoperate/front/unlock" }

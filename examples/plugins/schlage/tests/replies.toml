@@ -1,0 +1,32 @@
+[[identify]]
+reply = '[{"deviceId":"door:a","name":"Front","attributes":{"lockState":1}},{"deviceId":"door:b","name":"Back","attributes":{"lockState":2}}]'
+found = [
+  { id = "door:a", profile = "lock", name = "Front" },
+  { id = "door:b", profile = "lock", name = "Back" },
+]
+
+[[state]]
+profile = "lock"
+device = { id = "door:b" }
+reply = '[{"deviceId":"door:a","attributes":{"lockState":1}},{"deviceId":"door:b","attributes":{"lockState":2,"batteryLevel":0}}]'
+facts = { lock = { locked = false, state = "jammed" }, battery = { level = 0 } }
+
+[[state]]
+profile = "lock"
+reply = '[{"deviceId":"door:a","attributes":{"lockState":"Locked","batteryLevel":82}}]'
+facts = { lock = { locked = true, state = "locked" }, battery = { level = 82 } }
+
+[[poll]]
+profile = "lock"
+sends = { path = "/v1/devices", query = { archetype = "lock" } }
+
+[[command]]
+profile = "lock"
+request = { schema = "lock@1", payload = { locked = true } }
+sends = { method = "PUT", path = "/v1/devices/door%3Aa", body = { attributes = { lockState = 1 } } }
+
+[[command]]
+profile = "lock"
+device = { id = "door:b" }
+request = { schema = "lock@1", payload = { locked = false } }
+sends = { method = "PUT", path = "/v1/devices/door%3Ab", body = { attributes = { lockState = 0 } } }
