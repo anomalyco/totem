@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use sha2::{Digest as _, Sha256};
 use wrath_adapter_homekit::setup_uri::{
-    format_setup_code, validate_setup_code_strength, SetupPayload,
+    format_setup_code, validate_setup_code_strength, SetupPayload, SetupUriError,
 };
 use wrath_adapter_homekit::{
     FilePairingStore, PairingStore, PairingStoreError, SlotName, VaultPairingStore, VaultSlot,
@@ -87,8 +87,10 @@ pub struct PairingDetails {
     pub device_id: String,
     /// Whether at least one Apple Home already paired with the hub.
     pub paired: bool,
-    /// Scannable QR code drawn with text characters, when it could be rendered.
-    pub qr: Option<String>,
+    /// Number of Apple Home controllers paired to this bridge.
+    pub paired_controllers: usize,
+    /// Scannable QR code drawn with text characters, or why it could not be drawn.
+    pub qr: Result<String, SetupUriError>,
     /// `X-HM://` setup link the QR code encodes.
     pub setup_uri: Option<String>,
     /// Pairing is locked after too many wrong codes: no Home app can add the hub with this
@@ -204,19 +206,17 @@ pub fn load_pairing_details(
     };
     let setup_code = store.setup_code();
     let device_id = store.bridge_identity().pairing_id;
-    let paired = store.is_paired();
+    let paired_controllers = store.list_pairings().len();
     let locked = store.failed_setup_attempts() >= wrath_adapter_homekit::pairing::MAX_PAIR_SETUP_ATTEMPTS;
     let payload = wrath_adapter_homekit::setup_uri::parse_setup_code(&setup_code)
-        .ok()
-        .and_then(|numeric| SetupPayload::bridge(numeric, BRIDGE_SETUP_ID).ok());
-    let qr = payload
-        .as_ref()
-        .and_then(|payload| payload.render_ascii_qr().ok());
-    let setup_uri = payload.and_then(|payload| payload.encode_uri().ok());
+        .and_then(|numeric| SetupPayload::bridge(numeric, BRIDGE_SETUP_ID));
+    let setup_uri = payload.as_ref().ok().and_then(|p| p.encode_uri().ok());
+    let qr = payload.and_then(|p| p.render_ascii_qr());
     Ok(PairingDetails {
         setup_code,
         device_id,
-        paired,
+        paired: paired_controllers > 0,
+        paired_controllers,
         qr,
         setup_uri,
         locked,
@@ -289,11 +289,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wrath-hk-{}", uuid::Uuid::now_v7()));
         let path = dir.join("homekit-pairings.json");
         let first = load_pairing_details(&path, "", None).expect("created");
+        let store = FilePairingStore::load_or_create(&path, None, String::new()).unwrap();
+        for id in [1, 2] {
+            store.put_pairing(wrath_adapter_homekit::PairedController {
+                id: vec![id],
+                ltpk: [id; 32],
+                permissions: wrath_adapter_homekit::PairingPermissions::Admin,
+            }).unwrap();
+        }
         let second = load_pairing_details(&path, "", None).expect("reused");
+        assert!(second.paired);
+        assert_eq!(second.paired_controllers, 2);
         assert_eq!(first.setup_code, second.setup_code);
         assert_eq!(first.device_id, second.device_id);
         assert!(!first.paired);
-        assert!(first.qr.is_some());
+        assert_eq!(first.paired_controllers, 0);
+        assert!(first.qr.is_ok());
         assert!(first
             .setup_uri
             .as_deref()

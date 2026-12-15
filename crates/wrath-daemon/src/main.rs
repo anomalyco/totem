@@ -995,13 +995,22 @@ fn run_homekit(flag: Option<&Path>) -> CliResult {
         return Err(CliError::Runtime(homekit_setup::LOCKED.to_string()));
     }
 
+    println!("Bridge device ID: {}", details.device_id);
+    println!("Paired controllers: {}", details.paired_controllers);
     println!("Apple Home pairing code: {}", details.setup_code);
-    if let Some(qr) = &details.qr {
-        println!();
-        println!("{qr}");
-    }
     println!();
-    println!("In the Home app, tap Add Accessory, then scan the code or type the numbers.");
+    match details.qr {
+        Ok(qr) => {
+            println!("{qr}");
+            println!("In the Home app, tap Add Accessory, then scan the code or type the numbers.");
+        }
+        Err(_) => {
+            println!("Could not draw the QR code. In the Home app, tap Add Accessory and type the pairing code.");
+            if let Some(uri) = details.setup_uri {
+                println!("Setup link: {uri}");
+            }
+        }
+    }
     if details.paired {
         println!("This hub is already added to Apple Home.");
     }
