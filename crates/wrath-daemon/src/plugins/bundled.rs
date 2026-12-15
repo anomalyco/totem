@@ -1,4 +1,4 @@
-//! Curated plugins are offered from the binary. Only Add writes a plugin to disk.
+//! First-party plugins are offered from the binary. Only Add writes a plugin to disk.
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -32,13 +32,17 @@ macro_rules! bundle {
 
 // Shelly and WiZ have built-in forms with the same ids.
 const BUNDLES: &[Bundle] = &[
+    bundle!("august-yale"),
     bundle!("came-connect"),
     bundle!("ecobee"),
     bundle!("govee-cloud"),
     bundle!("kasa"),
     bundle!("nuki"),
+    bundle!("rachio"),
     bundle!("ring"),
+    bundle!("schlage"),
     bundle!("somfy-tahoma"),
+    bundle!("tesla"),
     bundle!("yeelight"),
 ];
 
@@ -152,6 +156,36 @@ pub(super) fn stage(data_dir: &Path, id: &str) -> io::Result<StagedBundle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_first_party_plugin_is_bundled_or_has_a_builtin_form() {
+        const BUILT_IN_ADAPTER_IDS: &[&str] = &["shelly", "wiz"];
+        for id in BUILT_IN_ADAPTER_IDS {
+            assert!(
+                crate::catalog::spec(id).is_some_and(|spec| spec.addable()),
+                "{id}"
+            );
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
+        let mut folders = Vec::new();
+        for entry in fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(entry.file_name().into_string().unwrap());
+            }
+        }
+        folders.sort();
+
+        let mut offered: Vec<_> = catalog().into_keys().collect();
+        assert_eq!(offered.len(), BUNDLES.len(), "invalid or duplicate bundle");
+        offered.extend_from_slice(BUILT_IN_ADAPTER_IDS);
+        offered.sort_unstable();
+        assert_eq!(
+            folders, offered,
+            "add missing first-party plugins to BUNDLES"
+        );
+    }
 
     #[test]
     fn installing_a_bundle_never_replaces_local_edits_or_accepts_an_arbitrary_path() {

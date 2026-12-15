@@ -1,33 +1,48 @@
 # Integrations reference
 
-Every built-in integration, with what it connects, how to add it, and a working `wrath.toml`
-example. Addresses like `192.168.1.11` are placeholders for your own network.
+What each integration connects and how to add it. In the `wrath.toml` examples, addresses
+like `192.168.1.11` are placeholders for your own network.
 
-Most integrations can be added from **Settings > Integrations** in the app or with
-`wrath integrations add <id>` (run `wrath integrations available <id>` to list fields): 43 are
+Open **Settings > Integrations > Add an integration** and search by name. The hub includes
+the [12 integrations below](#bundled-integrations) and the integrations in the
+[configuration reference](#all-integrations). Of those with a `wrath.toml` section, 43 are
 added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 8
-need settings in `wrath.toml`, such as rules or a cloud sign-in. Any
-integration can also be configured in `wrath.toml` (see
+need settings in `wrath.toml`, such as rules or a cloud sign-in (see
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file)).
 
 Editing an integration (**Change settings** or `wrath integrations change <id>`) updates only
 the fields you pass; renaming a device or changing its IP keeps its room, routines, scenes,
 history, and saved credentials.
 
-## Bundled plugins
+## Bundled integrations
 
-The hub includes **TP-Link Kasa**, **Nuki**, **Somfy TaHoma** and **Yeelight** for the home
-network. Select one in **Settings > Integrations** and submit its form. The hub installs
-and starts it in one step. A plugin already in the data folder keeps its own files and form.
+In **Settings > Integrations > Add an integration**, choose a name below, fill in the
+form and select **Add**. The hub installs and starts the integration in one step. Enable
+the hub's vault first if the form asks for a password, key or token.
 
-The hub also bundles **CAME Connect**, **Ecobee**, **Govee Cloud** and **Ring**. These use
-online accounts. The app currently blocks cloud setup, so use `wrath integrations add <id>`
-with `came-connect`, `ecobee`, `govee-cloud` or `ring`. No separate plugin install is needed.
-Enable the vault for plugins that need credentials.
+| Choose | Connection | What you need |
+| --- | --- | --- |
+| [August and Yale Access](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | US August access token and API key |
+| [CAME Connect](#came-connect) | Cloud | Client ID, client secret, username and password |
+| [Ecobee](#ecobee) | Cloud | Existing developer API key and refresh token |
+| Govee (lights and plugs) | Cloud | API key from Govee Home under **Profile > Settings > Apply for API Key** |
+| Nuki | Home network | Bridge address and token from **Manage Bridge > HTTP API** in the Nuki app |
+| [Rachio](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | API key from **Profile** in the Rachio app |
+| [Ring](#ring) | Cloud | Refresh token and matching hardware ID |
+| [Schlage Encode](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | Allegion access token and API key |
+| Somfy TaHoma | Home network | Hub address and local API token from Developer Mode |
+| [Tesla](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | North American Fleet API client ID and refresh token |
+| TP-Link Kasa | Home network | Plug or power strip on your network. Its address is optional. |
+| Yeelight | Home network | Name and address of each bulb or strip |
+
+Nuki and Somfy TaHoma send their tokens unencrypted over your home network. Use them
+only on a trusted network. If you already installed a plugin for an integration above,
+the hub keeps its files and uses its form.
 
 ## All integrations
 
-Every integration the hub can add, by the category the app lists it under. **Form** and
+Integrations with a `wrath.toml` section, by category. For the other integrations, see
+[Bundled integrations](#bundled-integrations). **Form** and
 **Button press** integrations are added from the app or with `wrath integrations add`; **Config
 file** ones in the configuration file. **Real equipment** means it has run in a real home;
 **Simulated devices** means it has been tested only against devices simulated from the maker's
@@ -892,8 +907,8 @@ Pair it on your home network using its HomeKit setup code. This works locally wi
 Ecobee cloud or a developer key.
 
 If you already have an [Ecobee API key](https://www.ecobee.com/home/developer/api/), you can
-use the [Ecobee plugin](../examples/plugins/ecobee/) instead. With the hub's vault enabled,
-add `ecobee` as described under [Bundled plugins](#bundled-plugins). Enter your API key
+enable the hub's vault and choose **Ecobee** in
+**Settings > Integrations > Add an integration**. Enter your API key
 and the refresh token issued when you authorized your application. The vault renews the sign-in.
 
 Each thermostat reports temperature and humidity. Change its mode or hold a temperature
@@ -901,11 +916,10 @@ until the next scheduled change. Remote SmartSensors report temperature and occu
 
 ### CAME Connect
 
-The [CAME Connect plugin](../examples/plugins/came-connect/) lists gates from your
-[CAME Connect account](https://www.cameconnect.net/). Enable the hub's vault and add
-`came-connect` as described under [Bundled plugins](#bundled-plugins). Enter your client ID,
-client secret, username and password.
-The vault handles sign-in and renewal.
+To list gates from your [CAME Connect account](https://www.cameconnect.net/), enable the
+hub's vault and choose **CAME Connect** in **Settings > Integrations > Add an integration**.
+Enter your client ID, client secret, username and password. The vault handles sign-in
+and renewal.
 
 You can see whether the gate is open, closed, moving or offline, and ask it to open, close
 or stop. The hub protects each gate as a **Critical** device as soon as it appears. Family
@@ -931,12 +945,12 @@ and an [installation numbered the other way round](https://github.com/jasonmadig
 
 ### Ring
 
-The [Ring plugin](../examples/plugins/ring/) lists the doorbells in your Ring account. Each one
-reports a press of its button, motion and its battery level. The plugin reads Ring's cloud the
+The Ring integration lists the doorbells in your Ring account. Each one reports button
+presses, motion and its battery level. The hub reads Ring's cloud the
 way Ring's own app does. Ring publishes no interface for this, so it can stop working whenever
 Ring changes its service, and it has so far been tested only against a simulated service.
 
-Enable the hub's vault, then add `ring` as described under [Bundled plugins](#bundled-plugins).
+Enable the hub's vault, then choose **Ring** in **Settings > Integrations > Add an integration**.
 Enter a refresh token for your account and the hardware ID it was created with.
 The hub does not sign in to Ring for you:
 Ring asks for a verification code when you sign in, so the token comes from a tool that
@@ -952,24 +966,24 @@ doorbell can be changed from the hub.
 
 ### Wi-Fi locks, sprinklers and vehicles
 
-Enable the hub's vault, run `wrath plugins install examples/plugins/<id>` from the repository
-with one of the IDs below, then add the integration in **Settings > Integrations**. These
-plugins have been tested against simulated services only. The hub treats locks and irrigation
-valves as **Critical**. Family members need approval to operate them.
+Enable the hub's vault, then choose one of the following integrations in
+**Settings > Integrations > Add an integration**. These integrations have been tested
+against simulated services only. The hub treats locks and irrigation valves as **Critical**.
+Family members need approval to operate them.
 
-- [August and Yale Access](../examples/plugins/august-yale/) (`august-yale`): enter the
+- **August and Yale Access**: enter the
   access token and API key for the [US August service](https://nolanbrown.medium.com/august-lock-rest-apis-the-basics-7ec7f31e7874).
   Lock or unlock a door and check its battery. DoorSense reports open or closed separately
   from the bolt.
-- [Schlage Encode](../examples/plugins/schlage/) (`schlage`): enter an Allegion access token
+- **Schlage Encode**: enter an Allegion access token
   and API key for [Encode Wi-Fi locks](https://community.home-assistant.io/t/schlage-encode-wifi/108826?page=3).
   Lock or unlock a door and check its battery. Both lock plugins use unofficial interfaces
   that can change. Replace expired access tokens in Settings.
-- [Rachio](../examples/plugins/rachio/) (`rachio`): enter your [Rachio API key](https://rachio.readme.io/reference/authentication).
+- **Rachio**: enter your [Rachio API key](https://rachio.readme.io/reference/authentication).
   Each zone has a valve. A run defaults to 10 minutes. Set `set_duration_secs` to a positive
   number of whole seconds, capped at 1,800. Disabled zones cannot start.
   **Stopping any zone stops all watering on its controller.**
-- [Tesla](../examples/plugins/tesla/) (`tesla`): enter your North American Fleet API client ID
+- **Tesla**: enter your North American Fleet API client ID
   and a refresh token from [Tesla's browser authorization flow](https://developer.tesla.com/docs/fleet-api/authentication/third-party-tokens).
   Tesla requires a browser redirect, which the vault's direct PKCE S256 sign-in cannot handle.
   Authorize your app once. The vault rotates the token. Request `openid`,

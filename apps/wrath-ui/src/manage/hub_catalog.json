@@ -2639,6 +2639,35 @@
    "steps": []
   },
   {
+   "id": "august-yale",
+   "name": "August and Yale Access",
+   "category": "security",
+   "summary": "Check Wi-Fi locks, DoorSense and battery level, and lock or unlock a door.",
+   "connection": "cloud",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "access_token",
+     "label": "Access token",
+     "kind": "secret",
+     "required": true,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "api_key",
+     "label": "August API key",
+     "kind": "secret",
+     "required": true,
+     "help": "",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "came-connect",
    "name": "CAME Connect",
    "category": "security",
@@ -2824,6 +2853,27 @@
    "steps": []
   },
   {
+   "id": "rachio",
+   "name": "Rachio",
+   "category": "other",
+   "summary": "Water a sprinkler zone for up to 30 minutes or stop all watering on its controller.",
+   "connection": "cloud",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "api_key",
+     "label": "Rachio API key",
+     "kind": "secret",
+     "required": true,
+     "help": "In the Rachio app, open Profile and copy your API key.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "ring",
    "name": "Ring",
    "category": "security",
@@ -2847,6 +2897,35 @@
      "kind": "secret",
      "required": true,
      "help": "The device ID the refresh token was created with.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "schlage",
+   "name": "Schlage Encode",
+   "category": "security",
+   "summary": "Read battery level and lock or unlock Schlage Encode Wi-Fi locks.",
+   "connection": "cloud",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "access_token",
+     "label": "Access token",
+     "kind": "secret",
+     "required": true,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "api_key",
+     "label": "Allegion API key",
+     "kind": "secret",
+     "required": true,
+     "help": "",
      "default": null
     }
    ],
@@ -2896,6 +2975,35 @@
      "kind": "secret",
      "required": true,
      "help": "Developer token crosses your network unencrypted. Turn on Developer Mode in your Somfy account, then create a local API token for your hub.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "tesla",
+   "name": "Tesla",
+   "category": "energy",
+   "summary": "Read charge and cabin temperature, control charging and lock or unlock the vehicle.",
+   "connection": "cloud",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "client_id",
+     "label": "Fleet API client ID",
+     "kind": "text",
+     "required": true,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "refresh_token",
+     "label": "Fleet API refresh token",
+     "kind": "secret",
+     "required": true,
+     "help": "Authorize your North American Fleet API app with offline access. The vault keeps the rotated refresh token.",
      "default": null
     }
    ],

@@ -270,15 +270,27 @@ async fn bundled_plugins_are_offered_before_install_and_start_on_add() {
     let daemon = DaemonRuntime::start_with_options(hub_config(dir.path()), options).await.unwrap();
     let api = Api { client: reqwest::Client::new(), addr: daemon.http_addr() };
     let catalog = api.get("/v1/integrations/catalog").await;
-    for id in ["came-connect", "ecobee", "govee-cloud", "kasa", "nuki", "ring", "somfy-tahoma", "yeelight"] {
+    for (id, connection) in [
+        ("august-yale", "cloud"),
+        ("came-connect", "cloud"),
+        ("ecobee", "cloud"),
+        ("govee-cloud", "cloud"),
+        ("kasa", "local"),
+        ("nuki", "local"),
+        ("rachio", "cloud"),
+        ("ring", "cloud"),
+        ("schlage", "cloud"),
+        ("somfy-tahoma", "local"),
+        ("tesla", "cloud"),
+        ("yeelight", "local"),
+    ] {
         let offered = entry(&catalog, id);
-        assert_eq!(offered["state"], "not_added");
-        assert_eq!(offered["add"], "form");
-        assert!(!offered["fields"].as_array().unwrap().is_empty());
+        assert_eq!(offered["state"], "not_added", "{id}");
+        assert_eq!(offered["connection"], connection, "{id}");
+        assert_eq!(offered["add"], "form", "{id}");
+        assert_eq!(offered["allowed"], true, "{id}");
+        assert!(!offered["fields"].as_array().unwrap().is_empty(), "{id}");
     }
-    assert_eq!(entry(&catalog, "ecobee")["connection"], "cloud");
-    assert_eq!(entry(&catalog, "ring")["connection"], "cloud");
-    assert_eq!(entry(&catalog, "nuki")["connection"], "local");
     assert!(entry(&catalog, "nuki")["fields"].as_array().unwrap().iter().any(|field|
         field["kind"] == "secret" && field["help"].as_str().is_some_and(|s| s.contains("unencrypted"))
     ));
@@ -302,18 +314,40 @@ async fn bundled_plugins_are_offered_before_install_and_start_on_add() {
     assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     std::fs::remove_dir(blocked).unwrap();
-    let (status, added) = api.call(
-        ROOT_TOKEN, reqwest::Method::POST, "/v1/integrations/yeelight", Some(values),
-    ).await;
-    assert_eq!(status, reqwest::StatusCode::CREATED, "{added}");
-    assert_eq!(added["integration"]["state"], "running", "{added}");
-    for file in ["plugin.toml", "codec.js"] {
-        assert_eq!(std::fs::read(root.join("yeelight").join(file)).unwrap(),
-            std::fs::read(example("yeelight").join(file)).unwrap());
+
+    // The vault accepts these fixture keys, but the newline makes them invalid HTTP
+    // headers so the broker cannot connect to the real services.
+    for (id, body) in [
+        ("yeelight", values),
+        ("rachio", json!({"values": {"api_key": "test\nkey"}})),
+        ("schlage", json!({"values": {"api_key": "test\nkey", "access_token": "test\ntoken"}})),
+    ] {
+        let route = format!("/v1/integrations/{id}");
+        let (status, added) = api.call(ROOT_TOKEN, reqwest::Method::POST, &route, Some(body)).await;
+        assert_eq!(status, reqwest::StatusCode::CREATED, "{id}: {added}");
+        assert_eq!(added["integration"]["state"], "running", "{id}: {added}");
+        for file in ["plugin.toml", "codec.js"] {
+            assert_eq!(
+                std::fs::read(root.join(id).join(file)).unwrap(),
+                std::fs::read(example(id).join(file)).unwrap(),
+                "{id}/{file}"
+            );
+        }
+        let settings = api.get(&format!("{route}/settings")).await;
+        for field in entry(&catalog, id)["fields"].as_array().unwrap() {
+            if field["kind"] == "secret" {
+                let key = field["key"].as_str().unwrap();
+                assert_eq!(settings["secrets"][key]["saved"], true, "{id}/{key}");
+                assert!(settings["values"].get(key).is_none(), "{id}/{key}");
+            }
+        }
     }
     let after = api.get("/v1/integrations/catalog").await;
-    assert_eq!(entry(&after, "yeelight")["state"], "added");
-    assert_eq!(entry(&after, "yeelight")["fields"], entry(&catalog, "yeelight")["fields"]);
+    for id in ["yeelight", "rachio", "schlage"] {
+        assert_eq!(entry(&after, id)["state"], "added", "{id}");
+        assert_eq!(entry(&after, id)["fields"], entry(&catalog, id)["fields"], "{id}");
+    }
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 3);
     daemon.shutdown().await.unwrap();
 }
 
