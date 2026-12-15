@@ -274,3 +274,88 @@ async fn every_file_the_hub_writes_where_its_configuration_puts_it_is_backed_up_
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bundled_settings_and_vault_survive_an_encrypted_restore() {
+    use wrath_daemon::backup::{
+        create_encrypted_backup, restore_encrypted_backup_into_folder, BackupCreateRequest,
+        BackupKdfParams,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let data = &config.daemon.data_dir;
+    let hub = DaemonRuntime::start(config.clone()).await.unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/v1/integrations/rachio", hub.http_addr()))
+        .bearer_auth(hub.root_token())
+        // A newline keeps the test credential from being sent over HTTP.
+        .json(&json!({"values": {"api_key": "fixture\nkey"}}))
+        .send().await.unwrap();
+    assert!(response.status().is_success(), "{:?}", response.text().await);
+    hub.shutdown().await.unwrap();
+
+    // An older hub also left an explicit override, private state and JSON settings.
+    let source = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/yeelight");
+    let local = data.join("plugins/yeelight");
+    std::fs::create_dir_all(&local).unwrap();
+    let manifest = std::fs::read_to_string(source.join("plugin.toml")).unwrap()
+        .replace("name = \"Yeelight\"", "name = \"Local lights\"");
+    std::fs::write(local.join("plugin.toml"), &manifest).unwrap();
+    std::fs::copy(source.join("codec.js"), local.join("codec.js")).unwrap();
+    std::fs::create_dir_all(data.join("plugin-settings")).unwrap();
+    std::fs::write(data.join("plugin-settings/yeelight.json"), json!({
+        "enabled": false, "values": {"lights": [{"name": "Desk", "host": "192.168.1.22"}]}
+    }).to_string()).unwrap();
+    std::fs::create_dir_all(data.join("plugin-state")).unwrap();
+    std::fs::write(data.join("plugin-state/yeelight.json"), r#"{"key":"01"}"#).unwrap();
+
+    let waiting = data.join("plugins/kasa");
+    std::fs::create_dir(&waiting).unwrap();
+    for file in ["plugin.toml", "codec.js"] {
+        std::fs::copy(source.with_file_name("kasa").join(file), waiting.join(file)).unwrap();
+    }
+    let sources = hub_backup_sources(&config);
+    sources.require_complete().unwrap();
+    let request = BackupCreateRequest {
+        config_path: Some(dir.path().join("config/wrath.toml")),
+        rooms_path: sources.rooms_path,
+        state_db_path: sources.state_db_path,
+        active_flows: Vec::new(),
+        vault_path: sources.vault_path,
+        homekit_pairing_path: sources.homekit_pairing_path,
+        extra_key_files: sources.extra_files,
+        kdf_params: BackupKdfParams::new(1024, 1, 1).unwrap(),
+    };
+    let archive = dir.path().join("home.wrathbak");
+    let passphrase = b"fixture archive phrase";
+    create_encrypted_backup(&request, passphrase, &archive).unwrap();
+    std::fs::rename(data, dir.path().join("original")).unwrap();
+    restore_encrypted_backup_into_folder(&archive, passphrase, data, None).unwrap();
+    let settings = std::fs::read_to_string(data.join("integrations/rachio.toml")).unwrap();
+    assert!(settings.contains("secret://api_key"));
+    assert!(!settings.contains("fixture"));
+    assert!(!data.join("plugins/rachio").exists());
+    assert!(waiting.join("codec.js").is_file());
+    assert!(!data.join("integrations/kasa.toml").exists());
+    let restored = DaemonConfig::load_with_env(&data.join("wrath.toml"), |_| None).unwrap();
+    let hub = DaemonRuntime::start(restored).await.unwrap();
+    let principal = wrath_core::PrincipalId::new("/adapters/rachio").unwrap();
+    let entry = hub.vault_store().unwrap().get(&principal, "api_key").unwrap().unwrap();
+    assert_eq!(entry.value.as_str().unwrap(), "fixture\nkey");
+    let settings: Value = reqwest::Client::new()
+        .get(format!("http://{}/v1/integrations/rachio/settings", hub.http_addr()))
+        .bearer_auth(hub.root_token())
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(settings["secrets"]["api_key"]["saved"], true);
+    assert_eq!(std::fs::read_to_string(local.join("plugin.toml")).unwrap(), manifest);
+    assert!(data.join("integrations/yeelight.toml").is_file());
+    assert_eq!(std::fs::read_to_string(data.join("plugin-state/yeelight.json")).unwrap(), r#"{"key":"01"}"#);
+    let catalog: Value = reqwest::Client::new()
+        .get(format!("http://{}/v1/integrations/catalog", hub.http_addr()))
+        .bearer_auth(hub.root_token())
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let local = catalog["integrations"].as_array().unwrap().iter().find(|entry| entry["id"] == "yeelight").unwrap();
+    assert_eq!(local["name"], "Local lights");
+    assert_eq!(local["state"], "added");
+    hub.shutdown().await.unwrap();
+}

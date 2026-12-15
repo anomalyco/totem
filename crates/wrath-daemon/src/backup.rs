@@ -336,12 +336,23 @@ pub fn hub_backup_sources(config: &crate::config::DaemonConfig) -> HubBackupSour
             extra_files.push((name.to_string(), file));
         }
     }
-    // Integrations added from the app live next to the data, not in wrath.toml.
+    // The CLI can run before the first start after an upgrade. Keep the original
+    // JSON too if the hub has not yet moved it to managed TOML.
+    let mut missing = Vec::new();
+    let merged = crate::managed::merge_managed(config);
     for (id, _) in crate::managed::read_files(data_dir) {
-        extra_files.push((
-            format!("integration-{id}.toml"),
-            crate::managed::managed_file(data_dir, &id),
-        ));
+        extra_files.push((format!("integration-{id}.toml"), crate::managed::managed_file(data_dir, &id)));
+    }
+    for (id, path) in crate::managed::legacy_files(data_dir) {
+        extra_files.push((format!("plugin-settings-{id}.json"), path));
+    }
+    let registry = crate::driver::IntegrationRegistry::configured(&merged.config);
+    // Include local packages even between installation and setup.
+    extra_files.extend(registry.backup_files(data_dir));
+    for id in merged.config.integrations.keys() {
+        if registry.get(id).is_none() && crate::managed::valid_id(id) {
+            missing.push((format!("the integration {id}"), data_dir.join(crate::plugins::PLUGINS_DIR).join(id)));
+        }
     }
     // Saved state of the hub's own helpers (switches, numbers, counters, timers).
     // Pairings with Apple Home accessories this hub controls.
@@ -390,7 +401,6 @@ pub fn hub_backup_sources(config: &crate::config::DaemonConfig) -> HubBackupSour
         }
     }
     // What the hub cannot come back without, wherever the configuration puts it.
-    let mut missing = Vec::new();
     if !config.daemon.state_db.exists() {
         missing.push((
             "the state database (devices, routines, scenes and access tokens)".to_string(),
@@ -1074,7 +1084,34 @@ pub fn restore_encrypted_backup(
     targets: &BackupRestoreTargets,
 ) -> Result<BackupRestoreReport, BackupError> {
     let opened = open_archive(archive_path, passphrase)?;
-    write_restored(opened, targets).map(|(report, _)| report)
+    write_restored(opened, targets, None).map(|(report, _)| report)
+}
+
+/// The explicit-target API unpacks extra keys verbatim. A whole-home restore
+/// also puts daemon-owned files where a restarted hub reads them.
+fn data_path(root: &Path, name: &str) -> Option<PathBuf> {
+    use crate::{managed, plugins};
+    if name == crate::access::VAULT_KEY_FILE {
+        return Some(root.join(name));
+    }
+    let id = |prefix: &str, suffix: &str| {
+        name.strip_prefix(prefix)?.strip_suffix(suffix).filter(|id| managed::valid_id(id))
+    };
+    if let Some(id) = id("integration-", ".toml") {
+        return Some(managed::managed_file(root, id));
+    }
+    if let Some(id) = id("plugin-state-", ".json") {
+        return Some(plugins::state_file(root, id));
+    }
+    if let Some(id) = id("plugin-settings-", ".json") {
+        return Some(root.join(plugins::SETTINGS_DIR).join(format!("{id}.json")));
+    }
+    for file in [wrath_plugin_host::package::MANIFEST_FILE, wrath_plugin_host::package::CODEC_FILE] {
+        if let Some(id) = id("plugin-", &format!("-{file}")) {
+            return Some(root.join(plugins::PLUGINS_DIR).join(id).join(file));
+        }
+    }
+    None
 }
 
 /// Writes an opened archive's files to `targets`, returning the report and each written file
@@ -1082,6 +1119,7 @@ pub fn restore_encrypted_backup(
 fn write_restored(
     opened: OpenedArchive,
     targets: &BackupRestoreTargets,
+    data_dir: Option<&Path>,
 ) -> Result<(BackupRestoreReport, Vec<(PathBuf, String)>), BackupError> {
     let OpenedArchive {
         bundle,
@@ -1221,6 +1259,12 @@ fn write_restored(
         prepare_directory(dir)?;
         for (name, bytes) in &extra_key_files {
             put(&dir.join(name), bytes.as_slice())?;
+            if let Some(path) = data_dir.and_then(|root| data_path(root, name)) {
+                if let Some(parent) = path.parent() {
+                    prepare_directory(parent)?;
+                }
+                put(&path, bytes.as_slice())?;
+            }
         }
     }
 
@@ -1313,7 +1357,7 @@ pub fn restore_encrypted_backup_into_folder(
     }
     // A folder in the way is named where the person has it, in the target, never in the
     // staging folder the restore works in.
-    let (mut report, written) = write_restored(opened, &targets).map_err(|err| match err {
+    let (mut report, written) = write_restored(opened, &targets, Some(staging.path())).map_err(|err| match err {
         BackupError::IsAFolder(path) => match path.strip_prefix(staging.path()) {
             Ok(inside) => BackupError::FolderInTheWay(target_dir.join(inside)),
             Err(_) => BackupError::FolderInTheWay(path),
