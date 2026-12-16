@@ -146,7 +146,7 @@ pub fn service_schemas() -> Vec<wrath_core::Schema> {
             "last_motion_at":{"type":"string"},"last_ring_at":{"type":"string"},"updated_at":{"type":"string"}
         }})),
         schema("camera.snapshot@1", true, json!({"type":"object","required":["camera","path","kind","requires_auth","observed_at"],"properties":{
-            "camera":{"type":"string","maxLength":48},"path":{"type":"string","maxLength":128},"kind":{"enum":["jpeg"]},
+            "camera":{"type":"string","maxLength":64},"path":{"type":"string","maxLength":128},"kind":{"enum":["jpeg"]},
             "query":{"type":"array"},"requires_auth":{"type":"boolean"},"detecting":{"type":"boolean"},"observed_at":{"type":"string"}
         },"additionalProperties":false})),
         schema("ev_charger@1", true, json!({"type":"object","required":["state"],"properties":{

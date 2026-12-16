@@ -32,6 +32,19 @@ const wrath = (() => {
         return path;
     }
 
+    // Camera names can repeat. Preserve each recorder's camera id as the
+    // tie-breaker so two lenses never publish to the same Thing.
+    function cameraId(cameras, key, name, fallback) {
+        const base = String(name || key).replace(/[^A-Za-z0-9]+/g, "-").toLowerCase()
+            .replace(/^-/, "").slice(0, 48).replace(/-$/, "") || fallback;
+        const short = key.replace(/[^A-Za-z0-9]/g, "").toLowerCase().slice(0, 6) || "id";
+        const taken = new Set([...cameras.values()].map(c => c.slug));
+        for (let n = 0; n < 8; n++) {
+            const slug = n ? base + "-" + short + "-" + n : base;
+            if (!taken.has(slug)) return slug;
+        }
+    }
+
     function backoff(attempt, initial = 1000, limit = 60000) {
         return Math.min(limit, initial * 2 ** Math.min(30, Math.max(0, attempt)));
     }
@@ -300,6 +313,7 @@ const wrath = (() => {
         confirmAfterWrite,
         backoff,
         deviceId,
+        cameraId,
         rgbToHs,
         hsToRgb,
         kelvinToMireds,

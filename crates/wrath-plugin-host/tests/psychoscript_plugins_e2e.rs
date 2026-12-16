@@ -4014,7 +4014,7 @@ async fn bundled_frigate_publishes_only_the_camera_locator() {
     let source = script_source("frigate")
         + r#"
     ctx.http.fetch = async r => {
-        if (r.path === "/api/config") return {ok:true,json:()=>({cameras:{porch:{friendly_name:"Front Door"}}})};
+        if (r.path === "/api/config") return {ok:true,json:()=>({cameras:{porch:{friendly_name:"Front Door"},side:{friendly_name:"Front Door"}}})};
         if (r.path === "/api/stats") return {ok:true,json:()=>({cameras:{porch:{detection_fps:2}}})};
         if (!r.path.startsWith("/api/events?after=")) throw Error("bad path");
         return {ok:true,json:()=>[]};
@@ -4028,6 +4028,8 @@ async fn bundled_frigate_publishes_only_the_camera_locator() {
     let fact = first_fact(&hub, "/frigate/cameras/front-door", "camera.snapshot@1").await;
     assert_eq!(fact["path"], "/api/porch/latest.jpg");
     assert_eq!(fact["detecting"], true);
+    let side = first_fact(&hub, "/frigate/cameras/front-door-side-1", "camera.snapshot@1").await;
+    assert_eq!(side["path"], "/api/side/latest.jpg");
     assert_eq!(
         first_fact(&hub, "/frigate/source", "availability@1").await["status"],
         "up"

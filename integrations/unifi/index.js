@@ -69,9 +69,11 @@ async function update(ctx, cameras, key, patch, event) {
   if (typeof key !== "string" || !/^[a-zA-Z0-9_-]{1,96}$/.test(key)) return;
   const old = cameras.get(key);
   if (!old && (event || cameras.size >= 64)) return;
-  const id = old?.path ?? "cameras/" + wrath.deviceId(patch.name || key);
+  const slug = old?.slug ?? wrath.cameraId(cameras, key, patch.name, "device");
+  if (!slug) return;
+  const id = "cameras/" + slug;
   if (!old) await ctx.bus.mount({ id, name: String(patch.name || key).slice(0, 64), profile: "camera" });
-  const c = event ? old : { ...old, ...patch, path: id };
+  const c = event ? old : { ...old, ...patch, slug };
   const now = ctx.clock.now(), time = event?.start ?? now;
   if (!event) {
     const status = { online: [1, "CONNECTED", "connected", "ONLINE"].includes(c.state), updated_at: instant(now) };
@@ -115,13 +117,18 @@ export async function run(ctx) {
     if (!reply.ok) throw Error("Console unavailable");
     return reply.json();
   }
-  let streaming = false;
+  let streaming = false, signedIn = d.network === false;
   while (true) {
     let ok = false;
     if (d.network !== false) {
-      try { await presence(ctx, phones, await clients(get, d)); ok = true; } catch {}
+      try {
+        await presence(ctx, phones, await clients(get, d));
+        signedIn = ok = true;
+      } catch {}
     }
-    if (d.protect !== false && !streaming) {
+    // Network is the primary sign-in when enabled. Do not try a second
+    // resource with a refused credential during startup.
+    if (d.protect !== false && !streaming && signedIn) {
       try {
         const classic = d.integration_api === false;
         const result = await get("/proxy/protect/" + (classic ? "api/bootstrap" : "integration/v1/cameras"));

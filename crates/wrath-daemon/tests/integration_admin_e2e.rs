@@ -952,7 +952,7 @@ async fn unifi_add_pins_before_credentials_and_refuses_a_replacement_certificate
             }), ..Default::default()}).await.unwrap();
     let api = Api::new(&daemon, ROOT_TOKEN);
     let path = "/v1/integrations/unifi";
-    let add = || api.post(path, json!({"values":{"host":"127.0.0.1","port":port,"api_key":"fixture-key"}}));
+    let add = || api.post(path, json!({"values":{"host":"127.0.0.1","port":port,"api_key":"fixture-key","tracked_clients":[{"person":"ada","mac":"aa:bb:cc:dd:ee:ff"}]}}));
     let refused = async { drop(listener.accept().await.unwrap()) };
     let ((status, problem), ()) = tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(add(), refused) }).await.unwrap();
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
@@ -974,8 +974,20 @@ async fn unifi_add_pins_before_credentials_and_refuses_a_replacement_certificate
     let ((_, changed), ()) = tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(edit(true), replaced()) }).await.unwrap();
     assert!(changed["integration"]["message"].as_str().unwrap().contains("certificate may have changed"), "{changed}");
     assert_eq!(saved(), original);
-    daemon.shutdown().await.unwrap();
 
+    // Mounting the tracked phone before the first response must not hide
+    // a refused sign-in, even when site discovery succeeded.
+    assert_eq!(edit(false).await.0, StatusCode::OK);
+    let reject = async {
+        respond(sites).await;
+        respond((clients.0, "")).await;
+    };
+    let ((_, refused), ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(edit(true), reject)
+    }).await.unwrap();
+    assert!(refused["integration"]["message"].as_str().unwrap().contains("refused the saved sign-in"), "{refused}");
+    assert_eq!(saved(), original);
+    daemon.shutdown().await.unwrap();
 }
 
 /// Stands in for one connection to each printer: answers with a fixed certificate fingerprint

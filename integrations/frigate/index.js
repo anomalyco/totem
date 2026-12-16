@@ -55,7 +55,8 @@ export async function run(ctx) {
   async function camera(key, name, size) {
     if (cameras.has(key)) return cameras.get(key);
     if (cameras.size >= 64 || !/^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}$/.test(key) || key.includes("..")) return;
-    const slug = wrath.deviceId(name || key);
+    const slug = wrath.cameraId(cameras, key, name, "camera");
+    if (!slug) return;
     if (allow.length && !allow.includes(key) && !allow.includes(slug)) return;
     const id = "cameras/" + slug;
     await ctx.bus.mount({ id, profile: "camera", name: String(name || key).slice(0, 64) });
