@@ -60,7 +60,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wrath_adapter_sdk::schemas::traits::{
-    self, thermostat_fields as thermostat, Bounds, HapSafetyRequirement,
+    self, thermostat_fields as thermostat, Bounds, BrightnessCommand, ColorCommand,
+    ColorTempCommand, CoverAction, CoverCommand, CoverState, DisplayUnits, FanCommand,
+    HapSafetyRequirement, HueDegrees, HvacAction, LockCommand, Mireds, Percent, SecurityState,
+    SecurityTarget, SwitchCommand, ThermostatCommand, ThermostatMode, ThermostatSetpointC, UnitFloat,
 };
 use wrath_adapter_sdk::wrath_core::{Path, PathGlob, SafetyClass, SchemaName, ThingId, ThingRecord};
 
@@ -823,7 +826,7 @@ impl ProjectionRegistry {
                     perms: perms_rw_ev(),
                     unit: Some(HapUnit::Arcdegrees),
                     min_value: Some(0.0),
-                    max_value: Some(360.0),
+                    max_value: Some(HueDegrees::BOUNDS.max),
                     min_step: Some(1.0),
                     default_value: json!(0.0),
                     state_schema: color_s.clone(),
@@ -862,8 +865,8 @@ impl ProjectionRegistry {
                 format: HapFormat::Int,
                 perms: perms_rw_ev(),
                 unit: None,
-                min_value: Some(140.0),
-                max_value: Some(500.0),
+                min_value: Some(Mireds::HAP_MIN.into()),
+                max_value: Some(Mireds::HAP_MAX.into()),
                 min_step: Some(1.0),
                 default_value: json!(370), // Warm white (about 2700 K) until the bulb reports.
                 state_schema: color_temp_s.clone(),
@@ -1609,7 +1612,7 @@ fn valid_values_for(norm: &str) -> Option<Vec<Value>> {
 fn valid_values_range_for(norm: &str) -> Option<[f64; 2]> {
     match norm {
         // ColorTemperature is defined in mireds 140..=500.
-        "CE" => Some([140.0, 500.0]),
+        "CE" => Some([Mireds::HAP_MIN.into(), Mireds::HAP_MAX.into()]),
         // Percentages.
         "8" | "29" | "119" | "6D" | "7C" | "68" | "AB" | "B5" => Some([0.0, 100.0]),
         // Tilt angles are arcdegrees -90..=90.
@@ -1803,12 +1806,12 @@ fn extract_switch_on(v: &Value) -> Option<Value> {
 }
 
 fn encode_switch_on(v: &Value) -> Option<Value> {
-    let b = match v {
+    let on = match v {
         Value::Bool(b) => *b,
         Value::Number(n) => n.as_u64()? != 0,
         _ => return None,
     };
-    Some(json!({ "on": b }))
+    Some(SwitchCommand { on }.to_value())
 }
 
 /// The two `brightness@1` level conventions this bridge has to accept.
@@ -1886,11 +1889,8 @@ pub fn reconcile_brightness_percent(payload: &Value) -> Option<f64> {
 /// See [`reconcile_brightness_percent`] for how the two coexisting `level` conventions are
 /// reconciled. So `75 -> 75`, `75.0 -> 75`, `0.75 -> 75`, `1 -> 1`, `1.0 -> 100`.
 fn extract_brightness(v: &Value) -> Option<Value> {
-    Some(json!(round_clamp_u8(
-        reconcile_brightness_percent(v)?,
-        0.0,
-        100.0
-    )))
+    let level = UnitFloat::from_percent(reconcile_brightness_percent(v)?);
+    Some(level.to_percent_u8().into())
 }
 
 /// Clamps rather than rejects: a percentage level is a continuous quantity, so an
@@ -1898,36 +1898,29 @@ fn extract_brightness(v: &Value) -> Option<Value> {
 ///
 /// HAP uses whole percentages. Wrath brightness commands use a fraction in 0.0..=1.0.
 fn encode_brightness(v: &Value) -> Option<Value> {
-    let level = as_number(Some(v))?;
-    Some(json!({ "level": f64::from(round_clamp_u8(level, 0.0, 100.0)) / 100.0 }))
+    Some(BrightnessCommand::from_percent(as_number(Some(v))?).to_value())
 }
 
 fn extract_hue(v: &Value) -> Option<Value> {
     let hue = as_number(v.get("hue").or_else(|| v.get("value")))?;
-    Some(json!(hue.clamp(0.0, 360.0)))
+    Some(HueDegrees::BOUNDS.clamp(hue).into())
 }
 
 fn encode_hue(v: &Value) -> Option<Value> {
-    let hue = as_number(Some(v))?;
-    if !(0.0..=360.0).contains(&hue) {
-        return None;
-    }
-    Some(json!({ "hue": hue }))
+    let hue = HueDegrees::try_new(as_number(Some(v))?)?;
+    Some(ColorCommand::Hue(hue).to_value())
 }
 
 /// `color@1` `saturation` (0.0..=1.0) -> HAP `Saturation` (percent).
 fn extract_saturation(v: &Value) -> Option<Value> {
     let sat = as_number(v.get("saturation").or_else(|| v.get("value")))?;
-    Some(json!((sat.clamp(0.0, 1.0) * 100.0).round()))
+    Some(f64::from(UnitFloat::clamped(sat).to_percent_u8()).into())
 }
 
 /// HAP `Saturation` write (percent) -> `color@1` `{"saturation": 0.0..=1.0}`.
 fn encode_saturation(v: &Value) -> Option<Value> {
-    let sat = as_number(Some(v))?;
-    if !(0.0..=100.0).contains(&sat) {
-        return None;
-    }
-    Some(json!({ "saturation": sat / 100.0 }))
+    let sat = UnitFloat::try_new(as_number(Some(v))? / 100.)?;
+    Some(ColorCommand::Saturation(sat).to_value())
 }
 
 /// Extracts HAP `ColorTemperature` in mireds (HAP R2 Section 9.9, 140..=500).
@@ -1935,27 +1928,23 @@ fn encode_saturation(v: &Value) -> Option<Value> {
 /// An explicit `mireds` field wins; otherwise kelvin is converted with
 /// `mireds = round(1_000_000 / kelvin)` and clamped to the HAP range.
 fn extract_color_temperature(v: &Value) -> Option<Value> {
-    if let Some(mireds) = as_number(v.get("mireds")) {
-        return Some(json!(round_clamp_u16(mireds, 140.0, 500.0)));
-    }
-    let kelvin = as_number(v.get("kelvin").or_else(|| v.get("value")))?;
-    if kelvin <= 0.0 {
-        return None;
-    }
-    let mireds = (1_000_000.0 / kelvin).round();
-    Some(json!(round_clamp_u16(mireds, 140.0, 500.0)))
+    let mireds = if let Some(mireds) = as_number(v.get("mireds")) {
+        mireds
+    } else {
+        let kelvin = as_number(v.get("kelvin").or_else(|| v.get("value")))?;
+        if kelvin <= 0.0 {
+            return None;
+        }
+        1_000_000.0 / kelvin
+    };
+    Some(round_clamp_u16(mireds, Mireds::HAP_MIN.into(), Mireds::HAP_MAX.into()).into())
 }
 
 /// Encodes a HAP `ColorTemperature` write, emitting BOTH `mireds` and `kelvin`
 /// so owners that speak either unit can act on the request.
 fn encode_color_temperature(v: &Value) -> Option<Value> {
-    let raw = as_number(Some(v))?;
-    let mireds = raw.round();
-    if !(140.0..=500.0).contains(&mireds) {
-        return None;
-    }
-    let kelvin = (1_000_000.0 / mireds).round();
-    Some(json!({ "mireds": mireds as u16, "kelvin": kelvin as u32 }))
+    let mireds = Mireds::try_hap(as_number(Some(v))?.round() as u16)?;
+    Some(ColorTempCommand::from(mireds).to_value())
 }
 
 fn extract_temperature(v: &Value) -> Option<Value> {
@@ -1971,7 +1960,7 @@ fn extract_humidity(v: &Value) -> Option<Value> {
         .or_else(|| v.get("humidity"))
         .or_else(|| v.get("value"))
         .and_then(Value::as_f64)
-        .map(|h| json!(h.clamp(0.0, 100.0)))
+        .map(|h| traits::HumidityPercent::BOUNDS.clamp(h).into())
 }
 
 fn extract_motion(v: &Value) -> Option<Value> {
@@ -2042,25 +2031,33 @@ fn extract_lock_target(v: &Value) -> Option<Value> {
 
 fn encode_lock_target(v: &Value) -> Option<Value> {
     let target = v.as_u64().filter(|&n| n <= 1)?;
-    Some(json!({ "locked": target == 1, "target_state": target }))
+    let mut request = LockCommand { locked: target == 1 }.to_value();
+    // Preserve the HAP target for owners that consume the numeric spelling.
+    request["target_state"] = target.into();
+    Some(request)
 }
 
 fn thermo_mode(raw: &Value) -> Option<u64> {
     if let Some(n) = raw.as_u64() {
         return Some(n.min(3));
     }
-    match raw.as_str()?.trim().to_ascii_lowercase().as_str() {
-        "off" | "idle" => Some(0),
-        "heat" | "heating" => Some(1),
-        "cool" | "cooling" => Some(2),
-        "auto" | "heat_cool" => Some(3),
-        _ => None,
-    }
+    let text = raw.as_str()?;
+    Some(match ThermostatMode::parse(text) {
+        Some(ThermostatMode::Off) => 0,
+        Some(ThermostatMode::Heat) => 1,
+        Some(ThermostatMode::Cool) => 2,
+        Some(ThermostatMode::Auto) => 3,
+        None => match HvacAction::parse(text)? {
+            HvacAction::Off | HvacAction::Idle => 0,
+            HvacAction::Heating => 1,
+            HvacAction::Cooling => 2,
+        },
+    })
 }
 
 // The selected mode is a target, not proof the equipment is running.
 fn extract_thermo_current_mode(v: &Value) -> Option<Value> {
-    if let Some(action) = v.get("hvac_action").and_then(thermo_mode).filter(|n| *n <= 2) {
+    if let Some(action) = v.get(thermostat::HVAC_ACTION).and_then(thermo_mode).filter(|n| *n <= 2) {
         return Some(json!(action));
     }
     let heating = v.get("heating").and_then(Value::as_bool);
@@ -2082,13 +2079,13 @@ fn extract_thermo_target_mode(v: &Value) -> Option<Value> {
 
 fn encode_thermo_target_mode(v: &Value) -> Option<Value> {
     let mode = match v.as_u64()? {
-        0 => "off",
-        1 => "heat",
-        2 => "cool",
-        3 => "auto",
+        0 => ThermostatMode::Off,
+        1 => ThermostatMode::Heat,
+        2 => ThermostatMode::Cool,
+        3 => ThermostatMode::Auto,
         _ => return None,
     };
-    Some(json!({ "mode": mode }))
+    Some(ThermostatCommand::SetMode(mode).to_value())
 }
 
 fn extract_thermo_current_temp(v: &Value) -> Option<Value> {
@@ -2096,7 +2093,7 @@ fn extract_thermo_current_temp(v: &Value) -> Option<Value> {
 }
 
 /// Intersection of the HAP setpoint range (10..=38 C) and home safety (5..=35 C).
-pub(crate) const HAP_SETPOINT: Bounds = Bounds { min: 10., max: 35. };
+pub(crate) const HAP_SETPOINT: Bounds = Bounds { min: 10., max: ThermostatSetpointC::BOUNDS.max };
 
 fn extract_thermo_target_temp(v: &Value) -> Option<Value> {
     let temp = traits::THERMOSTAT.read_f64(v, thermostat::TARGET_C)?;
@@ -2104,37 +2101,40 @@ fn extract_thermo_target_temp(v: &Value) -> Option<Value> {
 }
 
 fn encode_thermo_target_temp(v: &Value) -> Option<Value> {
-    Some(json!({ (thermostat::TARGET_C): HAP_SETPOINT.clamp(v.as_f64()?) }))
+    let target = ThermostatSetpointC::try_new(HAP_SETPOINT.clamp(v.as_f64()?))?;
+    Some(ThermostatCommand::SetTarget(target).to_value())
 }
 
 fn extract_thermo_units(v: &Value) -> Option<Value> {
-    let units = v.get("display_units")?;
-    match units.as_str() {
-        Some("celsius") => Some(json!(0)),
-        Some("fahrenheit") => Some(json!(1)),
-        _ => units.as_u64().map(|n| json!(n.min(1))),
+    let units = v.get(thermostat::DISPLAY_UNITS)?;
+    if let Some(n) = units.as_u64() {
+        return Some(n.min(1).into());
     }
+    Some(match DisplayUnits::parse(units.as_str()?)? {
+        DisplayUnits::Celsius => 0.into(),
+        DisplayUnits::Fahrenheit => 1.into(),
+    })
 }
 
 fn encode_thermo_units(v: &Value) -> Option<Value> {
     let units = match v.as_u64()? {
-        0 => "celsius",
-        1 => "fahrenheit",
+        0 => DisplayUnits::Celsius,
+        1 => DisplayUnits::Fahrenheit,
         _ => return None,
     };
-    Some(json!({ "display_units": units }))
+    Some(ThermostatCommand::SetDisplayUnits(units).to_value())
 }
 
 /// Maps a `cover@1` `state` string onto HAP `CurrentDoorState`
 /// (0 Open, 1 Closed, 2 Opening, 3 Closing, 4 Stopped; HAP R2 Section 9.11).
 fn door_state_from_str(raw: &str) -> Option<u8> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "open" => Some(0),
-        "closed" => Some(1),
-        "opening" => Some(2),
-        "closing" => Some(3),
-        "stopped" | "open_timeout" | "closed_timeout" => Some(4),
-        _ => None,
+    match CoverState::parse(raw)? {
+        CoverState::Open => Some(0),
+        CoverState::Closed => Some(1),
+        CoverState::Opening => Some(2),
+        CoverState::Closing => Some(3),
+        CoverState::Stopped | CoverState::OpenTimeout | CoverState::ClosedTimeout => Some(4),
+        CoverState::Unknown => None,
     }
 }
 
@@ -2163,25 +2163,22 @@ fn extract_current_door_state(v: &Value) -> Option<Value> {
 /// so Apple Home never waits for it to reach an older one. A stopped door says nothing about
 /// a target.
 fn extract_target_door_state(v: &Value) -> Option<Value> {
-    if let Some(state) = as_text(v.get("target_state")) {
-        return match state.trim().to_ascii_lowercase().as_str() {
-            "open" => Some(json!(0u8)),
-            "closed" => Some(json!(1u8)),
-            _ => None,
+    let target = v.get("target_state");
+    if let Some(state) = as_text(target.or_else(|| v.get("state"))) {
+        return match CoverState::parse(state)? {
+            CoverState::Open => Some(0.into()),
+            CoverState::Closed => Some(1.into()),
+            CoverState::Opening if target.is_none() => Some(0.into()),
+            CoverState::Closing if target.is_none() => Some(1.into()),
+            CoverState::Opening | CoverState::Closing | CoverState::Stopped
+            | CoverState::OpenTimeout | CoverState::ClosedTimeout | CoverState::Unknown => None,
         };
     }
-    if v.get("target_state").is_none() {
-        return as_text(v.get("state")).and_then(|state| match state.trim().to_ascii_lowercase().as_str() {
-            "open" | "opening" => Some(json!(0u8)),
-            "closed" | "closing" => Some(json!(1u8)),
-            _ => None,
-        });
-    }
-    let numeric = as_number(v.get("target_state"))?;
+    let numeric = as_number(target)?;
     if !(0.0..=1.0).contains(&numeric) {
         return None;
     }
-    Some(json!(numeric.round() as u8))
+    Some((numeric.round() as u8).into())
 }
 
 /// HAP `TargetDoorState` write -> the `cover@1` contract's `{"action": "open"|"close"}`,
@@ -2194,8 +2191,12 @@ fn encode_target_door_state(v: &Value) -> Option<Value> {
     if !(0.0..=1.0).contains(&numeric) {
         return None;
     }
-    let action = if numeric.round() as u8 == 0 { "open" } else { "close" };
-    Some(json!({ "action": action }))
+    let action = if numeric.round() == 0. {
+        CoverAction::Open
+    } else {
+        CoverAction::Close
+    };
+    Some(CoverCommand::Action(action).to_value())
 }
 
 fn extract_obstruction(v: &Value) -> Option<Value> {
@@ -2206,7 +2207,7 @@ fn extract_obstruction(v: &Value) -> Option<Value> {
 /// (whole percent, 100 fully open).
 fn extract_current_position(v: &Value) -> Option<Value> {
     let position = as_number(v.get("position").or_else(|| v.get("value")))?;
-    Some(json!(round_clamp_u8(position * 100.0, 0.0, 100.0)))
+    Some(UnitFloat::clamped(position).to_percent_u8().into())
 }
 
 /// `blind@1` `target_position` (a fraction) -> HAP `TargetPosition` (whole percent).
@@ -2226,7 +2227,7 @@ fn extract_target_position(v: &Value) -> Option<Value> {
             as_number(v.get("position"))?
         }
     };
-    Some(json!(round_clamp_u8(position * 100.0, 0.0, 100.0)))
+    Some(UnitFloat::clamped(position).to_percent_u8().into())
 }
 
 /// `blind@1` `state` -> HAP `PositionState`
@@ -2243,12 +2244,8 @@ fn extract_position_state(v: &Value) -> Option<Value> {
 
 /// HAP `TargetPosition` write (whole percent) -> `blind@1` `{"target_position": fraction}`.
 fn encode_target_position(v: &Value) -> Option<Value> {
-    let raw = as_number(Some(v))?;
-    let position = raw.round();
-    if !(0.0..=100.0).contains(&position) {
-        return None;
-    }
-    Some(json!({ "target_position": position / 100.0 }))
+    let position = UnitFloat::try_new(as_number(Some(v))?.round() / 100.)?;
+    Some(CoverCommand::SetPosition(position).to_blind_value())
 }
 
 fn extract_fan_active(v: &Value) -> Option<Value> {
@@ -2266,7 +2263,7 @@ fn extract_fan_speed(v: &Value) -> Option<Value> {
             .or_else(|| v.get("rotation_speed"))
             .or_else(|| v.get("value")),
     )?;
-    Some(json!(speed.clamp(0.0, 100.0)))
+    Some(Percent::BOUNDS.clamp(speed).into())
 }
 
 fn encode_fan_active(v: &Value) -> Option<Value> {
@@ -2274,15 +2271,12 @@ fn encode_fan_active(v: &Value) -> Option<Value> {
     if !(0.0..=1.0).contains(&numeric) {
         return None;
     }
-    Some(json!({ "on": numeric.round() as u8 == 1 }))
+    Some(FanCommand::SetOn(numeric.round() == 1.).to_value())
 }
 
 fn encode_fan_speed(v: &Value) -> Option<Value> {
-    let speed = as_number(Some(v))?;
-    if !(0.0..=100.0).contains(&speed) {
-        return None;
-    }
-    Some(json!({ "speed": speed }))
+    let speed = Percent::try_new(as_number(Some(v))?)?;
+    Some(FanCommand::SetSpeed(speed).to_value())
 }
 
 fn extract_outlet_in_use(v: &Value) -> Option<Value> {
@@ -2293,14 +2287,13 @@ fn extract_outlet_in_use(v: &Value) -> Option<Value> {
 /// (0 StayArm, 1 AwayArm, 2 NightArm, 3 Disarmed, 4 AlarmTriggered;
 /// HAP R2 Section 9.12).
 fn security_state_from_str(raw: &str) -> Option<u8> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "armed_home" | "armed home" | "stay" | "stay_arm" => Some(0),
-        "armed_away" | "armed away" | "away" | "away_arm" => Some(1),
-        "armed_night" | "armed night" | "night" | "night_arm" => Some(2),
-        "disarmed" | "off" => Some(3),
-        "alarm" | "alarm_triggered" | "triggered" => Some(4),
-        _ => None,
-    }
+    Some(match SecurityState::parse(raw)? {
+        SecurityState::ArmedHome => 0,
+        SecurityState::ArmedAway => 1,
+        SecurityState::ArmedNight => 2,
+        SecurityState::Disarmed => 3,
+        SecurityState::Alarm => 4,
+    })
 }
 
 fn extract_security_current(v: &Value) -> Option<Value> {
@@ -2340,18 +2333,17 @@ fn extract_security_target(v: &Value) -> Option<Value> {
 }
 
 fn encode_security_target(v: &Value) -> Option<Value> {
-    let numeric = as_number(Some(v))?;
-    let state = numeric.round();
+    let state = as_number(Some(v))?.round();
     if !(0.0..=3.0).contains(&state) {
         return None;
     }
     let target = match state as u8 {
-        0 => "armed_home",
-        1 => "armed_away",
-        2 => "armed_night",
-        _ => "disarmed",
+        0 => SecurityTarget::ArmedHome,
+        1 => SecurityTarget::ArmedAway,
+        2 => SecurityTarget::ArmedNight,
+        _ => SecurityTarget::Disarmed,
     };
-    Some(json!({ "target_state": target }))
+    Some(target.to_value())
 }
 
 fn extract_battery_level(v: &Value) -> Option<Value> {
@@ -4899,6 +4891,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hap_writes_use_trait_units_and_preserve_fractional_percentages() {
+        let halfway = json!(50);
+        assert_eq!(encode_brightness(&halfway), Some(json!({"level":0.5})));
+        assert_eq!(encode_target_position(&halfway), Some(json!({"target_position":0.5})));
+        assert_eq!(encode_saturation(&json!(50.5)), Some(json!({"saturation":0.505})));
+        assert_eq!(encode_fan_speed(&json!(50.5)), Some(json!({"speed":50.5})));
+        assert_eq!(encode_color_temperature(&json!(250)), Some(json!({"kelvin":4000,"mireds":250})));
+        assert_eq!(encode_lock_target(&json!(1)), Some(json!({"locked":true,"target_state":1})));
+        assert_eq!(extract_current_door_state(&json!({"state":"unknown"})), None);
+        assert_eq!(extract_target_door_state(&json!({"state":"unknown"})), None);
     }
 
     #[test]
