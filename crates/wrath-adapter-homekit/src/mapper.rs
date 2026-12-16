@@ -3425,7 +3425,7 @@ impl BridgeMapper {
                 else {
                     return WriteResolution::Error(HapStatus::ReadOnlyCharacteristic);
                 };
-                let Some(payload) = encoder(value) else {
+                let Some(payload) = encode_request(encoder, req_schema, value) else {
                     return WriteResolution::Error(HapStatus::InvalidValueInRequest);
                 };
                 let (Some(thing_id), Some(path)) = (acc.thing_id, acc.primary_path.clone()) else {
@@ -3580,8 +3580,28 @@ impl BridgeMapper {
     }
 }
 
+/// Native brightness is a fraction. An owner that only accepts the original
+/// brightness.request@1 schema expects the level in whole percent.
+fn encode_request(encoder: &WriteEncoder, request: &SchemaName, value: &Value) -> Option<Value> {
+    let mut payload = encoder(value)?;
+    if request.as_str() == "brightness.request@1" {
+        if let Some(level) = payload.get_mut("level").filter(|v| v.is_f64()) {
+            let fraction = level.as_f64()?;
+            if (0.0..=1.0).contains(&fraction) {
+                *level = json!((fraction * 100.0).round() as u8);
+            }
+        }
+    }
+    Some(payload)
+}
+
 fn resolve_request_schema(rec: &ThingRecord, ch: &CharacteristicRule) -> Option<SchemaName> {
     let default_req = ch.request_schema.as_ref()?;
+    if default_req.as_str() == "brightness.request@1"
+        && rec.schemas_accepted.contains(&ch.state_schema)
+    {
+        return Some(ch.state_schema.clone());
+    }
     if rec.schemas_accepted.contains(default_req) {
         return Some(default_req.clone());
     }
@@ -4515,6 +4535,39 @@ mod tests {
     }
 
     #[test]
+    fn brightness_prefers_native_units_and_preserves_legacy_request_only_owners() {
+        let native = schema("brightness@1");
+        let legacy = schema("brightness.request@1");
+        for (accepted, expected, level) in [
+            (vec![legacy.clone()], &legacy, json!(50)),
+            (vec![legacy.clone(), native.clone()], &native, json!(0.5)),
+        ] {
+            let tree = PathTree::new();
+            let id = tree
+                .register(
+                    Path::new("/rooms/test/lamp").unwrap(),
+                    vec![native.clone()],
+                    accepted,
+                )
+                .unwrap();
+            let mut mapper = BridgeMapper::new(
+                BridgeMetadata::default(),
+                ProjectionRegistry::with_builtins(),
+            );
+            mapper.sync_things(&tree.list());
+            let (aid, iid) = mapper
+                .find_characteristic(id, hap_uuid::BRIGHTNESS)
+                .unwrap();
+            let WriteResolution::WrathRequest(write) = mapper.resolve_write(aid, iid, &json!(50))
+            else {
+                panic!("brightness write must reach its owner");
+            };
+            assert_eq!(&write.request_schema, expected);
+            assert_eq!(write.payload, json!({"level": level}));
+        }
+    }
+
+    #[test]
     fn brightness_only_thing_keeps_lightbulb_with_on_bound_to_switch() {
         let tree = PathTree::new();
         let dimmer_id = tree
@@ -4790,14 +4843,22 @@ mod tests {
                     continue;
                 };
                 let request = ch.request_schema.as_ref().expect("writable schema");
-                for sample in write_samples(ch) {
-                    let payload = encode(&sample).unwrap_or_else(|| {
-                        panic!("{} {} rejected {sample}", rule.name, ch.hap_type)
-                    });
-                    // Owners can accept the native schema or a separate request
-                    // schema. The latter can have a wider range.
-                    assert_safe_write(&safety, &ch.state_schema, &payload);
-                    assert_safe_write(&safety, request, &payload);
+                // Check every schema this rule can bind. Some extensions use
+                // different units and only apply to a separate request schema.
+                let schemas: &[&SchemaName] = if rule.required_schemas.contains(request) {
+                    &[request]
+                } else if rule.excluded_if_present.contains(request) {
+                    &[&ch.state_schema]
+                } else {
+                    &[&ch.state_schema, request]
+                };
+                for name in schemas {
+                    for sample in write_samples(ch) {
+                        let payload = encode_request(encode, name, &sample).unwrap_or_else(|| {
+                            panic!("{} {} rejected {sample}", rule.name, ch.hap_type)
+                        });
+                        assert_safe_write(&safety, name, &payload);
+                    }
                 }
             }
         }

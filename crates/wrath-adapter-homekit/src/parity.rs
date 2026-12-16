@@ -1629,6 +1629,7 @@ fn register_thermostat_extras(reg: &mut ProjectionRegistry) {
 
 /// Wrath stores both tilt axes as fractions; HAP uses -90 to 90 degrees.
 fn tilt_angle(
+    native: bool,
     hap_type: &str,
     state: &SchemaName,
     request: Option<&SchemaName>,
@@ -1651,18 +1652,21 @@ fn tilt_angle(
         state_schema: state.clone(),
         request_schema: request.cloned(),
         extract_state: Arc::new(move |payload| {
-            let degrees = match as_number(payload.get(field)) {
-                Some(fraction) if (0.0..=1.0).contains(&fraction) => fraction * 180.0 - 90.0,
-                // Earlier vertical tilt reports used the same keys for degrees.
-                Some(degrees) => degrees,
-                None => first_number(payload, legacy_degrees)?,
+            let degrees = if native {
+                as_number(payload.get(field))?.clamp(0.0, 1.0) * 180.0 - 90.0
+            } else {
+                first_number(payload, legacy_degrees)?
             };
             Some(json!(degrees.clamp(-90.0, 90.0)))
         }),
         encode_write: request.map(|_| -> crate::mapper::WriteEncoder {
             Arc::new(move |value| {
                 let degrees = as_number(Some(value))?.clamp(-90.0, 90.0);
-                Some(json!({ field: (degrees + 90.0) / 180.0 }))
+                Some(if native {
+                    json!({ field: (degrees + 90.0) / 180.0 })
+                } else {
+                    json!({ (legacy_degrees[0]): degrees })
+                })
             })
         }),
     }
@@ -1673,66 +1677,87 @@ fn tilt_angle(
 fn register_window_covering_extras(reg: &mut ProjectionRegistry) {
     let state = schema("blind@1");
     let request = schema("blind.request@1");
-    reg.register_rule(SchemaProjectionRule {
-        name: "window_covering_extras".to_string(),
-        service_type: hap_uuid::WINDOW_COVERING.to_string(),
-        required_schemas: vec![state.clone()],
-        any_of_schemas: Vec::new(),
-        excluded_if_present: Vec::new(),
-        safety: SafetyClass::Standard,
-        characteristics: vec![
-            write_only(
-                hap_uuid::HOLD_POSITION,
-                &state,
-                &request,
-                HapFormat::Bool,
-                None,
-                None,
-                Arc::new(|value| {
-                    let hold = match value {
-                        Value::Bool(b) => *b,
-                        Value::Number(n) => n.as_u64()? != 0,
-                        _ => return None,
-                    };
-                    Some(json!({ "hold_position": hold }))
-                }),
-            ),
-            tilt_angle(
-                hap_uuid::CURRENT_HORIZONTAL_TILT_ANGLE,
-                &state,
-                None,
-                "tilt",
-                &["horizontal_tilt", "current_horizontal_tilt"],
-            ),
-            tilt_angle(
-                hap_uuid::TARGET_HORIZONTAL_TILT_ANGLE,
-                &state,
-                Some(&request),
-                "target_tilt",
-                &["target_horizontal_tilt"],
-            ),
-            tilt_angle(
-                hap_uuid::CURRENT_VERTICAL_TILT_ANGLE,
-                &state,
-                None,
-                "vertical_tilt",
-                &["current_vertical_tilt"],
-            ),
-            tilt_angle(
-                hap_uuid::TARGET_VERTICAL_TILT_ANGLE,
-                &state,
-                Some(&request),
-                "target_vertical_tilt",
-                &[],
-            ),
-            ro_bool(
-                hap_uuid::OBSTRUCTION_DETECTED,
-                &state,
-                &["obstructed", "obstruction"],
-                false,
-            ),
-        ],
-    });
+    // The extension schema predates the fractional blind trait. It uses
+    // degrees on both axes and names the horizontal axis explicitly.
+    for (name, native, required, excluded) in [
+        (
+            "window_covering_extras",
+            true,
+            vec![state.clone()],
+            vec![request.clone()],
+        ),
+        (
+            "window_covering_request_extras",
+            false,
+            vec![state.clone(), request.clone()],
+            vec![],
+        ),
+    ] {
+        reg.register_rule(SchemaProjectionRule {
+            name: name.to_string(),
+            service_type: hap_uuid::WINDOW_COVERING.to_string(),
+            required_schemas: required,
+            any_of_schemas: Vec::new(),
+            excluded_if_present: excluded,
+            safety: SafetyClass::Standard,
+            characteristics: vec![
+                write_only(
+                    hap_uuid::HOLD_POSITION,
+                    &state,
+                    &request,
+                    HapFormat::Bool,
+                    None,
+                    None,
+                    Arc::new(|value| {
+                        let hold = match value {
+                            Value::Bool(b) => *b,
+                            Value::Number(n) => n.as_u64()? != 0,
+                            _ => return None,
+                        };
+                        Some(json!({ "hold_position": hold }))
+                    }),
+                ),
+                tilt_angle(
+                    native,
+                    hap_uuid::CURRENT_HORIZONTAL_TILT_ANGLE,
+                    &state,
+                    None,
+                    "tilt",
+                    &["horizontal_tilt", "current_horizontal_tilt"],
+                ),
+                tilt_angle(
+                    native,
+                    hap_uuid::TARGET_HORIZONTAL_TILT_ANGLE,
+                    &state,
+                    Some(&request),
+                    "target_tilt",
+                    &["target_horizontal_tilt"],
+                ),
+                tilt_angle(
+                    native,
+                    hap_uuid::CURRENT_VERTICAL_TILT_ANGLE,
+                    &state,
+                    None,
+                    "vertical_tilt",
+                    &["vertical_tilt", "current_vertical_tilt"],
+                ),
+                tilt_angle(
+                    native,
+                    hap_uuid::TARGET_VERTICAL_TILT_ANGLE,
+                    &state,
+                    Some(&request),
+                    "target_vertical_tilt",
+                    &["target_vertical_tilt"],
+                ),
+                ro_bool(
+                    hap_uuid::OBSTRUCTION_DETECTED,
+                    &state,
+                    &["obstructed", "obstruction"],
+                    false,
+                ),
+            ],
+        });
+    }
 }
 
 /// Extra `Fan v2` (`B7`) characteristics.
