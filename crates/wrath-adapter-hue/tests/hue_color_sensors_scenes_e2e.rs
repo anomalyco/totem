@@ -224,6 +224,10 @@ async fn start_bridge() -> (String, MockBridge) {
                     if !MockBridge::authorised(&headers) {
                         return StatusCode::FORBIDDEN.into_response();
                     }
+                    assert!(
+                        st.sse_active.load(Ordering::SeqCst) > 0,
+                        "discovery must start after SSE opens"
+                    );
                     match st.collections.get(&collection) {
                         Some(data) => Json(json!({ "errors": [], "data": data })).into_response(),
                         None => StatusCode::NOT_FOUND.into_response(),
@@ -373,7 +377,7 @@ async fn color_ct_sensors_buttons_and_scenes_end_to_end() {
     );
     assert_eq!(
         fact(&harness, SCENE, schemas::scene()).await,
-        json!({ "active": false })
+        json!({ "active": false, "group":ROOM_LIVING })
     );
     let lamp_color = fact(&harness, LAMP, schemas::color()).await;
     let hue_deg = lamp_color["hue"].as_f64().unwrap();
@@ -429,7 +433,10 @@ async fn color_ct_sensors_buttons_and_scenes_end_to_end() {
         .await
         .unwrap();
     assert_eq!(recall.schema, schemas::scene());
-    assert_eq!(recall.payload, json!({ "active": true }));
+    assert_eq!(
+        recall.payload,
+        json!({ "active": true, "group":ROOM_LIVING })
+    );
 
     let puts = bridge.take_puts();
     assert_eq!(puts.len(), 6, "{puts:?}");
@@ -461,7 +468,7 @@ async fn color_ct_sensors_buttons_and_scenes_end_to_end() {
 
     for payload in [json!({}), json!({"action":"activate"})] {
         let response = harness.request(SCENE, schemas::scene(), payload).await.unwrap();
-        assert_eq!(response.payload, json!({"active":true}));
+        assert_eq!(response.payload, json!({"active":true,"group":ROOM_LIVING}));
         assert_eq!(bridge.take_puts(), [puts[5].clone()]);
     }
 
@@ -526,7 +533,7 @@ async fn color_ct_sensors_buttons_and_scenes_end_to_end() {
     );
     assert_eq!(
         fact(&harness, SCENE, schemas::scene()).await,
-        json!({ "active": true })
+        json!({ "active": true, "group":ROOM_LIVING })
     );
     let green = fact(&harness, LAMP, schemas::color()).await;
     let green_hue = green["hue"].as_f64().unwrap();

@@ -391,7 +391,7 @@ impl HueAdapter {
             )?;
         }
 
-        // Background task: discover initial resources, emit initial Facts, then stream live SSE.
+        // Subscribe first, then discover resources before applying live events.
         let sse =
             SseConfig::default().with_backoff(config.sse_initial_backoff, config.sse_max_backoff);
         let previous = session.clone();
@@ -693,13 +693,24 @@ async fn run_hue_session(
     // Poll bridge I/O alongside the inbox. Each frame awaits its turn before
     // the stream advances, and dropping this runner cancels both halves.
     let bridge = async {
-        rt.track(discover_initial_resources(&shell, &inbox).await)?;
         let url = format!("{}/eventstream/clip/v2", shell.base_url);
-        let cfg = sse.with_connection_report(rt.connection_report());
+        // Both HTTP backends report success after the SSE response headers arrive.
+        // Hold the first frame until discovery finishes, letting the stream apply
+        // backpressure to later frames instead of growing an unbounded event queue.
+        let (opened, mut connected) = watch::channel(false);
+        let (ready, discovered) = watch::channel(false);
+        let report = rt.connection_report();
+        let cfg = sse.with_connection_report(Arc::new(move |status| {
+            if status.is_ok() {
+                opened.send_replace(true);
+            }
+            report(status);
+        }));
         let inbox = &inbox;
-        shell
-            .http
-            .stream_sse(&url, cfg, rt.shutdown(), |ev| async move {
+        let stream = shell.http.stream_sse(&url, cfg, rt.shutdown(), |ev| {
+            let mut gate = discovered.clone();
+            async move {
+                gate.wait_for(|done| *done).await.map_err(|_| disconnected())?;
                 match pure_codec::decode_sse_frame(&ev.data) {
                     Ok(containers) => {
                         submit(inbox, HueInput::SseFrame { containers }).await?;
@@ -709,8 +720,19 @@ async fn run_hue_session(
                     }
                 }
                 Ok(())
-            })
-            .await
+            }
+        });
+        let discover = async {
+            connected
+                .wait_for(|open| *open)
+                .await
+                .map_err(|_| disconnected())?;
+            rt.track(discover_initial_resources(&shell, inbox).await)?;
+            ready.send_replace(true);
+            Ok::<(), SdkError>(())
+        };
+        tokio::try_join!(stream, discover)?;
+        Ok(())
     };
     tokio::pin!(bridge);
     let mut shutdown = rt.shutdown();

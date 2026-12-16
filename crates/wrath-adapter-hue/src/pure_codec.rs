@@ -1656,7 +1656,7 @@ impl HueState {
                         fact: HueFact::Name(name),
                     });
                 }
-                push_scene_fact(&mut effects, &path, item);
+                push_scene_fact(&mut effects, &path, item, scene_group(self, &item.id));
             }
         }
         // A grouped light can precede its zone in the snapshot.
@@ -1755,7 +1755,7 @@ impl HueState {
                         });
                     }
                 }
-                push_scene_fact(effects, &path, item);
+                push_scene_fact(effects, &path, item, scene_group(self, &item.id));
             }
             return;
         }
@@ -2082,7 +2082,12 @@ impl HueState {
                                             fact: HueFact::Name(name),
                                         });
                                     }
-                                    push_scene_fact(&mut effects, &path, &item);
+                                    push_scene_fact(
+                                        &mut effects,
+                                        &path,
+                                        &item,
+                                        scene_group(self, &item.id),
+                                    );
                                 }
                             }
                             other if ServiceKind::from_rtype(other).is_some() => {
@@ -2290,13 +2295,29 @@ fn push_service_fact(
     }
 }
 
+fn scene_group(state: &HueState, id: &str) -> Option<String> {
+    state
+        .scenes
+        .get(id)?
+        .group
+        .as_ref()
+        .map(|group| group.id.clone())
+}
+
 /// Publishes a scene's active state as `scene@1`.
-fn push_scene_fact(effects: &mut Vec<HueEffect>, path: &str, item: &ClipEventItem) {
-    let Some(ClipStatus::Scene(status)) = &item.status else { return };
+fn push_scene_fact(
+    effects: &mut Vec<HueEffect>,
+    path: &str,
+    item: &ClipEventItem,
+    group: Option<String>,
+) {
+    let Some(ClipStatus::Scene(status)) = &item.status else {
+        return;
+    };
     if let Some(active) = scene_active(status) {
         effects.push(HueEffect::EmitFact {
             path: path.to_string(),
-            fact: HueFact::Scene(SceneState { active, group: None }),
+            fact: HueFact::Scene(SceneState { active, group }),
         });
     }
 }
@@ -2379,13 +2400,17 @@ fn plan_scene(state: &HueState, path: &str, payload: &serde_json::Value) -> Vec<
     }) {
         return vec![reject(CODE_UNSUPPORTED, "A scene can only be activated".to_owned())];
     }
+    let group = scene_group(state, &id);
     vec![
         HueEffect::PutScene {
             resource_id: id,
             update: ClipSceneUpdate::recall_active(),
         },
         HueEffect::Confirmed {
-            fact: HueFact::Scene(SceneState { active: true, group: None }),
+            fact: HueFact::Scene(SceneState {
+                active: true,
+                group,
+            }),
         },
     ]
 }
@@ -4073,14 +4098,20 @@ mod tests {
             facts_at(&effects, "/hue/rooms/living-room/scenes/relax"),
             vec![
                 HueFact::Name("Relax".to_string()),
-                HueFact::Scene(SceneState { active: false, group: None })
+                HueFact::Scene(SceneState {
+                    active: false,
+                    group: Some("room-1".into())
+                })
             ]
         );
         assert_eq!(
             facts_at(&effects, "/hue/scenes/movie-night"),
             vec![
                 HueFact::Name("Movie Night".to_string()),
-                HueFact::Scene(SceneState { active: true, group: None })
+                HueFact::Scene(SceneState {
+                    active: true,
+                    group: Some("zone-9".into())
+                })
             ]
         );
         assert_eq!(
@@ -4104,7 +4135,10 @@ mod tests {
                     update: ClipSceneUpdate::recall_active(),
                 },
                 HueEffect::Confirmed {
-                    fact: HueFact::Scene(SceneState { active: true, group: None })
+                    fact: HueFact::Scene(SceneState {
+                        active: true,
+                        group: Some("room-1".into())
+                    })
                 },
             ]
         );
@@ -4139,7 +4173,10 @@ mod tests {
         });
         assert_eq!(
             facts_at(&effects, "/hue/rooms/living-room/scenes/relax"),
-            vec![HueFact::Scene(SceneState { active: true, group: None })]
+            vec![HueFact::Scene(SceneState {
+                active: true,
+                group: Some("room-1".into())
+            })]
         );
         let gone = reducer.reduce(HueInput::SceneRequest {
             path: "/hue/rooms/living-room/scenes/relax".to_string(),
@@ -4869,7 +4906,20 @@ mod tests {
             assert_eq!(reducer.state().scene_path(id), Some(path));
             assert_eq!(
                 facts_at(&effects, path),
-                vec![HueFact::Name(name.to_string()), HueFact::Scene(SceneState { active, group: None })],
+                vec![
+                    HueFact::Name(name.to_string()),
+                    HueFact::Scene(SceneState {
+                        active,
+                        group: Some(
+                            match id {
+                                "scene-up-dimrad" => "zone-upstairs",
+                                "scene-home-dimrad" => "zone-home",
+                                _ => "room-gastrum",
+                            }
+                            .into()
+                        )
+                    })
+                ],
                 "{id}"
             );
         }
