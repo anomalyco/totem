@@ -8,7 +8,7 @@ mod tls;
 use super::{digest, DriverSettings, PluginSettings, ScriptAdapter, ScriptPackage};
 use crate::config::{self, ConfigError};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use wrath_adapter_vault::{EgressBroker, VaultStore};
 use wrath_core::{Adapter, Path, PrincipalId};
@@ -34,6 +34,12 @@ pub(super) fn check(
 ) -> Result<(), super::FormProblem> {
     use super::problem;
     let values = Value::Object(checked.values.clone());
+    // Migrated network restrictions are host-owned. Check edits before the
+    // certificate learner or any other transport can contact a new address.
+    let policies = network_policies(&values).map_err(|message| super::FormProblem {
+        field: "allowed_cidrs".into(),
+        message,
+    })?;
     let valid_port = |item: &Value| {
         item.get("port")
             .is_none_or(|n| matches!(n.as_u64(), Some(80 | 443 | 1024..=65535)))
@@ -45,6 +51,9 @@ pub(super) fn check(
         );
     }
     if id == "unifi" {
+        if !allowed_host(policies.get(id), &values) {
+            return problem("host", "Choose an address within the saved networks.");
+        }
         if values["network"] == false && values["protect"] == false {
             return problem("network", "Choose network clients, cameras, or both.");
         }
@@ -78,6 +87,18 @@ pub(super) fn check(
     }
     let mut ids = HashSet::new();
     for row in values["devices"].as_array().into_iter().flatten() {
+        let owner = if id == "sonos" {
+            id.to_owned()
+        } else {
+            let slug = row["name"]
+                .as_str()
+                .and_then(crate::catalog::slug)
+                .unwrap_or_default();
+            format!("{id}-{slug}")
+        };
+        if !allowed_host(policies.get(&owner), row) {
+            return problem("devices", "Choose addresses within the saved networks.");
+        }
         if !valid_port(row) {
             return problem(
                 "devices",
@@ -178,14 +199,42 @@ pub(crate) fn legacy(
     })
 }
 
+// Network policies follow the adapter identity, never the row index. Keep
+// them outside the editable device list and the guest's setup fields.
+fn network_policies(values: &Value) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let Some(raw) = values.get("allowed_cidrs") else {
+        return Ok(Default::default());
+    };
+    let policies: BTreeMap<String, Vec<String>> =
+        serde_json::from_value(raw.clone()).map_err(|_| "Invalid home networks")?;
+    for ranges in policies.values() {
+        config::require_strictly_local_cidrs("allowed_cidrs", ranges).map_err(|e| e.to_string())?;
+    }
+    Ok(policies)
+}
+
+fn allowed_host(ranges: Option<&Vec<String>>, item: &Value) -> bool {
+    ranges.is_none_or(|ranges| {
+        item["host"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .is_some_and(|ip| wrath_core::ipv4_in_cidrs(ip, ranges))
+    })
+}
+
 // Only convert forms the previous hub wrote. A hand-written endpoint may
 // have a private prefix or custom trust policy. Keep its typed table intact.
 pub(super) fn upgrade_form(
     id: &str,
     raw: &Value,
-    names: &std::collections::BTreeMap<String, String>,
+    names: &BTreeMap<String, String>,
 ) -> Option<DriverSettings> {
     let mut form = json!({"enabled":raw["enabled"].as_bool()?});
+    // Decode first so omitted ranges retain the old adapter's defaults too.
+    let decoded = legacy(id, raw, &mut HashSet::new()).ok()?;
+    if matches!(id, "unifi" | "sonos") {
+        form["allowed_cidrs"][id] = decoded["allowed_cidrs"].clone();
+    }
     let allowed = |value: &Value, fields: &[&str]| {
         value
             .as_object()
@@ -213,7 +262,7 @@ pub(super) fn upgrade_form(
                 return None;
             }
             form["host"] = raw["console_host"].clone();
-            form["port"] = raw["console_port"].clone();
+            form["port"] = decoded["console_port"].clone();
             form["api_key"] = raw["secret_handle"].clone();
             form["pins"] = json!({"pinned_ca_pem":raw["pinned_ca_pem"].as_str()?});
         }
@@ -242,7 +291,7 @@ pub(super) fn upgrade_form(
                 return None;
             }
             let mut rows = Vec::new();
-            for item in raw[list].as_array()? {
+            for (index, item) in raw[list].as_array()?.iter().enumerate() {
                 if !allowed(
                     item,
                     &[
@@ -255,13 +304,19 @@ pub(super) fn upgrade_form(
                         "access_code_handle",
                         "transport",
                         "pinned_cert_sha256",
+                        "port",
+                        "channel",
+                        "camera_allowlist",
                         "allowed_cidrs",
                     ],
                 ) || (id == "ev" && item["transport"] != "openevse")
                 {
                     return None;
                 }
-                let slug = item["name"].as_str()?.strip_prefix(&format!("{id}-"))?;
+                let owner = item["name"].as_str()?;
+                let source = &decoded[list][index];
+                form["allowed_cidrs"][owner] = source["allowed_cidrs"].clone();
+                let slug = owner.strip_prefix(&format!("{id}-"))?;
                 if item["owned_prefix"] != format!("/{id}/{slug}") {
                     return None;
                 }
@@ -273,7 +328,27 @@ pub(super) fn upgrade_form(
                 }
                 let mut row = json!({"name":name,"host":item["host"]});
                 if id == "frigate" {
-                    row["backend"] = item["backend"].clone();
+                    row["backend"] = source["backend"].clone();
+                    if source["port"] != 0 {
+                        row["port"] = item["port"].clone();
+                    }
+                    if let Some(channel) = item.get("channel") {
+                        row["channel"] = channel.clone();
+                    }
+                    if let Some(cameras) = item.get("camera_allowlist") {
+                        if cameras.as_array()?.iter().any(|id| {
+                            id.as_str()
+                                .is_none_or(|s| s.trim().is_empty() || s.contains(','))
+                        }) {
+                            return None;
+                        }
+                        row["camera_allowlist"] = join(cameras);
+                    }
+                } else if ["port", "channel", "camera_allowlist"]
+                    .iter()
+                    .any(|key| item.get(key).is_some())
+                {
+                    return None;
                 }
                 if id == "bambu" {
                     row["serial"] = item["serial"].clone();
@@ -496,6 +571,11 @@ fn endpoints(
 ) -> Result<Vec<Endpoint>, String> {
     let all = Value::Object(settings.values.clone());
     let old = all["from_legacy"] == true;
+    let policies = if old {
+        Default::default()
+    } else {
+        network_policies(&all)?
+    };
     let mut rows = if matches!(id, "unifi" | "sonos") {
         vec![all.clone()]
     } else {
@@ -528,7 +608,10 @@ fn endpoints(
             serde_json::from_value(item["allowed_cidrs"].clone())
                 .map_err(|_| "Invalid home networks")?
         } else {
-            defaults.to_vec()
+            policies
+                .get(item["name"].as_str().ok_or("Invalid name")?)
+                .cloned()
+                .unwrap_or_else(|| defaults.to_vec())
         };
         let owner = PrincipalId::new(owner(id, settings, &key)).map_err(|e| e.to_string())?;
         let secret = settings.secrets.contains(&key).then(|| {
@@ -726,4 +809,67 @@ pub(crate) async fn snapshot(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrated_network_policies_survive_validation_and_follow_the_endpoint() {
+        let plugins = super::super::bundled::catalog(None);
+        let ranges = json!(["192.168.1.10/32"]);
+        let cases = [
+            (
+                "unifi",
+                json!({"enabled":false,"name":"unifi","console_host":"192.168.1.10",
+                "console_port":443,"integration_api":true,"secret_handle":"secret://unifi-api_key",
+                "pinned_ca_pem":"certificate","allowed_cidrs":ranges}),
+            ),
+            (
+                "sonos",
+                json!({"enabled":false,"name":"sonos","allowed_cidrs":ranges,
+                "speakers":[{"id":"speaker","host":"192.168.1.10"}]}),
+            ),
+            (
+                "bambu",
+                json!({"enabled":false,"printers":[{"name":"bambu-office","owned_prefix":"/bambu/office",
+                "host":"192.168.1.10","serial":"printer","access_code_handle":"secret://bambu-office-access_code",
+                "pinned_cert_sha256":"00".repeat(32),"allowed_cidrs":ranges}]}),
+            ),
+            (
+                "ev",
+                json!({"enabled":false,"chargers":[{"name":"ev-home","owned_prefix":"/ev/home",
+                "host":"192.168.1.10","transport":"openevse","allowed_cidrs":ranges}]}),
+            ),
+            (
+                "frigate",
+                json!({"enabled":false,"sources":[{"name":"frigate-front","owned_prefix":"/frigate/front",
+                "host":"192.168.1.10","backend":"frigate","allowed_cidrs":ranges},
+                {"name":"frigate-back","owned_prefix":"/frigate/back","host":"192.168.1.11",
+                 "backend":"frigate","allowed_cidrs":["192.168.1.11/32"]}]}),
+            ),
+        ];
+        for (id, raw) in cases {
+            let mut form =
+                upgrade_form(id, &raw, &Default::default()).unwrap_or_else(|| panic!("{id}"));
+            let settings = plugins[id]
+                .validate(&form)
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+            let targets = endpoints(id, &settings, None, &["192.168.0.0/16".into()]).unwrap();
+            assert_eq!(targets[0].ranges, ["192.168.1.10/32"], "{id}");
+            if id == "frigate" {
+                assert_eq!(targets[1].ranges, ["192.168.1.11/32"]);
+            }
+            if id == "unifi" {
+                form.fields.insert("host".into(), json!("192.168.1.12"));
+            } else {
+                form.fields.get_mut("devices").unwrap()[0]["host"] = json!("192.168.1.12");
+            }
+            assert!(
+                plugins[id].validate(&form).is_err(),
+                "{id} widened its network"
+            );
+        }
+    }
 }

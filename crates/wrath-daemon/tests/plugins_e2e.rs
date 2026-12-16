@@ -2211,3 +2211,47 @@ async fn ocpp_waits_for_the_matching_reply_while_meter_reports_are_arriving() {
     }).await.unwrap();
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn saved_frigate_network_and_camera_selection_survive_migration_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = hub_config(dir.path());
+    let files = dir.path().join("integrations");
+    std::fs::create_dir_all(&files).unwrap();
+    let file = files.join("frigate.toml");
+    std::fs::write(
+        &file,
+        r#"
+        [frigate]
+        enabled = false
+        [[frigate.sources]]
+        name = "frigate-yard"
+        owned_prefix = "/frigate/yard"
+        backend = "frigate"
+        host = "192.168.1.20"
+        port = 5001
+        channel = 3
+        camera_allowlist = ["front","back"]
+        allowed_cidrs = ["192.168.1.20/32"]
+    "#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let hub = DaemonRuntime::start(config.clone()).await.unwrap();
+        let api = Api {
+            client: reqwest::Client::new(),
+            addr: hub.http_addr(),
+        };
+        let settings = api.get("/v1/integrations/frigate/settings").await;
+        let row = &settings["values"]["devices"][0];
+        assert_eq!(row["port"], 5001, "{settings}");
+        assert_eq!(row["channel"], 3);
+        assert_eq!(row["camera_allowlist"], "front,back");
+        let saved: toml::Table = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            saved["integrations"]["frigate"]["allowed_cidrs"]["frigate-yard"][0].as_str(),
+            Some("192.168.1.20/32")
+        );
+        hub.shutdown().await.unwrap();
+    }
+}

@@ -713,6 +713,7 @@ pub(crate) fn settings(
     let mut values = saved.values;
     if super::local::reservation(installed).is_some() {
         values.remove("pins");
+        values.remove("allowed_cidrs");
         if digest::grouped(&installed.derived) {
             for row in values
                 .get_mut("devices")

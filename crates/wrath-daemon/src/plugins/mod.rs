@@ -780,7 +780,14 @@ impl Installed {
                 return local::from_legacy(self.id(), raw, settings.enabled);
             }
         }
-        let pins = if local { fields.remove("pins") } else { None };
+        let mut policy = Map::new();
+        if local {
+            for key in ["pins", "allowed_cidrs"] {
+                if let Some(value) = fields.remove(key) {
+                    policy.insert(key.into(), value);
+                }
+            }
+        }
         if let Some(value) = fields.remove("field-enabled") {
             fields.insert("enabled".into(), value);
         }
@@ -818,13 +825,10 @@ impl Installed {
                 secrets.insert(key.clone());
             }
         }
-        let mut checked = check_form(&self.derived, &fields, &Map::new(), &secrets)
+        let checked = check_form(&self.derived, &fields, &policy, &secrets)
             .map_err(|problem| problem.message)?;
         if !checked.secrets.is_empty() {
             return Err("Save device passwords in the vault from Settings > Integrations.".into());
-        }
-        if let Some(pins) = pins {
-            checked.values.insert("pins".into(), pins);
         }
         Ok(PluginSettings {
             enabled: settings.enabled,

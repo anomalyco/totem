@@ -555,6 +555,7 @@ pub(crate) fn migrate_saved(
 ) {
     use crate::managed::{managed_file, parse_managed, split_names, KnownFiles};
     let dir = &config.daemon.data_dir;
+    let mut plugins = None;
     for (old, id) in IDS {
         let file = managed_file(dir, old);
         if config.integrations.contains_key(id) || file.is_symlink() || !file.is_file() {
@@ -565,7 +566,7 @@ pub(crate) fn migrate_saved(
             tracing::warn!(%id, "Both old and new settings exist. Keeping the old file for review.");
             continue;
         }
-        let migrate = || -> std::io::Result<()> {
+        let mut migrate = || -> std::io::Result<()> {
             let raw = std::fs::read_to_string(&file)?;
             let (body, names) = split_names(&raw).map_err(std::io::Error::other)?;
             let doc: toml::Table = toml::from_str(&body).map_err(std::io::Error::other)?;
@@ -582,7 +583,9 @@ pub(crate) fn migrate_saved(
                     .get("legacy")
                     .and_then(|raw| super::local::upgrade_form(id, raw, &names))
                 else {
-                    return Ok(());
+                    return Err(std::io::Error::other(
+                        "the saved local settings cannot be represented by the current form",
+                    ));
                 };
                 *section = form;
             }
@@ -624,6 +627,16 @@ pub(crate) fn migrate_saved(
                     ));
                 }
                 migrate_service_secrets(vault, id, section)?;
+            }
+            if super::local::supported(id) {
+                let plugins =
+                    plugins.get_or_insert_with(|| super::Plugins::configured(config, None));
+                plugins
+                    .bundled
+                    .get(id)
+                    .ok_or_else(|| std::io::Error::other("missing bundled integration"))?
+                    .validate(section)
+                    .map_err(std::io::Error::other)?;
             }
             // Keep the original beside the replacement for rollback, including
             // unsupported transport options and old secret references.
