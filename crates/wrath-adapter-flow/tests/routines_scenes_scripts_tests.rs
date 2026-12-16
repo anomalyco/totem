@@ -937,7 +937,7 @@ async fn e2e_scene_capture_then_activate_restores_multi_thing_state() {
         lamp_tid,
         p("/rooms/office/lamp"),
         schema("brightness@1"),
-        json!({ "level": 40 }),
+        json!({ "level": 0.40 }),
         actuator_p.clone(),
         Origin::Adapter,
     ))
@@ -1035,7 +1035,7 @@ async fn e2e_scene_capture_then_activate_restores_multi_thing_state() {
         .unwrap()
         .event;
     assert!(matches!(lamp_req.kind, EventKind::Request { .. }));
-    assert_eq!(lamp_req.payload, json!({ "level": 40 }));
+    assert_eq!(lamp_req.payload, json!({ "level": 0.40 }));
     assert_eq!(lamp_req.causality.trace_id, activate_resp.causality.trace_id);
 
     let switch_req = tokio::time::timeout(Duration::from_secs(3), switch_obs.recv())
@@ -1059,15 +1059,15 @@ async fn e2e_scene_capture_then_activate_restores_multi_thing_state() {
 #[tokio::test]
 async fn e2e_scene_activate_reports_unresolved_entries_and_never_substitutes_a_thing() {
     let bus = EventBus::new("bus-rss-scene-unresolved");
-    register_schemas(&bus, &["state@1"]);
+    register_schemas(&bus, &["brightness@1"]);
     let supervisor = Supervisor::new(Arc::clone(&bus));
 
     let zone_tid = bus
         .paths()
-        .register(p("/sensors/zone-a"), vec![schema("state@1")], vec![])
+        .register(p("/sensors/zone-a"), vec![schema("brightness@1")], vec![schema("brightness@1")])
         .unwrap();
     bus.paths()
-        .register(p("/actuators/valve-1"), vec![schema("state@1")], vec![])
+        .register(p("/actuators/valve-1"), vec![schema("brightness@1")], vec![])
         .unwrap();
 
     let admin = principal("/principals/admin");
@@ -1085,8 +1085,8 @@ async fn e2e_scene_activate_reports_unresolved_entries_and_never_substitutes_a_t
     bus.emit(Event::fact(
         zone_tid,
         p("/sensors/zone-a"),
-        schema("state@1"),
-        json!({ "level": 7 }),
+        schema("brightness@1"),
+        json!({ "level": 0.7 }),
         admin.clone(),
         Origin::Human,
     ))
@@ -2195,7 +2195,7 @@ async fn e2e_a_scene_captured_by_an_llm_manager_activates_with_llm_provenance() 
         lamp_tid,
         p("/sandbox/lamp"),
         schema("brightness@1"),
-        json!({ "level": 25 }),
+        json!({ "level": 0.25 }),
         actuator_p,
         Origin::Adapter,
     ))
@@ -2273,7 +2273,7 @@ async fn e2e_a_scene_captured_by_an_llm_manager_activates_with_llm_provenance() 
         .unwrap()
         .event;
     assert!(matches!(lamp_req.kind, EventKind::Request { .. }));
-    assert_eq!(lamp_req.payload, json!({ "level": 25 }));
+    assert_eq!(lamp_req.payload, json!({ "level": 0.25 }));
     assert!(
         lamp_req.provenance().llm_derived,
         "a Scene authored by an LLM-derived principal must never activate clean"
@@ -2349,12 +2349,12 @@ fn e2e_a_scoped_manager_cannot_overwrite_another_principals_scene() {
 
     async fn body() {
         let bus = EventBus::new("bus-rss-scene-ownership");
-        register_schemas(&bus, &["state@1"]);
+        register_schemas(&bus, &["brightness@1"]);
         let supervisor = Supervisor::new(Arc::clone(&bus));
 
         let lamp_tid = bus
             .paths()
-            .register(p("/sandbox/lamp"), vec![schema("state@1")], vec![])
+            .register(p("/sandbox/lamp"), vec![schema("brightness@1")], vec![schema("brightness@1")])
             .unwrap();
 
         let manager_a = principal("/principals/manager-a");
@@ -2381,8 +2381,8 @@ fn e2e_a_scoped_manager_cannot_overwrite_another_principals_scene() {
         bus.emit(Event::fact(
             lamp_tid,
             p("/sandbox/lamp"),
-            schema("state@1"),
-            json!({ "level": 12 }),
+            schema("brightness@1"),
+            json!({ "level": 0.12 }),
             manager_a.clone(),
             Origin::Adapter,
         ))
@@ -2442,7 +2442,7 @@ fn e2e_a_scoped_manager_cannot_overwrite_another_principals_scene() {
         );
         assert_eq!(list.scenes[0].id, "movie-night");
         assert_eq!(list.scenes[0].entries.len(), 1);
-        assert_eq!(list.scenes[0].entries[0].payload, json!({ "level": 12 }));
+        assert_eq!(list.scenes[0].entries[0].payload, json!({ "level": 0.12 }));
         assert_eq!(
             list.scenes[0].captured_by.as_ref(),
             Some(&manager_a),

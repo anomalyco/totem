@@ -514,7 +514,7 @@ async fn a_routine_activates_a_scene_by_reference_and_a_rename_keeps_it() {
     let root = PrincipalId::root();
     let human = Provenance::from_origin(Origin::Human);
 
-    home.report("/home/den/lamp", "brightness@1", json!({ "brightness": 0.2 }));
+    home.report("/home/den/lamp", "brightness@1", json!({ "level": 0.2 }));
     home.report("/home/den/blind", "cover@1", json!({ "position": 0.0 }));
     let mut entries = 0;
     for _ in 0..100 {
@@ -560,7 +560,7 @@ async fn a_routine_activates_a_scene_by_reference_and_a_rename_keeps_it() {
     assert_eq!(listed.scenes[0].entries.len(), 2);
 
     // The scene changes after the routine was saved; the routine uses it as it is now.
-    home.report("/home/den/lamp", "brightness@1", json!({ "brightness": 0.6 }));
+    home.report("/home/den/lamp", "brightness@1", json!({ "level": 0.6 }));
     let mut lamp_level = None;
     for _ in 0..100 {
         let response = manage(
@@ -586,12 +586,12 @@ async fn a_routine_activates_a_scene_by_reference_and_a_rename_keeps_it() {
             .iter()
             .find(|entry| entry.target_path.as_str() == "/home/den/lamp")
             .map(|entry| entry.payload.clone());
-        if lamp_level == Some(json!({ "brightness": 0.6 })) {
+        if lamp_level == Some(json!({ "level": 0.6 })) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(lamp_level, Some(json!({ "brightness": 0.6 })));
+    assert_eq!(lamp_level, Some(json!({ "level": 0.6 })));
 
     let ran = run_now(&bus, "movie-time", false).await;
     assert!(ran.ok && ran.ran, "{ran:?}");
@@ -599,7 +599,7 @@ async fn a_routine_activates_a_scene_by_reference_and_a_rename_keeps_it() {
         !home.received_at("/home/den/lamp").is_empty() && !home.received_at("/home/den/blind").is_empty()
     })
     .await;
-    assert_eq!(home.received_at("/home/den/lamp")[0].payload, json!({ "brightness": 0.6 }));
+    assert_eq!(home.received_at("/home/den/lamp")[0].payload, json!({ "level": 0.6 }));
     assert_eq!(home.received_at("/home/den/blind")[0].payload, json!({ "position": 0.0 }));
     wait_for("the scripted run to complete", || engine.stats().script_runs_completed >= 1).await;
 

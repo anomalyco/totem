@@ -85,12 +85,16 @@ async fn a_scene_never_keeps_a_device_removed_before_it_was_saved_and_names_one_
         bus.emit(Event::fact(thing, p(path), switch(), json!({ "on": true }), owner.clone(), Origin::Human))
             .unwrap();
     }
+    // A passive report alone must never turn into a command.
+    let passive = p("/helpers/passive");
+    let thing = bus.paths().register(passive.clone(), vec![switch()], vec![]).unwrap();
+    bus.emit(Event::fact(thing, passive, switch(), json!({"on":true}), owner.clone(), Origin::Human)).unwrap();
     // The engine has heard both switches once a scene keeps both.
     let mut both = None;
     for _ in 0..200 {
         let saved = capture(&bus, flow, &owner, "before").await;
         assert!(saved.ok, "{:?}", saved.error);
-        if saved.devices == 2 {
+        if saved.devices == 2 && saved.left_out.iter().any(|out| out.path == "/helpers/passive") {
             both = Some(saved);
             break;
         }

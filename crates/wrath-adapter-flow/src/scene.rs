@@ -863,23 +863,6 @@ pub struct SceneLeftOut {
     pub reason: String,
 }
 
-/// Fields of a state that are only ever readings: what a device says about itself, never
-/// something it takes back. `(family, field)`.
-const READINGS: &[(&str, &str)] = &[
-    ("thermostat", "current_celsius"),
-    ("thermostat", "current_temp"),
-    ("thermostat", "current_mode"),
-    ("thermostat", "hvac_action"),
-    ("thermostat", "humidity_percent"),
-    ("thermostat", "current_humidity"),
-    ("blind", "state"),
-    ("blind", "obstructed"),
-    ("cover", "obstructed"),
-    ("fan", "state"),
-    ("outlet", "in_use"),
-    ("security_system", "alarm_type"),
-];
-
 /// Fields that are where a device is now, read back as its target when the state carries
 /// the target too: `(family, reading, target)`. Putting back the target is what sets it.
 const READ_WITH_TARGET: &[(&str, &str, &str)] = &[
@@ -894,14 +877,16 @@ const READ_WITH_TARGET: &[(&str, &str, &str)] = &[
 /// tilt is there too) are left out, because a device refuses them. `None` when nothing is
 /// left to set.
 pub fn settable_part(schema: &SchemaName, payload: &Value) -> Option<Value> {
-    let Value::Object(fields) = payload else {
-        return Some(payload.clone());
-    };
+    let fields = payload.as_object()?;
     let family = schema.family();
+    let spec = wrath_adapter_sdk::schemas::traits::lookup(family)?;
+    if spec.schema_name() != *schema {
+        return None;
+    }
     let kept: serde_json::Map<String, Value> = fields
         .iter()
         .filter(|(key, _)| {
-            !READINGS.iter().any(|(f, field)| *f == family && field == key)
+            spec.field(key).is_some_and(|field| field.writable)
                 && !READ_WITH_TARGET.iter().any(|(f, reading, target)| {
                     *f == family && reading == key && fields.contains_key(*target)
                 })
@@ -1116,7 +1101,7 @@ mod settable_tests {
         });
         assert_eq!(
             settable_part(&schema("fan@1"), &fan),
-            Some(json!({ "direction": "clockwise", "mode": "manual", "on": true, "speed": 40.0, "swing": false }))
+            Some(json!({ "on": true, "speed": 40.0 }))
         );
         let thermostat = json!({
             "mode": "heat", "target_celsius": 21.0, "current_celsius": 20.4,
@@ -1124,7 +1109,7 @@ mod settable_tests {
         });
         assert_eq!(
             settable_part(&schema("thermostat@1"), &thermostat),
-            Some(json!({ "mode": "heat", "target_celsius": 21.0, "display_units": "celsius" }))
+            Some(json!({ "mode": "heat", "target_celsius": 21.0 }))
         );
         assert_eq!(
             settable_part(&schema("outlet@1"), &json!({ "on": true, "in_use": true })),
@@ -1140,7 +1125,9 @@ mod settable_tests {
             settable_part(&schema("thermostat@1"), &json!({ "current_celsius": 20.0, "hvac_action": "idle" })),
             None
         );
-        // Other states are kept whole.
+        for name in ["temperature@1", "humidity@1", "battery@1", "energy@1", "sun@1", "presence@1", "group.light@1", "cover@1"] {
+            assert_eq!(settable_part(&schema(name), &json!({"state":"open", "level":1})), None);
+        }
         assert_eq!(
             settable_part(&schema("switch@1"), &json!({ "on": true })),
             Some(json!({ "on": true }))

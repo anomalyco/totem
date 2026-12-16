@@ -162,6 +162,12 @@ impl RunShared {
     }
 }
 
+pub(crate) fn refusal(response: &Event) -> Option<crate::Refusal> {
+    crate::Refusal::of(&response.payload).or_else(|| {
+        (response.schema == wrath_adapter_sdk::schemas::adapter_error()).then_some(crate::Refusal::Failed)
+    })
+}
+
 /// How a single step finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StepStatus {
@@ -169,6 +175,8 @@ enum StepStatus {
     Ok,
     /// The step failed; a `Retry` may try again and a sequence keeps going.
     Failed,
+    /// A negative answer blocks dependent steps unless an explicit retry succeeds.
+    Refused,
     /// The run must stop (cancelled, timed out or out of budget).
     Stop,
 }
@@ -307,8 +315,8 @@ async fn sleep_or_cancel(
 
 /// Runs a sequence of steps, threading accumulated provenance through them.
 ///
-/// A failed step does not abort the sequence (the failure is recorded); only a
-/// `Stop` status (cancel, deadline or budget) ends the run.
+/// Ordinary failures are recorded. A refused command stops dependent steps,
+/// as do cancellation, deadline and budget exhaustion.
 fn run_steps<'a, 'c: 'a>(
     ctx: &'a RunCtx<'c>,
     steps: &'a [ScriptStep],
@@ -327,6 +335,11 @@ fn run_steps<'a, 'c: 'a>(
                 StepStatus::Stop => {
                     return StepResult::new(StepStatus::Stop, prov)
                 }
+                StepStatus::Refused => return StepResult {
+                    status: StepStatus::Refused,
+                    provenance: prov,
+                    retryable: res.retryable && index == 0,
+                },
                 StepStatus::Failed => status = StepStatus::Failed,
                 StepStatus::Ok => {}
             }
@@ -482,6 +495,12 @@ fn run_step<'a, 'c: 'a>(
                 };
                 match submitted {
                     Ok(response) => match response.kind {
+                        EventKind::Response { .. } if refusal(&response).is_some() => {
+                            let detail = format!("request refused by {}", target_path.as_str());
+                            ctx.trace(index, step.label(), detail.clone(), false);
+                            ctx.error(detail);
+                            StepResult::new(StepStatus::Refused, prov)
+                        }
                         EventKind::Response { .. } => {
                             ctx.trace(
                                 index,
@@ -689,11 +708,13 @@ fn run_step<'a, 'c: 'a>(
 
                 let mut merged = prov;
                 let mut any_failed = false;
+                let mut refused = false;
                 let mut stopped = false;
                 for res in &results {
                     merged = merged.merge_parent(&res.provenance);
                     match res.status {
                         StepStatus::Stop => stopped = true,
+                        StepStatus::Refused => refused = true,
                         StepStatus::Failed => any_failed = true,
                         StepStatus::Ok => {}
                     }
@@ -705,8 +726,12 @@ fn run_step<'a, 'c: 'a>(
                     index,
                     step.label(),
                     format!("ran {} branches concurrently", selected.len()),
-                    !any_failed,
+                    !any_failed && !refused,
                 );
+                if refused {
+                    // Other branches may already have run.
+                    return StepResult::unknown(StepStatus::Refused, merged);
+                }
                 StepResult {
                     status: if any_failed {
                         StepStatus::Failed
@@ -747,6 +772,7 @@ fn run_step<'a, 'c: 'a>(
                 );
                 let total = plan.events.len().saturating_add(plan.unresolved);
                 let mut confirmed = 0usize;
+                let mut refused = 0usize;
                 let mut cancel = cancel;
                 for event in plan.events {
                     let submitted = tokio::select! {
@@ -764,6 +790,10 @@ fn run_step<'a, 'c: 'a>(
                         response = ctx.host.submit_request(event) => response,
                     };
                     match submitted {
+                        Ok(response) if matches!(response.kind, EventKind::Response { .. }) && refusal(&response).is_some() => {
+                            refused += 1;
+                            ctx.error(format!("scene {scene_id} request refused by {}", response.path.as_str()));
+                        }
                         Ok(response) if matches!(response.kind, EventKind::Response { .. }) => {
                             confirmed = confirmed.saturating_add(1);
                         }
@@ -788,6 +818,12 @@ fn run_step<'a, 'c: 'a>(
                 // A partly applied scene must not be resent by a Retry.
                 if ok {
                     StepResult::new(StepStatus::Ok, prov)
+                } else if refused > 0 {
+                    StepResult {
+                        status: StepStatus::Refused,
+                        provenance: prov,
+                        retryable: refused == total,
+                    }
                 } else {
                     StepResult::unknown(StepStatus::Failed, prov)
                 }
@@ -838,7 +874,8 @@ fn run_step<'a, 'c: 'a>(
                             status = StepStatus::Ok;
                             break;
                         }
-                        StepStatus::Failed => {
+                        StepStatus::Failed | StepStatus::Refused => {
+                            status = res.status;
                             if !res.retryable {
                                 ctx.trace(
                                     index,
@@ -846,8 +883,7 @@ fn run_step<'a, 'c: 'a>(
                                     "stopped retrying: the previous outcome is unknown",
                                     false,
                                 );
-                                status = StepStatus::Failed;
-                                break;
+                                return StepResult::unknown(status, prov);
                             }
                             if attempt < attempts {
                                 let backoff = bounded_backoff_ms.min(ctx.remaining_ms());
@@ -948,6 +984,7 @@ mod tests {
     /// Queued outcome for the next `submit_request` call.
     enum RequestOutcome {
         Confirm,
+        Refuse(bool),
         Reject(RejectionReason),
         Fail(String),
     }
@@ -1040,6 +1077,13 @@ mod tests {
             let outcome = self.request_outcomes.lock().pop_front();
             match outcome {
                 Some(RequestOutcome::Fail(err)) => Err(err),
+                Some(RequestOutcome::Refuse(adapter_error)) => Ok(Event::response_to(
+                    &event,
+                    if adapter_error { wrath_adapter_sdk::schemas::adapter_error() } else { event.schema.clone() },
+                    if adapter_error { json!({}) } else { json!({"ok":false}) },
+                    event.emitter.clone(),
+                    Origin::Adapter,
+                )),
                 Some(RequestOutcome::Reject(reason)) => {
                     let mut rejection = Event::response_to(
                         &event,
@@ -1521,6 +1565,42 @@ mod tests {
             .traces
             .iter()
             .any(|t| !t.ok && t.detail.contains("Denied")));
+    }
+
+    #[tokio::test]
+    async fn unsuccessful_responses_fail_both_script_actions() {
+        let host = FakeHost::new(Arc::new(VirtualFlowClock::new()));
+        host.mount("/den/lamp");
+        host.mount("/den/blind");
+        host.scenes.lock().push(movie_scene(Origin::Human));
+        for step in [emit_request("/den/lamp"), ScriptStep::ActivateScene { scene_id: "scene-movie".into(), deadline_ms: 2000 }] {
+            for adapter_error in [true, false] {
+                host.push_request_outcome(RequestOutcome::Refuse(adapter_error));
+                let steps = [step.clone(), emit_fact("/den/lamp")];
+                let result = run(&host, &steps, &trigger_event(), json!({}), &[]).await;
+                assert!(host.facts().is_empty());
+                assert!(!result.errors.is_empty());
+                assert!(result.traces.iter().any(|trace| !trace.ok));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_retry_can_recover_a_definite_refusal() {
+        let host = FakeHost::new(Arc::new(VirtualFlowClock::new()));
+        host.mount("/den/lamp");
+        host.push_request_outcome(RequestOutcome::Refuse(false));
+        let steps = [
+            ScriptStep::Retry {
+                max_attempts: 2,
+                backoff_ms: 10,
+                step: Box::new(emit_request("/den/lamp")),
+            },
+            emit_fact("/den/lamp"),
+        ];
+        run(&host, &steps, &trigger_event(), json!({}), &[]).await;
+        assert_eq!(host.requests().len(), 2);
+        assert_eq!(host.facts().len(), 1);
     }
 
     fn movie_scene(capture_origin: Origin) -> SceneSpec {

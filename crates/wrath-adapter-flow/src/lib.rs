@@ -1228,23 +1228,26 @@ impl FlowEngineAdapter {
             // a blind's current tilt) would be refused on every activation.
             let entries: Vec<SceneEntry> = entries
                 .into_iter()
-                .filter_map(|mut entry| match scene::settable_part(&entry.schema, &entry.payload) {
-                    Some(payload) => {
+                .filter_map(|mut entry| {
+                    let writable = session.resolve_path(&entry.target_path)
+                        .and_then(|id| session.thing_record(id))
+                        .filter(|record| record.schemas_accepted.contains(&entry.schema))
+                        .and_then(|_| scene::settable_part(&entry.schema, &entry.payload));
+                    if let Some(payload) = writable {
                         entry.payload = payload;
-                        Some(entry)
+                        return Some(entry);
                     }
-                    None => {
-                        let path = entry.target_path.as_str().to_owned();
-                        if !left_out.iter().any(|out| out.path == path) {
-                            left_out.push(scene::SceneLeftOut {
-                                path,
-                                reason: scene::LEFT_OUT_ONLY_READINGS.to_owned(),
-                            });
-                        }
-                        None
+                    let path = entry.target_path.as_str().to_owned();
+                    if !left_out.iter().any(|out| out.path == path) {
+                        left_out.push(scene::SceneLeftOut {
+                            path,
+                            reason: scene::LEFT_OUT_ONLY_READINGS.to_owned(),
+                        });
                     }
+                    None
                 })
                 .collect();
+            left_out.retain(|out| !entries.iter().any(|entry| entry.target_path.as_str() == out.path));
             (entries, truncated, left_out, not_allowed)
         };
         for entry in entries.iter_mut() {
@@ -2083,7 +2086,7 @@ impl ScriptHost for FlowScriptHost {
             Ok(resp) => {
                 match &resp.kind {
                     EventKind::Response { .. } => {
-                        if let Some(refusal) = Refusal::of(&resp.payload) {
+                        if let Some(refusal) = script_exec::refusal(&resp) {
                             self.stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
                             self.refused(answer_words(&device_name(&self.ctx, &target), refusal));
                         } else {
