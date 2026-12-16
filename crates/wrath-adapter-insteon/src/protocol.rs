@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 use bytes::{Buf, BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
+use wrath_adapter_sdk::traits::UnitFloat;
 use wrath_adapter_sdk::{FrameCodec, SdkError, SdkResult};
 
 /// PLM Start-Of-Text frame sync byte.
@@ -576,17 +577,24 @@ impl FrameCodec for InsteonPlmCodec {
 
 /// Converts a normalized Wrath `brightness@1` level (`0.0..=1.0`) to an Insteon byte (`0..=255`).
 pub fn brightness_to_insteon(level: f64) -> u8 {
-    let clamped = if level.is_finite() {
-        level.clamp(0.0, 1.0)
+    encode_level(UnitFloat::clamped(if level.is_finite() {
+        level
     } else {
         0.0
-    };
-    (clamped * 255.0).round() as u8
+    }))
 }
 
-/// Converts an Insteon dimmer byte (`0..=255`) to a normalized Wrath `brightness@1` level (`0.0..=1.0`).
+pub(crate) fn encode_level(level: UnitFloat) -> u8 {
+    (level.as_f64() * f64::from(u8::MAX)).round() as u8
+}
+
+/// Converts an Insteon dimmer byte to a normalized Wrath brightness.
 pub fn insteon_to_brightness(raw: u8) -> f64 {
-    f64::from(raw) / 255.0
+    decode_level(raw).as_f64()
+}
+
+pub(crate) fn decode_level(raw: u8) -> UnitFloat {
+    UnitFloat::clamped(f64::from(raw) / f64::from(u8::MAX))
 }
 
 /// Converts degrees Celsius to Insteon thermostat 0.5°F raw byte (`0..=255`).
@@ -612,4 +620,18 @@ pub fn compute_i2cs_checksum(cmd1: u8, cmd2: u8, data: &[u8; 13]) -> u8 {
         .iter()
         .fold(cmd1.wrapping_add(cmd2), |acc, &b| acc.wrapping_add(b));
     (!sum).wrapping_add(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_dimmer_byte_round_trips_without_percent_quantization() {
+        for raw in 0..=u8::MAX {
+            assert_eq!(encode_level(decode_level(raw)), raw);
+        }
+        assert_eq!(brightness_to_insteon(0.5), 128);
+        assert_eq!(brightness_to_insteon(f64::NAN), 0);
+    }
 }

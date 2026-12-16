@@ -17,26 +17,28 @@ use tokio::sync::watch;
 use wrath_adapter_sdk::schemas::{
     BrightnessState, HumidityReading, SwitchState, TemperatureReading, ThermostatState, TypedSchema,
 };
-use wrath_adapter_sdk::wrath_core::Path;
+use wrath_adapter_sdk::traits::UnitFloat;
+use wrath_adapter_sdk::wrath_core::{Path, SchemaPattern};
 use wrath_adapter_sdk::{
     AdapterApp, AdapterRuntime, ByteTransport, HandlerResponse, LastWord, RequestContext, SdkError,
     SdkResult, WordStamp,
 };
 
 use crate::device::{
-    hvac_action_from_wire, DeviceCategory, DiscoverySummary, ManagedDevice, ThermostatMode,
+    hvac_action_from_wire, mode_control_byte, mode_from_wire, mode_name, DeviceCategory,
+    DiscoverySummary, ManagedDevice, ThermostatMode, ThermostatWrite,
 };
 use crate::plm::{
     InsteonPlmSession, PlmSessionConfig, Positioned, ThermostatStatusReply,
     UnsolicitedInsteonMessage,
 };
 use crate::protocol::{
-    brightness_to_insteon, celsius_to_insteon_half_f, insteon_half_f_to_celsius,
-    insteon_to_brightness, AllLinkRecord, ExtendedMessage, InsteonAddress, MessageType,
-    StandardMessage, CMD_LIGHT_FAST_OFF, CMD_LIGHT_FAST_ON, CMD_LIGHT_OFF, CMD_LIGHT_ON,
-    CMD_STATUS_REQUEST, CMD_THERMOSTAT_CONTROL, CMD_THERMOSTAT_COOL_SETPOINT,
-    CMD_THERMOSTAT_HEAT_SETPOINT, CMD_THERMOSTAT_HUMIDITY_CHANGE, CMD_THERMOSTAT_MODE_CHANGE,
-    CMD_THERMOSTAT_STATUS, CMD_THERMOSTAT_TEMP_CHANGE,
+    celsius_to_insteon_half_f, encode_level, insteon_half_f_to_celsius, insteon_to_brightness,
+    AllLinkRecord, ExtendedMessage, InsteonAddress, MessageType, StandardMessage,
+    CMD_LIGHT_FAST_OFF, CMD_LIGHT_FAST_ON, CMD_LIGHT_OFF, CMD_LIGHT_ON, CMD_STATUS_REQUEST,
+    CMD_THERMOSTAT_CONTROL, CMD_THERMOSTAT_COOL_SETPOINT, CMD_THERMOSTAT_HEAT_SETPOINT,
+    CMD_THERMOSTAT_HUMIDITY_CHANGE, CMD_THERMOSTAT_MODE_CHANGE, CMD_THERMOSTAT_STATUS,
+    CMD_THERMOSTAT_TEMP_CHANGE,
 };
 use crate::serial_port::{SerialPortConfig, SerialPortTransport};
 
@@ -290,10 +292,15 @@ impl InsteonAdapter {
                 let state = Arc::clone(&dimmer_state);
                 async move { handle_brightness_request(state, req, desired).await }
             })?
-            .on_request_typed::<ThermostatState, _, _>(thermostat_glob, move |req, desired| {
-                let state = Arc::clone(&thermo_state);
-                async move { handle_thermostat_request(state, req, desired).await }
-            })?
+            .emit_typed_schema::<ThermostatState>()
+            .on_request_json(
+                thermostat_glob,
+                SchemaPattern::Exact(ThermostatState::schema_name()),
+                move |req| {
+                    let state = Arc::clone(&thermo_state);
+                    async move { handle_thermostat_request(state, req).await }
+                },
+            )?
             .on_init(move |_rt| {
                 let transport_slot = Arc::clone(&init_slot);
                 let opener = opener.clone();
@@ -713,7 +720,10 @@ async fn handle_brightness_request(
         ));
     }
 
-    let raw_level = brightness_to_insteon(desired.level);
+    let level = UnitFloat::try_new(desired.level).ok_or_else(|| {
+        SdkError::handler("invalid_brightness", "brightness must be within [0, 1]")
+    })?;
+    let raw_level = encode_level(level);
     let (cmd1, cmd2) = if raw_level == 0 {
         (CMD_LIGHT_OFF, 0x00)
     } else {
@@ -754,7 +764,6 @@ async fn handle_brightness_request(
 async fn handle_thermostat_request(
     state: Arc<AdapterState>,
     req: RequestContext,
-    desired: ThermostatState,
 ) -> SdkResult<HandlerResponse> {
     let session = state.session()?;
     let device = state.device_by_path(req.path())?;
@@ -765,22 +774,21 @@ async fn handle_thermostat_request(
         ));
     }
 
-    let mut effective_mode = device.thermostat_mode;
+    let desired = ThermostatWrite::parse(req.payload())?;
+    let effective_mode = desired.mode.or(device.thermostat_mode);
     let mut did_write = false;
     let command = state.words.command_started(device.thing.path().as_str());
     let mut last_position = 0;
 
-    if let Some(mode_str) = desired.mode.as_deref() {
-        let mode = ThermostatMode::parse(mode_str)?;
+    if let Some(mode) = desired.mode {
         last_position = session
             .send_direct_standard_positioned(
                 device.address,
                 CMD_THERMOSTAT_CONTROL,
-                mode.to_control_cmd2(),
+                mode_control_byte(mode),
             )
             .await?
             .position;
-        effective_mode = Some(mode);
         state
             .words
             .confirm_in_order(device.path.as_str(), command, last_position, || {
@@ -792,18 +800,14 @@ async fn handle_thermostat_request(
     }
 
     let cooling = matches!(effective_mode, Some(ThermostatMode::Cool));
-    let heat = desired
-        .heat_setpoint_celsius
-        .or(desired.target_celsius.filter(|_| !cooling));
-    let cool = desired
-        .cool_setpoint_celsius
-        .or(desired.target_celsius.filter(|_| cooling));
+    let heat = desired.heat.or(desired.target.filter(|_| !cooling));
+    let cool = desired.cool.or(desired.target.filter(|_| cooling));
     for (cmd1, target) in [
         (CMD_THERMOSTAT_HEAT_SETPOINT, heat),
         (CMD_THERMOSTAT_COOL_SETPOINT, cool),
     ] {
         let Some(target_c) = target else { continue };
-        let raw_half_f = celsius_to_insteon_half_f(target_c);
+        let raw_half_f = celsius_to_insteon_half_f(target_c.as_f64());
         let positioned = session
             .send_direct_standard_positioned(device.address, cmd1, raw_half_f)
             .await?;
@@ -916,7 +920,7 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, posit
                 );
             }
             CMD_THERMOSTAT_MODE_CHANGE | CMD_THERMOSTAT_CONTROL => {
-                if let Some(mode) = ThermostatMode::from_wire_byte(msg.cmd2) {
+                if let Some(mode) = mode_from_wire(msg.cmd2) {
                     let message = ThermostatReport {
                         mode: Some(mode),
                         ..Default::default()
@@ -961,7 +965,7 @@ struct ThermostatReport {
 impl ThermostatReport {
     fn extended(msg: ExtendedMessage) -> Self {
         let d = msg.user_data;
-        let mode = ThermostatMode::from_wire_byte(d[2]);
+        let mode = mode_from_wire(d[2]);
         let setpoints = match mode {
             Some(ThermostatMode::Cool) => [d[3], d[4]],
             _ => [d[4], d[3]],
@@ -1000,13 +1004,17 @@ impl ThermostatReport {
         // https://madreporite.com/insteon/commands.htm (Thermostat Get Zone Info)
         // https://docest.com/doc/265518/insteon-command-tables (Thermostat Control)
         let read = |command, selector| async move {
-            session.send_direct_standard(addr, command, selector).await.ok()
+            session
+                .send_direct_standard(addr, command, selector)
+                .await
+                .ok()
                 .filter(|ack| ack.cmd1 == command)
                 .map(|ack| ack.cmd2)
         };
-        let mode = read(CMD_THERMOSTAT_CONTROL, 0x02).await
+        let mode = read(CMD_THERMOSTAT_CONTROL, 0x02)
+            .await
             .filter(|value| *value <= 3)
-            .and_then(ThermostatMode::from_wire_byte);
+            .and_then(mode_from_wire);
         let setpoint = read(CMD_THERMOSTAT_STATUS, 0x20)
             .await
             .filter(|value| *value > 0);
@@ -1099,7 +1107,7 @@ fn current_thermostat_state(state: &AdapterState, address: InsteonAddress) -> Th
     let guard = state.by_address.read();
     match guard.get(&address) {
         Some(dev) => ThermostatState {
-            mode: dev.thermostat_mode.map(|m| m.as_str().to_string()),
+            mode: dev.thermostat_mode.map(|m| mode_name(m).to_string()),
             target_celsius: dev.target_celsius,
             heat_setpoint_celsius: dev.heat_setpoint_celsius,
             cool_setpoint_celsius: dev.cool_setpoint_celsius,

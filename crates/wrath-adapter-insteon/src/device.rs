@@ -2,8 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 use wrath_adapter_sdk::schemas;
-use wrath_adapter_sdk::{SdkError, SdkResult, ThingHandle};
+pub use wrath_adapter_sdk::traits::ThermostatMode;
+use wrath_adapter_sdk::traits::{thermostat_fields as field, SetpointError, ThermostatSetpointC};
 use wrath_adapter_sdk::wrath_core::{Path, SchemaName};
+use wrath_adapter_sdk::{SdkError, SdkResult, ThingHandle};
 
 use crate::protocol::InsteonAddress;
 
@@ -72,59 +74,94 @@ impl DeviceCategory {
     }
 }
 
-/// Insteon thermostat operating mode (`cmd1 = 0x6B` control bytes and status bytes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThermostatMode {
-    Off,
-    Heat,
-    Cool,
-    Auto,
+/// Parse the entire batch before a mode change can reach the modem.
+#[derive(Debug)]
+pub(crate) struct ThermostatWrite {
+    pub mode: Option<ThermostatMode>,
+    pub target: Option<ThermostatSetpointC>,
+    pub heat: Option<ThermostatSetpointC>,
+    pub cool: Option<ThermostatSetpointC>,
 }
 
-impl ThermostatMode {
-    /// Parses a normalized Wrath `thermostat@1` mode string.
-    pub fn parse(raw: &str) -> SdkResult<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "off" => Ok(Self::Off),
-            "heat" => Ok(Self::Heat),
-            "cool" => Ok(Self::Cool),
-            "auto" => Ok(Self::Auto),
-            other => Err(SdkError::handler(
-                "invalid_thermostat_mode",
-                format!("unsupported thermostat mode '{other}' (expected off|heat|cool|auto)"),
-            )),
+impl ThermostatWrite {
+    pub fn parse(payload: &serde_json::Value) -> SdkResult<Self> {
+        if !payload.is_object() {
+            return Err(SdkError::handler(
+                "invalid_thermostat",
+                "expected a thermostat object",
+            ));
         }
+        let mut mode = None;
+        for key in [field::MODE, field::TARGET_MODE] {
+            let Some(raw) = payload.get(key).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let parsed = raw
+                .as_str()
+                .and_then(ThermostatMode::parse)
+                .ok_or_else(|| {
+                    SdkError::handler(
+                        "invalid_thermostat_mode",
+                        "expected off, heat, cool or auto",
+                    )
+                })?;
+            if mode.is_some_and(|previous| previous != parsed) {
+                return Err(SdkError::handler(
+                    "invalid_thermostat_mode",
+                    "conflicting modes",
+                ));
+            }
+            mode = Some(parsed);
+        }
+        let setpoint = |spec| {
+            ThermostatSetpointC::read(payload, spec).map_err(|error| {
+                let reason = match error {
+                    SetpointError::Conflict => "conflicting values",
+                    SetpointError::NotNumber => "expected a number",
+                    SetpointError::OutOfRange => "outside the allowed temperature range",
+                };
+                SdkError::handler(
+                    "invalid_thermostat_setpoint",
+                    format!("invalid {}: {reason}", spec.canonical),
+                )
+            })
+        };
+        Ok(Self {
+            mode,
+            target: setpoint(field::TARGET)?,
+            heat: setpoint(field::HEAT)?,
+            cool: setpoint(field::COOL)?,
+        })
     }
+}
 
-    /// Returns the `cmd2` byte for an Insteon `cmd1 = 0x6B` Thermostat Control command.
-    pub const fn to_control_cmd2(self) -> u8 {
-        match self {
-            Self::Off => 0x09,
-            Self::Heat => 0x04,
-            Self::Cool => 0x05,
-            Self::Auto => 0x06,
-        }
+/// Insteon thermostat control byte for command 0x6B.
+pub const fn mode_control_byte(mode: ThermostatMode) -> u8 {
+    match mode {
+        ThermostatMode::Off => 0x09,
+        ThermostatMode::Heat => 0x04,
+        ThermostatMode::Cool => 0x05,
+        ThermostatMode::Auto => 0x06,
     }
+}
 
-    /// Decodes a mode byte from either `0x6B` control echoes or status reports (`0x00..=0x03`).
-    pub const fn from_wire_byte(byte: u8) -> Option<Self> {
-        match byte & 0x0F {
-            0x00 | 0x09 => Some(Self::Off),
-            0x01 | 0x04 => Some(Self::Heat),
-            0x02 | 0x05 => Some(Self::Cool),
-            0x03 | 0x06 => Some(Self::Auto),
-            _ => None,
-        }
+/// Decode a mode from either a control echo or a status report.
+pub const fn mode_from_wire(byte: u8) -> Option<ThermostatMode> {
+    match byte & 0x0F {
+        0x00 | 0x09 => Some(ThermostatMode::Off),
+        0x01 | 0x04 => Some(ThermostatMode::Heat),
+        0x02 | 0x05 => Some(ThermostatMode::Cool),
+        0x03 | 0x06 => Some(ThermostatMode::Auto),
+        _ => None,
     }
+}
 
-    /// Returns the canonical lowercase Wrath mode string.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Heat => "heat",
-            Self::Cool => "cool",
-            Self::Auto => "auto",
-        }
+pub(crate) const fn mode_name(mode: ThermostatMode) -> &'static str {
+    match mode {
+        ThermostatMode::Off => "off",
+        ThermostatMode::Heat => "heat",
+        ThermostatMode::Cool => "cool",
+        ThermostatMode::Auto => "auto",
     }
 }
 
@@ -210,12 +247,38 @@ mod tests {
             (ThermostatMode::Cool, 2, 0x05),
             (ThermostatMode::Auto, 3, 0x06),
         ] {
-            assert_eq!(mode.to_control_cmd2(), control);
-            assert_eq!(ThermostatMode::from_wire_byte(status), Some(mode));
-            assert_eq!(ThermostatMode::from_wire_byte(control), Some(mode));
+            assert_eq!(mode_control_byte(mode), control);
+            assert_eq!(ThermostatMode::parse(mode_name(mode)), Some(mode));
+            assert_eq!(mode_from_wire(status), Some(mode));
+            assert_eq!(mode_from_wire(control), Some(mode));
         }
-        assert_eq!(ThermostatMode::from_wire_byte(0x07), None);
-        assert_eq!(ThermostatMode::from_wire_byte(0x08), None);
+        assert_eq!(mode_from_wire(0x07), None);
+        assert_eq!(mode_from_wire(0x08), None);
+    }
+
+    #[test]
+    fn thermostat_writes_parse_all_fields_before_rounding() {
+        use crate::protocol::{celsius_to_insteon_half_f, insteon_half_f_to_celsius};
+        use serde_json::json;
+
+        let write = ThermostatWrite::parse(&json!({
+            "mode": "heat_cool", "heat_celsius": 5, "cool_setpoint_celsius": 35
+        }))
+        .unwrap();
+        assert_eq!(write.mode, Some(ThermostatMode::Auto));
+        for point in [write.heat.unwrap(), write.cool.unwrap()] {
+            let raw = celsius_to_insteon_half_f(point.as_f64());
+            assert_eq!(insteon_half_f_to_celsius(raw), point.as_f64());
+        }
+        for bad in [
+            json!({"mode": "heat", "target_celsius": 4.99}),
+            json!({"heat_setpoint_celsius": 20, "cool_setpoint_celsius": 35.01}),
+            json!({"target_celsius": 20, "target_temp": 20.01}),
+            json!({"mode": "heat", "target_mode": "cool"}),
+            json!({"mode": "fan"}),
+        ] {
+            assert!(ThermostatWrite::parse(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
