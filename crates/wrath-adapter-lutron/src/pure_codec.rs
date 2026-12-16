@@ -311,6 +311,8 @@ pub enum LutronEffect {
         emitted: Vec<LutronSchema>,
         accepted: Vec<LutronSchema>,
     },
+    /// Remove a path absent from the new discovery snapshot.
+    UnmountThing { path: String },
     /// Emit a fact on the Thing mounted at `path`.
     EmitFact { path: String, fact: LutronFact },
     /// Send a LEAP frame and remember the command so the reply can be projected.
@@ -540,6 +542,18 @@ fn apply_topology(
         );
     }
 
+    // Compare paths so a friendly rename retires the old mount and a path
+    // still claimed by the new snapshot stays available.
+    for path in state
+        .zone_ids_by_path
+        .keys()
+        .chain(state.occupancy_by_id.values().map(|group| &group.path))
+    {
+        if !claimed_paths.contains(path) {
+            effects.push(LutronEffect::UnmountThing { path: path.clone() });
+        }
+    }
+
     state.zone_ids_by_path = zone_ids_by_path;
     state.zones_by_id = zones_by_id;
     state.occupancy_by_id = occupancy_by_id;
@@ -683,8 +697,9 @@ pub(crate) fn project_occupancy_statuses(
         };
         let occupied = match status.occupancy_status {
             OccupancyStatus::Occupied => true,
-            OccupancyStatus::Unoccupied => false,
-            OccupancyStatus::Unknown | OccupancyStatus::Other => continue,
+            OccupancyStatus::Unoccupied | OccupancyStatus::Unknown | OccupancyStatus::Other => {
+                false
+            }
         };
         effects.push(LutronEffect::EmitFact {
             path: group.path.clone(),
@@ -1554,6 +1569,37 @@ mod tests {
     }
 
     #[test]
+    fn unknown_occupancy_clears_a_previous_occupied_fact() {
+        let mut reducer = LutronReducer::new("/lutron", false);
+        reducer.reduce(LutronInput::Topology {
+            areas: areas(serde_json::json!({ "Areas": [] })),
+            devices: devices(serde_json::json!({ "Devices": [] })),
+            zones: zones(serde_json::json!({ "Zones": [] })),
+            occupancy_groups: groups(serde_json::json!({
+                "OccupancyGroups": [{ "href": "/occupancygroup/1" }]
+            })),
+        });
+        for (status, occupied) in [
+            ("Occupied", true),
+            ("Unknown", false),
+            ("Unavailable", false),
+        ] {
+            let effects = reducer.reduce(LutronInput::OccupancyStatusBody {
+                body: Some(serde_json::json!({"OccupancyGroupStatus": {
+                    "OccupancyGroup": {"href": "/occupancygroup/1"}, "OccupancyStatus": status
+                }})),
+            });
+            assert_eq!(
+                effects,
+                vec![LutronEffect::EmitFact {
+                    path: "/lutron/occupancy/1".to_string(),
+                    fact: LutronFact::Occupancy(OccupancyState { occupied }),
+                }]
+            );
+        }
+    }
+
+    #[test]
     fn a_topology_input_is_a_full_snapshot() {
         let mut reducer = dimmer_state();
         assert_eq!(
@@ -1571,6 +1617,9 @@ mod tests {
             occupancy_groups: groups(serde_json::json!({ "OccupancyGroups": [] })),
         });
         assert_eq!(mounted_paths(&effects), vec!["/lutron/zone/1".to_string()]);
+        assert!(effects.contains(&LutronEffect::UnmountThing {
+            path: "/lutron/zone/2".to_string(),
+        }));
         assert_eq!(reducer.state().mounted_zone_count(), 1);
         assert_eq!(reducer.state().zone_id_for_path("/lutron/zone/2"), None);
         assert_eq!(reducer.state().zone_kind("2"), None);

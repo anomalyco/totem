@@ -382,6 +382,13 @@ fn schema_name(schema: LutronSchema) -> SchemaName {
 fn perform_mounts(rt: &AdapterRuntime, reducer: &mut LutronReducer, effects: Vec<LutronEffect>) {
     for effect in effects {
         match effect {
+            LutronEffect::UnmountThing { path } => {
+                if let Some(thing) = rt.thing(&path) {
+                    if let Err(err) = rt.ctx().unmount_owned(thing.path()) {
+                        tracing::warn!(%path, error = %err, "could not unmount a removed Lutron device");
+                    }
+                }
+            }
             LutronEffect::MountThing {
                 path,
                 emitted,
@@ -391,9 +398,8 @@ fn perform_mounts(rt: &AdapterRuntime, reducer: &mut LutronReducer, effects: Vec
                     emitted.into_iter().map(schema_name).collect();
                 let accepted_schemas: Vec<SchemaName> =
                     accepted.into_iter().map(schema_name).collect();
-                if rt.thing(&path).is_some() {
-                    continue;
-                }
+                // The runtime caches the previous Thing even after a core unmount.
+                // Its idempotent mount also restores a returning path.
                 if let Err(err) = rt.mount_thing(&path, emitted_schemas, accepted_schemas) {
                     tracing::warn!(
                         path = %path,
@@ -601,5 +607,74 @@ async fn run_notification_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wrath_adapter_sdk::wrath_core::Path;
+
+    #[tokio::test]
+    async fn reconnect_removes_missing_things_and_can_mount_them_again() {
+        let harness = wrath_adapter_sdk::TestHarness::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let app = AdapterApp::builder("test", "/test")
+            .unwrap()
+            .emit_typed_schema::<SwitchState>()
+            .emit_typed_schema::<BrightnessState>()
+            .emit_typed_schema::<OccupancyState>()
+            .on_init(move |rt| {
+                tx.try_send(rt).unwrap();
+                async { Ok(()) }
+            })
+            .build()
+            .unwrap();
+        harness.mount_app(Arc::new(app)).await.unwrap();
+        let rt = rx.recv().await.unwrap();
+        let mut reducer = LutronReducer::new("/test", false);
+        let mut sync = |complete: bool| {
+            let mut zones: ZonesBody = serde_json::from_str(
+                r#"{"Zones":[{"href":"/zone/1","ControlType":"Dimmed"},{"href":"/zone/2","ControlType":"Switched"}]}"#,
+            ).unwrap();
+            let mut occupancy_groups: OccupancyGroupsBody =
+                serde_json::from_str(r#"{"OccupancyGroups":[{"href":"/occupancygroup/1"}]}"#)
+                    .unwrap();
+            if !complete {
+                zones.zones.pop();
+                occupancy_groups.occupancy_groups.clear();
+            }
+            let effects = reducer.reduce(LutronInput::Topology {
+                areas: AreasBody::default(),
+                devices: DevicesBody::default(),
+                zones,
+                occupancy_groups,
+            });
+            perform_mounts(&rt, &mut reducer, effects);
+        };
+        let resolve = |path| harness.bus().paths().resolve(&Path::new(path).unwrap());
+        sync(true);
+        let kept = resolve("/test/zone/1").unwrap();
+        let removed = resolve("/test/occupancy/1").unwrap();
+        rt.thing("/test/occupancy/1")
+            .unwrap()
+            .emit_typed(&OccupancyState { occupied: true })
+            .unwrap();
+        assert!(resolve("/test/zone/2").is_some());
+        sync(false);
+        assert_eq!(resolve("/test/zone/1"), Some(kept));
+        assert!(resolve("/test/zone/2").is_none());
+        assert!(resolve("/test/occupancy/1").is_none());
+        assert!(harness
+            .bus()
+            .retained_event(removed, &schemas::occupancy())
+            .is_none());
+        sync(true);
+        assert!(resolve("/test/zone/2").is_some());
+        assert_eq!(
+            resolve("/test/occupancy/1"),
+            Some(rt.thing("/test/occupancy/1").unwrap().id())
+        );
+        harness.shutdown();
     }
 }

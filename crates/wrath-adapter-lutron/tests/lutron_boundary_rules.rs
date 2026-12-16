@@ -1488,6 +1488,14 @@ fn adversarial_inputs_never_panic() {
             },
             LutronEffect::EmitFact {
                 path: "/lutron/area_alpha/area_alpha_occupancy".to_string(),
+                fact: LutronFact::Occupancy(OccupancyState { occupied: false }),
+            },
+            LutronEffect::EmitFact {
+                path: "/lutron/area_alpha/area_alpha_occupancy".to_string(),
+                fact: LutronFact::Occupancy(OccupancyState { occupied: false }),
+            },
+            LutronEffect::EmitFact {
+                path: "/lutron/area_alpha/area_alpha_occupancy".to_string(),
                 fact: LutronFact::Occupancy(OccupancyState { occupied: true }),
             },
         ]
