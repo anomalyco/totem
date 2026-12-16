@@ -174,25 +174,36 @@ impl OAuthRefresher for CountingRefresher {
 }
 
 #[tokio::test]
-async fn early_oauth_401_retries_reads_once_and_invalidates_every_rejected_token() {
+async fn early_oauth_401_retries_once_and_invalidates_every_rejected_token() {
     for (method, always_refuse, expected_status, attempts) in [
         ("GET", false, 200, 2),
         ("HEAD", true, 401, 2),
         ("GET", true, 401, 2),
-        ("POST", false, 401, 1),
+        ("POST", false, 200, 2),
+        ("POST", true, 401, 2),
+        ("PUT", false, 200, 2),
+        ("PATCH", false, 200, 2),
+        ("DELETE", false, 200, 2),
+        ("OPTIONS", false, 401, 1),
     ] {
+        let payload = if method == "POST" { r#"{"action":"start"}"# } else { "" };
         let requests = Arc::new(AtomicUsize::new(0));
         let seen = requests.clone();
         let addr = spawn_axum(Router::new().route(
             "/",
-            axum::routing::any(move |headers: HeaderMap| {
-                seen.fetch_add(1, Ordering::SeqCst);
+            axum::routing::any(move |received: axum::http::Method, headers: HeaderMap, body: String| {
+                let attempt = seen.fetch_add(1, Ordering::SeqCst);
                 async move {
-                    if !always_refuse && headers["authorization"] == "Bearer access_rotated_1" {
-                        (StatusCode::OK, "revoked access_rotated_1")
-                    } else {
-                        (StatusCode::UNAUTHORIZED, "unauthorized")
+                    assert_eq!(received, method);
+                    assert_eq!(body, payload);
+                    if attempt == 0 {
+                        assert_eq!(headers["authorization"], "Bearer revoked");
+                        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
                     }
+                    assert_eq!(headers["authorization"], "Bearer access_rotated_1");
+                    let status = if always_refuse { StatusCode::UNAUTHORIZED } else { StatusCode::OK };
+                    let echo = "revoked access_rotated_1";
+                    (status, [("x-echo", echo)], echo).into_response()
                 }
             }),
         ))
@@ -242,15 +253,19 @@ async fn early_oauth_401_retries_reads_once_and_invalidates_every_rejected_token
                     method: method.into(),
                     url: format!("http://{addr}/"),
                     headers: vec![("Authorization".into(), "Bearer secret://access".into())],
-                    body: None,
+                    body: (!payload.is_empty()).then(|| payload.as_bytes().to_vec()),
                     timeout_ms: Some(2000),
                 },
             )
             .await
             .unwrap();
         assert_eq!(response.status, expected_status, "{method}");
-        if expected_status == 200 {
-            assert_eq!(response.body, b"[REDACTED] [REDACTED]");
+        if attempts == 2 {
+            let redacted = "[REDACTED] [REDACTED]";
+            assert!(response.headers.iter().any(|(key, value)| key == "x-echo" && value == redacted));
+            if method != "HEAD" {
+                assert_eq!(response.body, redacted.as_bytes());
+            }
         }
         assert_eq!(requests.load(Ordering::SeqCst), attempts);
         assert_eq!(refresher.calls.load(Ordering::SeqCst), attempts - 1);

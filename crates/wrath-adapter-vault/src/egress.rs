@@ -369,12 +369,14 @@ impl EgressBroker {
         };
         let manifest = manifest.clone().validate_into().map_err(|err| deny(err.into()))?;
         let request = request.parse_headers(options).map_err(deny)?;
-        // A read may retry with a fresh token. Keep the parsed templates,
-        // never the expanded headers, and redact both tokens on the retry.
-        let retry = matches!(request.method.trim(), "GET" | "HEAD").then(|| request.clone());
-        let (response, rejected) = self.execute_attempt(&manifest, request, options, &[]).await?;
-        if let Some(request) = retry.filter(|_| !rejected.is_empty()) {
-            let (response, _) = self.execute_attempt(&manifest, request, options, &rejected).await?;
+        let (response, rejected) = self.execute_attempt(&manifest, &request, options, &[]).await?;
+        // Only a same-origin OAuth rejection permits one replay. Resolve the original
+        // templates again, repeating all egress checks and redacting both tokens.
+        if response.status == StatusCode::UNAUTHORIZED.as_u16()
+            && !rejected.is_empty()
+            && matches!(request.method.trim(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE")
+        {
+            let (response, _) = self.execute_attempt(&manifest, &request, options, &rejected).await?;
             return Ok(response);
         }
         Ok(response)
@@ -383,7 +385,7 @@ impl EgressBroker {
     async fn execute_attempt(
         &self,
         manifest: &ValidatedManifest,
-        request: EgressRequest<HeaderValueSpec>,
+        request: &EgressRequest<HeaderValueSpec>,
         options: &EgressOptions,
         previous: &[SecretValue],
     ) -> Result<(EgressResponse, Vec<SecretValue>), VaultError> {
@@ -402,7 +404,7 @@ impl EgressBroker {
                 return Err(err);
             }
         };
-        let mut current_body = request.body.unwrap_or_default();
+        let mut current_body = request.body.as_deref().unwrap_or_default();
 
         if !manifest_allows_host(&manifest.sandbox, &initial_host) {
             let err = VaultError::ManifestHostDenied {
@@ -498,10 +500,10 @@ impl EgressBroker {
         // 3. Resolve and inject `secret://<name>` header placeholders strictly for initial_host.
         let mut resolved_headers: Vec<(String, String)> = Vec::with_capacity(request.headers.len());
 
-        'headers: for (raw_name, spec) in request.headers {
+        'headers: for (raw_name, spec) in &request.headers {
             let (parts, suffix) = match spec {
                 HeaderValueSpec::Plain(value) => {
-                    resolved_headers.push((raw_name, value));
+                    resolved_headers.push((raw_name.clone(), value.clone()));
                     continue;
                 }
                 HeaderValueSpec::SecretTemplate { parts, suffix } => (parts, suffix),
@@ -509,25 +511,25 @@ impl EgressBroker {
             let mut expanded = String::new();
             let mut header_secrets = Vec::new();
             for (prefix, SecretHandle(secret_name)) in parts {
-                expanded.push_str(&prefix);
+                expanded.push_str(prefix);
                 let entry = match self
-                    .resolve_injectable_secret(manifest, &secret_name, &initial_host, options)
+                    .resolve_injectable_secret(manifest, secret_name, &initial_host, options)
                     .await
                 {
                     Ok(Some(entry)) => entry,
                     // Unset and optional: the header is removed.
                     Ok(None) => continue 'headers,
-                    Err(err) => return Err(deny(err, Some(&secret_name))),
+                    Err(err) => return Err(deny(err, Some(secret_name))),
                 };
                 let secret_str = entry.value.as_str()?;
                 expanded.push_str(secret_str);
                 header_secrets.push(entry);
             }
-            expanded.push_str(&suffix);
+            expanded.push_str(suffix);
             injected_secrets.extend(header_secrets);
             sent_as_is = true;
             injected_header_names.insert(raw_name.to_ascii_lowercase());
-            resolved_headers.push((raw_name, expanded));
+            resolved_headers.push((raw_name.clone(), expanded));
         }
 
         // 4. Host-owned auth: the secret is read here and never handed to the adapter.
@@ -908,7 +910,7 @@ impl EgressBroker {
         current_url: &mut Url,
         current_method: &mut Method,
         headers: &mut Vec<(String, String)>,
-        body: &mut Vec<u8>,
+        body: &mut &[u8],
         injected_header_names: &HashSet<String>,
     ) -> Result<EgressResponse, TransportError> {
         for redirect_hop in 0..=self.config.max_redirects {
@@ -946,7 +948,7 @@ impl EgressBroker {
                             && *current_method == Method::POST)
                     {
                         *current_method = Method::GET;
-                        body.clear();
+                        *body = &[];
                     }
 
                     *current_url = next_url;
