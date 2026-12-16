@@ -543,9 +543,20 @@ impl Shared {
         self.state.lock().polled
     }
 
-    fn command_response(&self, key: &ThingKey) -> Option<serde_json::Value> {
-        let guard = self.state.lock();
-        self.codec.command_response(&guard, key)
+    fn command_response(&self, key: &ThingKey) -> SdkResult<HandlerResponse> {
+        let payload = self
+            .codec
+            .command_response(&self.state.lock(), key)
+            .ok_or_else(|| {
+                SdkError::handler(
+                    "unknown_thing",
+                    "no current thermostat state for this request",
+                )
+            })?;
+        Ok(HandlerResponse::with_schema(
+            schema_name(THERMOSTAT_SCHEMA_TAG)?,
+            payload,
+        ))
     }
 
     fn bus_path(&self, key: &ThingKey) -> String {
@@ -785,10 +796,9 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
         }
     }
     if plans.is_empty() {
-        return Err(SdkError::handler(
-            "no_command",
-            "the codec produced no command for this request",
-        ));
+        // A display preference needs no cloud write and must not supersede
+        // a command already in flight or advance the event timestamp fence.
+        return shared.command_response(&key);
     }
 
     let sent_at_ms = unix_millis_now();
@@ -840,16 +850,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
         });
     }
 
-    let payload = shared.command_response(&key).ok_or_else(|| {
-        SdkError::handler(
-            "unknown_thing",
-            "the thermostat disappeared while the command was in flight",
-        )
-    })?;
-    Ok(HandlerResponse::with_schema(
-        schema_name(THERMOSTAT_SCHEMA_TAG)?,
-        payload,
-    ))
+    shared.command_response(&key)
 }
 
 /// This host's clock, as Unix milliseconds.

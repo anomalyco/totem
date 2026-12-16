@@ -42,6 +42,7 @@ use std::fmt;
 
 use serde_json::{json, Map, Value};
 use wrath_adapter_sdk::pure::{AlgebraError, SchemaTag, ThingKey};
+use wrath_adapter_sdk::schemas::traits::thermostat_fields as thermostat;
 
 use crate::pubsub;
 use crate::sdm::{
@@ -624,7 +625,8 @@ impl NestCodec {
         (next, effects)
     }
 
-    /// Plans one thermostat command without touching state.
+    /// Plans one thermostat command without touching state. A valid display unit
+    /// preference alone needs no SDM command and returns an empty plan.
     ///
     /// # Errors
     ///
@@ -652,10 +654,20 @@ impl NestCodec {
             .as_object()
             .ok_or(NestError::InvalidCommand("payload_must_be_an_object"))?;
 
+        if let Some(units) = object.get("display_units") {
+            if !matches!(units.as_str(), Some("celsius" | "fahrenheit")) {
+                return Err(NestError::InvalidCommand("invalid_display_units"));
+            }
+            if object.len() == 1 {
+                return Ok(Vec::new());
+            }
+        }
+
         let mode = optional_mode(object)?;
-        let target = optional_celsius(object, "target_celsius")?;
-        let heat = optional_celsius(object, "heat_celsius")?;
-        let cool = optional_celsius(object, "cool_celsius")?;
+        let effective = mode.or(slot.thermostat.mode);
+        let target = optional_celsius(object, thermostat::TARGET_C)?.map(round_celsius);
+        let heat = setpoint(object, thermostat::HEAT_SETPOINT_C, "heat_celsius")?;
+        let cool = setpoint(object, thermostat::COOL_SETPOINT_C, "cool_celsius")?;
         let eco = optional_bool(object, "eco")?;
         let fan_seconds = optional_fan_seconds(object)?;
 
@@ -668,7 +680,6 @@ impl NestCodec {
             commands.push(SdmCommand::SetMode(mode));
         }
         if let Some(target) = target {
-            let effective = mode.or(slot.thermostat.mode);
             match effective {
                 Some(ThermostatMode::Heat) => commands.push(SdmCommand::SetHeat(target)),
                 Some(ThermostatMode::Cool) => commands.push(SdmCommand::SetCool(target)),
@@ -681,16 +692,23 @@ impl NestCodec {
                 None => return Err(NestError::InvalidCommand("mode_unknown_for_target")),
             }
         }
+        let auto = effective == Some(ThermostatMode::HeatCool);
         match (heat, cool) {
-            (Some(heat), Some(cool)) => {
+            (None, None) => {}
+            (Some(heat), None) if !auto => commands.push(SdmCommand::SetHeat(heat)),
+            (None, Some(cool)) if !auto => commands.push(SdmCommand::SetCool(cool)),
+            _ => {
+                // SDM requires both endpoints in HEATCOOL, even when HomeKit
+                // changes just one threshold. Check the pair at wire precision.
+                let missing = NestError::InvalidCommand("range_requires_heat_and_cool");
+                let heat = heat.or(slot.thermostat.heat_celsius.map(round_celsius));
+                let cool = cool.or(slot.thermostat.cool_celsius.map(round_celsius));
+                let (heat, cool) = heat.zip(cool).ok_or(missing)?;
                 if heat >= cool {
                     return Err(NestError::InvalidCommand("heat_must_be_below_cool"));
                 }
                 commands.push(SdmCommand::SetRange { heat, cool });
             }
-            (Some(heat), None) => commands.push(SdmCommand::SetHeat(heat)),
-            (None, Some(cool)) => commands.push(SdmCommand::SetCool(cool)),
-            (None, None) => {}
         }
         if let Some(eco) = eco {
             commands.push(SdmCommand::SetEco(if eco {
@@ -1294,7 +1312,21 @@ fn optional_celsius(object: &Map<String, Value>, name: &str) -> Result<Option<f6
     if !(MIN_SETPOINT_CELSIUS..=MAX_SETPOINT_CELSIUS).contains(&number) {
         return Err(NestError::InvalidCommand("setpoint_out_of_range"));
     }
-    Ok(Some(round_celsius(number)))
+    Ok(Some(number))
+}
+
+fn setpoint(
+    object: &Map<String, Value>,
+    canonical: &str,
+    alias: &str,
+) -> Result<Option<f64>, NestError> {
+    let primary = optional_celsius(object, canonical)?;
+    let legacy = optional_celsius(object, alias)?;
+    // Compare before rounding so distinct inputs cannot silently agree on the wire.
+    if primary.zip(legacy).is_some_and(|(a, b)| a != b) {
+        return Err(NestError::InvalidCommand("conflicting_setpoint"));
+    }
+    Ok(primary.or(legacy).map(round_celsius))
 }
 
 fn optional_mode(object: &Map<String, Value>) -> Result<Option<ThermostatMode>, NestError> {
@@ -1541,12 +1573,7 @@ mod tests {
 
     #[test]
     fn a_command_plans_every_requested_field() {
-        let (state, _) = codec().reduce(
-            &NestState::default(),
-            NestInput::Devices {
-                body: thermostat_document(),
-            },
-        );
+        let state = thermostat_state();
         let plans = codec()
             .plan_command(
                 &state,
@@ -1591,12 +1618,7 @@ mod tests {
 
     #[test]
     fn a_target_setpoint_follows_the_current_mode() {
-        let (state, _) = codec().reduce(
-            &NestState::default(),
-            NestInput::Devices {
-                body: thermostat_document(),
-            },
-        );
+        let state = thermostat_state();
         let plans = codec()
             .plan_command(
                 &state,
@@ -1616,14 +1638,122 @@ mod tests {
         assert_eq!(document["params"]["heatCelsius"], 21.5);
     }
 
+    fn thermostat_state() -> NestState {
+        codec()
+            .reduce(
+                &NestState::default(),
+                NestInput::Devices {
+                    body: thermostat_document(),
+                },
+            )
+            .0
+    }
+
+    fn commands(state: &NestState, payload: Value) -> Result<Vec<SdmCommand>, NestError> {
+        let plans = codec().plan_command(
+            state,
+            &key("thermostat/0"),
+            &tag(THERMOSTAT_SCHEMA_TAG),
+            &payload,
+        )?;
+        Ok(plans.into_iter().map(|plan| plan.command).collect())
+    }
+
+    #[test]
+    fn canonical_setpoints_accept_matching_aliases_and_reject_conflicts_before_rounding() {
+        let mut state = thermostat_state();
+        for (mode, canonical, alias, command) in [
+            (
+                ThermostatMode::Heat,
+                "heat_setpoint_celsius",
+                "heat_celsius",
+                SdmCommand::SetHeat(21.5),
+            ),
+            (
+                ThermostatMode::Cool,
+                "cool_setpoint_celsius",
+                "cool_celsius",
+                SdmCommand::SetCool(21.5),
+            ),
+        ] {
+            state.slots[0].thermostat.mode = Some(mode);
+            for payload in [
+                json!({canonical: 21.5}),
+                json!({alias: 21.5}),
+                json!({canonical: 21.5, alias: 21.5}),
+                json!({canonical: 21.5, "display_units": "celsius"}),
+            ] {
+                assert_eq!(commands(&state, payload), Ok(vec![command]));
+            }
+            assert_eq!(
+                commands(&state, json!({canonical: 21.5, alias: 21.501})),
+                Err(NestError::InvalidCommand("conflicting_setpoint"))
+            );
+            assert_eq!(
+                commands(&state, json!({canonical: 45, alias: 21.5})),
+                Err(NestError::InvalidCommand("setpoint_out_of_range"))
+            );
+        }
+    }
+
+    #[test]
+    fn auto_pairs_a_single_threshold_with_the_other_current_setpoint() {
+        let mut state = thermostat_state();
+        state.slots[0].thermostat.mode = Some(ThermostatMode::HeatCool);
+        assert_eq!(
+            commands(&state, json!({"heat_setpoint_celsius": 19})),
+            Err(NestError::InvalidCommand("range_requires_heat_and_cool"))
+        );
+        state.slots[0].thermostat.cool_celsius = Some(24.);
+        for (payload, heat, cool) in [
+            (json!({"heat_setpoint_celsius": 19}), 19., 24.),
+            (json!({"cool_setpoint_celsius": 25}), 20., 25.),
+            (
+                json!({"heat_setpoint_celsius": 18, "cool_setpoint_celsius": 26}),
+                18.,
+                26.,
+            ),
+        ] {
+            assert_eq!(
+                commands(&state, payload),
+                Ok(vec![SdmCommand::SetRange { heat, cool }])
+            );
+        }
+        assert_eq!(
+            commands(&state, json!({"cool_setpoint_celsius": 20})),
+            Err(NestError::InvalidCommand("heat_must_be_below_cool"))
+        );
+        assert_eq!(
+            commands(&state, json!({"mode": "heat", "heat_setpoint_celsius": 22})),
+            Ok(vec![
+                SdmCommand::SetMode(ThermostatMode::Heat),
+                SdmCommand::SetHeat(22.)
+            ])
+        );
+    }
+
+    #[test]
+    fn only_valid_display_preferences_are_accepted_without_a_command() {
+        let state = thermostat_state();
+        for units in ["celsius", "fahrenheit"] {
+            assert_eq!(
+                commands(&state, json!({"display_units": units})),
+                Ok(vec![])
+            );
+        }
+        assert_eq!(
+            commands(&state, json!({"display_units": "kelvin"})),
+            Err(NestError::InvalidCommand("invalid_display_units"))
+        );
+        assert_eq!(
+            commands(&state, json!({"display_units": "celsius", "unknown": 1})),
+            Err(NestError::NoCommand)
+        );
+    }
+
     #[test]
     fn a_range_requires_heat_below_cool() {
-        let (state, _) = codec().reduce(
-            &NestState::default(),
-            NestInput::Devices {
-                body: thermostat_document(),
-            },
-        );
+        let state = thermostat_state();
         let err = codec()
             .plan_command(
                 &state,
@@ -1637,12 +1767,7 @@ mod tests {
 
     #[test]
     fn out_of_range_setpoints_are_refused() {
-        let (state, _) = codec().reduce(
-            &NestState::default(),
-            NestInput::Devices {
-                body: thermostat_document(),
-            },
-        );
+        let state = thermostat_state();
         for payload in [
             json!({"target_celsius": 100.0}),
             json!({"target_celsius": "21"}),

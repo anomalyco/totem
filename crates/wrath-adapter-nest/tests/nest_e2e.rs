@@ -388,6 +388,18 @@ async fn a_thermostat_polls_and_executes_a_real_command_document() {
         .expect("a humidity fact");
     assert_eq!(humidity.payload["percent"], 44.0);
 
+    let units = harness
+        .request(
+            "/nest/thermostat/0",
+            schemas::thermostat(),
+            json!({"display_units": "fahrenheit"}),
+        )
+        .await
+        .expect("display preference accepted");
+    assert_eq!(units.schema, schemas::thermostat());
+    assert_eq!(units.payload, state.payload);
+    assert!(mock.commands().is_empty());
+
     let response = harness
         .request(
             "/nest/thermostat/0",
