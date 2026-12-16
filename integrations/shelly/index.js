@@ -79,15 +79,20 @@ function decodeState(device, reply) {
   const data = device.data || {};
   const s = v[data.component + ":" + data.id];
   if (!s) return {};
+  const supports = name => spec.profiles[device.profile].includes(name);
   const facts = {};
-  if (s.output !== undefined) facts.switch = { on: s.output };
-  if (s.brightness !== undefined) facts.brightness = { level: s.brightness / 100 };
-  if (s.apower !== undefined) facts.power = { watts: s.apower };
-  if (s.aenergy && s.aenergy.total !== undefined) facts.energy = { kwh: s.aenergy.total / 1000 };
-  if (s.state !== undefined) {
-    facts.cover = s.current_pos === undefined
-      ? { state: s.state }
-      : { state: s.state, position: s.current_pos / 100 };
+  if (supports("switch") && typeof s.output === "boolean") facts.switch = { on: s.output };
+  if (supports("brightness") && Number.isFinite(s.brightness))
+    facts.brightness = { level: Math.max(0, Math.min(100, s.brightness)) / 100 };
+  if (supports("power") && Number.isFinite(s.apower)) facts.power = { watts: s.apower };
+  if (supports("energy") && Number.isFinite(s.aenergy?.total) && s.aenergy.total >= 0)
+    facts.energy = { kwh: s.aenergy.total / 1000 };
+  if (supports("cover")) {
+    const cover = {};
+    if (typeof s.state === "string" && s.state) cover.state = s.state;
+    if (Number.isFinite(s.current_pos) && s.current_pos >= 0 && s.current_pos <= 100)
+      cover.position = s.current_pos / 100;
+    if (Object.keys(cover).length) facts.cover = cover;
   }
   return facts;
 }

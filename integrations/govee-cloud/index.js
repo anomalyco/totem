@@ -19,6 +19,7 @@ export const spec = {
   profiles: {
     plug: ["switch"],
     dimmable: ["switch", "brightness"],
+    tunable: ["switch", "brightness", "color_temp"],
     color: ["switch", "brightness", "color", "color_temp"],
   },
   ranges: { kelvin: [2000, 9000] },
@@ -59,12 +60,10 @@ function decodeState(reply) {
   const kelvin = value("colorTemperatureK");
   const rgb = value("colorRgb");
   const online = value("online");
-  const facts = {};
+  const facts = wrath.lightReadings(level, kelvin);
   if (online === false) facts.availability = { status: "down" };
   if (on !== undefined) facts.switch = { on: on === 1 };
-  if (level !== undefined) facts.brightness = { level: level / 100 };
-  if (kelvin > 0) facts.color_temp = { kelvin };
-  if (!(kelvin > 0) && rgb !== undefined) {
+  if (!facts.color_temp && Number.isInteger(rgb) && rgb >= 0 && rgb <= 0xffffff) {
     const channels = { r: (rgb >> 16) & 255, g: (rgb >> 8) & 255, b: rgb & 255 };
     facts.color = { ...channels, ...wrath.rgbToHs(channels) };
   }
@@ -97,6 +96,7 @@ export async function run(ctx) {
       const caps = d.capabilities || [];
       const can = (instance) => caps.some(cap => cap.instance === instance);
       const profile = can("colorRgb") ? "color"
+        : can("colorTemperatureK") ? "tunable"
         : can("brightness") ? "dimmable"
         : can("powerSwitch") ? "plug" : null;
       if (!profile || !d.device || !d.sku) continue;
@@ -126,7 +126,7 @@ export async function run(ctx) {
     let confirmed = false;
     let offline = false;
     for (const name of Object.keys(facts)) {
-      if (facts[name] === undefined) continue;
+      if (name !== "availability" && !spec.profiles[device.profile].includes(name)) continue;
       if (name === "availability" && facts[name].status === "down") offline = true;
       if (await ctx.bus.emit(device.id, name, facts[name])) confirmed = true;
     }

@@ -85,6 +85,7 @@ async function discoverAll(ctx) {
     }
   }
   for (const [host, name] of names) {
+    if (!name) continue; // Unanswered passive probe, not a configured light.
     found.push({ id: wrath.deviceId(name || host), host, name: name || host, profile: "light", data: {} });
   }
   return found;

@@ -27,7 +27,7 @@ async function receive(ctx) {
 
 async function discoverAll(ctx) {
   const scan = frame("scan", { account_topic: "reserve" });
-  await ctx.udp.broadcast({ bytes: scan });
+  if (ctx.udp.broadcast) await ctx.udp.broadcast({ bytes: scan });
   const names = new Map();
   for (const target of ctx.targets) {
     names.set(target.host, target.name);
@@ -53,16 +53,16 @@ async function poll(device, ctx) {
   await ctx.udp.send({ host: device.host, bytes: frame("devStatus") });
   for (let i = 0; i < 16; i++) {
     const { host, cmd, data } = await receive(ctx);
-    if (host === device.host && cmd === "devStatus" && (data?.onOff === 0 || data?.onOff === 1)) return data;
+    if (host === device.host && cmd === "devStatus" && data && typeof data === "object") return data;
   }
   throw new Error("No status from this light");
 }
 
 function decode(device, state) {
-  const facts = { switch: { on: state.onOff === 1 } };
-  if (state.brightness !== undefined) facts.brightness = { level: state.brightness / 100 };
-  if (state.colorTemInKelvin > 0) facts.color_temp = { kelvin: state.colorTemInKelvin };
-  else if (state.color) facts.color = wrath.rgbToHs(state.color);
+  const facts = wrath.lightReadings(state.brightness, state.colorTemInKelvin, state.color);
+  if (facts.color_temp) delete facts.color;
+  if (state.onOff === 0 || state.onOff === 1) facts.switch = { on: state.onOff === 1 };
+  if (!Object.keys(facts).length) throw Error("No valid light readings");
   return facts;
 }
 

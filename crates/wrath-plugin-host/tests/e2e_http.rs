@@ -603,6 +603,32 @@ async fn script_polling_lock_uses_digest_and_confirms_after_two_requests() {
     harness.shutdown();
 }
 #[tokio::test]
+async fn empty_authoritative_discovery_removes_only_the_reporting_hosts_devices() {
+    hub::run_script("lanHttp:{}", r#"
+        let time = 0, calls = 0;
+        const removed = [];
+        const runPolls = wrath.definePollingIntegration({
+            authoritative: true,
+            discover: async (_, t) => time && t.host === "one" ? [] : [{id:t.host, profile:"lamp"}],
+            poll: async () => true,
+            decode: () => ({switch:{on:true}}),
+        });
+        const bus = {
+            ...ctx.bus,
+            unmount: async id => { await ctx.bus.unmount(id); removed.push(id); },
+            nextCommand: async () => {
+                if (++calls === 1) { time = 300000; return null; }
+                throw Error("finished");
+            },
+        };
+        try {
+            await runPolls({...ctx, bus, targets:[{host:"one"},{host:"two"}], clock:{now:()=>time}});
+        } catch (failure) { check(failure.message === "finished"); }
+        check(removed.length === 1 && removed[0] === "one");
+    "#, Arc::default()).await;
+}
+
+#[tokio::test]
 async fn script_crypto_kv_and_fact_validation() {
     let store = Arc::new(MemoryKv::new());
     hub::run_script("lanHttp:{}",r#"

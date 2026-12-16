@@ -69,6 +69,20 @@ const wrath = (() => {
         };
     }
 
+    // Treat each reading independently. Zero kelvin means RGB mode.
+    function lightReadings(percent, kelvin, rgb) {
+        const facts = {};
+        if (Number.isFinite(percent)) facts.brightness = { level: Math.max(0, Math.min(100, percent)) / 100 };
+        if (Number.isFinite(kelvin) && kelvin > 0) {
+            facts.color_temp = { kelvin: Math.max(1000, Math.min(20000, Math.round(kelvin))) };
+        }
+        if (rgb && [rgb.r, rgb.g, rgb.b].every(Number.isFinite)) {
+            const byte = n => Math.max(0, Math.min(255, n));
+            facts.color = rgbToHs(byte(rgb.r), byte(rgb.g), byte(rgb.b));
+        }
+        return facts;
+    }
+
     function hsToRgb(hue, saturation) {
         if (typeof hue === "object") {
             saturation = hue.saturation;
@@ -205,13 +219,24 @@ const wrath = (() => {
             }
 
             async function add(target, fingerprint) {
-                const found = discoverAll ? await discoverAll(ctx) : await discover(ctx, target);
-                if (options.authoritative && found.length) {
+                let found;
+                if (discoverAll && target.host) {
+                    // Scope a passive probe to the advertised endpoint. A delayed
+                    // reply from another host must not inherit this fingerprint.
+                    const configured = ctx.targets.find(t => t.host === target.host);
+                    const probe = { ...ctx, targets: [configured ?? { host: target.host }] };
+                    if (ctx.udp) probe.udp = { ...ctx.udp, broadcast: undefined };
+                    found = (await discoverAll(probe, target)).filter(d => d.host === target.host);
+                } else {
+                    found = discoverAll ? await discoverAll(ctx) : await discover(ctx, target);
+                }
+                if (options.authoritative) {
                     const live = new Set(found.map(record => record.id));
                     for (const [id, old] of devices) {
                         if (old.host === target.host && !live.has(id)) {
                             await ctx.bus.unmount(id);
                             devices.delete(id);
+                            sources.delete(id);
                             retries.delete(id);
                         }
                     }
@@ -239,7 +264,13 @@ const wrath = (() => {
                     return;
                 }
                 const address = payload.addresses?.find(ip => !ip.includes(":"));
-                await add({ ...payload, host: address ?? payload.host }, payload.fingerprint);
+                const host = address ?? payload.host;
+                if (!host) return;
+                try {
+                    await add({ ...payload, host }, payload.fingerprint);
+                } catch {
+                    // A stale or unreachable sighting must not stop polling other devices.
+                }
             }
 
             async function command(cmd) {
@@ -315,6 +346,7 @@ const wrath = (() => {
         deviceId,
         cameraId,
         rgbToHs,
+        lightReadings,
         hsToRgb,
         kelvinToMireds,
     });

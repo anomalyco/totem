@@ -33,16 +33,17 @@ function profileFor(module) {
   return "color";
 }
 
-function decodeState(r) {
-  const facts = { switch: { on: r.state === true } };
-  if (r.dimming !== undefined) facts.brightness = { level: r.dimming / 100 };
-  if (r.temp > 0) facts.color_temp = { kelvin: r.temp };
-  if (r.r !== undefined) {
-    const hs = wrath.rgbToHs(r.r, r.g, r.b);
-    facts.color = {
-      hue: Math.round(hs.hue * 10) / 10,
-      saturation: Math.round(hs.saturation * 1000) / 1000,
-    };
+function decodeState(device, r) {
+  const supported = spec.profiles[device.profile];
+  const facts = wrath.lightReadings(
+    supported.includes("brightness") ? (r.state === false ? 0 : r.dimming) : undefined,
+    supported.includes("color_temp") ? r.temp : undefined,
+    supported.includes("color") ? r : undefined,
+  );
+  if (typeof r.state === "boolean") facts.switch = { on: r.state };
+  if (facts.color) {
+    facts.color.hue = Math.round(facts.color.hue * 10) / 10;
+    facts.color.saturation = Math.round(facts.color.saturation * 1000) / 1000;
   }
   return facts;
 }
@@ -52,7 +53,7 @@ function encodeCommand(cmd) {
   const p = cmd.payload || {};
   const params = {
     switch: () => ({ state: p.on }),
-    brightness: () => ({ state: true, dimming: Math.min(100, Math.max(10, Math.round(p.level * 100))) }),
+    brightness: () => p.level <= 0 ? { state: false } : ({ state: true, dimming: Math.min(100, Math.max(10, Math.round(p.level * 100))) }),
     color_temp: () => ({ state: true, temp: p.kelvin }),
     color: () => ({ state: true, ...(p.r !== undefined ? { r: p.r, g: p.g, b: p.b } : wrath.hsToRgb(p.hue, p.saturation ?? 1)) }),
   }[cmd.trait];
@@ -69,7 +70,7 @@ export const run = wrath.definePollingIntegration({
     const r = decode(reply).result;
     if (!r?.mac || !r.moduleName) return [];
     const profile = profileFor(r.moduleName);
-    const named = ctx.targets.find(t => t.host === reply.host && t.name !== t.host);
+    const named = ctx.targets.find(t => t.host === reply.host && t.name && t.name !== t.host);
     const id = named ? named.name : (profile === "plug" ? "plug-" : "light-") + r.mac;
     return [{ id, profile }];
   }),
@@ -77,7 +78,7 @@ export const run = wrath.definePollingIntegration({
     const message = decode(reply);
     return message?.method === "getPilot" && message.result ? message.result : null;
   }),
-  decode: (device, result) => decodeState(result),
+  decode: decodeState,
   actuate: async (ctx, device, cmd) => {
     const request = encodeCommand(cmd);
     if (!request) throw new Error("unsupported command");

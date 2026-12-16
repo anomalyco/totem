@@ -3876,6 +3876,138 @@ async fn declared_media_players_stay_mounted_when_the_first_snapshot_fails() {
 }
 
 #[tokio::test]
+async fn wiz_bounds_light_readings_and_confirms_the_wire_level() {
+    let source = script_source("wiz")
+        + r#"
+        let state = true, dimming = 150, pending;
+        ctx.udp.broadcast = async () => { pending = { result: { mac: "abc", moduleName: "RGB" } }; };
+        ctx.udp.send = async ({ bytes }) => {
+            const cmd = JSON.parse(bytes);
+            if (cmd.method === "setPilot") {
+                state = cmd.params.state;
+                if (state) dimming = cmd.params.dimming;
+                else if ("dimming" in cmd.params) throw Error("expected off");
+            } else if (cmd.method === "getPilot") {
+                pending = { method:"getPilot", result:{ state, dimming, temp:25000, r:500, g:-1, b:0 } };
+            }
+        };
+        ctx.udp.recv = async () => {
+            if (!pending) throw Error("timeout");
+            const bytes = new TextEncoder().encode(JSON.stringify(pending));
+            pending = null;
+            return { host:"127.0.0.1", bytes };
+        };
+    "#;
+    let hub = mount_script(&source, vault_broker("wiz", &[]), json!({})).await;
+    let path = "/wiz/light-abc";
+    assert_eq!(first_fact(&hub, path, "switch@1").await["on"], true);
+    assert_eq!(first_fact(&hub, path, "brightness@1").await["level"], 1);
+    assert_eq!(
+        first_fact(&hub, path, "color_temp@1").await["kelvin"],
+        20000
+    );
+    assert_eq!(
+        first_fact(&hub, path, "color@1").await,
+        json!({"hue":0,"saturation":1})
+    );
+    for (level, expected) in [(0.01, json!(0.1)), (0.0, json!(0))] {
+        let reply = hub
+            .request(path, hub::schema("brightness@1"), json!({"level":level}))
+            .await
+            .unwrap();
+        assert_eq!(reply.payload, json!({"level":expected}));
+    }
+    assert_eq!(first_fact(&hub, path, "switch@1").await["on"], false);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn shelly_skips_invalid_components_without_losing_valid_measurements() {
+    let hub = mock_api("shelly", &[("GET /rpc/Shelly.GetStatus", json!({
+        "sys":{"mac":"abc"}, "light:0":{"output":1, "brightness":130, "apower":"err", "aenergy":{"total":4200}},
+        "cover:1":{"state":"stopped","current_pos":-1,"apower":1,"aenergy":{"total":-100}},
+        "cover:2":{"state":false,"current_pos":45},
+    }))], json!({"devices":[{"host":"127.0.0.1","name":"Lights"}]})).await;
+    assert_eq!(
+        first_fact(&hub, "/shelly/abc-light0", "brightness@1").await["level"],
+        1
+    );
+    assert_eq!(
+        first_fact(&hub, "/shelly/abc-light0", "energy@1").await["kwh"],
+        4.2
+    );
+    assert_eq!(
+        first_fact(&hub, "/shelly/abc-cover1", "cover@1").await,
+        json!({"state":"stopped"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/shelly/abc-cover2", "cover@1").await,
+        json!({"position":0.45})
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn govee_probes_the_sighted_host_without_broadcast_and_bounds_each_reading() {
+    let source = script_source("govee")
+        + r#"
+        let pending, seen = false, on = 0;
+        const next = ctx.bus.nextCommand;
+        ctx.bus.nextCommand = async wait => {
+            if (seen) return next(wait);
+            seen = true;
+            return {schema:"discovery.found@1", payload:{fingerprint:"device",addresses:["::1","127.0.0.1"]}};
+        };
+        ctx.udp.broadcast = async () => { throw Error("blocked"); };
+        ctx.udp.send = async ({host, bytes}) => {
+            if (host !== "127.0.0.1") throw Error("wrong target");
+            const {cmd,data} = JSON.parse(bytes).msg;
+            if (cmd === "turn") { on = data.value; return; }
+            pending = {msg:{cmd,data:cmd === "scan" ? {device:"abc",sku:"lamp"} :
+                {onOff:on, brightness:150, colorTemInKelvin:on ? 24000 : 0, color:{r:-1,g:300,b:0}}}};
+        };
+        ctx.udp.recv = async () => {
+            if (!pending) throw Error("timeout");
+            const bytes = new TextEncoder().encode(JSON.stringify(pending));
+            pending = null;
+            return {host:"127.0.0.1", bytes};
+        };
+    "#;
+    let hub = mount_script(&source, vault_broker("govee", &[]), json!({})).await;
+    let path = "/govee/lamp-abc";
+    assert_eq!(first_fact(&hub, path, "brightness@1").await["level"], 1);
+    assert_eq!(
+        first_fact(&hub, path, "color@1").await,
+        json!({"hue":120,"saturation":1})
+    );
+    let answer = hub
+        .request(path, hub::schema("switch@1"), json!({"on":true}))
+        .await
+        .unwrap();
+    assert_eq!(answer.payload["on"], true);
+    assert_eq!(
+        first_fact(&hub, path, "color_temp@1").await["kelvin"],
+        20000
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn govee_cloud_mounts_tunable_white_without_rgb() {
+    let hub = mock_api("govee-cloud", &[
+        ("GET /router/api/v1/user/devices", json!({"data":[{"device":"lamp","sku":"light",
+            "capabilities":[{"instance":"brightness"},{"instance":"colorTemperatureK"}]}]})),
+        ("POST /router/api/v1/device/state", json!({"payload":{"capabilities":[
+            {"instance":"brightness","state":{"value":50}},{"instance":"colorTemperatureK","state":{"value":3000}}]}})),
+    ], json!({})).await;
+    assert_eq!(
+        first_fact(&hub, "/govee-cloud/lamp", "color_temp@1").await["kelvin"],
+        3000
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
 async fn notification_paths_are_stable_and_keep_the_display_name() {
     let long = "a".repeat(200);
     let names = [format!("{long} !"), format!("{long} ?")];
