@@ -617,7 +617,7 @@ impl TypedSchema for Availability {
 fn bounded_reason(reason: &str) -> String {
     let mut out = String::with_capacity(reason.len().min(MAX_AVAILABILITY_REASON_LEN));
     for ch in reason.chars() {
-        if out.len() >= MAX_AVAILABILITY_REASON_LEN {
+        if out.len() + ch.len_utf8() > MAX_AVAILABILITY_REASON_LEN {
             break;
         }
         out.push(if ch.is_control() { ' ' } else { ch });
@@ -1341,6 +1341,10 @@ mod tests {
             down.reason.as_deref(),
             Some("the camera did not answer the poll")
         );
+
+        let unicode = Availability::down(format!("{}🌐", "x".repeat(199)));
+        unicode.validate().unwrap();
+        assert_eq!(unicode.reason.unwrap().len(), 199);
 
         let long = Availability::down("x".repeat(MAX_AVAILABILITY_REASON_LEN + 50));
         long.validate()

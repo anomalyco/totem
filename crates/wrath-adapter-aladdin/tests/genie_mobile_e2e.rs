@@ -534,7 +534,7 @@ async fn mobile_integer_status_and_fault_reach_cover_state() {
             ),
         }
         assert!(
-            fact.payload.get("obstruction").is_none(),
+            fact.payload.get("obstructed").is_none(),
             "a zero fault code is not an obstruction: {}",
             fact.payload
         );
@@ -569,7 +569,7 @@ async fn mobile_integer_status_and_fault_reach_cover_state() {
             .await
             .unwrap_or_else(|err| panic!("no cover fact for fault {fault}: {err}"));
         assert!(
-            fact.payload.get("obstruction").is_none(),
+            fact.payload.get("obstructed").is_none(),
             "fault {fault} is not an obstruction: {}",
             fact.payload
         );
@@ -693,7 +693,7 @@ async fn an_obstruction_aborts_the_command_and_surfaces_an_error() {
         .next_fact_matching(DOOR_PATH, schemas::cover(), Duration::from_millis(200))
         .await
     {
-        if fact.payload["obstruction"] == serde_json::Value::Bool(true) {
+        if fact.payload["obstructed"] == serde_json::Value::Bool(true) {
             saw_obstruction = true;
         }
     }
@@ -740,7 +740,7 @@ async fn a_fault_code_aborts_the_command_as_a_device_fault_not_an_obstruction() 
         .await
     {
         assert!(
-            fact.payload.get("obstruction").is_none(),
+            fact.payload.get("obstructed").is_none(),
             "a fault code must never be reported as an obstruction: {}",
             fact.payload
         );

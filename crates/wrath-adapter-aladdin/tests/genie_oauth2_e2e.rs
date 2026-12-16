@@ -1366,7 +1366,7 @@ async fn a_door_that_stops_part_way_fails_with_closed_timeout_and_no_position() 
                 fact.payload
             );
             assert_eq!(fact.payload["fault"], "closed_timeout");
-            assert!(fact.payload.get("obstruction").is_none());
+            assert!(fact.payload.get("obstructed").is_none());
         }
     }
     assert!(saw_stopped, "the stopped state must be visible as a fact");

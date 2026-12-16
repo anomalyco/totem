@@ -134,7 +134,7 @@ fn partner_timeout_words_decode_to_a_stopped_door_with_no_position() {
             "{door} names the stop in its fault: {cover}"
         );
         assert!(
-            cover.get("obstruction").is_none(),
+            cover.get("obstructed").is_none(),
             "{door} a timeout is not an obstruction: {cover}"
         );
         assert_eq!(cover["link_status"], "connected");
@@ -156,7 +156,7 @@ fn mobile_timeout_statuses_decode_to_a_stopped_door_with_no_position() {
         assert_eq!(cover["state"], word, "{door}: {cover}");
         assert!(cover.get("position").is_none(), "{door}: {cover}");
         assert_eq!(cover["fault"], word, "{door}: {cover}");
-        assert!(cover.get("obstruction").is_none(), "{door}: {cover}");
+        assert!(cover.get("obstructed").is_none(), "{door}: {cover}");
     }
 }
 
@@ -253,7 +253,7 @@ fn a_mobile_fault_code_is_a_device_fault_and_never_an_obstruction() {
 
     let faulted = state_of(&seen, "doors/m-52f0-1");
     assert!(
-        faulted.get("obstruction").is_none(),
+        faulted.get("obstructed").is_none(),
         "a fault code alone does not say something is in the doorway: {faulted}"
     );
     assert_eq!(faulted["fault"], "device reported fault code 7");
@@ -278,7 +278,7 @@ fn a_mobile_fault_code_is_a_device_fault_and_never_an_obstruction() {
         message.contains("fault code 7"),
         "the code is preserved: {message}"
     );
-    assert!(upserts(&deltas)[0].1.get("obstruction").is_none());
+    assert!(upserts(&deltas)[0].1.get("obstructed").is_none());
 }
 
 #[test]
@@ -289,7 +289,7 @@ fn an_explicit_obstruction_signal_is_an_obstruction() {
         .expect("decodes");
     let seen = upserts(&deltas);
     let blocked = state_of(&seen, "doors/m-52f0-2");
-    assert_eq!(blocked["obstruction"], true, "{blocked}");
+    assert_eq!(blocked["obstructed"], true, "{blocked}");
     assert!(blocked.get("fault").is_none(), "{blocked}");
 
     let step = codec
@@ -312,7 +312,7 @@ fn an_explicit_obstruction_signal_is_an_obstruction() {
         seen.into_iter()
             .filter(|(door, _)| door != "doors/m-52f0-2"),
     ) {
-        assert!(cover.get("obstruction").is_none(), "{door}: {cover}");
+        assert!(cover.get("obstructed").is_none(), "{door}: {cover}");
     }
 }
 

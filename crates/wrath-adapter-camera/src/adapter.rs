@@ -1601,7 +1601,7 @@ fn safe_message(err: &CameraError) -> String {
 fn sanitize_message(raw: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len().min(MAX_ERROR_MESSAGE_LEN));
     for ch in raw.chars() {
-        if cleaned.len() >= MAX_ERROR_MESSAGE_LEN {
+        if cleaned.len() + ch.len_utf8() > MAX_ERROR_MESSAGE_LEN {
             break;
         }
         cleaned.push(if ch.is_control() { ' ' } else { ch });
@@ -1619,7 +1619,8 @@ fn sanitize_message(raw: &str) -> String {
         }
     }
 
-    redacted.chars().take(MAX_ERROR_MESSAGE_LEN).collect()
+    redacted.truncate(redacted.floor_char_boundary(MAX_ERROR_MESSAGE_LEN));
+    redacted
 }
 
 /// Returns `true` for a token that could carry a secret and must never be shown.
@@ -1649,6 +1650,17 @@ mod tests {
 
     use crate::mock::MockCameraBackend;
     use wrath_adapter_sdk::wrath_core::{Adapter, SandboxCapability, SecretMode};
+
+    #[test]
+    fn messages_are_byte_bounded_after_redaction() {
+        assert_eq!(
+            sanitize_message(&format!("{}🌐", "x".repeat(199))).len(),
+            199
+        );
+        assert!(
+            sanitize_message(&format!("bearer {}", "é".repeat(100))).len() <= MAX_ERROR_MESSAGE_LEN
+        );
+    }
 
     fn proxy_base() -> Url {
         Url::parse("http://127.0.0.1:8080").expect("the loopback proxy origin parses")

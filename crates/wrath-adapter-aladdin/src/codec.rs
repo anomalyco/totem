@@ -378,7 +378,12 @@ pub struct CoverPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
     /// The device reported something in the door's path.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        rename = "obstructed",
+        alias = "obstruction",
+        skip_serializing_if = "is_false"
+    )]
     pub obstruction: bool,
     /// The device reported a fault; the text names it without quoting vendor internals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2962,7 +2967,7 @@ mod tests {
             VerificationStep::Failed { deltas, code, .. } => {
                 assert_eq!(code, "obstruction");
                 assert_eq!(
-                    upserts(&deltas)[0].1["obstruction"],
+                    upserts(&deltas)[0].1["obstructed"],
                     serde_json::Value::Bool(true),
                     "the obstruction fact is emitted before the failure"
                 );
