@@ -1448,9 +1448,13 @@ async fn start_mock_hue_bridge() -> (String, Arc<AtomicBool>) {
         ))
         .route("/eventstream/clip/v2", get(|headers: HeaderMap| async move {
             if headers.get(HUE_APP_KEY_HEADER).and_then(|v| v.to_str().ok()) != Some(HUE_APP_KEY) {
-                return axum::http::StatusCode::FORBIDDEN;
+                return axum::http::StatusCode::FORBIDDEN.into_response();
             }
-            std::future::pending().await
+            // Discovery waits for the SSE headers. Only the event body stays idle.
+            let events = futures_util::stream::pending::<
+                Result<axum::response::sse::Event, std::convert::Infallible>,
+            >();
+            axum::response::Sse::new(events).into_response()
         }))
         .with_state(renamed.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
