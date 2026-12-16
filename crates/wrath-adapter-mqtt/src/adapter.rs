@@ -136,53 +136,8 @@ enum AvailabilityStatus {
     Down,
 }
 
-struct ActiveBinding {
-    topic_key: String,
-    thing_id: ThingId,
-    path: Path,
-    config: DiscoveryConfig,
-    emitted: Vec<SchemaName>,
-    /// The schemas this Thing takes requests on.
-    accepted: Vec<SchemaName>,
-    /// Latest per-topic availability truth value (`topic -> online`).
-    availability_states: BTreeMap<String, bool>,
-    /// Last computed aggregate availability.
-    aggregate_available: Option<bool>,
-    /// Last known component state fields for multi-topic components (light, cover, climate, fan).
-    cached_state: Map<String, Value>,
-}
-
-struct RetiredMount {
-    emitted: Vec<SchemaName>,
-    accepted: Vec<SchemaName>,
-    unique_id: String,
-    topic_key: String,
-    thing_id: ThingId,
-}
-
-#[derive(Default)]
-struct RegistryState {
-    /// Active bindings keyed by stable `unique_id`.
-    by_unique_id: HashMap<String, ActiveBinding>,
-    /// Discovery topic slot -> `unique_id` (needed for empty-payload unmount!).
-    topic_key_to_unique_id: HashMap<String, String>,
-    /// `ThingId` -> `unique_id` (for routing inbound Wrath requests).
-    thing_id_to_unique_id: HashMap<ThingId, String>,
-    /// MQTT state/availability topic -> list of subscribed `unique_id`s.
-    mqtt_topic_refs: HashMap<String, Vec<String>>,
-    /// Previously mounted paths retained in bounded memory so remounting the same
-    /// `(unique_id, topic_key)` keeps its stable `ThingId`, while a different `unique_id`
-    /// triggers `replace_hardware`.
-    retired_by_path: HashMap<Path, RetiredMount>,
-    retired_order: VecDeque<Path>,
-    /// Multi-entity discovery messages (device discovery, Tasmota) -> the topic keys they
-    /// announced last, so an entity they stop announcing is removed.
-    groups: HashMap<String, BTreeSet<String>>,
-    /// Tasmota devices by MAC, as their last `config` message described them.
-    tasmota_devices: HashMap<String, TasmotaDevice>,
-    /// A Tasmota `sensors` message that arrived before its device's `config`.
-    tasmota_pending_sensors: HashMap<String, Vec<u8>>,
-}
+mod registry;
+use registry::{ActiveBinding, RegistryState};
 
 /// Clean-room MQTT & Home Assistant MQTT Discovery Adapter.
 pub struct MqttAdapter {
@@ -296,17 +251,12 @@ impl MqttAdapter {
 
     /// Returns a snapshot of all currently mounted MQTT Things.
     pub fn mounted_things(&self) -> Vec<MountedThingInfo> {
-        self.registry
-            .read()
-            .by_unique_id
-            .values()
-            .map(info_of)
-            .collect()
+        self.registry.read().mounted().map(info_of).collect()
     }
 
     /// Looks up a currently mounted MQTT Thing by its stable `unique_id`.
     pub fn thing_by_unique_id(&self, unique_id: &str) -> Option<MountedThingInfo> {
-        self.registry.read().by_unique_id.get(unique_id).map(info_of)
+        self.registry.read().active(unique_id).map(info_of)
     }
 
     async fn subscribe_discovery_topics(&self) -> Result<(), CoreError> {
@@ -368,12 +318,12 @@ impl MqttAdapter {
     async fn resubscribe_active_topics(&self) {
         let active_topics: Vec<(String, QoS)> = {
             let reg = self.registry.read();
-            reg.mqtt_topic_refs
+            reg.topics()
                 .iter()
                 .map(|(topic, uids)| {
                     let max_qos = uids
                         .iter()
-                        .filter_map(|uid| reg.by_unique_id.get(uid))
+                        .filter_map(|uid| reg.active(uid))
                         .map(|b| b.config.qos)
                         .max()
                         .unwrap_or(0);
@@ -458,11 +408,7 @@ impl MqttAdapter {
         match topic.kind {
             TasmotaKind::Config => {
                 if payload.is_empty() {
-                    {
-                        let mut reg = self.registry.write();
-                        reg.tasmota_devices.remove(&topic.mac);
-                        reg.tasmota_pending_sensors.remove(&topic.mac);
-                    }
+                    self.registry.write().forget_device(&topic.mac);
                     self.apply_group(ctx, &config_group, Vec::new()).await;
                     self.apply_group(ctx, &sensors_group, Vec::new()).await;
                     return;
@@ -481,16 +427,13 @@ impl MqttAdapter {
                         return;
                     }
                 };
-                let pending = {
-                    let mut reg = self.registry.write();
-                    if !reg.tasmota_devices.contains_key(&topic.mac)
-                        && reg.tasmota_devices.len() >= self.config.max_mounted_things
-                    {
-                        warn!(mac = %topic.mac, "ignoring a Tasmota device: too many devices");
-                        return;
-                    }
-                    reg.tasmota_devices.insert(topic.mac.clone(), device.clone());
-                    reg.tasmota_pending_sensors.remove(&topic.mac)
+                let Ok(pending) = self
+                    .registry
+                    .write()
+                    .configure(device.clone(), self.config.max_mounted_things)
+                else {
+                    warn!(mac = %topic.mac, "ignoring a Tasmota device: too many devices");
+                    return;
                 };
                 let configs = parse_entities(entities);
                 self.apply_group(ctx, &config_group, configs).await;
@@ -500,24 +443,15 @@ impl MqttAdapter {
                 }
             }
             TasmotaKind::Sensors => {
+                let device = self.registry.write().sensors(
+                    &topic.mac,
+                    payload,
+                    self.config.max_mounted_things,
+                );
                 if payload.is_empty() {
                     self.apply_group(ctx, &sensors_group, Vec::new()).await;
                     return;
                 }
-                let device = {
-                    let mut reg = self.registry.write();
-                    let device = reg.tasmota_devices.get(&topic.mac).cloned();
-                    if device.is_none() {
-                        let full = reg.tasmota_pending_sensors.len()
-                            >= self.config.max_mounted_things
-                            && !reg.tasmota_pending_sensors.contains_key(&topic.mac);
-                        if !full {
-                            reg.tasmota_pending_sensors
-                                .insert(topic.mac.clone(), payload.to_vec());
-                        }
-                    }
-                    device
-                };
                 if let Some(device) = device {
                     self.apply_tasmota_sensors(ctx, &device, &sensors_group, &prefix, payload)
                         .await;
@@ -554,19 +488,11 @@ impl MqttAdapter {
         entries: Vec<(DiscoveryTopic, DiscoveryConfig)>,
     ) {
         let new_keys: BTreeSet<String> = entries.iter().map(|(t, _)| t.topic_key()).collect();
-        let old_keys = {
-            let mut reg = self.registry.write();
-            let known = reg.groups.contains_key(group);
-            if !known && !new_keys.is_empty() && reg.groups.len() >= self.config.max_mounted_things
-            {
-                warn!(group = %group, "ignoring an MQTT device: too many devices");
-                return;
-            }
-            let old = reg.groups.remove(group).unwrap_or_default();
-            if !new_keys.is_empty() {
-                reg.groups.insert(group.to_string(), new_keys.clone());
-            }
-            old
+        let Some(old_keys) = self.registry.write().update_group(
+            group, &new_keys, self.config.max_mounted_things,
+        ) else {
+            warn!(%group, "ignoring an MQTT device: too many devices");
+            return;
         };
         for key in old_keys.difference(&new_keys) {
             self.remove_topic_key(ctx, key).await;
@@ -588,203 +514,35 @@ impl MqttAdapter {
         let unique_id = config.unique_id.clone();
         let topic_key = disc_topic.topic_key();
         let desired_path = config.derive_thing_path(&self.config.owned_prefix, disc_topic);
-        let (emitted, accepted) = schemas::schemas_for_config(&config, legacy);
-        let new_topics = config.subscribed_topics();
-
-        let (thing_id, final_path, topics_to_sub, topics_to_unsub) = {
-            let mut reg = self.registry.write();
-
-            // Prevent `unique_id` takeover from a different discovery topic slot.
-            if let Some(existing) = reg.by_unique_id.get(&unique_id) {
-                if existing.topic_key != topic_key {
-                    warn!(
-                        unique_id = %unique_id,
-                        owner_topic = %existing.topic_key,
-                        attacker_topic = %topic_key,
-                        "rejecting MQTT discovery unique_id takeover from a different topic_key"
-                    );
-                    return;
-                }
-            } else if reg.by_unique_id.len() >= self.config.max_mounted_things {
-                warn!(
-                    unique_id = %unique_id,
-                    limit = self.config.max_mounted_things,
-                    "rejecting MQTT discovery config: max_mounted_things cap reached"
-                );
-                return;
-            }
-
-            // Re-register changed schemas under the remembered identity, dropping stale facts.
-            let refresh = |path: &Path,
-                           id: ThingId,
-                           old_emitted: &[SchemaName],
-                           old_accepted: &[SchemaName]| {
-                if emitted == old_emitted && accepted == old_accepted {
-                    return Ok(id);
-                }
-                ctx.unmount_owned(path)?;
-                ctx.register_thing(path.clone(), emitted.clone(), accepted.clone())
-            };
-            // Determine ThingId & Path without holding lock across awaits.
-            let (thing_id, final_path, old_topics) = if let Some(existing) =
-                reg.by_unique_id.get(&unique_id)
-            {
-                (
-                    match refresh(
-                        &existing.path,
-                        existing.thing_id,
-                        &existing.emitted,
-                        &existing.accepted,
-                    ) {
-                        Ok(id) => id,
-                        Err(err) => {
-                            warn!(%err, "Could not update readings and controls for this MQTT device");
-                            return;
-                        }
-                    },
-                    existing.path.clone(),
-                    existing.config.subscribed_topics(),
-                )
-            } else if let Some(retired) = reg.retired_by_path.remove(&desired_path) {
-                reg.retired_order.retain(|p| p != &desired_path);
-                if retired.unique_id == unique_id && retired.topic_key == topic_key {
-                    // Same device on its original topic slot re-appeared: preserve stable ThingId.
-                    match refresh(
-                        &desired_path,
-                        retired.thing_id,
-                        &retired.emitted,
-                        &retired.accepted,
-                    ) {
-                        Ok(id) => (id, desired_path.clone(), Vec::new()),
-                        Err(err) => {
-                            warn!(%err, "Could not update readings and controls for the returning MQTT device");
-                            return;
-                        }
-                    }
-                } else if retired.unique_id == unique_id {
-                    // Different topic_key trying to steal a retired unique_id: restore tombstone and reject.
-                    reg.retired_by_path.insert(desired_path.clone(), retired);
-                    reg.retired_order.push_back(desired_path);
-                    warn!(
-                        unique_id = %unique_id,
-                        topic_key = %topic_key,
-                        "rejecting retired MQTT unique_id takeover from a different topic_key"
-                    );
-                    return;
-                } else {
-                    // Different unique_id claiming a previously occupied path:
-                    // mint a brand-new ThingId via replace_hardware (Invariant 1).
-                    match ctx.replace_hardware(&desired_path).and_then(|rep| {
-                        refresh(
-                            &desired_path,
-                            rep.new_id,
-                            &retired.emitted,
-                            &retired.accepted,
-                        )
-                    }) {
-                        Ok(id) => (id, desired_path.clone(), Vec::new()),
-                        Err(err) => {
-                            warn!(path = %desired_path, error = %err, "failed to replace retired MQTT path");
-                            return;
-                        }
-                    }
-                }
-            } else {
-                match ctx.register_thing(desired_path.clone(), emitted.clone(), accepted.clone()) {
-                    Ok(tid) => (tid, desired_path.clone(), Vec::new()),
-                    Err(CoreError::PathAlreadyMounted(_)) => {
-                        // Disambiguate colliding object_id using unique_id suffix, preserving schemas!
-                        let fallback = Path::new(format!(
-                            "{}-{}",
-                            desired_path.as_str(),
-                            crate::discovery::sanitize_segment(&unique_id)
-                        ))
-                        .expect("sanitized disambiguated path valid");
-                        match ctx.register_thing(
-                            fallback.clone(),
-                            emitted.clone(),
-                            accepted.clone(),
-                        ) {
-                            Ok(tid) => (tid, fallback, Vec::new()),
-                            Err(err) => {
-                                warn!(error = %err, "Could not add an MQTT device to the hub");
-                                return;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        warn!(path = %desired_path, error = %err, "Could not add an MQTT device to the hub");
-                        return;
-                    }
-                }
-            };
-
-            let mut topics_to_unsub = Vec::new();
-            for old_t in &old_topics {
-                if !new_topics.contains(old_t) {
-                    if let Some(list) = reg.mqtt_topic_refs.get_mut(old_t) {
-                        list.retain(|u| u != &unique_id);
-                        if list.is_empty() {
-                            reg.mqtt_topic_refs.remove(old_t);
-                            topics_to_unsub.push(old_t.clone());
-                        }
-                    }
-                }
-            }
-
-            let mut topics_to_sub = Vec::new();
-            for new_t in &new_topics {
-                let entry = reg.mqtt_topic_refs.entry(new_t.clone()).or_default();
-                let was_empty = entry.is_empty();
-                if !entry.contains(&unique_id) {
-                    entry.push(unique_id.clone());
-                }
-                if was_empty {
-                    topics_to_sub.push(new_t.clone());
-                }
-            }
-
-            let (prev_avty, prev_agg, prev_cached) = reg
-                .by_unique_id
-                .remove(&unique_id)
-                .filter(|b| b.emitted == emitted && b.accepted == accepted)
-                .map(|b| (b.availability_states, b.aggregate_available, b.cached_state))
-                .unwrap_or_default();
-
-            reg.topic_key_to_unique_id
-                .insert(topic_key.clone(), unique_id.clone());
-            reg.thing_id_to_unique_id
-                .insert(thing_id, unique_id.clone());
-            reg.by_unique_id.insert(
-                unique_id.clone(),
-                ActiveBinding {
-                    topic_key,
-                    thing_id,
-                    path: final_path.clone(),
-                    config: config.clone(),
-                    emitted,
-                    accepted,
-                    availability_states: prev_avty,
-                    aggregate_available: prev_agg,
-                    cached_state: prev_cached,
-                },
-            );
-
-            (thing_id, final_path, topics_to_sub, topics_to_unsub)
+        // This task owns discovery. Stage new subscriptions before committing the mount;
+        // a failed subscribe leaves the previous routes and identity untouched.
+        let Some(plan) = self.registry.read().prepare(
+            topic_key, desired_path, &config, self.config.max_mounted_things,
+        ) else {
+            return;
         };
-
+        let mut staged = 0;
+        for topic in plan.needed() {
+            if let Err(err) = self.transport.subscribe(topic, QoS::from_u8(config.qos)).await {
+                warn!(%topic, error = %err, "failed to subscribe MQTT topic");
+                break;
+            }
+            staged += 1;
+        }
+        let mounted = if staged == plan.needed().len() {
+            self.registry.write().mount(ctx, &plan, legacy)
+        } else {
+            None
+        };
+        let Some((thing_id, final_path, topics_to_unsub)) = mounted else {
+            for previous in &plan.needed()[..staged] {
+                let _ = self.transport.unsubscribe(previous).await;
+            }
+            return;
+        };
         for t in topics_to_unsub {
             if let Err(err) = self.transport.unsubscribe(&t).await {
                 warn!(topic = %t, error = %err, "failed to unsubscribe stale MQTT topic");
-            }
-        }
-        for t in topics_to_sub {
-            if let Err(err) = self
-                .transport
-                .subscribe(&t, QoS::from_u8(config.qos))
-                .await
-            {
-                warn!(topic = %t, error = %err, "failed to subscribe MQTT topic");
             }
         }
 
@@ -816,52 +574,13 @@ impl MqttAdapter {
     }
 
     async fn remove_topic_key(&self, ctx: &AdapterContext, topic_key: &str) {
-        let removed = {
-            let mut reg = self.registry.write();
-            let Some(unique_id) = reg.topic_key_to_unique_id.remove(topic_key) else {
-                return;
-            };
-            let Some(binding) = reg.by_unique_id.remove(&unique_id) else {
-                return;
-            };
-            reg.thing_id_to_unique_id.remove(&binding.thing_id);
-            let max_retired = self.config.max_retired_paths.max(1);
-            if !reg.retired_by_path.contains_key(&binding.path) {
-                while reg.retired_by_path.len() >= max_retired {
-                    if let Some(oldest) = reg.retired_order.pop_front() {
-                        reg.retired_by_path.remove(&oldest);
-                    } else {
-                        break;
-                    }
-                }
-                reg.retired_order.push_back(binding.path.clone());
-            }
-            reg.retired_by_path.insert(
-                binding.path.clone(),
-                RetiredMount {
-                    emitted: binding.emitted.clone(),
-                    accepted: binding.accepted.clone(),
-                    unique_id: unique_id.clone(),
-                    topic_key: binding.topic_key.clone(),
-                    thing_id: binding.thing_id,
-                },
-            );
-
-            let mut topics_to_unsub = Vec::new();
-            for t in binding.config.subscribed_topics() {
-                if let Some(list) = reg.mqtt_topic_refs.get_mut(&t) {
-                    list.retain(|u| u != &unique_id);
-                    if list.is_empty() {
-                        reg.mqtt_topic_refs.remove(&t);
-                        topics_to_unsub.push(t);
-                    }
-                }
-            }
-
-            (binding, topics_to_unsub)
+        let Some((binding, topics_to_unsub)) = self
+            .registry
+            .write()
+            .retire(topic_key, self.config.max_retired_paths)
+        else {
+            return;
         };
-
-        let (binding, topics_to_unsub) = removed;
         for t in topics_to_unsub {
             let _ = self.transport.unsubscribe(&t).await;
         }
@@ -896,67 +615,12 @@ impl MqttAdapter {
     }
 
     fn handle_data_publish(&self, ctx: &AdapterContext, msg: &MqttMessage) {
-        let raw_text = match msg.payload_str() {
-            Ok(s) => s.to_string(),
-            Err(_) => return,
+        let Ok(raw_text) = msg.payload_str() else {
+            return;
         };
-        let legacy = self.config.emit_legacy_schemas;
-
-        let events_to_emit: Vec<Event> = {
-            let mut reg = self.registry.write();
-            let Some(uids) = reg.mqtt_topic_refs.get(&msg.topic).cloned() else {
-                return;
-            };
-
-            let mut out = Vec::new();
-            for uid in uids {
-                let Some(binding) = reg.by_unique_id.get_mut(&uid) else {
-                    continue;
-                };
-
-                // 1. Availability topics.
-                if let Some(online) = codec::apply_availability(
-                    &binding.config,
-                    &mut binding.availability_states,
-                    &msg.topic,
-                    &raw_text,
-                ) {
-                    binding.aggregate_available = Some(online);
-                    out.push(Event::fact(
-                        binding.thing_id,
-                        binding.path.clone(),
-                        schemas::availability(),
-                        json!({
-                            "status": if online { AvailabilityStatus::Up } else { AvailabilityStatus::Down },
-                            "unique_id": binding.config.unique_id,
-                            "topic": msg.topic,
-                        }),
-                        ctx.principal().clone(),
-                        Origin::Adapter,
-                    ));
-                }
-
-                // 2. Component state topics, as legacy facts and standard traits.
-                for projection in codec::decode_state(
-                    &binding.config,
-                    &mut binding.cached_state,
-                    &msg.topic,
-                    &raw_text,
-                    msg.retain,
-                    legacy,
-                ) {
-                    out.push(Event::fact(
-                        binding.thing_id,
-                        binding.path.clone(),
-                        projection.schema,
-                        projection.payload,
-                        ctx.principal().clone(),
-                        Origin::Adapter,
-                    ));
-                }
-            }
-            out
-        };
+        let events_to_emit = self.registry.write().events(
+            msg, raw_text, ctx.principal(), self.config.emit_legacy_schemas,
+        );
 
         for ev in events_to_emit {
             if let Err(err) = ctx.emit(ev) {
@@ -984,17 +648,14 @@ impl MqttAdapter {
     async fn handle_bus_request(&self, ctx: &AdapterContext, request: &Event) {
         let binding_info = {
             let reg = self.registry.read();
-            let uid = reg.thing_id_to_unique_id.get(&request.thing_id).cloned();
-            uid.and_then(|u| {
-                reg.by_unique_id.get(&u).map(|b| {
-                    (
-                        b.config.clone(),
-                        b.accepted.clone(),
-                        b.cached_state.clone(),
-                        b.thing_id,
-                        b.path.clone(),
-                    )
-                })
+            reg.by_thing(&request.thing_id).map(|b| {
+                (
+                    b.config.clone(),
+                    b.accepted.clone(),
+                    b.cached_state.clone(),
+                    b.thing_id,
+                    b.path.clone(),
+                )
             })
         };
 
@@ -1128,7 +789,7 @@ fn info_of(b: &ActiveBinding) -> MountedThingInfo {
         component: b.config.component,
         name: b.config.name.clone(),
         device: b.config.device.clone(),
-        available: b.aggregate_available,
+        available: b.available(),
     }
 }
 
