@@ -198,7 +198,7 @@ impl HapAdvertisement {
     /// A HAP-IP accessory's pairing identifier is its Device ID, the TXT `id` key
     /// (HAP R2 Section 5.4 and Table 6-7), compared without regard to letter case.
     pub fn is_for(&self, accessory_id: &[u8]) -> bool {
-        accessory_id.eq_ignore_ascii_case(self.record.device_id.as_bytes())
+        self.record.is_for(accessory_id)
     }
 
     /// The endpoint to move to from `current`, or `None` when `current` is still advertised

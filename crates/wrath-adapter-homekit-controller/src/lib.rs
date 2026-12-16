@@ -732,16 +732,7 @@ impl HomeKitControllerAdapter {
     ///
     /// Returns the [`ConfigChange`] so a caller can log or surface it.
     pub fn observe_mdns_txt(&self, rdata: &[u8]) -> Result<ConfigChange, MdnsError> {
-        let change = self.shared.mdns.lock().observe_rdata(rdata)?;
-        if change.requires_refresh() {
-            tracing::info!(
-                device_id = %self.shared.mdns.lock().len(),
-                change = ?change,
-                "HomeKit accessory advertised a configuration-number change; forcing a re-verify"
-            );
-            self.request_reverify();
-        }
-        Ok(change)
+        Ok(self.observe_record(parse_txt_rdata(rdata)?))
     }
 
     /// Same as [`HomeKitControllerAdapter::observe_mdns_txt`] for already-decoded
@@ -750,7 +741,16 @@ impl HomeKitControllerAdapter {
         &self,
         pairs: &[(String, String)],
     ) -> Result<ConfigChange, MdnsError> {
-        let record = parse_txt_pairs(pairs)?;
+        Ok(self.observe_record(parse_txt_pairs(pairs)?))
+    }
+
+    fn observe_record(&self, record: HapTxtRecord) -> ConfigChange {
+        let Ok(Some(accessory)) = self.shared.resolve_accessory() else {
+            return ConfigChange::Ignored;
+        };
+        if !record.is_for(&accessory.accessory_id) {
+            return ConfigChange::Ignored;
+        }
         let change = self.shared.mdns.lock().observe(&record);
         if change.requires_refresh() {
             tracing::info!(
@@ -760,7 +760,7 @@ impl HomeKitControllerAdapter {
             );
             self.request_reverify();
         }
-        Ok(change)
+        change
     }
 
     /// Last HAP configuration number (`c#`) observed for `device_id`, if any.
@@ -1647,6 +1647,16 @@ mod tests {
             .expect("encode TXT rdata")
         };
 
+        let before = *adapter.shared.reverify.requested.borrow();
+        assert_eq!(adapter.observe_mdns_txt(&announce(1)).unwrap(), ConfigChange::Ignored);
+        adapter.shared.store.put_accessory(PairedAccessory::new(
+            b"02:aa:bb:cc:dd:ee".to_vec(), [7; 32], "paired"
+        ).unwrap()).unwrap();
+        let foreign = [("id".into(), "02:00:00:00:00:11".into()), ("c#".into(), "20".into()), ("s#".into(), "1".into())];
+        assert_eq!(adapter.observe_mdns_txt_pairs(&foreign).unwrap(), ConfigChange::Ignored);
+        assert!(!adapter.observe_mdns_txt(&encode_txt_rdata(&foreign).unwrap()).unwrap().requires_refresh());
+        assert!(adapter.shared.mdns.lock().is_empty());
+        assert_eq!(*adapter.shared.reverify.requested.borrow(), before);
         let first = adapter.observe_mdns_txt(&announce(1)).expect("first");
         assert!(matches!(first, ConfigChange::FirstSeen { .. }));
         assert!(first.requires_refresh());

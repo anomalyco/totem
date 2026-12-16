@@ -126,6 +126,11 @@ pub struct HapTxtRecord {
 }
 
 impl HapTxtRecord {
+    /// HAP-IP pairing identifiers are the case-insensitive TXT device ID.
+    pub fn is_for(&self, accessory_id: &[u8]) -> bool {
+        accessory_id.eq_ignore_ascii_case(self.device_id.as_bytes())
+    }
+
     /// Returns `true` when the advertisement says the accessory is not yet paired
     /// (`sf` bit 0, HAP R2 Section 6.4.1).
     pub fn is_unpaired(&self) -> bool {
@@ -280,6 +285,8 @@ fn parse_bounded_u32(
 /// What one observed advertisement means for the accessory database cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigChange {
+    /// No matching pairing. The record was not added to the watcher.
+    Ignored,
     /// The first advertisement seen for this device ID: the accessory database has
     /// never been read, so a refresh is required.
     FirstSeen { config_number: u32 },
@@ -301,7 +308,7 @@ pub enum ConfigChange {
 impl ConfigChange {
     /// Returns `true` when the accessory database must be re-read.
     pub fn requires_refresh(&self) -> bool {
-        !matches!(self, Self::Unchanged { .. })
+        !matches!(self, Self::Ignored | Self::Unchanged { .. })
     }
 }
 
