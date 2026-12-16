@@ -90,6 +90,36 @@ passphrase = "${{WRATH_VAULT_KEY}}"
     DaemonConfig::from_toml_str_with_env(&toml, env).expect("fixture config")
 }
 
+#[tokio::test]
+async fn managed_bridge_creates_and_migrates_the_same_pairing_file() {
+    let dir = TempDir::new();
+    let path = dir.0.join("integrations/homekit.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, r#"
+        [homekit]
+        enabled = true
+        bind_addr = "127.0.0.1:0"
+        advertise_mdns = false
+    "#).unwrap();
+    let mut plain = config(&dir.0);
+    plain.vault = None;
+    let hub = DaemonRuntime::start(plain).await.unwrap();
+    let file = dir.0.join("homekit-pairings.json");
+    assert!(file.is_file(), "{:?}", hub.integrations());
+    hub.shutdown().await.unwrap();
+    let original: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let pairing_id = original["pairing_id"].as_str().unwrap();
+
+    let hub = DaemonRuntime::start(config(&dir.0)).await.unwrap();
+    assert!(!file.exists(), "{:?}", hub.integrations());
+    let vault = hub.vault_store().unwrap();
+    let entry = vault.get(&homekit(), wrath_adapter_homekit::BRIDGE_PAIRINGS_SECRET_NAME)
+        .unwrap().expect("pairings migrated");
+    let migrated: Value = serde_json::from_slice(entry.value.as_bytes()).unwrap();
+    assert_eq!(migrated["pairing_id"], pairing_id);
+    hub.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn adding_apple_home_on_a_port_in_use_says_so_at_once() {
     let dir = TempDir::new();
