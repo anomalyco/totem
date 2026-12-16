@@ -31,6 +31,7 @@
 //! | `sdm.devices.traits.ThermostatEco` | `mode` | `thermostat@1` |
 //! | `sdm.devices.traits.Fan` | `timerMode` | `thermostat@1` |
 //! | `sdm.devices.traits.Connectivity` | `status` | `thermostat@1` |
+//! | `sdm.devices.traits.Info` | `customName` | `name@1` |
 //!
 //! A trait this table does not name is ignored. That is deliberate: publishing a field whose
 //! meaning this crate has not verified would be worse than not publishing it.
@@ -374,7 +375,8 @@ pub fn merge_traits(base: &ThermostatTraits, update: &ThermostatTraits) -> Therm
     }
 }
 
-/// When each thermostat trait was last reported, as Unix milliseconds on the cloud's clock.
+/// When each thermostat trait was last reported, as Unix milliseconds.
+/// A cloud event uses its timestamp. A poll or command uses the host send time.
 ///
 /// Pub/Sub does not deliver events in order, so an event is applied field by field, and a field
 /// is applied only when the event is at least as new as the last report of that field. A
@@ -570,6 +572,8 @@ pub struct DeviceResource {
     pub resource: DeviceRef,
     /// Family the device type maps onto.
     pub kind: DeviceKind,
+    /// Custom device name or the first parent room and device type.
+    pub display_name: Option<String>,
     /// Parsed traits.
     pub traits: ThermostatTraits,
     /// `Connectivity.status`, when present.
@@ -704,19 +708,38 @@ pub fn parse_device_value(
         .and_then(Value::as_str)
         .ok_or(SdmError::MissingField("name"))?;
     let resource = parse_resource_name(name, project_id)?;
-    let kind = object
+    let device_type = object
         .get("type")
         .and_then(Value::as_str)
         .ok_or(SdmError::MissingField("type"))?;
-    let Some(kind) = DeviceKind::from_sdm_type(kind) else {
+    let Some(kind) = DeviceKind::from_sdm_type(device_type) else {
         return Ok(None);
     };
     let traits_value = object.get("traits");
     let traits = traits_value.map(parse_traits).unwrap_or_default();
     let online = traits_value.and_then(parse_connectivity);
+    let label = |field: &Value| {
+        field
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let display_name =
+        label(&value["traits"]["sdm.devices.traits.Info"]["customName"]).or_else(|| {
+            let room = label(&value["parentRelations"][0]["displayName"])?;
+            let suffix = match device_type {
+                DEVICE_TYPE_THERMOSTAT => "Thermostat",
+                DEVICE_TYPE_DOORBELL => "Doorbell",
+                DEVICE_TYPE_DISPLAY => "Display",
+                _ => "Camera",
+            };
+            Some(format!("{room} {suffix}"))
+        });
     Ok(Some(DeviceResource {
         resource,
         kind,
+        display_name,
         traits,
         online,
     }))

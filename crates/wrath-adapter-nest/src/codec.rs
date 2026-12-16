@@ -42,6 +42,7 @@ use std::fmt;
 
 use serde_json::{json, Map, Value};
 use wrath_adapter_sdk::pure::{AlgebraError, SchemaTag, ThingKey};
+use wrath_adapter_sdk::{name_payload, MAX_NAME_LEN, NAME_SCHEMA};
 
 use crate::pubsub;
 use crate::sdm::{
@@ -250,7 +251,10 @@ impl SdmCommand {
                 "coolCelsius": round_celsius(cool),
             }),
             Self::SetEco(mode) => json!({ "mode": mode.as_sdm() }),
-            Self::SetFanTimer { seconds } => json!({ "duration": format!("{seconds}s") }),
+            Self::SetFanTimer { seconds: 0 } => json!({ "timerMode": "OFF" }),
+            Self::SetFanTimer { seconds } => {
+                json!({ "timerMode": "ON", "duration": format!("{seconds}s") })
+            }
         }
     }
 
@@ -361,7 +365,8 @@ pub enum NestEffect {
 /// One input to the reducer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NestInput {
-    /// A `GET /devices` response.
+    /// An untimed `GET /devices` response for replay. The live owner supplies
+    /// the poll start time and the per-device fence to `apply_devices`.
     Devices {
         /// Response body.
         body: Vec<u8>,
@@ -417,13 +422,15 @@ pub struct DeviceSlot {
     pub device_id: String,
     /// Family.
     pub kind: DeviceKind,
+    /// The device label published as a retained name fact.
+    pub display_name: Option<String>,
     /// Last connectivity value.
     pub online: Option<bool>,
     /// Last thermostat traits.
     pub thermostat: ThermostatTraits,
     /// Last emitted state fact per schema tag, for change-only emission.
     pub last_facts: BTreeMap<String, Value>,
-    /// When each thermostat trait was last reported by an event or a confirmed command, so an
+    /// When each thermostat trait was last reported by a poll, event or confirmed command, so an
     /// older event never overwrites a newer state.
     pub trait_times: sdm::TraitTimes,
 }
@@ -596,7 +603,10 @@ impl NestCodec {
         let mut next = state.clone();
         let mut effects = Vec::new();
         match input {
-            NestInput::Devices { body } => self.apply_devices(&mut next, &mut effects, &body),
+            // An untimed replay must never supersede timestamped reports.
+            NestInput::Devices { body } => {
+                self.apply_devices(&mut next, &mut effects, &body, i64::MIN, |_| true);
+            }
             NestInput::PubSubPull { body } => self.apply_pull(&mut next, &mut effects, &body),
             NestInput::Command {
                 key,
@@ -755,7 +765,16 @@ impl NestCodec {
         thermostat_payload(&slot.thermostat, slot.online)
     }
 
-    fn apply_devices(&self, state: &mut NestState, effects: &mut Vec<NestEffect>, body: &[u8]) {
+    /// Check freshness before mutating a slot or its change cache, including
+    /// the removal path. A poll reports traits as of dispatch, not receipt.
+    pub(crate) fn apply_devices(
+        &self,
+        state: &mut NestState,
+        effects: &mut Vec<NestEffect>,
+        body: &[u8],
+        started_at_ms: i64,
+        is_current: impl Fn(&str) -> bool,
+    ) {
         let list = match sdm::parse_device_list(body, &self.project_id) {
             Ok(list) => list,
             Err(err) => {
@@ -770,65 +789,79 @@ impl NestCodec {
             ));
         }
 
-        let mut present: BTreeSet<String> = BTreeSet::new();
-        for device in list.devices {
-            present.insert(device.resource.resource.clone());
-            if let Some(index) = state
-                .slots
-                .iter()
-                .position(|slot| slot.resource == device.resource.resource)
-            {
-                let slot = &mut state.slots[index];
-                slot.kind = device.kind;
-                slot.device_id = device.resource.device_id.clone();
-                slot.thermostat = device.traits;
-                slot.online = device.online;
-                emit_changed_facts(slot, effects);
-                continue;
-            }
-            if state.next_slot >= MAX_DEVICES {
-                effects.push(diagnostic(
-                    "device_limit",
-                    "device limit reached; a new device was ignored",
-                ));
-                continue;
-            }
-            let slot = DeviceSlot {
-                slot: state.next_slot,
-                resource: device.resource.resource.clone(),
-                device_id: device.resource.device_id.clone(),
-                kind: device.kind,
-                online: device.online,
-                thermostat: device.traits,
-                last_facts: BTreeMap::new(),
-                trait_times: sdm::TraitTimes::default(),
-            };
-            state.next_slot += 1;
-            effects.push(NestEffect::MountThing {
-                key: slot_key(slot.kind, slot.slot).expect("a bounded slot is a valid key"),
-                emitted: emitted_tags(slot.kind),
-                accepted: accepted_tags(slot.kind),
-            });
-            let mut slot = slot;
-            emit_changed_facts(&mut slot, effects);
-            state.slots.push(slot);
+        state.polled = true;
+        // An empty response can be temporary. The host cannot unmount a
+        // missing Thing, so keep its slot and change cache for the next poll.
+        if list.devices.is_empty() {
+            return;
         }
 
-        let mut removed = Vec::new();
-        state.slots.retain(|slot| {
-            if present.contains(&slot.resource) {
-                true
+        let current = |slot: &DeviceSlot| {
+            let key = slot_key(slot.kind, slot.slot).expect("a bounded slot is a valid key");
+            is_current(key.as_str())
+        };
+        let mut present = BTreeSet::new();
+        for device in list.devices {
+            present.insert(device.resource.resource.clone());
+            let slot = if let Some(slot) = state
+                .slots
+                .iter_mut()
+                .find(|slot| slot.resource == device.resource.resource)
+            {
+                if !current(slot) {
+                    continue;
+                }
+                slot
             } else {
-                removed.push((slot.kind, slot.slot));
-                false
-            }
-        });
-        for (kind, number) in removed {
-            effects.push(NestEffect::RemoveThing {
-                key: slot_key(kind, number).expect("a bounded slot is a valid key"),
-            });
+                if state.next_slot >= MAX_DEVICES {
+                    effects.push(diagnostic(
+                        "device_limit",
+                        "device limit reached; a new device was ignored",
+                    ));
+                    continue;
+                }
+                let number = state.next_slot;
+                state.next_slot += 1;
+                effects.push(NestEffect::MountThing {
+                    key: slot_key(device.kind, number).expect("a bounded slot is a valid key"),
+                    emitted: emitted_tags(device.kind),
+                    accepted: accepted_tags(device.kind),
+                });
+                state.slots.push(DeviceSlot {
+                    slot: number,
+                    resource: device.resource.resource,
+                    device_id: device.resource.device_id,
+                    kind: device.kind,
+                    display_name: None,
+                    online: None,
+                    thermostat: ThermostatTraits::default(),
+                    last_facts: BTreeMap::new(),
+                    trait_times: sdm::TraitTimes::default(),
+                });
+                state.slots.last_mut().expect("just inserted the slot")
+            };
+            slot.display_name = device
+                .display_name
+                .filter(|name| name.len() <= MAX_NAME_LEN);
+            slot.online = device.online;
+            slot.thermostat = sdm::merge_traits_at(
+                &slot.thermostat,
+                &device.traits,
+                &mut slot.trait_times,
+                started_at_ms,
+            );
+            emit_changed_facts(slot, effects);
         }
-        state.polled = true;
+
+        state.slots.retain(|slot| {
+            if present.contains(&slot.resource) || !current(slot) {
+                return true;
+            }
+            effects.push(NestEffect::RemoveThing {
+                key: slot_key(slot.kind, slot.slot).expect("a bounded slot is a valid key"),
+            });
+            false
+        });
     }
 
     fn apply_pull(&self, state: &mut NestState, effects: &mut Vec<NestEffect>, body: &[u8]) {
@@ -1013,6 +1046,9 @@ pub fn thermostat_payload(traits: &ThermostatTraits, online: Option<bool>) -> Op
 #[must_use]
 pub fn facts_for(slot: &DeviceSlot) -> Vec<(&'static str, Value)> {
     let mut facts = Vec::new();
+    if let Some(name) = &slot.display_name {
+        facts.push((NAME_SCHEMA, name_payload(name)));
+    }
     if slot.kind != DeviceKind::Thermostat {
         return facts;
     }
@@ -1212,11 +1248,13 @@ fn remember(state: &mut NestState, name: &str, event_id: &str) {
 fn emitted_tags(kind: DeviceKind) -> Vec<SchemaTag> {
     let tags: &[&str] = match kind {
         DeviceKind::Thermostat => &[
+            NAME_SCHEMA,
             THERMOSTAT_SCHEMA_TAG,
             TEMPERATURE_SCHEMA_TAG,
             HUMIDITY_SCHEMA_TAG,
         ],
         DeviceKind::Camera => &[
+            NAME_SCHEMA,
             MOTION_SCHEMA_TAG,
             DETECTION_SCHEMA_TAG,
             DOORBELL_RING_SCHEMA_TAG,
@@ -1370,7 +1408,7 @@ fn optional_fan_seconds(object: &Map<String, Value>) -> Result<Option<u64>, Nest
     }
     let number = value
         .as_f64()
-        .filter(|number| number.is_finite() && number.fract() == 0.0 && *number >= 1.0)
+        .filter(|number| number.is_finite() && number.fract() == 0.0 && *number >= 0.0)
         .ok_or(NestError::InvalidCommand("fan_timer_must_be_whole_seconds"))?;
     if number > MAX_FAN_TIMER_SECONDS as f64 {
         return Err(NestError::InvalidCommand("fan_timer_too_long"));
@@ -1516,20 +1554,15 @@ mod tests {
     }
 
     #[test]
-    fn a_vanished_device_is_reported_and_forgotten() {
-        let (state, _) = codec().reduce(
-            &NestState::default(),
-            NestInput::Devices {
-                body: thermostat_document(),
-            },
-        );
+    fn a_nonempty_list_still_reports_a_vanished_device() {
         let (next, effects) = codec().reduce(
-            &state,
+            &thermostat_state(),
             NestInput::Devices {
-                body: br#"{"devices":[]}"#.to_vec(),
+                body: camera_document(),
             },
         );
-        assert!(next.slots.is_empty());
+        assert_eq!(next.slots.len(), 1);
+        assert_eq!(next.slots[0].slot, 1);
         assert!(effects.iter().any(|effect| matches!(
             effect,
             NestEffect::RemoveThing { key } if key.as_str() == "thermostat/0"
@@ -1537,37 +1570,171 @@ mod tests {
     }
 
     #[test]
-    fn slots_are_never_reused() {
-        let (state, _) = codec().reduce(
-            &NestState::default(),
-            NestInput::Devices {
-                body: thermostat_document(),
-            },
-        );
-        let (next, _) = codec().reduce(
+    fn an_empty_poll_keeps_the_slot_and_its_retained_facts() {
+        let state = thermostat_state();
+        let (next, effects) = codec().reduce(
             &state,
-            NestInput::Devices {
-                body: thermostat_document(),
-            },
-        );
-        assert_eq!(next.next_slot, 1);
-        let (next, _) = codec().reduce(
-            &next,
             NestInput::Devices {
                 body: br#"{"devices":[]}"#.to_vec(),
             },
         );
+        assert_eq!(next, state);
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, NestEffect::RemoveThing { .. })));
         let (next, effects) = codec().reduce(
             &next,
             NestInput::Devices {
                 body: thermostat_document(),
             },
         );
-        assert_eq!(next.slots[0].slot, 1);
-        assert!(effects.iter().any(|effect| matches!(
-            effect,
-            NestEffect::MountThing { key, .. } if key.as_str() == "thermostat/1"
-        )));
+        assert_eq!(next, state);
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn a_poll_overlapping_a_confirmed_command_cannot_change_the_slot() {
+        let mut fence = wrath_adapter_sdk::StateFence::new();
+        let state = thermostat_state();
+        let key = key("thermostat/0");
+        let command = fence.command_started(key.as_str());
+        let read = fence.read_started();
+        let plan = codec()
+            .plan_command(
+                &state,
+                &key,
+                &tag(THERMOSTAT_SCHEMA_TAG),
+                &json!({"mode":"cool"}),
+            )
+            .unwrap()
+            .remove(0);
+        let (state, _) = codec().reduce(
+            &state,
+            NestInput::CommandReply {
+                plan,
+                body: b"{}".to_vec(),
+            },
+        );
+        assert!(fence.command_settled(key.as_str(), command));
+        let (mut state, _) = codec().reduce(
+            &state,
+            NestInput::CommandSettled {
+                key,
+                sent_at_ms: 10,
+            },
+        );
+        let confirmed = state.clone();
+        let mut effects = Vec::new();
+        codec().apply_devices(
+            &mut state,
+            &mut effects,
+            &thermostat_document(),
+            11,
+            |key| fence.is_current(key, read),
+        );
+        assert_eq!(state, confirmed);
+        assert!(effects.is_empty());
+        assert_eq!(
+            commands(&state, json!({"target_celsius":22})).unwrap(),
+            [SdmCommand::SetCool(22.)]
+        );
+    }
+
+    fn mode_event() -> NestInput {
+        let data = json!({
+            "eventId": "aaaabbbb-cccc-dddd-eeee-ffff00001111",
+            "timestamp": "2026-01-02T03:04:05Z",
+            "resourceUpdate": {
+                "name": "enterprises/example-project/devices/thermo-1",
+                "traits": { "sdm.devices.traits.ThermostatMode": {"mode":"COOL"} }
+            }
+        })
+        .to_string();
+        NestInput::PubSubPull {
+            body: json_body(&json!({
+                "receivedMessages": [{
+                    "ackId":"ack-1",
+                    "message":{"data":pubsub::encode_base64(data.as_bytes())}
+                }]
+            })),
+        }
+    }
+
+    #[test]
+    fn polls_and_events_share_per_trait_timestamps() {
+        let at = sdm::timestamp_millis("2026-01-02T03:04:05Z").unwrap();
+        let mut initial = NestState::default();
+        codec().apply_devices(
+            &mut initial,
+            &mut Vec::new(),
+            &thermostat_document(),
+            at - 2,
+            |_| true,
+        );
+        assert_eq!(initial.slots[0].trait_times.mode, Some(at - 2));
+        let (mut state, _) = codec().reduce(&initial, mode_event());
+        assert_eq!(state.slots[0].thermostat.mode, Some(ThermostatMode::Cool));
+        let mut effects = Vec::new();
+        codec().apply_devices(
+            &mut state,
+            &mut effects,
+            &thermostat_document(),
+            at - 1,
+            |_| true,
+        );
+        assert_eq!(state.slots[0].thermostat.mode, Some(ThermostatMode::Cool));
+        assert_eq!(state.slots[0].trait_times.heat_celsius, Some(at - 1));
+        assert!(effects.is_empty());
+        codec().apply_devices(
+            &mut state,
+            &mut effects,
+            &thermostat_document(),
+            at + 1,
+            |_| true,
+        );
+        assert_eq!(state.slots[0].trait_times.mode, Some(at + 1));
+        let (next, effects) = codec().reduce(&state, mode_event());
+        assert_eq!(next.slots[0].thermostat.mode, Some(ThermostatMode::Heat));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, NestEffect::EmitFact { .. })));
+    }
+
+    #[test]
+    fn a_room_supplies_a_name_unless_the_device_has_its_own() {
+        for (custom, expected) in [("  ", "Hallway Thermostat"), ("Main", "Main")] {
+            let mut doc: Value = serde_json::from_slice(&thermostat_document()).unwrap();
+            let device = &mut doc["devices"][0];
+            device["traits"]["sdm.devices.traits.Info"] = json!({"customName":custom});
+            device["parentRelations"] =
+                json!([{"displayName":" Hallway "}, {"displayName":"Other"}]);
+            let input = NestInput::Devices {
+                body: json_body(&doc),
+            };
+            let (state, effects) = codec().reduce(&NestState::default(), input.clone());
+            assert!(effects
+                .iter()
+                .any(|e| matches!(e, NestEffect::MountThing { emitted, .. }
+                if emitted.contains(&tag("name@1")))));
+            assert_eq!(
+                state.slots[0].last_facts["name@1"],
+                json!({"name":expected})
+            );
+            assert!(codec().reduce(&state, input).1.is_empty());
+        }
+    }
+
+    #[test]
+    fn fan_timer_has_an_explicit_mode_and_only_on_has_a_duration() {
+        for (seconds, params) in [
+            (900, json!({"timerMode":"ON", "duration":"900s"})),
+            (0, json!({"timerMode":"OFF"})),
+        ] {
+            let planned =
+                commands(&thermostat_state(), json!({"fan_timer_seconds":seconds})).unwrap();
+            assert_eq!(planned, [SdmCommand::SetFanTimer { seconds }]);
+            assert_eq!(planned[0].params(), params);
+        }
     }
 
     #[test]
@@ -1771,7 +1938,8 @@ mod tests {
             json!({"target_celsius": 100.0}),
             json!({"target_celsius": "21"}),
             json!({"fan_timer_seconds": 999_999}),
-            json!({"fan_timer_seconds": 0}),
+            json!({"fan_timer_seconds": -1}),
+            json!({"fan_timer_seconds": 0.5}),
             json!({"eco": "yes"}),
             json!({"mode":"turbo"}),
             json!({}),

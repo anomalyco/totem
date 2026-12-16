@@ -102,6 +102,7 @@ fn devices_document() -> Value {
             {
                 "name": format!("enterprises/{PROJECT}/devices/{THERMOSTAT_ID}"),
                 "type": "sdm.devices.types.THERMOSTAT",
+                "parentRelations": [{"displayName":"Hallway"}],
                 "traits": {
                     "sdm.devices.traits.Connectivity": {"status": "ONLINE"},
                     "sdm.devices.traits.Temperature": {"ambientTemperatureCelsius": 21.5},
@@ -204,10 +205,10 @@ fn apply_command(device: &mut Value, document: &Value) -> Result<(), StatusCode>
                 .insert("mode".to_string(), params["mode"].clone());
         }
         "sdm.devices.commands.Fan.SetTimer" => {
-            let timer = if params["duration"] == json!("0s") {
-                "OFF"
-            } else {
-                "ON"
+            let timer = match params["timerMode"].as_str() {
+                Some("ON") if params["duration"].is_string() => "ON",
+                Some("OFF") if params.get("duration").is_none() => "OFF",
+                _ => return Err(StatusCode::BAD_REQUEST),
             };
             trait_object(traits, "sdm.devices.traits.Fan")
                 .insert("timerMode".to_string(), json!(timer));
@@ -363,6 +364,12 @@ async fn a_thermostat_polls_and_executes_a_real_command_document() {
     let harness = TestHarness::new();
     let _handle = harness.mount_app(app).await.expect("mount the adapter");
 
+    let name = harness
+        .next_fact_matching(THERMOSTAT_PATH, wrath_adapter_sdk::names::name(), WAIT)
+        .await
+        .expect("a retained name from the room");
+    assert_eq!(name.payload, json!({"name":"Hallway Thermostat"}));
+
     let state = harness
         .next_fact_matching("/nest/thermostat/0", schemas::thermostat(), WAIT)
         .await
@@ -428,6 +435,18 @@ async fn a_thermostat_polls_and_executes_a_real_command_document() {
         }),
         "the mock must have received SetCool: {commands:?}"
     );
+
+    for (seconds, expected) in [(900, "on"), (0, "off")] {
+        let response = harness
+            .request(
+                THERMOSTAT_PATH,
+                schemas::thermostat(),
+                json!({"fan_timer_seconds": seconds}),
+            )
+            .await
+            .expect("fan timer response");
+        assert_eq!(response.payload["fan_timer_mode"], expected);
+    }
 
     let authorizations = mock.authorizations();
     assert!(
@@ -762,6 +781,17 @@ async fn a_poll_reply_requested_before_a_command_never_overwrites_its_confirmati
         .await
         .expect("the held reply was handled");
 
+    // A display preference reads the cached state without another cloud command.
+    let cached = harness
+        .request(
+            THERMOSTAT_PATH,
+            schemas::thermostat(),
+            json!({"display_units":"celsius"}),
+        )
+        .await
+        .expect("read the confirmed setpoint");
+    assert_eq!(cached.payload["target_celsius"], 23.0);
+
     let setpoints = queued_setpoints(&harness).await;
     let confirmed = setpoints
         .iter()
@@ -855,10 +885,11 @@ async fn an_event_published_before_a_command_never_overwrites_its_confirmation()
 async fn an_older_event_delivered_after_a_newer_one_never_overwrites_it() {
     let (harness, mock) = start(config("http://127.0.0.1:1")).await;
 
+    // Both updates follow the initial poll, whose timestamp also fences older events.
     let now = Utc::now();
     mock.queued.lock().expect("queue lock").extend([
-        setpoint_event("newer", now - ChronoDuration::seconds(1), 25.0),
-        setpoint_event("older", now - ChronoDuration::seconds(3), 21.0),
+        setpoint_event("newer", now + ChronoDuration::milliseconds(1), 25.0),
+        setpoint_event("older", now, 21.0),
     ]);
     acknowledged(&mock, "older").await;
 
