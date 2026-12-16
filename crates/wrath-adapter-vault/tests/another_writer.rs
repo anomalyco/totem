@@ -101,7 +101,8 @@ fn independent_writers_serialize_creation_puts_and_deletes() {
         }
     });
     let store = VaultStore::encrypted_file(&path, KEY).unwrap();
-    assert!(path.with_added_extension("lock").is_file());
+    #[cfg(unix)]
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     let kept = names(&store);
     assert_eq!(kept.len(), 16);
     assert!(kept.iter().all(|name| name.starts_with("keep-")));

@@ -367,24 +367,33 @@ pub struct EncryptedFileVault {
     kdf_params: BackupKdfParams,
 }
 
-/// Lock the stable sibling, since committing a snapshot replaces the vault inode.
-/// Each transaction opens a separate handle. Closing it releases the OS lock.
+/// Lock a stable handle, since committing a snapshot replaces the vault inode.
+/// On Unix the containing directory survives every rename. This serializes vaults
+/// in the same directory and leaves no extra file for a hub backup to capture.
 struct VaultWriter {
     _file: fs::File,
 }
 
 impl VaultWriter {
     fn acquire(path: &FsPath) -> Result<Self, VaultError> {
-        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| VaultError::StorageIo(format!("failed creating vault dir: {e}")))?;
-        }
-        let file = fs::OpenOptions::new()
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| FsPath::new("."));
+        fs::create_dir_all(parent)
+            .map_err(|e| VaultError::StorageIo(format!("failed creating vault dir: {e}")))?;
+        #[cfg(unix)]
+        let handle = fs::File::open(parent);
+        // Platforms without directory locks need a stable sibling. Never delete
+        // it: other writers may already be waiting on the same open file.
+        #[cfg(not(unix))]
+        let handle = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(path.with_added_extension("lock"))
+            .open(path.with_added_extension("lock"));
+        let file = handle
             .map_err(|e| VaultError::StorageIo(format!("failed opening vault lock: {e}")))?;
         file.lock()
             .map_err(|e| VaultError::StorageIo(format!("failed locking vault: {e}")))?;
