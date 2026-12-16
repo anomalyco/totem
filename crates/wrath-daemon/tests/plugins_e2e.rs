@@ -1870,6 +1870,7 @@ async fn saved_lan_devices_keep_their_names_and_scoped_passwords_across_restarts
         assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
         let kasa = api.get("/v1/integrations/kasa/settings").await;
         assert_eq!(kasa["values"]["devices"][0]["name"], "Kettle");
+        assert_eq!(kasa["values"]["tcp"], true);
         assert!(!files.join("tplink.toml").exists());
         assert_eq!(wrath_daemon::managed::kept_copies(dir.path()).len(), 2);
         hub.shutdown().await.unwrap();

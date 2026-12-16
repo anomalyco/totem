@@ -614,6 +614,48 @@ async fn first_party_local_scripts_read_udp_and_framed_tcp_devices() {
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn first_party_kasa_uses_length_prefixed_frames_for_a_configured_plug() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut plug = support::FakeKasa {
+            id: "plug".into(),
+            alias: "Desk".into(),
+            on: false,
+            metered: true,
+        };
+        // Identification, initial reading, command and confirmation.
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let len = stream.read_u32().await.unwrap() as usize;
+            assert!(len < 65536);
+            let mut request = vec![0; len];
+            stream.read_exact(&mut request).await.unwrap();
+            let response = plug.answer(&request).unwrap();
+            stream.write_u32(response.len() as u32).await.unwrap();
+            stream.write_all(&response).await.unwrap();
+        }
+    });
+    let source = script_source("kasa")
+        .replacen("const useTcp = false;", "const useTcp = true;", 1)
+        .replace("port: 9999", &format!("port: {port}"));
+    let harness = mount_script(
+        &source,
+        vault_broker("kasa", &[]),
+        json!({"tcp":true,"devices":[{"name":"Desk","host":"127.0.0.1"}]}),
+    ).await;
+    let path = "/kasa/desk-plug0";
+    assert_eq!(first_fact(&harness, path, "switch@1").await, json!({"on":false}));
+    let answer = tokio::time::timeout(
+        WAIT, harness.request(path, hub::schema("switch@1"), json!({"on":true})),
+    ).await.unwrap().unwrap();
+    assert_eq!(answer.payload, json!({"on":true}));
+    tokio::time::timeout(WAIT, server).await.unwrap().unwrap();
+    harness.shutdown();
+}
+
 fn example(id: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/plugins")

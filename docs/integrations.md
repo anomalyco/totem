@@ -73,11 +73,13 @@ devices = [{ name = "Kitchen relay", host = "192.168.1.21", family = "switch" }]
 
 ### TP-Link Kasa and Tapo
 
-Choose **TP-Link Kasa** for Kasa devices that answer on UDP port 9999. Bulbs,
-dimmers, plugs and individual outlets on power strips appear automatically. Enter an address
-if discovery misses one. Tapo and newer Kasa devices that require a TP-Link
-account and KLAP, and models that only answer over TCP, cannot connect through this integration. The hub skips these
-devices and leaves their credentials in the vault.
+Choose **TP-Link Kasa** for bulbs, dimmers, plugs and power strips on port 9999.
+The hub finds devices automatically over UDP. To use TCP, turn on **Use TCP**
+and enter each device's address. This setting applies to all Kasa devices.
+The hub chooses TCP when any device in the old file used TCP.
+Tapo and newer Kasa devices that require a TP-Link account and KLAP cannot
+connect through this integration. The hub skips them and leaves their credentials
+in the vault.
 
 ```toml
 [integrations.kasa]

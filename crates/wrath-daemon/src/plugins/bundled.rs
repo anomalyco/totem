@@ -82,6 +82,18 @@ pub(super) fn catalog(ranges: Option<&[&str]>) -> BTreeMap<&'static str, Arc<Ins
         .collect()
 }
 
+/// Select the transport before the host inspects the script's authority.
+/// A TCP session has no UDP or broadcast permission.
+pub(super) fn kasa_tcp(ranges: Option<&[&str]>) -> Result<ScriptPackage, String> {
+    let source = bundle!("kasa").source;
+    let source = source.replacen("const useTcp = false;", "const useTcp = true;", 1);
+    let package = ScriptPackage::compile(&source, ranges).map_err(|err| err.to_string())?;
+    if package.derived().id != "kasa" || package.derived().tcp.is_none() {
+        return Err("Could not load the Kasa TCP transport.".into());
+    }
+    Ok(package)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +101,9 @@ mod tests {
 
     #[test]
     fn every_first_party_plugin_is_bundled() {
+        let tcp = kasa_tcp(None).unwrap();
+        assert!(!tcp.derived().discovery.broadcast);
+        assert_eq!(tcp.derived().tcp.as_ref().unwrap().port, 9999);
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations");
         let mut folders = Vec::new();
         for entry in fs::read_dir(root).unwrap() {

@@ -2594,6 +2594,14 @@
      ],
      "max_items": 32,
      "add_label": "Add another device"
+    },
+    {
+     "key": "tcp",
+     "label": "Use TCP",
+     "kind": "toggle",
+     "required": false,
+     "help": "Enter each address when using TCP. Leave off for automatic discovery over UDP.",
+     "default": null
     }
    ],
    "steps": []

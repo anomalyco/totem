@@ -603,6 +603,12 @@ pub fn check_form(
             return problem(&spec.key, format!("{} needs {}.", derived.name, spec.label));
         }
     }
+    if derived.id == "kasa"
+        && checked.values.get("tcp") == Some(&Value::Bool(true))
+        && !checked.values.contains_key("devices")
+    {
+        return problem("devices", "Enter a device address to use TCP.");
+    }
     if digest::grouped(derived)
         && sealed
             .iter()
@@ -828,7 +834,12 @@ impl IntegrationDriver for Installed {
         let values = Value::Object(settings.values);
         let codec = match &self.program {
             Program::Script(script) => {
-                let mut adapter = ScriptAdapter::new((**script).clone(), broker, store, values);
+                let package = if self.id() == "kasa" && values["tcp"] == true {
+                    bundled::kasa_tcp(ranges(ctx.network).as_deref())?
+                } else {
+                    (**script).clone()
+                };
+                let mut adapter = ScriptAdapter::new(package, broker, store, values);
                 if let Some(network) = ctx.network {
                     adapter = adapter.with_udp_network(network.bind, network.broadcast);
                 }

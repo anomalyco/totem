@@ -44,6 +44,11 @@ pub(crate) fn translate(root: &mut toml::Value) {
                         tracing::warn!("TP-Link KLAP is unavailable. The saved sign-in was kept.");
                         continue;
                     }
+                    let tcp = item["kasa_udp"] != true;
+                    if !devices.is_empty() && section["tcp"] != tcp {
+                        tracing::warn!("Kasa uses one transport for all devices. Check the TCP setting for mixed devices.");
+                    }
+                    section["tcp"] = Value::Bool(tcp || section["tcp"] == true);
                     devices.push(
                         json!({"name": name, "host": item["host"].as_str().unwrap_or_default()}),
                     );

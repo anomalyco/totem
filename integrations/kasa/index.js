@@ -1,5 +1,5 @@
 // TP-Link Kasa lights, smart plugs and power strips over the legacy local protocol.
-// One encrypted datagram asks for both device identity and its current state.
+// One encrypted message asks for both device identity and its current state.
 
 const SYSINFO = '{"system":{"get_sysinfo":{}},"emeter":{"get_realtime":{}}}';
 
@@ -91,32 +91,54 @@ function command(dev, cmd) {
     return ["system", "set_relay_state", { state: p.on ? 1 : 0 }];
 }
 
-export const spec = {
-    id: "kasa",
-    name: "TP-Link Kasa",
-    category: "energy",
-    summary: "Kasa lights, smart plugs and power strips that answer on your own network.",
-    capabilities: { udp: { port: 9999 } },
-    discovery: { broadcast: true, targetsField: "devices" },
-    profiles: {
-        bulb: ["switch", "brightness", "color", "color_temp"],
-        dimmer: ["switch", "brightness"],
-        plug: ["switch"],
-        metered: ["switch", "power", "energy"],
-    },
-};
+async function exchange(ctx, host, bytes, parse) {
+    if (ctx.udp) return wrath.udpRequest(ctx, host, bytes, parse);
+    await ctx.tcp.connect({ host });
+    await ctx.tcp.send({ bytes });
+    const response = await ctx.tcp.recv();
+    await ctx.tcp.close();
+    if (!response) throw new Error("Kasa connection closed");
+    return parse({ host, bytes: response });
+}
+
+async function discover(ctx, target) {
+    const devices = await exchange(ctx, target.host, encrypt(SYSINFO), reply => identify(reply, [target]));
+    if (!devices.length) throw new Error("No device information");
+    return devices.map(device => ({ ...device, id: wrath.deviceId(device.id) }));
+}
+
+// The host selects one transport at compile time. Both use the same codec.
+export const spec = (() => {
+    const useTcp = false;
+    return {
+        id: "kasa",
+        name: "TP-Link Kasa",
+        category: "energy",
+        summary: "Kasa lights, smart plugs and power strips that answer on your own network.",
+        capabilities: useTcp ? { tcp: { port: 9999, framing: "length_u32_be" } } : { udp: { port: 9999 } },
+        discovery: { broadcast: !useTcp, targetsField: "devices" },
+        fields: [{ key: "tcp", kind: "toggle", label: "Use TCP", help: "Enter each address when using TCP. Leave off for automatic discovery over UDP." }],
+        profiles: {
+            bulb: ["switch", "brightness", "color", "color_temp"],
+            dimmer: ["switch", "brightness"],
+            plug: ["switch"],
+            metered: ["switch", "power", "energy"],
+        },
+    };
+})();
 
 export const run = wrath.definePollingIntegration({
     pollEveryMs: 10000,
-    discoverAll: ctx => wrath.discoverUdp(ctx, encrypt(SYSINFO), reply => identify(reply, ctx.targets)),
-    poll: (dev, ctx) => wrath.udpRequest(ctx, dev.host, encrypt(SYSINFO), reply => decodeState(dev, reply)),
+    discover,
+    discoverAll: spec.capabilities.udp ? ctx => wrath.discoverUdp(ctx, encrypt(SYSINFO), reply => identify(reply, ctx.targets)) : null,
+    poll: (dev, ctx) => exchange(ctx, dev.host, encrypt(SYSINFO), reply => decodeState(dev, reply)),
     decode: (dev, facts) => facts,
     actuate: async (ctx, dev, cmd) => {
         const [service, method, params] = command(dev, cmd);
         const msg = { [service]: { [method]: params } };
         if (dev.data?.outlet) msg.context = { child_ids: [dev.data.outlet] };
         const bytes = encrypt(JSON.stringify(msg));
-        const code = await wrath.udpRequest(ctx, dev.host, bytes, reply =>
+        const code = await exchange(ctx, dev.host, bytes, reply =>
             decrypt(reply.bytes)[service]?.[method]?.err_code);
         if (code !== 0) throw new Error("device refused");
     },
