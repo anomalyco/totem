@@ -520,9 +520,7 @@ struct Shared {
     codec: NestCodec,
     config: NestConfig,
     broker: Arc<EgressBroker>,
-    snapshot: watch::Sender<Arc<Snapshot>>,
-    // The init hook hands one receiver to the runner on each supervisor start.
-    pending_inbox: watch::Sender<Option<mpsc::Receiver<Update>>>,
+    published: watch::Sender<Arc<Published>>,
 }
 
 // Only the runner changes the fence and applies replies. Network requests run
@@ -531,7 +529,52 @@ struct Shared {
 struct Snapshot {
     state: Arc<NestState>,
     stamp: FenceStamp,
-    updates: Option<mpsc::Sender<Update>>,
+}
+
+struct Published {
+    snapshot: Snapshot,
+    phase: SharedPhase,
+}
+
+enum SharedPhase {
+    Uninitialized,
+    Starting {
+        inbox_rx: mpsc::Receiver<Update>,
+        update_tx: mpsc::Sender<Update>,
+    },
+    Running {
+        update_tx: mpsc::Sender<Update>,
+    },
+    Stopped,
+}
+
+// The inbox and its publication have the same lifetime, including cancellation.
+// A previous runner dropping after restart must not stop its successor.
+struct Runner<'a> {
+    shared: &'a Shared,
+    rx: mpsc::Receiver<Update>,
+    tx: mpsc::Sender<Update>,
+}
+
+impl SharedPhase {
+    fn owned_by(&self, owner: &mpsc::Sender<Update>) -> bool {
+        matches!(self, Self::Running { update_tx } if update_tx.same_channel(owner))
+    }
+}
+
+impl Drop for Runner<'_> {
+    fn drop(&mut self) {
+        self.shared.published.send_if_modified(|published| {
+            if published.phase.owned_by(&self.tx) {
+                *published = Arc::new(Published {
+                    snapshot: published.snapshot.clone(),
+                    phase: SharedPhase::Stopped,
+                });
+                return true;
+            }
+            false
+        });
+    }
 }
 
 enum Update {
@@ -567,28 +610,74 @@ impl Shared {
             codec,
             config,
             broker,
-            snapshot: watch::channel(Arc::new(Snapshot {
-                state: Arc::default(),
-                stamp: StateFence::new().read_started(),
-                updates: None,
+            published: watch::channel(Arc::new(Published {
+                snapshot: Snapshot {
+                    state: Arc::default(),
+                    stamp: StateFence::new().read_started(),
+                },
+                phase: SharedPhase::Uninitialized,
             }))
             .0,
-            pending_inbox: watch::channel(None).0,
         }
     }
 
     fn initialize(&self, state: NestState) {
-        let (tx, rx) = mpsc::channel(64);
-        self.pending_inbox.send_replace(Some(rx));
-        self.snapshot.send_replace(Arc::new(Snapshot {
-            state: Arc::new(state),
-            stamp: StateFence::new().read_started(),
-            updates: Some(tx),
+        let (update_tx, inbox_rx) = mpsc::channel(64);
+        self.published.send_replace(Arc::new(Published {
+            snapshot: Snapshot {
+                state: Arc::new(state),
+                stamp: StateFence::new().read_started(),
+            },
+            phase: SharedPhase::Starting {
+                inbox_rx,
+                update_tx,
+            },
         }));
     }
 
+    fn snapshot(&self) -> Snapshot {
+        self.published.borrow().snapshot.clone()
+    }
+
+    fn start(&self) -> SdkResult<(Runner<'_>, Snapshot)> {
+        let mut started = None;
+        self.published.send_if_modified(|published| {
+            // Readers only clone Snapshot, so the startup inbox always has a single owner.
+            let Some(published) = Arc::get_mut(published) else {
+                return false;
+            };
+            let previous = std::mem::replace(&mut published.phase, SharedPhase::Stopped);
+            let SharedPhase::Starting {
+                inbox_rx,
+                update_tx,
+            } = previous
+            else {
+                published.phase = previous;
+                return false;
+            };
+            published.phase = SharedPhase::Running {
+                update_tx: update_tx.clone(),
+            };
+            started = Some((
+                Runner {
+                    shared: self,
+                    rx: inbox_rx,
+                    tx: update_tx,
+                },
+                published.snapshot.clone(),
+            ));
+            true
+        });
+        started.ok_or_else(stopped)
+    }
+
     async fn submit(&self, update: Update) -> SdkResult<()> {
-        let tx = self.snapshot.borrow().updates.clone().ok_or_else(stopped)?;
+        let tx = match &self.published.borrow().phase {
+            SharedPhase::Starting { update_tx, .. } | SharedPhase::Running { update_tx } => {
+                update_tx.clone()
+            }
+            SharedPhase::Uninitialized | SharedPhase::Stopped => return Err(stopped()),
+        };
         tx.send(update).await.map_err(|_| stopped())
     }
 
@@ -598,10 +687,22 @@ impl Shared {
         next: &mut Snapshot,
         fence: &mut StateFence,
         update: Update,
+        owner: &mpsc::Sender<Update>,
     ) {
         let publish = |next: &mut Snapshot, fence: &StateFence| {
             next.stamp = fence.read_started();
-            self.snapshot.send_replace(Arc::new(next.clone()));
+            self.published.send_if_modified(|published| {
+                if published.phase.owned_by(owner) {
+                    *published = Arc::new(Published {
+                        snapshot: next.clone(),
+                        phase: SharedPhase::Running {
+                            update_tx: owner.clone(),
+                        },
+                    });
+                    return true;
+                }
+                false
+            });
         };
         match update {
             Update::Devices { body, stamp } => {
@@ -707,7 +808,7 @@ impl Shared {
     fn command_response(&self, key: &ThingKey) -> SdkResult<HandlerResponse> {
         let payload = self
             .codec
-            .command_response(&self.snapshot.borrow().state, key)
+            .command_response(&self.snapshot().state, key)
             .ok_or_else(|| {
                 SdkError::handler(
                     "unknown_thing",
@@ -844,7 +945,7 @@ impl Shared {
             purpose,
             message: err.to_string(),
         };
-        let (mut state, effects) = self.codec.reduce(&self.snapshot.borrow().state, input);
+        let (mut state, effects) = self.codec.reduce(&self.snapshot().state, input);
         self.apply_effects(rt, &mut state, effects);
     }
 
@@ -863,7 +964,7 @@ impl Shared {
     }
 
     async fn poll_devices_once(&self, rt: &AdapterRuntime) -> bool {
-        let stamp = self.snapshot.borrow().stamp;
+        let stamp = self.snapshot().stamp;
         let Some(body) = self.fetch_devices(rt).await else {
             return false;
         };
@@ -945,12 +1046,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
     let schema = schema_tag(req.schema())?;
     let plans = shared
         .codec
-        .plan_command(
-            &shared.snapshot.borrow().state,
-            &key,
-            &schema,
-            req.payload(),
-        )
+        .plan_command(&shared.snapshot().state, &key, &schema, req.payload())
         .map_err(|err| SdkError::handler(err.code(), err.to_string()))?;
     if plans.is_empty() {
         // A display preference needs no cloud write and must not supersede
@@ -1022,7 +1118,7 @@ async fn device_loop(rt: AdapterRuntime, shared: Arc<Shared>) {
     let base = duration_millis(shared.config.poll_interval);
     let cap = duration_millis(MAX_POLL_INTERVAL);
     let mut failures = 0u32;
-    let mut first = !shared.snapshot.borrow().state.polled;
+    let mut first = !shared.snapshot().state.polled;
     loop {
         if !first {
             let delay = codec::backoff_delay_ms(base, failures, cap);
@@ -1166,11 +1262,7 @@ pub fn build_nest_adapter_with_broker(
             let shared = Arc::clone(&run_shared);
             async move {
                 let mut fence = StateFence::new();
-                let mut rx = shared
-                    .pending_inbox
-                    .send_replace(None)
-                    .ok_or_else(stopped)?;
-                let mut next = shared.snapshot.borrow().as_ref().clone();
+                let (mut runner, mut next) = shared.start()?;
                 let device = device_loop(rt.clone(), Arc::clone(&shared));
                 let events = pubsub_loop(rt.clone(), Arc::clone(&shared));
                 let polls = async {
@@ -1180,8 +1272,8 @@ pub fn build_nest_adapter_with_broker(
                 loop {
                     tokio::select! {
                         () = &mut polls => break,
-                        Some(update) = rx.recv() => {
-                            shared.apply_update(&rt, &mut next, &mut fence, update);
+                        Some(update) = runner.rx.recv() => {
+                            shared.apply_update(&rt, &mut next, &mut fence, update, &runner.tx);
                         }
                     }
                 }
@@ -1415,11 +1507,22 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let mut rx = shared.pending_inbox.send_replace(None).unwrap();
+            let (mut runner, _) = shared.start().unwrap();
+            assert!(shared.start().is_err());
             assert!(
-                matches!(rx.try_recv(), Ok(Update::Start { key: queued, .. }) if queued == key)
+                matches!(runner.rx.try_recv(), Ok(Update::Start { key: queued, .. }) if queued == key)
             );
+            drop(runner);
+            assert!(matches!(
+                shared.published.borrow().phase,
+                SharedPhase::Stopped
+            ));
         }
+        shared.initialize(NestState::default());
+        let (old, _) = shared.start().unwrap();
+        shared.initialize(NestState::default());
+        drop(old);
+        assert!(shared.start().is_ok());
     }
 
     #[test]
