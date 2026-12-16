@@ -1,12 +1,7 @@
 //! No hand-written endpoint outside the schema: the routes the hub's API server mounts and
 //! the operations in `docs/openapi/v1.json` are the same set, method by method.
 //!
-//! The mounted set is read from this crate's own source: every `.route("<path>", ...)` call
-//! outside `#[cfg(test)]` code, with the method routers chained inside it. Any other way of
-//! mounting (`nest`, `nest_service`, `route_service`, `any`) fails the test, so the parser
-//! cannot be silently bypassed. A second test fails when a crate outside this one mounts an
-//! HTTP route, unless it is one of the listeners named below with the reason it is not part
-//! of the hub's API.
+//! A separate guard checks that other listeners do not introduce new API routes.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -33,10 +28,6 @@ const OTHER_LISTENERS: &[(&str, &str)] = &[
         "crates/wrath-daemon/src/plugins/local/events.rs",
         "the UPnP event callback Sonos speakers call, a protocol Sonos defines",
     ),
-];
-
-const METHODS: &[&str] = &[
-    "get", "post", "put", "patch", "delete", "head", "options", "trace",
 ];
 
 fn repo_root() -> PathBuf {
@@ -94,117 +85,33 @@ fn production_source(source: &str) -> String {
     kept
 }
 
-/// The text between the parenthesis at `open` and its partner, skipping string literals.
-fn parenthesised(text: &str, open: usize) -> &str {
-    let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut index = open;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' if in_string => index += 1,
-            b'"' => in_string = !in_string,
-            b'(' if !in_string => depth += 1,
-            b')' if !in_string => {
-                depth -= 1;
-                if depth == 0 {
-                    return &text[open + 1..index];
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    panic!("unbalanced parentheses after byte {open}");
-}
-
-/// `(METHOD, path)` for every `.route(...)` in `source`.
-fn mounted_routes(file: &str, source: &str) -> Vec<(String, String)> {
-    let source = production_source(source);
-    for form in [".nest(", ".nest_service(", ".route_service("] {
-        assert!(
-            !source.contains(form),
-            "{file} mounts with `{form}`, which this test cannot read; mount with .route(path, method(handler))"
-        );
-    }
-    let mut routes = Vec::new();
-    for (start, _) in source.match_indices(".route(") {
-        let arguments = parenthesised(&source, start + ".route".len());
-        let path = arguments
-            .trim_start()
-            .strip_prefix('"')
-            .and_then(|rest| rest.split('"').next())
-            .unwrap_or_else(|| {
-                panic!("{file}: a route path must be a string literal: {arguments}")
-            });
-        let mut methods = BTreeSet::new();
-        for (at, _) in arguments.match_indices("any(") {
-            let before = arguments[..at].chars().last().unwrap_or(' ');
-            assert!(
-                before.is_alphanumeric() || before == '_',
-                "{file}: .route(\"{path}\", any(...)) mounts every method; name the methods"
-            );
-        }
-        for method in METHODS {
-            for (at, _) in arguments.match_indices(&format!("{method}(")) {
-                let before = arguments[..at].chars().last().unwrap_or(' ');
-                if !before.is_alphanumeric() && before != '_' {
-                    methods.insert(method.to_ascii_uppercase());
-                }
-            }
-        }
-        assert!(
-            !methods.is_empty(),
-            "{file}: no method router in .route(\"{path}\", ...)"
-        );
-        routes.extend(methods.into_iter().map(|method| (method, path.to_string())));
-    }
-    routes
-}
-
-fn spec_operations(root: &Path) -> BTreeSet<(String, String)> {
-    let text =
-        std::fs::read_to_string(root.join("docs/openapi/v1.json")).expect("docs/openapi/v1.json");
-    let spec: serde_json::Value = serde_json::from_str(&text).expect("the spec is JSON");
-    let mut operations = BTreeSet::new();
-    for (path, item) in spec["paths"].as_object().expect("paths") {
-        for method in item.as_object().expect("path item").keys() {
-            if METHODS.contains(&method.as_str()) {
-                operations.insert((method.to_ascii_uppercase(), path.clone()));
-            }
-        }
-    }
-    operations
-}
-
+/// Only Mount translates protocol routes to Axum. Every handler registration
+/// must use one of the generated constants. The live router test also catches
+/// a mounted subrouter that was accidentally left out of the final merge.
 #[test]
-fn every_mounted_route_is_in_the_openapi_spec_and_every_operation_is_mounted() {
-    let root = repo_root();
+fn all_handler_registrations_use_the_registry() {
     let mut files = Vec::new();
-    rust_files(&root.join("crates/wrath-server/src"), &mut files);
+    rust_files(&repo_root().join("crates/wrath-server/src"), &mut files);
     let mut mounted = BTreeSet::new();
-    for file in &files {
-        let source = std::fs::read_to_string(file).expect("server source");
-        let name = file
-            .strip_prefix(&root)
-            .unwrap_or(file)
-            .display()
-            .to_string();
-        mounted.extend(mounted_routes(&name, &source));
+    let mut adapters = 0;
+    for file in files {
+        let source = production_source(&std::fs::read_to_string(&file).unwrap());
+        let compact = source.split_whitespace().collect::<String>();
+        let adapter = "self.route(route.path,axum::routing::on(method,handler))";
+        adapters += compact.matches(adapter).count();
+        let code = compact.replace(adapter, "");
+        for form in [".route(", ".nest(", ".nest_service(", ".route_service("] {
+            assert!(!code.contains(form), "{} bypasses Mount with {form}", file.display());
+        }
+        for call in code.split(".mount(").skip(1) {
+            let (constant, _) = call.split_once(',').expect("handler registration");
+            let name = constant.strip_prefix("routes::").expect("use a registered route");
+            assert!(mounted.insert(name.to_ascii_lowercase()), "duplicate {name}");
+        }
     }
-    assert!(
-        mounted.len() >= 20,
-        "the test reads only {} mounted routes",
-        mounted.len()
-    );
-
-    let documented = spec_operations(&root);
-    let undocumented: Vec<_> = mounted.difference(&documented).collect();
-    let unmounted: Vec<_> = documented.difference(&mounted).collect();
-    assert!(
-        undocumented.is_empty() && unmounted.is_empty(),
-        "the server and docs/openapi/v1.json disagree.\nmounted, not in the spec: {undocumented:?}\nin the spec, not mounted: {unmounted:?}"
-    );
+    assert_eq!(adapters, 1);
+    let expected = wrath_protocol::routes::ALL_ROUTES.iter().map(|r| r.name.to_owned()).collect();
+    assert_eq!(mounted, expected);
 }
 
 // Check references, including renamed imports, before a middleware alias can
@@ -295,34 +202,6 @@ fn only_the_api_server_and_the_named_listeners_mount_http_routes() {
             "stale exception: {listener} mounts no route"
         );
     }
-}
-
-#[test]
-fn the_route_reader_sees_chained_methods_and_skips_test_code() {
-    let source = r#"
-fn routes() -> Router {
-    Router::new()
-        .route("/v1/a", get(list).post(add))
-        .route(
-            "/v1/a/{id}",
-            axum::routing::patch(change).delete(remove),
-        )
-}
-#[cfg(test)]
-mod tests {
-    fn fake() { Router::new().route("/v1/hidden", get(x)); }
-}
-"#;
-    let routes = mounted_routes("sample.rs", source);
-    assert_eq!(
-        routes,
-        vec![
-            ("GET".to_string(), "/v1/a".to_string()),
-            ("POST".to_string(), "/v1/a".to_string()),
-            ("DELETE".to_string(), "/v1/a/{id}".to_string()),
-            ("PATCH".to_string(), "/v1/a/{id}".to_string()),
-        ]
-    );
 }
 
 #[test]

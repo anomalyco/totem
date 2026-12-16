@@ -31,6 +31,7 @@ use futures_util::{Stream, StreamExt};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response, StatusCode};
+use wrath_protocol::routes::{self, RouteDef};
 use wrath_protocol::{
     ApiErrorResponse, ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalsResponse,
     DevicesResponse, EmitEventRequest, EmitEventResponse, EventFrame, EventStreamQuery,
@@ -378,6 +379,20 @@ pub mod local {
     }
 }
 
+// The API currently has at most one path parameter. Reject mismatched
+// bindings before touching the transport, including the in-process client.
+fn route_path(route: RouteDef, id: Option<&str>) -> Result<std::borrow::Cow<'static, str>, ClientError> {
+    match (route.path.split_once('{'), id) {
+        (None, None) => Ok(route.path.into()),
+        (Some((prefix, param)), Some(id)) => {
+            let (_, suffix) = param.split_once('}').expect("route parameter");
+            let id = integrations_admin::segment(id)?;
+            Ok(format!("{prefix}{id}{suffix}").into())
+        }
+        _ => Err(ClientError::Decode(format!("missing or unexpected id for {}", route.name))),
+    }
+}
+
 impl fmt::Debug for WrathClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WrathClient")
@@ -486,6 +501,13 @@ impl WrathClient {
         url
     }
 
+    fn request(&self, route: RouteDef, id: Option<&str>) -> Result<reqwest::RequestBuilder, ClientError> {
+        let path = route_path(route, id)?;
+        let method = reqwest::Method::from_bytes(route.method.as_str().as_bytes())
+            .expect("protocol HTTP method");
+        Ok(self.http.request(method, self.endpoint(&path)))
+    }
+
     fn require_token(&self) -> Result<&str, ClientError> {
         self.token.as_deref().ok_or(ClientError::MissingToken)
     }
@@ -531,16 +553,14 @@ impl WrathClient {
 
     async fn get_json<T: serde::de::DeserializeOwned>(
         &self,
-        suffix: &str,
+        route: RouteDef,
     ) -> Result<T, ClientError> {
         #[cfg(feature = "in-process")]
         if let Some(transport) = &self.local {
-            return transport.json(suffix, serde_json::Value::Null).await;
+            return transport.json(route.path, serde_json::Value::Null).await;
         }
         let token = self.require_token()?;
-        let resp = self
-            .http
-            .get(self.endpoint(suffix))
+        let resp = self.request(route, None)?
             .bearer_auth(token)
             .timeout(self.request_timeout)
             .send()
@@ -548,19 +568,17 @@ impl WrathClient {
         self.parse_json_response(resp).await
     }
 
-    async fn post_json<B, T>(&self, suffix: &str, body: &B) -> Result<T, ClientError>
+    async fn post_json<B, T>(&self, route: RouteDef, id: Option<&str>, body: &B) -> Result<T, ClientError>
     where
         B: serde::Serialize + ?Sized,
         T: serde::de::DeserializeOwned,
     {
         #[cfg(feature = "in-process")]
         if let Some(transport) = &self.local {
-            return transport.json(suffix, serde_json::json!(body)).await;
+            return transport.json(&route_path(route, id)?, serde_json::json!(body)).await;
         }
         let token = self.require_token()?;
-        let resp = self
-            .http
-            .post(self.endpoint(suffix))
+        let resp = self.request(route, id)?
             .bearer_auth(token)
             .timeout(self.request_timeout)
             .json(body)
@@ -571,15 +589,13 @@ impl WrathClient {
 
     async fn get_public_json<T: serde::de::DeserializeOwned>(
         &self,
-        suffix: &str,
+        route: RouteDef,
     ) -> Result<T, ClientError> {
         #[cfg(feature = "in-process")]
         if let Some(transport) = &self.local {
-            return transport.json(suffix, serde_json::Value::Null).await;
+            return transport.json(route.path, serde_json::Value::Null).await;
         }
-        let resp = self
-            .http
-            .get(self.endpoint(suffix))
+        let resp = self.request(route, None)?
             .timeout(self.request_timeout)
             .send()
             .await?;
@@ -588,17 +604,17 @@ impl WrathClient {
 
     /// Calls `GET /v1/hub` (unauthenticated): confirms the address is a Wrath hub.
     pub async fn hub(&self) -> Result<HubInfoResponse, ClientError> {
-        self.get_public_json("/v1/hub").await
+        self.get_public_json(routes::GET_HUB).await
     }
 
     /// Calls `GET /v1/health` (unauthenticated).
     pub async fn health(&self) -> Result<HealthResponse, ClientError> {
-        self.get_public_json("/v1/health").await
+        self.get_public_json(routes::GET_HEALTH).await
     }
 
     /// Calls `GET /v1/integrations`.
     pub async fn list_integrations(&self) -> Result<IntegrationsResponse, ClientError> {
-        self.get_json("/v1/integrations").await
+        self.get_json(routes::LIST_INTEGRATIONS).await
     }
 
     /// Reads numeric history for one visible device.
@@ -606,28 +622,42 @@ impl WrathClient {
         &self,
         request: &wrath_protocol::DeviceStatisticsRequest,
     ) -> Result<wrath_protocol::DeviceStatisticsResponse, ClientError> {
-        self.post_json("/v1/statistics", request).await
+        self.post_json(routes::DEVICE_STATISTICS, None, request).await
     }
 
     /// Calls `GET /v1/devices`.
     pub async fn list_devices(&self) -> Result<DevicesResponse, ClientError> {
-        self.get_json("/v1/devices").await
+        self.get_json(routes::LIST_DEVICES).await
+    }
+
+    /// Fetch a camera still within the configured response size limit.
+    pub async fn camera_snapshot(&self, device_id: Uuid) -> Result<Vec<u8>, ClientError> {
+        let response = self.request(routes::CAMERA_SNAPSHOT, Some(&device_id.to_string()))?
+            .bearer_auth(self.require_token()?)
+            .timeout(self.request_timeout)
+            .send()
+            .await?;
+        let (status, bytes) = self.read_bounded_bytes(response).await?;
+        if !status.is_success() {
+            return Err(decode_api_error(status, &bytes));
+        }
+        Ok(bytes)
     }
 
     /// Calls `GET /v1/rooms`.
     pub async fn list_rooms(&self) -> Result<RoomsResponse, ClientError> {
-        self.get_json("/v1/rooms").await
+        self.get_json(routes::LIST_ROOMS).await
     }
 
     /// Calls `GET /v1/approvals`: changes still waiting for approval that this token asked
     /// for or may approve. Each entry carries what [`Self::approve`] needs.
     pub async fn list_approvals(&self) -> Result<ApprovalsResponse, ClientError> {
-        self.get_json("/v1/approvals").await
+        self.get_json(routes::LIST_APPROVALS).await
     }
 
     /// Calls `GET /v1/openapi.json` (unauthenticated).
     pub async fn openapi(&self) -> Result<serde_json::Value, ClientError> {
-        self.get_public_json("/v1/openapi.json").await
+        self.get_public_json(routes::GET_OPENAPI).await
     }
 
     /// Fetch the visible inventory and the hub's current command gates together.
@@ -636,29 +666,29 @@ impl WrathClient {
         if let Some(transport) = &self.local {
             return transport.ask(local::Exchange::Directory).await;
         }
-        let resp = self.http.get(self.endpoint("/v1/devices"))
+        let resp = self.request(routes::LIST_DEVICES, None)?
             .query(&[("policy", true)]).bearer_auth(self.require_token()?).timeout(self.request_timeout).send().await?;
         self.parse_json_response(resp).await
     }
 
     pub async fn preview_request(&self, req: &SubmitRequestBody)
         -> Result<wrath_protocol::safety::ActuationPlan, ClientError> {
-        self.post_json("/v1/requests/preview", req).await
+        self.post_json(routes::PREVIEW_REQUEST, None, req).await
     }
 
     /// Calls `GET /v1/paths`.
     pub async fn list_paths(&self) -> Result<PathsResponse, ClientError> {
-        self.get_json("/v1/paths").await
+        self.get_json(routes::LIST_PATHS).await
     }
 
     /// Calls `GET /v1/schemas`.
     pub async fn list_schemas(&self) -> Result<SchemasResponse, ClientError> {
-        self.get_json("/v1/schemas").await
+        self.get_json(routes::LIST_SCHEMAS).await
     }
 
     /// Calls `GET /v1/grants`.
     pub async fn list_grants(&self) -> Result<GrantsResponse, ClientError> {
-        self.get_json("/v1/grants").await
+        self.get_json(routes::LIST_GRANTS).await
     }
 
     /// Calls `POST /v1/events`.
@@ -666,7 +696,7 @@ impl WrathClient {
         &self,
         req: &EmitEventRequest,
     ) -> Result<EmitEventResponse, ClientError> {
-        self.post_json("/v1/events", req).await
+        self.post_json(routes::EMIT_EVENT, None, req).await
     }
 
     /// Calls `POST /v1/requests` with `deadline_ms` clamped to `1..=MAX_DEADLINE_MS`.
@@ -691,9 +721,7 @@ impl WrathClient {
         clamped.deadline_ms = clamp_deadline_ms(clamped.deadline_ms);
         let http_timeout =
             Duration::from_millis(clamped.deadline_ms).saturating_add(self.request_deadline_grace);
-        let mut request = self
-            .http
-            .post(self.endpoint("/v1/requests"))
+        let mut request = self.request(routes::SUBMIT_REQUEST, None)?
             .bearer_auth(token)
             .timeout(http_timeout)
             .json(&clamped);
@@ -708,13 +736,13 @@ impl WrathClient {
     /// Consume a recent receipt. Only the hub knows the original settings.
     pub async fn undo_action(&self, body: &wrath_protocol::UndoAction)
         -> Result<wrath_protocol::UndoReport, ClientError> {
-        self.post_json("/v1/requests/undo", body).await
+        self.post_json(routes::UNDO_ACTION, None, body).await
     }
 
     /// Leave a change with the hub for an administrator to decide.
     pub async fn request_approval(&self, body: &wrath_protocol::RequestApproval)
         -> Result<wrath_protocol::ApprovalTicket, ClientError> {
-        self.post_json("/v1/approvals", body).await
+        self.post_json(routes::REQUEST_APPROVAL, None, body).await
     }
 
     /// Calls `POST /v1/approvals/{approval_id}`.
@@ -723,7 +751,7 @@ impl WrathClient {
         approval_id: Uuid,
         req: &ApprovalDecisionRequest,
     ) -> Result<ApprovalDecisionResponse, ClientError> {
-        self.post_json(&format!("/v1/approvals/{approval_id}"), req)
+        self.post_json(routes::SUBMIT_APPROVAL, Some(&approval_id.to_string()), req)
             .await
     }
 
@@ -758,8 +786,7 @@ impl WrathClient {
         let timeout = self.request_timeout;
         let resp = tokio::time::timeout(
             timeout,
-            self.http
-                .get(self.endpoint("/v1/events"))
+            self.request(routes::STREAM_EVENTS, None)?
                 .bearer_auth(token)
                 .header(ACCEPT, "text/event-stream")
                 .query(query)
@@ -1316,6 +1343,105 @@ mod tests {
             }
             other => panic!("expected a bounded-body error, got {other:?}"),
         }
+    }
+
+    // Exercise the public client methods over HTTP, including dynamic segments
+    // and the SSE handshake. Only the request matters, so the mock returns 204.
+    #[tokio::test]
+    async fn client_operations_cover_the_registry() {
+        use std::collections::BTreeSet;
+        use wrath_protocol::{DeviceStatisticsRequest, RequestApproval, UndoAction};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(
+            move |method: axum::http::Method, uri: axum::http::Uri, body: String| async move {
+                tx.send((method, uri, body)).unwrap();
+                HttpStatus::NO_CONTENT
+            },
+        );
+        let client = WrathClient::new(spawn(app).await, Some(SECRET_TOKEN.into())).unwrap();
+        let uuid = Uuid::now_v7();
+        let id = &uuid.to_string();
+        let request: SubmitRequestBody = serde_json::from_value(json!({
+            "path": "/devices/test", "schema": "switch@1", "payload": {"on": true}
+        })).unwrap();
+        let approval = RequestApproval {
+            request: request.clone(), device_id: uuid, reason: "test".into(),
+        };
+        let decision: ApprovalDecisionRequest = serde_json::from_value(json!({
+            "correlation_id": uuid, "payload_hash": "test", "approved": true,
+            "expires_at": "2026-01-01T00:00:00Z"
+        })).unwrap();
+        let undo: UndoAction = serde_json::from_value(json!({"undo_token": uuid})).unwrap();
+        let stats: DeviceStatisticsRequest = serde_json::from_value(json!({
+            "device_id": uuid, "bucket": "1h"
+        })).unwrap();
+        let event = EmitEventRequest {
+            path: request.path.clone(), schema: request.schema.clone(),
+            payload: request.payload.clone(), caused_by: None, idempotency_key: None,
+        };
+        let mut called = BTreeSet::new();
+        macro_rules! check {
+            ($key:ident, $call:expr) => {{
+                let route = routes::$key;
+                let _ = $call.await;
+                let (method, uri, body) = rx.try_recv().expect(route.name);
+                assert_eq!(method.as_str(), route.method.as_str(), "{}", route.name);
+                let path = route.path.replace("{id}", id).replace("{pairing_id}", id);
+                assert_eq!(uri.path(), path, "{}", route.name);
+                assert!(called.insert(route.name));
+                body
+            }};
+        }
+
+        check!(GET_HUB, client.hub());
+        check!(GET_HEALTH, client.health());
+        check!(GET_OPENAPI, client.openapi());
+        check!(LIST_INTEGRATIONS, client.list_integrations());
+        check!(LIST_DEVICES, client.list_devices());
+        check!(CAMERA_SNAPSHOT, client.camera_snapshot(uuid));
+        check!(DEVICE_STATISTICS, client.device_statistics(&stats));
+        check!(LIST_ROOMS, client.list_rooms());
+        check!(LIST_APPROVALS, client.list_approvals());
+        check!(STREAM_EVENTS, client.watch_events(&Default::default()));
+        check!(EMIT_EVENT, client.emit_event(&event));
+        check!(SUBMIT_REQUEST, client.send_request(&request));
+        check!(PREVIEW_REQUEST, client.preview_request(&request));
+        check!(REQUEST_APPROVAL, client.request_approval(&approval));
+        check!(UNDO_ACTION, client.undo_action(&undo));
+        check!(LIST_PATHS, client.list_paths());
+        check!(LIST_SCHEMAS, client.list_schemas());
+        check!(LIST_GRANTS, client.list_grants());
+        check!(SUBMIT_APPROVAL, client.approve(uuid, &decision));
+        check!(CREATE_ROOM, client.create_room("Study"));
+        check!(RENAME_ROOM, client.rename_room(id, "Study"));
+        check!(DELETE_ROOM, client.delete_room(id));
+        check!(SET_DEVICE_ROOM, client.set_device_room(id, None));
+        check!(RENAME_DEVICE, client.rename_device(id, None));
+        let body = check!(SET_PROTECTED_LOAD, client.set_protected_load(id, true));
+        assert_eq!(body, r#"{"protected":true}"#);
+        check!(CATALOG, client.integration_catalog());
+        check!(FOUND, client.found_integrations());
+        check!(SETTINGS, client.integration_settings(id));
+        check!(ADD, client.add_integration(id, &Default::default()));
+        check!(CHANGE, client.change_integration(id, &Default::default()));
+        check!(REMOVE, client.remove_integration(id));
+        check!(START_PAIRING, client.start_pairing(id, &Default::default()));
+        check!(GET_PAIRING, client.pairing(id));
+        check!(CONTINUE_PAIRING, client.continue_pairing(id, &Default::default()));
+        check!(CANCEL_PAIRING, client.cancel_pairing(id));
+        check!(HOMEKIT_PAIRING, client.homekit_pairing());
+        check!(START_HOMEKIT_PAIRING, client.start_homekit_pairing(&Default::default()));
+        check!(GET_ERROR_LOGS, client.error_logs(None));
+        check!(CLEAR_ERROR_LOGS, client.clear_error_logs());
+        check!(PUT_ERROR_LOG_SETTINGS, client.set_error_logs_enabled(true));
+
+        let expected = routes::ALL_ROUTES.iter().filter(|r| r.client_exposed).map(|r| r.name).collect();
+        assert_eq!(called, expected);
+        client.set_protected_load(id, false).await.unwrap();
+        assert_eq!(rx.try_recv().unwrap().2, r#"{"protected":false}"#);
+        assert!(client.set_protected_load("../devices", true).await.is_err());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

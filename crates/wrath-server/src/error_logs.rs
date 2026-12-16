@@ -10,7 +10,8 @@ use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use crate::Mount;
+use wrath_protocol::routes;
 use axum::{Extension, Json, Router};
 use wrath_protocol::{
     ErrorLogSettingsRequest, ErrorLogSettingsResponse, ErrorLogsClearResponse, ErrorLogsQuery,
@@ -34,14 +35,9 @@ pub trait ErrorLogAdmin: Send + Sync {
 /// The routes, mounted on the hub API router.
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
-        .route(
-            "/v1/admin/error-logs",
-            get(handle_get_error_logs).delete(handle_clear_error_logs),
-        )
-        .route(
-            "/v1/admin/error-logs/settings",
-            put(handle_put_error_log_settings),
-        )
+        .mount(routes::GET_ERROR_LOGS, handle_get_error_logs)
+        .mount(routes::CLEAR_ERROR_LOGS, handle_clear_error_logs)
+        .mount(routes::PUT_ERROR_LOG_SETTINGS, handle_put_error_log_settings)
 }
 
 fn root_only() -> AdminError {

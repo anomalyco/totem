@@ -16,7 +16,8 @@ use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{patch, post, put};
+use crate::Mount;
+use wrath_protocol::routes;
 use axum::{Extension, Json, Router};
 use wrath_core::{PrincipalId, PrincipalSession};
 use wrath_protocol::{
@@ -67,14 +68,12 @@ pub trait RoomsStore: Send + Sync {
 /// The routes, mounted by every router.
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/v1/rooms", post(handle_create_room))
-        .route(
-            "/v1/rooms/{id}",
-            patch(handle_rename_room).delete(handle_delete_room),
-        )
-        .route("/v1/devices/{id}/room", put(handle_set_device_room))
-        .route("/v1/devices/{id}/protected-load", put(handle_protect_load))
-        .route("/v1/devices/{id}", patch(handle_rename_device))
+        .mount(routes::SET_PROTECTED_LOAD, handle_protect_load)
+        .mount(routes::CREATE_ROOM, handle_create_room)
+        .mount(routes::RENAME_ROOM, handle_rename_room)
+        .mount(routes::DELETE_ROOM, handle_delete_room)
+        .mount(routes::SET_DEVICE_ROOM, handle_set_device_room)
+        .mount(routes::RENAME_DEVICE, handle_rename_device)
 }
 
 /// What the person set, or nothing when the host keeps no rooms or cannot read them.

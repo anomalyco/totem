@@ -13,7 +13,8 @@ use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use crate::Mount;
+use wrath_protocol::routes;
 use axum::{Extension, Json, Router};
 use wrath_protocol::{
     AddIntegrationRequest, ApiErrorDetail, ApiErrorEnvelope, CatalogResponse,
@@ -137,29 +138,18 @@ pub trait IntegrationAdmin: Send + Sync {
 /// The routes, mounted by [`crate::build_router_with_integration_admin`].
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/v1/integrations/catalog", get(handle_catalog))
-        .route("/v1/integrations/found", get(handle_found))
-        .route(
-            "/v1/integrations/homekit/pairing",
-            get(handle_homekit_pairing).post(handle_start_homekit_pairing),
-        )
-        .route(
-            "/v1/integrations/pairing/{pairing_id}",
-            get(handle_get_pairing)
-                .post(handle_continue_pairing)
-                .delete(handle_cancel_pairing),
-        )
-        .route("/v1/integrations/{id}/settings", get(handle_settings))
-        .route(
-            "/v1/integrations/{id}/pairing",
-            axum::routing::post(handle_start_pairing),
-        )
-        .route(
-            "/v1/integrations/{id}",
-            axum::routing::post(handle_add)
-                .patch(handle_change)
-                .delete(handle_remove),
-        )
+        .mount(routes::CATALOG, handle_catalog)
+        .mount(routes::FOUND, handle_found)
+        .mount(routes::SETTINGS, handle_settings)
+        .mount(routes::ADD, handle_add)
+        .mount(routes::CHANGE, handle_change)
+        .mount(routes::REMOVE, handle_remove)
+        .mount(routes::START_PAIRING, handle_start_pairing)
+        .mount(routes::GET_PAIRING, handle_get_pairing)
+        .mount(routes::CONTINUE_PAIRING, handle_continue_pairing)
+        .mount(routes::CANCEL_PAIRING, handle_cancel_pairing)
+        .mount(routes::HOMEKIT_PAIRING, handle_homekit_pairing)
+        .mount(routes::START_HOMEKIT_PAIRING, handle_start_homekit_pairing)
 }
 
 /// Require an owner or admin before exposing integration controls.

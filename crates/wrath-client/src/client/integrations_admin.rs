@@ -6,7 +6,7 @@
 //! Every call here returns [`AdminCallError`] on failure: the usual [`ClientError`] plus the
 //! form field the hub said the problem is about, so a caller can show the error against it.
 
-use reqwest::Method;
+use wrath_protocol::routes;
 use wrath_protocol::{
     AddIntegrationRequest, ApiErrorEnvelope, CatalogResponse, ChangeIntegrationRequest,
     ContinuePairingRequest, FoundResponse, HomekitPairingResponse, IntegrationChangeResponse,
@@ -56,15 +56,13 @@ fn field_of(body: &[u8]) -> Option<String> {
 }
 
 impl WrathClient {
-    pub(super) async fn admin_call<B, T>(&self, method: Method, suffix: &str, body: Option<&B>) -> Result<T, AdminCallError>
+    pub(super) async fn admin_call<B, T>(&self, route: routes::RouteDef, id: Option<&str>, body: Option<&B>) -> Result<T, AdminCallError>
     where
         B: serde::Serialize + ?Sized,
         T: serde::de::DeserializeOwned,
     {
         let token = self.require_token()?;
-        let mut request = self
-            .http
-            .request(method, self.endpoint(suffix))
+        let mut request = self.request(route, id)?
             .bearer_auth(token)
             .timeout(self.request_timeout);
         if let Some(body) = body {
@@ -78,24 +76,25 @@ impl WrathClient {
                 field: field_of(&bytes),
             });
         }
-        serde_json::from_slice(&bytes)
+        // A 204 acknowledges a change without returning a JSON document.
+        let body = if status == reqwest::StatusCode::NO_CONTENT { b"null".as_slice() } else { &bytes };
+        serde_json::from_slice(body)
             .map_err(|e| AdminCallError::from(ClientError::Decode(e.to_string())))
     }
 
     /// Calls `GET /v1/integrations/catalog`.
     pub async fn integration_catalog(&self) -> Result<CatalogResponse, AdminCallError> {
-        self.admin_call::<(), _>(Method::GET, "/v1/integrations/catalog", None).await
+        self.admin_call::<(), _>(routes::CATALOG, None, None).await
     }
 
     /// Calls `GET /v1/integrations/found`.
     pub async fn found_integrations(&self) -> Result<FoundResponse, AdminCallError> {
-        self.admin_call::<(), _>(Method::GET, "/v1/integrations/found", None).await
+        self.admin_call::<(), _>(routes::FOUND, None, None).await
     }
 
     /// Calls `GET /v1/integrations/{id}/settings`.
     pub async fn integration_settings(&self, id: &str) -> Result<IntegrationSettings, AdminCallError> {
-        let suffix = format!("/v1/integrations/{}/settings", segment(id)?);
-        self.admin_call::<(), _>(Method::GET, &suffix, None).await
+        self.admin_call::<(), _>(routes::SETTINGS, Some(id), None).await
     }
 
     /// Calls `POST /v1/integrations/{id}`: adds an integration from its form.
@@ -104,8 +103,7 @@ impl WrathClient {
         id: &str,
         request: &AddIntegrationRequest,
     ) -> Result<IntegrationChangeResponse, AdminCallError> {
-        let suffix = format!("/v1/integrations/{}", segment(id)?);
-        self.admin_call(Method::POST, &suffix, Some(request)).await
+        self.admin_call(routes::ADD, Some(id), Some(request)).await
     }
 
     /// Calls `PATCH /v1/integrations/{id}`: changes values, or turns it off or on.
@@ -114,14 +112,12 @@ impl WrathClient {
         id: &str,
         request: &ChangeIntegrationRequest,
     ) -> Result<IntegrationChangeResponse, AdminCallError> {
-        let suffix = format!("/v1/integrations/{}", segment(id)?);
-        self.admin_call(Method::PATCH, &suffix, Some(request)).await
+        self.admin_call(routes::CHANGE, Some(id), Some(request)).await
     }
 
     /// Calls `DELETE /v1/integrations/{id}`.
     pub async fn remove_integration(&self, id: &str) -> Result<RemovedIntegrationResponse, AdminCallError> {
-        let suffix = format!("/v1/integrations/{}", segment(id)?);
-        self.admin_call::<(), _>(Method::DELETE, &suffix, None).await
+        self.admin_call::<(), _>(routes::REMOVE, Some(id), None).await
     }
 
     /// Calls `POST /v1/integrations/{id}/pairing`.
@@ -130,14 +126,12 @@ impl WrathClient {
         id: &str,
         request: &AddIntegrationRequest,
     ) -> Result<PairingResponse, AdminCallError> {
-        let suffix = format!("/v1/integrations/{}/pairing", segment(id)?);
-        self.admin_call(Method::POST, &suffix, Some(request)).await
+        self.admin_call(routes::START_PAIRING, Some(id), Some(request)).await
     }
 
     /// Calls `GET /v1/integrations/pairing/{pairing_id}`.
     pub async fn pairing(&self, pairing_id: &str) -> Result<PairingResponse, AdminCallError> {
-        let suffix = format!("/v1/integrations/pairing/{}", segment(pairing_id)?);
-        self.admin_call::<(), _>(Method::GET, &suffix, None).await
+        self.admin_call::<(), _>(routes::GET_PAIRING, Some(pairing_id), None).await
     }
 
     /// Calls `POST /v1/integrations/pairing/{pairing_id}` (Continue).
@@ -146,19 +140,25 @@ impl WrathClient {
         pairing_id: &str,
         request: &ContinuePairingRequest,
     ) -> Result<PairingResponse, AdminCallError> {
-        let suffix = format!("/v1/integrations/pairing/{}", segment(pairing_id)?);
-        self.admin_call(Method::POST, &suffix, Some(request)).await
+        self.admin_call(routes::CONTINUE_PAIRING, Some(pairing_id), Some(request)).await
     }
 
     /// Calls `DELETE /v1/integrations/pairing/{pairing_id}`.
     pub async fn cancel_pairing(&self, pairing_id: &str) -> Result<PairingResponse, AdminCallError> {
-        let suffix = format!("/v1/integrations/pairing/{}", segment(pairing_id)?);
-        self.admin_call::<(), _>(Method::DELETE, &suffix, None).await
+        self.admin_call::<(), _>(routes::CANCEL_PAIRING, Some(pairing_id), None).await
+    }
+
+    /// Start pairing through the dedicated Apple Home endpoint.
+    pub async fn start_homekit_pairing(
+        &self,
+        request: &AddIntegrationRequest,
+    ) -> Result<PairingResponse, AdminCallError> {
+        self.admin_call(routes::START_HOMEKIT_PAIRING, None, Some(request)).await
     }
 
     /// Calls `GET /v1/integrations/homekit/pairing`: the Apple Home code and QR data.
     pub async fn homekit_pairing(&self) -> Result<HomekitPairingResponse, AdminCallError> {
-        self.admin_call::<(), _>(Method::GET, "/v1/integrations/homekit/pairing", None).await
+        self.admin_call::<(), _>(routes::HOMEKIT_PAIRING, None, None).await
     }
 }
 

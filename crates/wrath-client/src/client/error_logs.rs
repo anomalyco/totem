@@ -3,6 +3,7 @@
 //! These routes require the hub owner's token or an admin principal token.
 //! Nothing here transmits logs to any third party; logs live only on the hub.
 
+use wrath_protocol::routes;
 use wrath_protocol::{
     ErrorLogSettingsRequest, ErrorLogSettingsResponse, ErrorLogsClearResponse, ErrorLogsResponse,
 };
@@ -17,14 +18,8 @@ impl WrathClient {
         limit: Option<usize>,
     ) -> Result<ErrorLogsResponse, ClientError> {
         let token = self.require_token()?;
-        let mut url = self.endpoint("/v1/admin/error-logs");
-        if let Some(limit) = limit {
-            url.query_pairs_mut()
-                .append_pair("limit", &limit.to_string());
-        }
-        let resp = self
-            .http
-            .get(url)
+        let resp = self.request(routes::GET_ERROR_LOGS, None)?
+            .query(&[("limit", limit)])
             .bearer_auth(token)
             .timeout(self.request_timeout)
             .send()
@@ -39,9 +34,7 @@ impl WrathClient {
     ) -> Result<ErrorLogSettingsResponse, ClientError> {
         let token = self.require_token()?;
         let body = ErrorLogSettingsRequest { enabled };
-        let resp = self
-            .http
-            .put(self.endpoint("/v1/admin/error-logs/settings"))
+        let resp = self.request(routes::PUT_ERROR_LOG_SETTINGS, None)?
             .bearer_auth(token)
             .timeout(self.request_timeout)
             .json(&body)
@@ -53,9 +46,7 @@ impl WrathClient {
     /// Calls `DELETE /v1/admin/error-logs` to clear the hub's local error log files.
     pub async fn clear_error_logs(&self) -> Result<ErrorLogsClearResponse, ClientError> {
         let token = self.require_token()?;
-        let resp = self
-            .http
-            .delete(self.endpoint("/v1/admin/error-logs"))
+        let resp = self.request(routes::CLEAR_ERROR_LOGS, None)?
             .bearer_auth(token)
             .timeout(self.request_timeout)
             .send()

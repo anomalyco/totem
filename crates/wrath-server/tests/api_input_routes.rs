@@ -209,6 +209,20 @@ impl Hub {
 }
 
 #[tokio::test]
+async fn every_registered_method_is_mounted_with_the_documented_access() {
+    let hub = start().await;
+    let spec = wrath_protocol::openapi_spec();
+    for route in wrath_protocol::routes::ALL_ROUTES {
+        let method = route.method.as_str();
+        let operation = &spec["paths"][route.path][method.to_ascii_lowercase()];
+        let path = route.path.replace("{id}", "sample").replace("{pairing_id}", "sample");
+        let reply = send(hub.addr, method, &path, None, None).await;
+        let expected = if operation["security"].is_array() { 401 } else { 200 };
+        assert_eq!(reply.status, expected, "{method} {path}: {}", reply.body);
+    }
+}
+
+#[tokio::test]
 async fn a_request_with_no_token_is_told_to_sign_in_before_anything_is_read() {
     let hub = start().await;
     let decision = r#"{"correlation_id":"0190a5c4-7d1e-7b3a-9f00-2c5e8d1a4b6f","payload_hash":"x","expires_at":"2026-01-01T00:00:00Z","approved":true}"#;
