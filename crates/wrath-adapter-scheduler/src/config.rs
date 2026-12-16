@@ -37,6 +37,9 @@ const RESERVED_PREFIXES: [&str; 2] = ["/system", "/adapters"];
 pub struct SchedulerConfig {
     /// Adapter name; becomes the `/adapters/<name>` principal segment.
     pub adapter_name: String,
+    #[cfg(feature = "host")]
+    /// Private runtime checkpoint in the hub's data directory, when configured.
+    pub state_file: Option<std::path::PathBuf>,
     /// Subtree every schedule and collection Thing must live under.
     pub owned_prefix: String,
     /// Weekly time-block schedules.
@@ -50,6 +53,8 @@ impl SchedulerConfig {
     pub fn new() -> Self {
         Self {
             adapter_name: DEFAULT_ADAPTER_NAME.to_owned(),
+            #[cfg(feature = "host")]
+            state_file: None,
             owned_prefix: DEFAULT_OWNED_PREFIX.to_owned(),
             schedules: Vec::new(),
             waste_schedules: Vec::new(),

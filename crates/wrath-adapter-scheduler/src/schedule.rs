@@ -488,7 +488,9 @@ pub fn reconcile(
         let active = occurrence_at(config, now_epoch);
         next_state.current_slot = active.map(|occurrence| slot_id(config, occurrence));
         next_state.current_started_at_epoch = active.map(|occurrence| occurrence.start);
-        next_state.current_skipped = false;
+        next_state.current_skipped = state.current_skipped
+            && state.current_slot == next_state.current_slot
+            && state.current_started_at_epoch == next_state.current_started_at_epoch;
         next_state.next = next_transition(config, now_epoch);
         next_state.last_evaluated_epoch = Some(now_epoch);
         next_state.revision = state.revision.saturating_add(1);

@@ -2,7 +2,7 @@
 //!
 //! Everything that decides *what* should happen lives in [`crate::schedule`] and
 //! [`crate::waste`]. This module supplies only what a value cannot: the mounted Things, the
-//! `clock.tick@1` subscription, the mutex that makes a tick and a command atomic, the mapping
+//! `clock.tick@1` subscription, the task that orders ticks and commands, the mapping
 //! from an [`ActionConfig`] to a capability-checked `wrath_core` Request, and the log lines.
 //!
 //! # Clock policy
@@ -29,48 +29,103 @@
 
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use std::collections::BTreeMap;
+use tokio::sync::{mpsc, oneshot, watch};
 use wrath_adapter_sdk::schemas::ClockTick;
 use wrath_adapter_sdk::wrath_core::{
-    CorrelationId, DeliveryClass, Event, EventKind, GrantTarget, Path, PathGlob, SchemaName,
-    SchemaPattern, CoreError,
+    CoreError, CorrelationId, Event, EventKind, GrantTarget, Path, PathGlob, SchemaName,
+    SchemaPattern,
 };
 use wrath_adapter_sdk::{
-    AdapterApp, AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkError,
-    SdkResult,
+    AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
 };
 
 use crate::actions::ActionConfig;
 use crate::config::SchedulerConfig;
-use crate::schedule::{self, ScheduleCommand, ScheduleConfig, SchedulerState};
+use crate::schedule::{self, ScheduleCommand, SchedulerState};
 use crate::schemas;
-use crate::waste::{self, WasteCollectionConfig, WasteScheduleConfig, WasteState};
+use crate::waste::{self, WasteState};
 
-struct ScheduleRuntime {
-    config: ScheduleConfig,
-    state: SchedulerState,
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Checkpoint {
+    schedules: BTreeMap<String, SchedulerState>,
+    reminders: BTreeMap<String, String>,
 }
 
-struct WasteRuntime {
-    owner: WasteScheduleConfig,
-    collection: WasteCollectionConfig,
-    state: WasteState,
+impl Checkpoint {
+    fn load(config: &SchedulerConfig, previous: Arc<Self>) -> SdkResult<Self> {
+        let mut saved: Self = match config.state_file.as_ref().map(std::fs::File::open) {
+            Some(Ok(file)) => serde_json::from_reader(file)?,
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => previous.as_ref().clone(),
+        };
+        saved
+            .schedules
+            .retain(|path, _| config.schedules.iter().any(|s| s.path == *path));
+        for schedule in &config.schedules {
+            let state = saved
+                .schedules
+                .entry(schedule.path.clone())
+                .or_insert_with(|| SchedulerState::initial(schedule));
+            // Never replay boundaries missed during downtime. Preserve an active
+            // skip so its end action is also suppressed after a restart.
+            state.last_evaluated_epoch = None;
+            state.next = None;
+            if state
+                .skip_next
+                .as_ref()
+                .and_then(|skip| skip.slot_id.as_ref())
+                .is_some_and(|id| !schedule.slots.iter().any(|slot| &slot.id == id))
+            {
+                state.skip_next = None;
+            }
+        }
+        Ok(saved)
+    }
+
+    async fn save(&self, config: &SchedulerConfig) -> SdkResult<()> {
+        let Some(file) = &config.state_file else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec(self)?;
+        let file = file.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            let tmp = file.with_extension(format!(
+                "{}.tmp",
+                wrath_adapter_sdk::wrath_core::CorrelationId::mint()
+            ));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut out = options.open(&tmp)?;
+            out.write_all(&bytes)?;
+            out.sync_all()?;
+            std::fs::rename(tmp, &file)?;
+            #[cfg(unix)]
+            if let Some(dir) = file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                std::fs::File::open(dir)?.sync_all()?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        Ok(())
+    }
 }
 
-/// Builds the scheduler adapter for `config`.
-///
-/// The configuration is validated before anything is mounted, so a path outside the owned
-/// prefix, an overlapping weekly slot, a malformed action or a duplicate Thing path fails here
-/// rather than half-way through startup.
-///
-/// # Errors
-///
-/// Returns [`SdkError`] when the configuration is invalid or the adapter cannot be built.
+struct Command {
+    request: RequestContext,
+    command: ScheduleCommand,
+    answer: oneshot::Sender<SdkResult<HandlerResponse>>,
+}
+
+/// Builds the scheduler adapter, validating schedules and restoring command state.
 pub fn build_scheduler_adapter(config: SchedulerConfig) -> SdkResult<Arc<AdapterApp>> {
     config
         .validate()
         .map_err(|err| SdkError::Protocol(err.to_string()))?;
-
     let mut builder = AdapterApp::builder(&config.adapter_name, &config.owned_prefix)?
         .version(env!("CARGO_PKG_VERSION"))
         .egress_none()
@@ -78,242 +133,208 @@ pub fn build_scheduler_adapter(config: SchedulerConfig) -> SdkResult<Arc<Adapter
         .register_schemas(schemas::all_schemas());
 
     for (target_path, schema) in config.action_targets() {
-        let schema = SchemaName::parse(&schema)?;
-        builder = builder.allow_request(&target_path, SchemaPattern::Exact(schema))?;
+        builder = builder.allow_request(
+            &target_path,
+            SchemaPattern::Exact(SchemaName::parse(&schema)?),
+        )?;
     }
-
+    let (publish, inbox) = watch::channel::<Option<mpsc::Sender<Command>>>(None);
     for schedule in &config.schedules {
-        builder = install_schedule(builder, schedule.clone())?;
+        let inbox = inbox.clone();
+        builder = builder
+            .mount_thing(
+                &schedule.path,
+                vec![schemas::schedule_state()],
+                vec![schemas::schedule_command()],
+            )?
+            .on_request::<ScheduleCommand, _, _>(
+                &schedule.path,
+                schemas::schedule_command(),
+                move |request, command| {
+                    let sender = inbox.borrow().clone();
+                    async move {
+                        let unavailable =
+                            || SdkError::handler("unavailable", "Scheduler is not running");
+                        let (answer, reply) = oneshot::channel();
+                        sender
+                            .ok_or_else(unavailable)?
+                            .send(Command {
+                                request,
+                                command,
+                                answer,
+                            })
+                            .await
+                            .map_err(|_| unavailable())?;
+                        reply.await.map_err(|_| unavailable())?
+                    }
+                },
+            )?;
     }
-    for waste_schedule in &config.waste_schedules {
-        for collection in &waste_schedule.collections {
-            builder = install_waste(builder, waste_schedule.clone(), collection.clone())?;
+    for owner in &config.waste_schedules {
+        for collection in &owner.collections {
+            builder = builder.mount_thing(
+                owner.collection_path(&collection.key),
+                vec![schemas::waste_collection(), schemas::waste_reminder()],
+                Vec::new(),
+            )?;
         }
     }
 
+    let config = Arc::new(config);
+    let init = config.clone();
+    let (snapshot, _) = watch::channel(Arc::new(Checkpoint::default()));
+    let loaded = snapshot.clone();
+    builder = builder.on_init(move |rt: AdapterRuntime| {
+        let config = init.clone();
+        let loaded = loaded.clone();
+        async move {
+            let read = config.clone();
+            let previous = loaded.borrow().clone();
+            let saved = tokio::task::spawn_blocking(move || Checkpoint::load(&read, previous))
+                .await
+                .map_err(std::io::Error::other)??;
+            for schedule in &config.schedules {
+                if let Some(thing) = rt.thing(&schedule.path) {
+                    thing.emit_typed(&schedule::view_at(
+                        schedule,
+                        &saved.schedules[&schedule.path],
+                        None,
+                    ))?;
+                }
+            }
+            loaded.send_replace(Arc::new(saved));
+            Ok(())
+        }
+    });
+    builder = builder.on_run(move |rt| {
+        let (sender, commands) = mpsc::channel(32);
+        publish.send_replace(Some(sender));
+        run(rt, config.clone(), snapshot.clone(), commands)
+    });
     Ok(Arc::new(builder.build()?))
 }
 
-fn install_schedule(
-    mut builder: AdapterAppBuilder,
-    config: ScheduleConfig,
-) -> SdkResult<AdapterAppBuilder> {
-    let path = config.path.clone();
-    let runtime = Arc::new(Mutex::new(ScheduleRuntime {
-        state: SchedulerState::initial(&config),
-        config,
-    }));
-
-    builder = builder.mount_thing(
-        &path,
-        vec![schemas::schedule_state()],
-        vec![schemas::schedule_command()],
-    )?;
-
-    let init_runtime = Arc::clone(&runtime);
-    let init_path = path.clone();
-    builder = builder.on_init(move |rt: AdapterRuntime| {
-        let runtime = Arc::clone(&init_runtime);
-        let path = init_path.clone();
-        async move {
-            let Some(thing) = rt.thing(&path) else {
-                tracing::error!(path = %path, "A schedule is not set up in the hub; skipping its first state");
-                return Ok(());
-            };
-            let view = {
-                let guard = runtime.lock();
-                schedule::view_at(&guard.config, &guard.state, None)
-            };
-            thing.emit_typed(&view)?;
-            Ok(())
-        }
-    });
-
-    let request_runtime = Arc::clone(&runtime);
-    builder = builder.on_request::<ScheduleCommand, _, _>(
-        &path,
-        schemas::schedule_command(),
-        move |request: RequestContext, command: ScheduleCommand| {
-            let runtime = Arc::clone(&request_runtime);
-            async move {
-                let view = {
-                    let mut guard = runtime.lock();
-                    let next = schedule::apply_command(&guard.config, &guard.state, &command)
-                        .map_err(|err| {
-                            SdkError::handler("invalid_schedule_command", err.to_string())
-                        })?;
-                    let changed = next != guard.state;
-                    let view = schedule::view_at(&guard.config, &next, next.last_evaluated_epoch);
-                    if changed {
-                        request.emit_typed_fact_caused_by(&view)?;
-                    }
-                    guard.state = next;
-                    view
-                };
-                HandlerResponse::typed(&view)
-            }
-        },
-    )?;
-
-    let run_runtime = Arc::clone(&runtime);
-    let run_path = path;
-    builder = builder.on_run(move |rt: AdapterRuntime| {
-        let runtime = Arc::clone(&run_runtime);
-        let path = run_path.clone();
-        async move {
-            let Some(thing) = rt.thing(&path) else {
-                tracing::error!(path = %path, "A schedule is not set up in the hub, so it cannot follow the clock");
-                return Ok(());
-            };
-            let subscription = rt.subscribe_observer(
-                "/**",
-                SchemaPattern::Exact(wrath_adapter_sdk::schemas::clock_tick()),
-                DeliveryClass::Latest { capacity: 256 },
-            )?;
-            let mut shutdown = rt.shutdown();
-            loop {
-                tokio::select! {
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                    delivery = subscription.recv() => {
-                        let Some(delivery) = delivery else { break };
-                        if let Some(ack) = delivery.ack {
-                            ack.ack();
-                        }
-                        if !matches!(delivery.event.kind, EventKind::Fact) {
-                            continue;
-                        }
-                        let Ok(tick) = serde_json::from_value::<ClockTick>(delivery.event.payload.clone())
-                        else {
-                            tracing::warn!(path = %path, "Ignored a clock tick the hub could not read");
-                            continue;
-                        };
-                        let now_epoch = tick.emitted_at.timestamp();
-                        let (view, effects, changed) = {
-                            let mut guard = runtime.lock();
-                            let outcome = schedule::reconcile(&guard.config, &guard.state, now_epoch);
-                            guard.state = outcome.state;
-                            let view = schedule::view_at(&guard.config, &guard.state, Some(now_epoch));
-                            (view, outcome.effects, outcome.changed)
-                        };
-                        if changed {
-                            if let Err(err) = thing.emit_typed_caused_by(&delivery.event, &view) {
-                                tracing::error!(path = %path, error = %err, "Could not publish a schedule's state");
-                            }
-                        }
-                        for action in effects {
-                            dispatch_action(&rt, &delivery.event, &action).await;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
-    });
-
-    Ok(builder)
+async fn apply(
+    config: &SchedulerConfig,
+    saved: &mut Checkpoint,
+    request: RequestContext,
+    command: ScheduleCommand,
+) -> SdkResult<HandlerResponse> {
+    let schedule = config
+        .schedules
+        .iter()
+        .find(|s| s.path == request.path().as_str())
+        .ok_or_else(|| SdkError::handler("unknown_schedule", "Unknown schedule"))?;
+    let before = &saved.schedules[&schedule.path];
+    let next = schedule::apply_command(schedule, before, &command)
+        .map_err(|err| SdkError::handler("invalid_schedule_command", err.to_string()))?;
+    let view = schedule::view_at(schedule, &next, next.last_evaluated_epoch);
+    if &next != before {
+        let mut trial = saved.clone();
+        trial.schedules.insert(schedule.path.clone(), next);
+        trial.save(config).await?;
+        *saved = trial;
+        request.emit_typed_fact_caused_by(&view)?;
+    }
+    HandlerResponse::typed(&view)
 }
 
-fn install_waste(
-    mut builder: AdapterAppBuilder,
-    owner: WasteScheduleConfig,
-    collection: WasteCollectionConfig,
-) -> SdkResult<AdapterAppBuilder> {
-    let path = owner.collection_path(&collection.key);
-    let runtime = Arc::new(Mutex::new(WasteRuntime {
-        owner,
-        collection,
-        state: WasteState::default(),
-    }));
-
-    builder = builder.mount_thing(
-        &path,
-        vec![schemas::waste_collection(), schemas::waste_reminder()],
-        Vec::new(),
-    )?;
-
-    let run_runtime = Arc::clone(&runtime);
-    let run_path = path;
-    builder = builder.on_run(move |rt: AdapterRuntime| {
-        let runtime = Arc::clone(&run_runtime);
-        let path = run_path.clone();
-        async move {
-            let Some(thing) = rt.thing(&path) else {
-                tracing::error!(path = %path, "A waste collection schedule is not set up in the hub, so it cannot follow the clock");
-                return Ok(());
-            };
-            let subscription = rt.subscribe_observer(
-                "/**",
-                SchemaPattern::Exact(wrath_adapter_sdk::schemas::clock_tick()),
-                DeliveryClass::Latest { capacity: 256 },
-            )?;
-            let mut shutdown = rt.shutdown();
-            loop {
-                tokio::select! {
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                    delivery = subscription.recv() => {
-                        let Some(delivery) = delivery else { break };
-                        if let Some(ack) = delivery.ack {
-                            ack.ack();
-                        }
-                        if !matches!(delivery.event.kind, EventKind::Fact) {
-                            continue;
-                        }
-                        let Ok(tick) = serde_json::from_value::<ClockTick>(delivery.event.payload.clone())
-                        else {
-                            tracing::warn!(path = %path, "Ignored a clock tick the hub could not read");
-                            continue;
-                        };
-                        let now_epoch = tick.emitted_at.timestamp();
-                        let outcome = {
-                            let mut guard = runtime.lock();
-                            let outcome = match waste::reconcile(
-                                &guard.owner,
-                                &guard.collection,
-                                &guard.state,
-                                now_epoch,
-                            ) {
-                                Ok(outcome) => outcome,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        path = %path,
-                                        error = %err,
-                                        "waste collection could not be evaluated"
-                                    );
-                                    continue;
-                                }
-                            };
-                            guard.state = outcome.state.clone();
-                            outcome
-                        };
-                        if outcome.changed {
-                            if let Err(err) = thing.emit_typed_caused_by(&delivery.event, &outcome.view) {
-                                tracing::error!(path = %path, error = %err, "Could not publish a waste collection day");
-                            }
-                        }
-                        if let Some(reminder) = &outcome.reminder {
-                            if let Err(err) = thing.emit_typed_caused_by(&delivery.event, reminder) {
-                                tracing::error!(path = %path, error = %err, "Could not publish a waste collection reminder");
-                            }
-                        }
-                        for action in &outcome.effects {
-                            dispatch_action(&rt, &delivery.event, action).await;
-                        }
-                    }
+async fn run(
+    rt: AdapterRuntime,
+    config: Arc<SchedulerConfig>,
+    latest: watch::Sender<Arc<Checkpoint>>,
+    mut commands: mpsc::Receiver<Command>,
+) -> SdkResult<()> {
+    let mut saved = latest.borrow().as_ref().clone();
+    let ticks = rt.subscribe_clock_ticks("/**")?;
+    let mut shutdown = rt.shutdown();
+    let mut streams = BTreeMap::<String, WasteState>::new();
+    let mut actions = tokio::task::JoinSet::new();
+    loop {
+        let delivery = tokio::select! {
+            _ = shutdown.changed() => break,
+            Some(_) = actions.join_next(), if !actions.is_empty() => continue,
+            Some(cmd) = commands.recv() => {
+                if !cmd.answer.is_closed() {
+                    let result = apply(&config, &mut saved, cmd.request, cmd.command).await;
+                    latest.send_replace(Arc::new(saved.clone()));
+                    let _ = cmd.answer.send(result);
+                }
+                continue;
+            }
+            delivery = ticks.recv() => match delivery { Some(d) => d, None => break },
+        };
+        if let Some(ack) = delivery.ack {
+            ack.ack();
+        }
+        if delivery.event.kind != EventKind::Fact {
+            continue;
+        }
+        let Ok(tick) = serde_json::from_value::<ClockTick>(delivery.event.payload.clone()) else {
+            continue;
+        };
+        let now = tick.emitted_at.timestamp();
+        let mut effects = Vec::new();
+        for schedule in &config.schedules {
+            let path = &schedule.path;
+            let outcome = schedule::reconcile(schedule, &saved.schedules[path], now);
+            saved.schedules.insert(path.clone(), outcome.state);
+            if outcome.changed {
+                saved.save(&config).await?;
+                latest.send_replace(Arc::new(saved.clone()));
+                let view = schedule::view_at(schedule, &saved.schedules[path], Some(now));
+                if let Some(thing) = rt.thing(path) {
+                    thing.emit_typed_caused_by(&delivery.event, &view)?;
                 }
             }
-            Ok(())
+            effects.extend(outcome.effects);
         }
-    });
-
-    Ok(builder)
+        for owner in &config.waste_schedules {
+            for collection in &owner.collections {
+                let path = owner.collection_path(&collection.key);
+                let current = streams.entry(path.clone()).or_insert_with(|| WasteState {
+                    last_reminder_key: saved.reminders.get(&path).cloned(),
+                    ..Default::default()
+                });
+                let outcome = match waste::reconcile(owner, collection, current, now) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        tracing::warn!(%path, error = %err, "Could not evaluate waste collection");
+                        continue;
+                    }
+                };
+                *current = outcome.state;
+                let Some(thing) = rt.thing(&path) else {
+                    continue;
+                };
+                if let Some(key) = current
+                    .last_reminder_key
+                    .as_ref()
+                    .filter(|_| outcome.reminder.is_some())
+                {
+                    saved.reminders.insert(path.clone(), key.clone());
+                    saved.save(&config).await?;
+                    latest.send_replace(Arc::new(saved.clone()));
+                }
+                if outcome.changed {
+                    thing.emit_typed_caused_by(&delivery.event, &outcome.view)?;
+                }
+                if let Some(reminder) = outcome.reminder {
+                    thing.emit_typed_caused_by(&delivery.event, &reminder)?;
+                }
+                effects.extend(outcome.effects);
+            }
+        }
+        if !effects.is_empty() {
+            let rt = rt.clone();
+            actions.spawn(async move {
+                for effect in effects {
+                    dispatch_action(&rt, &delivery.event, &effect).await;
+                }
+            });
+        }
+    }
+    Ok(())
 }
 
 async fn dispatch_action(rt: &AdapterRuntime, parent: &Event, action: &ActionConfig) {
@@ -339,7 +360,9 @@ async fn try_dispatch(rt: &AdapterRuntime, parent: &Event, action: &ActionConfig
     let session = ctx.open_session(&token).map_err(SdkError::Core)?;
     let path = Path::new(&action.target_path)?;
     let schema = SchemaName::parse(&action.schema)?;
-    let thing_id = session.resolve_path(&path).ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
+    let thing_id = session
+        .resolve_path(&path)
+        .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
     let event = Event::derived_from(
         parent,
         thing_id,

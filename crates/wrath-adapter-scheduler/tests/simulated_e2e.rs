@@ -217,6 +217,34 @@ async fn assert_no_fact(
 }
 
 #[tokio::test]
+async fn restart_preserves_commands_and_does_not_repeat_a_reminder() -> SdkResult<()> {
+    let file = std::env::temp_dir().join(format!("scheduler-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let mut config = schedule_config();
+    config.waste_schedules = waste_config().waste_schedules;
+    config.state_file = Some(file.clone());
+    let (first, records) = boot(config.clone()).await?;
+    first.request(SCHEDULE_PATH, schedule_command(), json!({"action":"skip_next","slot":"wake"})).await?;
+    emit_tick(&first, dt(6, 18, 0), 1)?;
+    wait_for_records(&records, 1).await;
+    first.shutdown();
+    let (second, records) = boot(config.clone()).await?;
+    emit_tick(&second, dt(6, 18, 30), 2)?;
+    let state = second.next_fact_matching(SCHEDULE_PATH, schedule_state(), WAIT).await?;
+    assert_eq!(state.payload["skip_next"], "wake");
+    assert_no_fact(&second, WASTE_PATH, waste_reminder()).await;
+    assert_no_new_records(&records, QUIET).await;
+    second.request(SCHEDULE_PATH, schedule_command(), json!({"action":"disable"})).await?;
+    second.shutdown();
+    let (third, records) = boot(config).await?;
+    emit_tick(&third, dt(6, 23, 0), 3)?;
+    emit_tick(&third, dt(7, 7, 0), 4)?;
+    assert_no_new_records(&records, QUIET).await;
+    std::fs::remove_file(file)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn weekly_slot_dispatches_start_and_end_actions() -> SdkResult<()> {
     let (harness, records) = boot(schedule_config()).await?;
 
