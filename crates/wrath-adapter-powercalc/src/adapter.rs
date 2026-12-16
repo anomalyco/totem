@@ -170,7 +170,7 @@ pub fn build_adapter(config: PowerCalcConfig) -> SdkResult<Arc<AdapterApp>> {
                     if !matches!(delivery.event.kind, EventKind::Fact) {
                         continue;
                     }
-                    let observations = observe::observations(&delivery.event.payload);
+                    let observations = observe::from_fact(delivery.event.schema.as_str(), &delivery.event.payload);
                     if observations.is_empty() {
                         continue;
                     }

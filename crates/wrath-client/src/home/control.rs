@@ -1165,7 +1165,7 @@ impl Progress {
 pub fn takes_time(device: &Device) -> bool {
     matches!(
         device.kind,
-        DeviceKind::Lock | DeviceKind::Cover | DeviceKind::GarageDoor | DeviceKind::Alarm | DeviceKind::Valve
+        DeviceKind::Lock | DeviceKind::Blind | DeviceKind::Cover | DeviceKind::GarageDoor | DeviceKind::Alarm | DeviceKind::Valve
     )
 }
 
@@ -1188,7 +1188,7 @@ pub fn progress(device: &Device, action: &Action) -> Option<Progress> {
                 .or_else(|| flag("locked").map(|locked| if locked { "locked" } else { "unlocked" }.to_owned()));
             (asked, now)
         }
-        (DeviceKind::Cover | DeviceKind::GarageDoor, Action::Open | Action::Close) => {
+        (DeviceKind::Blind | DeviceKind::Cover | DeviceKind::GarageDoor, Action::Open | Action::Close) => {
             let asked = if *action == Action::Open { "open" } else { "closed" };
             (asked, word("state"))
         }
@@ -1499,7 +1499,10 @@ mod tests {
         let lamp_mode = plan(&lamp, &accepts(&["switch@1"]), Action::Mode(ThermostatMode::Cool)).unwrap_err();
         assert!(lamp_mode.0.contains("can't change mode"), "{}", lamp_mode.0);
 
-        let blinds = device("Bedroom", "Blinds", DeviceKind::Cover);
+        let mut blinds = device("Bedroom", "Blinds", DeviceKind::Blind);
+        blinds.state.insert("state".into(), json!("opening"));
+        assert!(takes_time(&blinds));
+        assert_eq!(progress(&blinds, &Action::Open).unwrap().now.as_deref(), Some("opening"));
         let half = plan(&blinds, &accepts(&["blind@1", "cover@1"]), Action::Set(Setting::Position, 50.0)).unwrap();
         assert_eq!(half.payload, json!({"target_position": 0.5}));
         let door = device("Garage", "Garage Door", DeviceKind::GarageDoor);

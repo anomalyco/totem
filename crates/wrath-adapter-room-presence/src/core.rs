@@ -507,25 +507,20 @@ impl RoomPresenceReducer {
             return;
         };
 
-        match device.assigned_room.clone() {
+        match device.assigned_room.as_ref().and_then(|room| {
+            analysis.rooms.get(room).map(|report| (room, report.distance))
+        }) {
             None => {
                 device.assigned_room = Some(best_room.clone());
                 device.candidate_room = None;
                 device.candidate_since_secs = None;
             }
-            Some(current) if current == best_room => {
+            Some((current, _)) if *current == best_room => {
                 device.candidate_room = None;
                 device.candidate_since_secs = None;
             }
-            Some(current) => {
-                let current_distance = analysis.rooms.get(&current).map(|best| best.distance);
-                let challenger_wins = match current_distance {
-                    Some(current_distance) => {
-                        math::beats_by_margin(best_distance, current_distance, margin_m)
-                    }
-                    None => true,
-                };
-                if challenger_wins {
+            Some((_, current_distance)) => {
+                if math::beats_by_margin(best_distance, current_distance, margin_m) {
                     let same_candidate =
                         device.candidate_room.as_deref() == Some(best_room.as_str());
                     let start = if same_candidate {
@@ -922,6 +917,13 @@ mod tests {
                 .and_then(|d| d.assigned_room.clone()),
             Some("kitchen".to_string())
         );
+    }
+
+    #[test]
+    fn a_stale_room_cannot_hold_a_fresh_challenger() {
+        let mut reducer = reduce(config(), &[("scanner-kitchen", -55, 10), ("scanner-hall", -60, 40)]);
+        reducer.reduce(RoomInput::Tick { at_secs: 41 });
+        assert_eq!(reducer.state().devices["phone"].assigned_room.as_deref(), Some("hall"));
     }
 
     #[test]

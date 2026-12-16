@@ -156,7 +156,7 @@ impl SlowChange {
     #[must_use]
     pub const fn of(kind: DeviceKind) -> Option<Self> {
         match kind {
-            DeviceKind::GarageDoor | DeviceKind::Cover => Some(Self::Moves),
+            DeviceKind::GarageDoor | DeviceKind::Cover | DeviceKind::Blind => Some(Self::Moves),
             DeviceKind::Lock | DeviceKind::Valve | DeviceKind::Alarm => Some(Self::Changes),
             _ => None,
         }
@@ -186,7 +186,8 @@ pub fn kind_of_schema(schema: &str) -> DeviceKind {
     let root = family.split('.').next().unwrap_or_default();
     match root {
         "garage" | "garage_door" => DeviceKind::GarageDoor,
-        "cover" | "blind" | "door" | "window" | "gate" => DeviceKind::Cover,
+        "blind" => DeviceKind::Blind,
+        "cover" | "door" | "window" | "gate" => DeviceKind::Cover,
         "lock" => DeviceKind::Lock,
         "valve" | "irrigation" => DeviceKind::Valve,
         "alarm" | "security" | "security_system" => DeviceKind::Alarm,
@@ -340,7 +341,7 @@ mod tests {
     #[test]
     fn a_door_that_timed_out_after_it_was_sent_may_still_be_moving() {
         for code in ["confirmation_timeout", "device_timeout", "timeout", "door_reversed"] {
-            for kind in [DeviceKind::GarageDoor, DeviceKind::Cover] {
+            for kind in [DeviceKind::GarageDoor, DeviceKind::Cover, DeviceKind::Blind] {
                 let (status, message) =
                     words(json!({"ok": false, "code": code}), kind).expect("a door's own words");
                 assert_eq!(status, "not_confirmed", "{code}");
@@ -448,7 +449,7 @@ mod tests {
             ("cover@1", DeviceKind::Cover),
             ("cover.request@1", DeviceKind::Cover),
             ("cover.command.request@1", DeviceKind::Cover),
-            ("blind@1", DeviceKind::Cover),
+            ("blind@1", DeviceKind::Blind),
             ("door@1", DeviceKind::Cover),
             ("window@1", DeviceKind::Cover),
             ("gate@1", DeviceKind::Cover),

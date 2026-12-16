@@ -361,7 +361,7 @@ async fn offline_devices_filter_and_show_up_in_status_alongside_energy() {
 
     let list = run(home.wrath(), &["devices", "--unavailable"]).await;
     let shown = text(&list.stdout);
-    assert_eq!(shown.matches("Not answering").count(), 6, "{shown}");
+    assert_eq!(shown.matches("Offline").count(), 6, "{shown}");
     assert!(!shown.contains("Lamp"));
     let filtered = json_of(&run(home.wrath(), &["devices", "--room", "Bedroom",
         "--kind", "light", "--match", "/BEDroom/de", "--unavailable", "--json"]).await);
@@ -371,7 +371,7 @@ async fn offline_devices_filter_and_show_up_in_status_alongside_energy() {
     assert_eq!(desk["available"], false);
     assert!(desk["not_answering_since_ms"].is_null());
     let card = text(&run(home.wrath(), &["devices", "show", "Desk"]).await.stdout);
-    for word in ["Desk", "Bedroom", "light", "/home/bedroom/desk", "Not answering", "brightness@1", "demo"] {
+    for word in ["Desk", "Bedroom", "light", "/home/bedroom/desk", "Offline", "brightness@1", "demo"] {
         assert!(card.contains(word), "{card}");
     }
     assert_eq!(json_of(&run(home.wrath(), &["devices", "show", "Bedroom/Desk", "--json"]).await), *desk);

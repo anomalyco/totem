@@ -683,6 +683,11 @@ fn as_json_object(payload: &Value) -> Value {
     }
 }
 
+#[test]
+fn brightness_summary_uses_percent() {
+    assert_eq!(summarize_device_fact("brightness", &json!({"level": 0.55})), "55%");
+}
+
 fn summarize_device_fact(family: &str, payload: &Value) -> String {
     match family {
         "switch" | "outlet" | "helper.boolean" | "group.switch" => {
@@ -696,7 +701,7 @@ fn summarize_device_fact(family: &str, payload: &Value) -> String {
                 .or_else(|| payload.get("brightness"))
                 .and_then(Value::as_f64)
             {
-                return format!("{}%", level.round() as i64);
+                return format!("{}%", (level * 100.0).round() as i64);
             }
         }
         "lock" => {

@@ -989,10 +989,10 @@ fn sentence_for(key: &str, value: &Value, subject: &str) -> Option<String> {
         }
         "position" => {
             let number = value.as_f64()?;
-            if !number.is_finite() || !(0.0..=100.0).contains(&number) {
+            if !number.is_finite() || !(0.0..=1.0).contains(&number) {
                 return None;
             }
-            let percent = number.round().clamp(0.0, 100.0) as u64;
+            let percent = (number * 100.0).round() as u64;
             Some(format!("The {subject} is at {percent}%."))
         }
         _ => None,
@@ -2563,7 +2563,7 @@ mod tests {
             "The garage door is open."
         );
         assert_eq!(
-            answer_from_response(&action, "garage door", &json!({ "position": 42 })),
+            answer_from_response(&action, "garage door", &json!({ "position": 0.42 })),
             "The garage door is at 42%."
         );
         assert_eq!(
@@ -2621,7 +2621,7 @@ mod tests {
             json!({ "state": { "a": 1 } }),
             json!({ "state": ["open"] }),
             json!({ "position": -1 }),
-            json!({ "position": 101 }),
+            json!({ "position": 1.01 }),
             json!({ "position": 1e308 }),
             json!({ "position": "50" }),
             json!({ "position": null }),

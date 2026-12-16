@@ -376,7 +376,7 @@ pub fn change_text(schema: &str, payload: &Value) -> String {
                     if let Some(position) = field("position").and_then(number) {
                         parts.push(format!("Move to {}", percent(position, position <= 1.0)));
                     } else if let Some(position) = field("target_position").and_then(number) {
-                        parts.push(format!("Move to {}", percent(position, false)));
+                        parts.push(format!("Move to {}", percent(position, true)));
                     }
                 }
             }
@@ -683,6 +683,7 @@ mod tests {
         );
         assert_eq!(change_text("lock@1", &json!({"target_state": 1})), "Lock");
         assert_eq!(change_text("switch@1", &json!({"on": true})), "Turn on");
+        assert_eq!(change_text("blind@1", &json!({"target_position": 0.4})), "Move to 40%");
         assert_eq!(
             change_text("brightness@1", &json!({"level": 0.4})),
             "Set brightness to 40%"

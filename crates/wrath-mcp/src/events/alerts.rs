@@ -151,8 +151,8 @@ impl Alerts {
 
 fn availability_alert(status: &Value) -> Option<Alert> {
     match status.as_str()? {
-        "down" | "offline" => Some(Alert::Active),
-        "up" | "online" | "stale" => Some(Alert::Clear),
+        "down" | "offline" | "stale" => Some(Alert::Active),
+        "up" | "online" => Some(Alert::Clear),
         _ => None,
     }
 }
@@ -202,6 +202,11 @@ pub(super) fn override_changes<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_devices_raise_an_alert() {
+        assert_eq!(availability_alert(&json!("stale")), Some(Alert::Active));
+    }
 
     #[test]
     fn independent_failures_have_one_offline_edge_until_all_recover() {

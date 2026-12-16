@@ -88,8 +88,9 @@ pub(super) fn device_card(device: &Device, availability: String, unit: TempUnit)
         ("Availability", availability),
         (
             "Reading",
-            if unavailable(device) {
-                NO_DATA.to_owned()
+            if unavailable(device) && !device.state.is_empty() {
+                let facts = compact_json(&Value::Object(device.state.clone()));
+                format!("{} (last reported: {facts})", device_summary(device, unit))
             } else {
                 device_summary(device, unit)
             },

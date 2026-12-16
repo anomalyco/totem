@@ -189,6 +189,14 @@ fn devices_line(devices: &[Device]) -> String {
     }
 }
 
+fn unavailable_words(device: &Device) -> &'static str {
+    match device.summary.as_str() {
+        "No data" if device.not_answering_since_ms.is_none() => "No data",
+        "Offline" if device.not_answering_since_ms.is_none() => "Offline",
+        _ => "Not answering",
+    }
+}
+
 fn unavailable(device: &Device) -> bool {
     !device.available || device.not_answering_since_ms.is_some()
 }
@@ -230,11 +238,11 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
     let problems: Vec<&IntegrationStatus> = integrations.iter().filter(|i| text::is_problem(i)).collect();
     let degraded = !problems.is_empty() || !file_notes.is_empty();
     let zone = crate::home_time::fetch(&hub.client).await;
-    let offline: Vec<_> = devices.iter().filter(|d| unavailable(d)).map(find::label).collect();
+    let offline: Vec<_> = devices.iter().filter(|d| unavailable(d) && unavailable_words(d) != "No data").map(find::label).collect();
     let energy = devices.iter()
         .find(|d| d.capabilities.iter().any(|s| s.family() == "energy.summary"))
         .or_else(|| devices.iter().find(|d| d.name.eq_ignore_ascii_case("Energy")))
-        .map(|d| if unavailable(d) { "Not answering".to_owned() } else { device_summary(d, hub.unit) });
+        .map(|d| if unavailable(d) { unavailable_words(d).to_owned() } else { device_summary(d, hub.unit) });
 
     if hub.json {
         return json_out(
@@ -418,7 +426,7 @@ pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Do
     let now = Utc::now();
     let availability = |d: &Device| match d.not_answering_since_ms.and_then(DateTime::from_timestamp_millis) {
         Some(since) => format!("Not answering since {}", since_words(since, now, home.as_ref())),
-        None if unavailable(d) => "Not answering".to_owned(),
+        None if unavailable(d) => unavailable_words(d).to_owned(),
         None => "Available".to_owned(),
     };
     if let Some(d) = detail {
@@ -2730,7 +2738,12 @@ mod tests {
         sensor.state.insert("temperature_celsius".into(), json!(20.2));
         assert_eq!(device_summary(&sensor, TempUnit::default()), "Motion, 68 °F, 43%");
         assert_eq!(device_summary(&sensor, TempUnit::Celsius), "Motion, 20.2 °C, 43%");
+        sensor.available = false;
+        sensor.summary = "No data".into();
+        assert_eq!(unavailable_words(&sensor), "No data");
         sensor.summary = "Offline".into();
+        let card = inspect::device_card(&sensor, unavailable_words(&sensor).into(), TempUnit::default());
+        assert!(card.contains("Offline") && card.contains("20.2"));
         assert_eq!(device_summary(&sensor, TempUnit::default()), "Offline");
     }
 
