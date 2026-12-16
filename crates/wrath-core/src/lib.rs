@@ -34,7 +34,7 @@ pub use bus::{
     MAX_REQUEST_DEADLINE_MS,
 };
 pub use device_profile::{
-    suggest_trait, trait_spec, DeviceProfile, StandardTrait, TraitSpec, MAX_PROFILE_TRAITS,
+    suggest_trait, trait_spec, DeviceProfile, ProfileTrait, StandardTrait, MAX_PROFILE_TRAITS,
     MAX_TRAIT_NAME_LEN, RUNTIME_TRAITS,
 };
 pub use error::{CoreError, ManifestError, RejectionReason};

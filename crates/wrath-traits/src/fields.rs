@@ -1,29 +1,31 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// What kind of device a Thing is, derived from the schemas it emits and accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
     Light,
     Switch,
     Outlet,
-    Fan,
-    Blind,
+    Lock,
     Cover,
     GarageDoor,
-    Lock,
-    Valve,
-    Irrigation,
     Thermostat,
-    SecuritySystem,
-    MediaPlayer,
+    Fan,
     Sensor,
+    MediaPlayer,
+    Camera,
+    Vacuum,
+    Valve,
+    Alarm,
+    Printer,
+    Other,
+    Blind,
+    Irrigation,
     Button,
     Energy,
-    Camera,
-    Printer,
-    Vacuum,
-    Generic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

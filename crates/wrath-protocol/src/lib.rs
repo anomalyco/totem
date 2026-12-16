@@ -1,6 +1,6 @@
 //! `wrath-protocol`: Schema-first public client-server API contract and OpenAPI 3.1 generator.
 //!
-//! All domain types are imported directly from `wrath-core` (single source of truth;
+//! Domain types come directly from `wrath-core` and `wrath-traits` (single source of truth;
 //! zero hand-duplicated mirror DTOs). Web, Mobile, CLI, TUI, MCP, and third-party
 //! clients generate typed SDKs from [`openapi_spec()`] and `docs/openapi/v1.json`.
 
@@ -20,7 +20,7 @@ pub mod error_logs;
 pub use error_logs::*;
 pub mod readings;
 
-pub use wrath_core::schema::traits;
+pub use wrath_traits::{self as traits, DeviceKind};
 pub mod safety;
 pub mod rooms;
 pub mod statistics;
@@ -171,28 +171,6 @@ pub struct PendingApproval {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ApprovalsResponse {
     pub approvals: Vec<PendingApproval>,
-}
-
-/// What kind of device a Thing is, derived from the schemas it emits and accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceKind {
-    Light,
-    Switch,
-    Outlet,
-    Lock,
-    Cover,
-    GarageDoor,
-    Thermostat,
-    Fan,
-    Sensor,
-    MediaPlayer,
-    Camera,
-    Vacuum,
-    Valve,
-    Alarm,
-    Printer,
-    Other,
 }
 
 /// One device, returned by `GET /v1/devices`.

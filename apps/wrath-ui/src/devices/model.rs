@@ -93,7 +93,7 @@ use wrath_traits::thermostat_fields as thermostat;
 pub fn classify(f: &DeviceFacts<'_>, name: &str) -> DeviceKind {
     if f.has("security_system@1") || f.accepts("alarm.control") || f.accepts("security_system")
     {
-        return DeviceKind::SecuritySystem;
+        return DeviceKind::Alarm;
     }
     if f.has("printer3d@1") {
         return DeviceKind::Printer;
@@ -157,7 +157,7 @@ pub fn classify(f: &DeviceFacts<'_>, name: &str) -> DeviceKind {
     // Controllable number/select/helper entities stay operable even if they also report a
     // battery or other sensor sibling.
     if helper_view(f).is_some() {
-        return DeviceKind::Generic;
+        return DeviceKind::Other;
     }
     const SENSORS: &[&str] = &[
         "temperature@1",
@@ -182,7 +182,7 @@ pub fn classify(f: &DeviceFacts<'_>, name: &str) -> DeviceKind {
     if SENSORS.iter().any(|s| f.has(s)) {
         return DeviceKind::Sensor;
     }
-    DeviceKind::Generic
+    DeviceKind::Other
 }
 
 /// Which of Open and Close a garage door's control offers.
@@ -852,7 +852,7 @@ fn presence(f: &DeviceFacts<'_>, kind: DeviceKind, detail: &Detail, button: bool
         !matches!(*schema, "availability@1" | "battery@1" | "adapter.error@1" | "name@1")
     });
     // A camera that only ever told us it exists has still reported; anything else needs state.
-    if !reported && !button && kind != DeviceKind::Generic {
+    if !reported && !button && kind != DeviceKind::Other {
         return Presence::NoData;
     }
     Presence::Live
@@ -913,7 +913,7 @@ fn detail_for(kind: DeviceKind, f: &DeviceFacts<'_>) -> Detail {
                 enabled: bool_at(v, "enabled"),
             })
         }
-        DeviceKind::SecuritySystem => Detail::Alarm(alarm_view(f)),
+        DeviceKind::Alarm => Detail::Alarm(alarm_view(f)),
         DeviceKind::Printer => Detail::Printer(printer_view(f)),
         DeviceKind::Camera => Detail::Camera(camera_view(f)),
         DeviceKind::Lock => {
@@ -936,7 +936,7 @@ fn detail_for(kind: DeviceKind, f: &DeviceFacts<'_>) -> Detail {
             on: bool_at(f.get("switch@1"), "on").or_else(|| bool_at(f.get("outlet@1"), "on")),
         },
         DeviceKind::Sensor => Detail::Sensor,
-        DeviceKind::Generic => helper_view(f).map_or(Detail::None, Detail::Helper),
+        DeviceKind::Other => helper_view(f).map_or(Detail::None, Detail::Helper),
         _ => Detail::None,
     }
 }
@@ -2147,7 +2147,7 @@ mod tests {
                 json!({ "state": "disarmed", "target_state": "disarmed", "mode": "disarmed", "sequence": 0 }),
             )
             .view("Alarm");
-        assert_eq!(disarmed.kind, DeviceKind::SecuritySystem);
+        assert_eq!(disarmed.kind, DeviceKind::Alarm);
         assert_eq!(disarmed.subtitle.as_deref(), Some("Disarmed"));
         let Detail::Alarm(a) = &disarmed.detail else { panic!() };
         assert_eq!(a.dialect, AlarmDialect::Control);

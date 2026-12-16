@@ -48,13 +48,12 @@ interrupted.
   refused (`LocalNetworkAndInternetEgress`), whatever the secrets: a plugin that hears the home's
   devices must not be able to tell the internet.
 - **Profiles name standard traits, never a safety class.** The core gets the mechanism only
-  (`device_profile.rs`): an open trait name, a `TraitSpec` saying whether a trait takes
+  (`device_profile.rs`): an open trait name, a `ProfileTrait` interface saying whether a trait takes
   requests and whether a request moves something physical, a profile checked against a catalog
   it is handed, and the two traits the host publishes for every Thing (`availability`,
-  `name`). The core names no kind of device (its rules gate holds), so the 24 standard traits
-  live with the plugin host, in `crates/wrath-plugin-host/src/traits.rs`. `button` is left out
-  until a moment can be reported. Whether a lock or a cover is Critical stays in the hub's own
-  table, so a plugin cannot make a lock ordinary.
+  `name`). The core names no kind of device (its rules gate holds), so the plugin host reads the
+  supported traits from `crates/wrath-traits/src/catalog.rs`. That catalog sets the safety
+  class, so a plugin cannot make a lock ordinary.
 - **The broker does the plugin's auth on the hub.** Digest (SHA-256, MD5 for older devices),
   basic and bearer, with the secret read from the vault; `secret://` placeholders as whole query
   values; an optional secret left unset removes its header or query pair. A secret crosses the

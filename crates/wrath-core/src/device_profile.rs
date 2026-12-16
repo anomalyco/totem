@@ -3,7 +3,7 @@
 //! it answers, and whether an answer moves something physical (decision 0015).
 //!
 //! Mechanism only. The catalog of standard traits is not the core's: the core names no kind of
-//! Thing, so the catalog is handed in ([`TraitSpec`] lists), and the schema descriptors and every
+//! Thing, so the catalog is handed in ([`ProfileTrait`] lists), and the schema descriptors and every
 //! safety class stay with the hub. A profile names traits, never a `SafetyClass`.
 
 use std::fmt;
@@ -25,40 +25,27 @@ pub const RUNTIME_TRAITS: &[&str] = &["availability", "name"];
 
 /// One trait's name, whether it takes requests, and whether a request moves something physical
 /// and takes time. Vocabulary only: the descriptor and the safety class are the hub's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TraitSpec {
+pub trait ProfileTrait {
     /// The trait's name; its schema is `<name>@1`.
-    pub name: &'static str,
+    fn name(&self) -> &'static str;
     /// Whether a Thing with this trait answers requests on it.
-    pub accepts_requests: bool,
-    /// Whether a request moves something physical and takes time: confirm cannot be off, and
-    /// "moving toward the target" counts as done.
-    pub actuates: bool,
-}
-
-impl TraitSpec {
-    /// A spec.
-    pub const fn new(name: &'static str, accepts_requests: bool, actuates: bool) -> Self {
-        Self {
-            name,
-            accepts_requests,
-            actuates,
-        }
-    }
+    fn accepts_requests(&self) -> bool;
+    /// Physical actions require confirmation and can finish while moving toward the target.
+    fn actuates(&self) -> bool;
 }
 
 /// The spec called `name` in `catalog`.
-pub fn trait_spec<'a>(catalog: &'a [TraitSpec], name: &str) -> Option<&'a TraitSpec> {
-    catalog.iter().find(|spec| spec.name == name)
+pub fn trait_spec<'a, T: ProfileTrait>(catalog: &[&'a T], name: &str) -> Option<&'a T> {
+    catalog.iter().copied().find(|spec| spec.name() == name)
 }
 
 /// The name in `catalog` that `name` was most likely meant to be: the closest by edit distance,
 /// when it is close (two edits at most, one for names of four letters or fewer).
-pub fn suggest_trait(catalog: &[TraitSpec], name: &str) -> Option<&'static str> {
+pub fn suggest_trait(catalog: &[&impl ProfileTrait], name: &str) -> Option<&'static str> {
     let limit = if name.chars().count() <= 4 { 1 } else { 2 };
     catalog
         .iter()
-        .map(|spec| (edit_distance(name, spec.name), spec.name))
+        .map(|spec| (edit_distance(name, spec.name()), spec.name()))
         .filter(|(distance, _)| *distance > 0 && *distance <= limit)
         .min_by_key(|(distance, _)| *distance)
         .map(|(_, name)| name)
@@ -121,7 +108,7 @@ impl StandardTrait {
     }
 
     /// Its spec in `catalog`, if there is one.
-    pub fn spec_in<'a>(&self, catalog: &'a [TraitSpec]) -> Option<&'a TraitSpec> {
+    pub fn spec_in<'a, T: ProfileTrait>(&self, catalog: &[&'a T]) -> Option<&'a T> {
         trait_spec(catalog, &self.0)
     }
 
@@ -212,7 +199,7 @@ impl DeviceProfile {
 
     /// [`DeviceProfile::validate`], then: every trait is in `catalog` (with a "did you mean"),
     /// and none is one the host publishes itself ([`RUNTIME_TRAITS`]).
-    pub fn validate_against(&self, catalog: &[TraitSpec]) -> Result<(), CoreError> {
+    pub fn validate_against(&self, catalog: &[&impl ProfileTrait]) -> Result<(), CoreError> {
         self.validate()?;
         for item in &self.traits {
             let name = item.as_str();
@@ -247,12 +234,12 @@ impl DeviceProfile {
     }
 
     /// What it answers: the traits whose spec in `catalog` takes requests.
-    pub fn accepts_in(&self, catalog: &[TraitSpec]) -> Vec<SchemaName> {
+    pub fn accepts_in(&self, catalog: &[&impl ProfileTrait]) -> Vec<SchemaName> {
         self.traits
             .iter()
             .filter(|item| {
                 item.spec_in(catalog)
-                    .is_some_and(|spec| spec.accepts_requests)
+                    .is_some_and(|spec| spec.accepts_requests())
             })
             .map(StandardTrait::schema)
             .collect()
@@ -261,15 +248,15 @@ impl DeviceProfile {
     /// The traits whose spec in `catalog` moves something physical.
     pub fn actuating_in<'a>(
         &'a self,
-        catalog: &'a [TraitSpec],
+        catalog: &'a [&impl ProfileTrait],
     ) -> impl Iterator<Item = &'a StandardTrait> + 'a {
         self.traits
             .iter()
-            .filter(move |item| item.spec_in(catalog).is_some_and(|spec| spec.actuates))
+            .filter(move |item| item.spec_in(catalog).is_some_and(|spec| spec.actuates()))
     }
 
     /// Whether any trait moves something physical: confirm cannot be off.
-    pub fn actuates_in(&self, catalog: &[TraitSpec]) -> bool {
+    pub fn actuates_in(&self, catalog: &[&impl ProfileTrait]) -> bool {
         self.actuating_in(catalog).next().is_some()
     }
 

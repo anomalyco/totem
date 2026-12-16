@@ -12,6 +12,7 @@ interpreter = ["dep:wrath-adapter-vault"]
 
 [dependencies]
 wrath-core = { path = "../wrath-core" }
+wrath-traits = { path = "../wrath-traits" }
 wrath-protocol = { path = "../wrath-protocol" }
 wrath-adapter-vault = { path = "../wrath-adapter-vault", optional = true }
 async-trait.workspace = true

@@ -613,7 +613,7 @@ pub(super) fn slot_control(
             view.readout.as_deref().unwrap_or(""),
             Tone::Neutral,
         )),
-        Detail::Sensor | Detail::None if matches!(view.kind, DeviceKind::Sensor | DeviceKind::Generic) => {
+        Detail::Sensor | Detail::None if matches!(view.kind, DeviceKind::Sensor | DeviceKind::Other) => {
             let tone = view.alert.as_ref().map_or(Tone::Neutral, |a| a.tone);
             Some(readout(
                 k,

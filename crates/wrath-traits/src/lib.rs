@@ -1,13 +1,13 @@
 //! Device capabilities shared by clients, adapters and the hub.
 #![forbid(unsafe_code)]
 
-#[cfg(not(feature = "schema"))]
 mod fields;
-#[cfg(not(feature = "schema"))]
 pub use fields::*;
 
 #[cfg(feature = "schema")]
-pub use wrath_core::schema::traits::*;
+mod catalog;
+#[cfg(feature = "schema")]
+pub use catalog::*;
 
 #[cfg(all(test, feature = "schema"))]
 mod tests {

@@ -872,7 +872,11 @@
           "valve",
           "alarm",
           "printer",
-          "other"
+          "other",
+          "blind",
+          "irrigation",
+          "button",
+          "energy"
         ],
         "type": "string"
       },

@@ -43,8 +43,8 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use wrath_core::{
     ipv4_in_cidrs, Adapter, AdapterContext, AdapterManifest, CoreError, DeliveryClass, Event,
-    EventKind, GrantTarget, Origin, Path, PathGlob, RouteFilter, SandboxCapability, SchemaName,
-    SchemaPattern, Subscription, ThingId,
+    EventKind, GrantTarget, Origin, Path, PathGlob, ProfileTrait, RouteFilter, SandboxCapability,
+    SchemaName, SchemaPattern, Subscription, ThingId,
 };
 
 use crate::codec::{
@@ -1650,7 +1650,7 @@ impl EngineCore {
     ) -> (Vec<EngineEvent>, Answer) {
         let name = device.name.clone();
         let trait_name = command.trait_name.clone();
-        let actuates = standard_trait(&trait_name).is_some_and(|s| s.actuates);
+        let actuates = standard_trait(&trait_name).is_some_and(|s| s.actuates());
         let mut events = Vec::new();
         let mut last_reported: Option<Value> = None;
         let timeout = self.derived.request_timeout;

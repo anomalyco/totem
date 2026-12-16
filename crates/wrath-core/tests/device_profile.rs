@@ -1,17 +1,33 @@
 //! Stackable profiles read against a catalog the caller hands in (decision 0015). The core
 //! names no kind of Thing, so these tests bring a small catalog of their own; the standard one
-//! lives with the plugin host and is tested there.
+//! is tested by the host.
 
 use wrath_core::{
-    suggest_trait, CoreError, DeviceProfile, ManifestError, SchemaName, StandardTrait, TraitSpec,
+    suggest_trait, CoreError, DeviceProfile, ManifestError, ProfileTrait, SchemaName, StandardTrait,
     RUNTIME_TRAITS,
 };
 
-const CATALOG: &[TraitSpec] = &[
-    TraitSpec::new("power_state", true, false),
-    TraitSpec::new("level", true, false),
-    TraitSpec::new("barrier", true, true),
-    TraitSpec::new("reading", false, false),
+struct Entry(&'static str, bool, bool);
+
+impl ProfileTrait for Entry {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn accepts_requests(&self) -> bool {
+        self.1
+    }
+
+    fn actuates(&self) -> bool {
+        self.2
+    }
+}
+
+const CATALOG: &[&Entry] = &[
+    &Entry("power_state", true, false),
+    &Entry("level", true, false),
+    &Entry("barrier", true, true),
+    &Entry("reading", false, false),
 ];
 
 fn names(schemas: &[SchemaName]) -> Vec<&str> {

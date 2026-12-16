@@ -56,8 +56,8 @@ const OWNED_PROTOCOL_CORE: &[(&str, &str)] = &[
 const PLATFORM_ITSELF: &[(&str, &[&str], &str)] = &[
     (
         "wrath-adapter-sdk",
-        &["wrath-core", "wrath-adapter-vault", "wrath-protocol"],
-        "the SDK wraps the core, brokers vault secrets and shares the color codec and room layout",
+        &["wrath-core", "wrath-adapter-vault", "wrath-protocol", "wrath-traits"],
+        "the SDK wraps the core, brokers vault secrets and shares the trait catalog, color codec and room layout",
     ),
     (
         "wrath-adapter-vault",

@@ -1,6 +1,7 @@
 //! The subset of device capabilities a plugin may declare in its profile.
 
-use wrath_core::{CoreError, DeviceProfile, ManifestError, SchemaName, StandardTrait, TraitSpec};
+use wrath_core::{CoreError, DeviceProfile, ManifestError, SchemaName, StandardTrait};
+use wrath_adapter_sdk::schemas::traits::TraitSpec;
 pub use wrath_adapter_sdk::schemas::traits::{
     EXTENDED_PROFILES as EXTENDED_TRAITS, PLUGIN_PROFILES as ALL_TRAITS,
     STANDARD_PROFILES as STANDARD_TRAITS, STATELESS_PROFILES as STATELESS_TRAITS,

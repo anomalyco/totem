@@ -4980,6 +4980,7 @@ dependencies = [
  "wrath-adapter-vault",
  "wrath-core",
  "wrath-protocol",
+ "wrath-traits",
 ]
 
 [[package]]
@@ -5668,6 +5669,7 @@ dependencies = [
  "uuid",
  "wrath-core",
  "wrath-routines",
+ "wrath-traits",
 ]
 
 [[package]]
@@ -5767,6 +5769,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "utoipa",
  "wrath-core",
 ]
 

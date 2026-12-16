@@ -1,11 +1,8 @@
 //! Canonical device fields, control policy and schema projections.
-#[path = "fields.rs"]
-mod fields;
-pub use fields::*;
-
-pub use crate::schema::Retention;
-use crate::{SafetyClass, Schema, SchemaName, TraitSpec as ProfileTrait};
+use crate::{thermostat_fields, Bounds, DeviceKind, FieldSpec, FieldType, UiAffordance, Unit};
 use serde_json::{json, Map, Value};
+pub use wrath_core::schema::Retention;
+use wrath_core::{ProfileTrait, SafetyClass, Schema, SchemaName};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraitControl {
@@ -34,6 +31,26 @@ pub struct TraitSpec {
     pub fields: &'static [FieldSpec],
     pub summary_fields: &'static [&'static str],
     pub description: &'static str,
+}
+
+impl ProfileTrait for TraitSpec {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn accepts_requests(&self) -> bool {
+        matches!(self.control, TraitControl::Writable { .. })
+    }
+
+    fn actuates(&self) -> bool {
+        matches!(
+            self.control,
+            TraitControl::Writable {
+                actuates_physical_mechanism: true,
+                ..
+            }
+        )
+    }
 }
 
 impl TraitSpec {
@@ -74,16 +91,6 @@ impl TraitSpec {
         match self.safety() {
             SafetyClass::Critical => HapSafetyRequirement::TimedWriteRequired,
             SafetyClass::Standard => HapSafetyRequirement::StandardWrite,
-        }
-    }
-
-    const fn profile(&self) -> ProfileTrait {
-        match self.control {
-            TraitControl::ReadOnly => ProfileTrait::new(self.name, false, false),
-            TraitControl::Writable {
-                actuates_physical_mechanism,
-                ..
-            } => ProfileTrait::new(self.name, true, actuates_physical_mechanism),
         }
     }
 
@@ -284,9 +291,9 @@ macro_rules! define_traits {
         }
 
         pub const ALL_TRAITS: &[&TraitSpec] = &[$(&$standard_spec,)+ $(&$extended_spec,)+ $(&$other_spec,)+];
-        pub const STANDARD_PROFILES: &[ProfileTrait] = &[$($standard_spec.profile(),)+];
-        pub const EXTENDED_PROFILES: &[ProfileTrait] = &[$($extended_spec.profile(),)+];
-        pub const PLUGIN_PROFILES: &[ProfileTrait] = &[$($standard_spec.profile(),)+ $($extended_spec.profile(),)+];
+        pub const STANDARD_PROFILES: &[&TraitSpec] = &[$(&$standard_spec,)+];
+        pub const EXTENDED_PROFILES: &[&TraitSpec] = &[$(&$extended_spec,)+];
+        pub const PLUGIN_PROFILES: &[&TraitSpec] = &[$(&$standard_spec,)+ $(&$extended_spec,)+];
         const _: () = {
             let mut i = 0;
             while i < ALL_TRAITS.len() {
@@ -493,7 +500,7 @@ define_traits! {
             thermostat_fields::FIELDS
         },
         SecuritySystem => SECURITY_SYSTEM {
-            "security_system", Retained, CRITICAL, SecuritySystem, Readout,
+            "security_system", Retained, CRITICAL, Alarm, Readout,
             "Security system arm state and control (SafetyClass::Critical)",
             &["state", "mode"],
             &[
@@ -650,7 +657,7 @@ define_traits! {
     }
     extended {
         Number => NUMBER {
-            "number", Retained, WRITE, Generic, Slider,
+            "number", Retained, WRITE, Other, Slider,
             "Numeric device setting, clamped to its min, max and step",
             &["value"],
             &[
@@ -663,7 +670,7 @@ define_traits! {
             ]
         },
         Select => SELECT {
-            "select", Retained, WRITE, Generic, Readout,
+            "select", Retained, WRITE, Other, Readout,
             "One option chosen from the device's advertised list",
             &["option"],
             &[
@@ -682,7 +689,7 @@ define_traits! {
     }
     other {
         Scene => SCENE {
-            "scene", Retained, WRITE, Generic, StatelessButton,
+            "scene", Retained, WRITE, Other, StatelessButton,
             "Scene activity. Recall with {}, active: true or action: activate.",
             &["active"],
             &[
@@ -692,7 +699,7 @@ define_traits! {
             ]
         },
         Availability => AVAILABILITY {
-            "availability", Retained, READ, Generic, Readout,
+            "availability", Retained, READ, Other, Readout,
             "Whether a device or source is answering (up, down, stale)",
             &["status"],
             &[
@@ -700,7 +707,7 @@ define_traits! {
             ]
         },
         Identify => IDENTIFY {
-            "identify.request", Transient, WRITE, Generic, StatelessButton,
+            "identify.request", Transient, WRITE, Other, StatelessButton,
             "Ask a physical device to blink, flash or beep so a person can locate it",
             &["duration_s"],
             &[
@@ -743,7 +750,7 @@ const fn stateless_profiles<const N: usize>() -> [&'static str; N] {
     let mut i = 0;
     let mut count = 0;
     while i < PLUGIN_PROFILES.len() {
-        let spec = ALL_TRAITS[i];
+        let spec = PLUGIN_PROFILES[i];
         if matches!(spec.retention, Retention::Transient) {
             names[count] = spec.name;
             count += 1;
@@ -758,7 +765,7 @@ pub const STATELESS_PROFILES: &[&str] = &stateless_profiles::<
         let mut count = 0;
         let mut i = 0;
         while i < PLUGIN_PROFILES.len() {
-            if matches!(ALL_TRAITS[i].retention, Retention::Transient) {
+            if matches!(PLUGIN_PROFILES[i].retention, Retention::Transient) {
                 count += 1;
             }
             i += 1;

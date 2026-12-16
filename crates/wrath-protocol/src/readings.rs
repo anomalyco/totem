@@ -71,21 +71,22 @@ fn render(
         DeviceKind::Light => project_light(facts, &mut projection),
         DeviceKind::Switch | DeviceKind::Outlet => project_switch(facts, &mut projection),
         DeviceKind::Lock => project_lock(facts, &mut projection),
-        DeviceKind::Cover | DeviceKind::GarageDoor => project_cover(facts, &mut projection),
+        DeviceKind::Cover | DeviceKind::GarageDoor | DeviceKind::Blind => project_cover(facts, &mut projection),
         DeviceKind::Thermostat => project_thermostat(facts, &mut projection),
         DeviceKind::Fan => project_fan(facts, &mut projection),
         DeviceKind::MediaPlayer => project_media(facts, &mut projection),
         DeviceKind::Camera => project_camera(facts, &mut projection),
         DeviceKind::Vacuum => project_vacuum(facts, &mut projection),
-        DeviceKind::Valve => project_valve(facts, &mut projection),
+        DeviceKind::Valve | DeviceKind::Irrigation => project_valve(facts, &mut projection),
         DeviceKind::Alarm => project_alarm(facts, &mut projection),
         DeviceKind::Printer => project_printer(facts, &mut projection),
-        DeviceKind::Sensor | DeviceKind::Other => {}
+        DeviceKind::Sensor | DeviceKind::Button | DeviceKind::Energy | DeviceKind::Other => {}
     }
     project_group(facts, &mut projection);
     project_helpers(facts, &mut projection);
     // Sensors lead with their readings; other kinds only add hazards, power and low battery.
-    let lead = !stateless_button && matches!(kind, DeviceKind::Sensor | DeviceKind::Other);
+    let lead = !stateless_button
+        && matches!(kind, DeviceKind::Sensor | DeviceKind::Button | DeviceKind::Energy | DeviceKind::Other);
     project_readings(facts, &mut projection, lead);
 
     let offline = reports_offline(facts);
@@ -212,7 +213,9 @@ fn number_text(value: f64) -> String {
 pub fn display_summary(device: &crate::Device, temperature: impl FnOnce(f64) -> String) -> String {
     let fields: &[&str] = match device.kind {
         DeviceKind::Thermostat => &["target_celsius", "current_celsius"],
-        DeviceKind::Sensor | DeviceKind::Other => &["temperature_celsius"],
+        DeviceKind::Sensor | DeviceKind::Button | DeviceKind::Energy | DeviceKind::Other => {
+            &["temperature_celsius"]
+        }
         _ => &[],
     };
     let Some(celsius) = fields.iter().find_map(|key| device.state.get(*key)?.as_f64()) else {

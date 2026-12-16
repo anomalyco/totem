@@ -12,9 +12,10 @@ pub fn descriptor(name: &str) -> Option<Schema> {
     if name == "name" {
         return Some(wrath_adapter_sdk::names::name_schema());
     }
-    let spec = sdk::traits::lookup(name)?;
-    (name == sdk::traits::AVAILABILITY.name || wrath_plugin_host::traits::standard_trait(name).is_some())
-        .then(|| spec.to_schema())
+    if name == sdk::traits::AVAILABILITY.name {
+        return Some(sdk::traits::AVAILABILITY.to_schema());
+    }
+    wrath_plugin_host::traits::standard_trait(name).map(|spec| spec.to_schema())
 }
 
 /// Every definition a plugin's Things may use: the standard and extended traits, the host's
@@ -22,9 +23,8 @@ pub fn descriptor(name: &str) -> Option<Schema> {
 pub fn hub_schemas() -> Vec<Schema> {
     let mut all: Vec<Schema> = ALL_TRAITS
         .iter()
-        .map(|spec| spec.name)
-        .chain(HOST_TRAITS.iter().copied())
-        .filter_map(descriptor)
+        .map(|spec| spec.to_schema())
+        .chain(HOST_TRAITS.iter().copied().filter_map(descriptor))
         .collect();
     all.push(sdk::adapter_error_schema());
     all
@@ -42,7 +42,7 @@ pub fn register(bus: &EventBus) -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wrath_core::SafetyClass;
+    use wrath_core::{ProfileTrait, SafetyClass};
     use wrath_plugin_host::traits::standard_trait;
 
     #[test]
@@ -78,7 +78,7 @@ mod tests {
             let schema = descriptor(name).unwrap();
             assert_eq!(schema.safety, SafetyClass::Critical, "{name}");
             assert!(
-                standard_trait(name).unwrap().actuates,
+                standard_trait(name).unwrap().actuates(),
                 "{name} must keep confirm on"
             );
         }
@@ -89,7 +89,7 @@ mod tests {
             let spec = standard_trait(schema.name.family())
                 .expect("a Critical schema is a standard trait");
             assert!(
-                spec.actuates && spec.accepts_requests,
+                spec.actuates() && spec.accepts_requests(),
                 "{} is Critical but does not actuate",
                 schema.name
             );

@@ -1,7 +1,7 @@
 //! The standard traits a plugin names, read through the core's profile mechanism.
 
 use wrath_core::{
-    suggest_trait, CoreError, DeviceProfile, ManifestError, SchemaName, StandardTrait,
+    suggest_trait, CoreError, DeviceProfile, ManifestError, ProfileTrait, SchemaName, StandardTrait,
     RUNTIME_TRAITS,
 };
 use wrath_plugin_host::traits::{
@@ -26,7 +26,7 @@ fn there_are_twenty_five_standard_traits() {
     for spec in STANDARD_TRAITS {
         assert!(seen.insert(spec.name), "{} twice", spec.name);
         StandardTrait::new(spec.name).expect("every standard name is well formed");
-        assert!(!spec.actuates || spec.accepts_requests, "{}", spec.name);
+        assert!(!spec.actuates() || spec.accepts_requests(), "{}", spec.name);
         assert!(!RUNTIME_TRAITS.contains(&spec.name));
     }
 }
@@ -55,16 +55,16 @@ fn generic_and_stateless_traits_are_supported() {
     validate_profile(&profile).unwrap();
 
     let number = standard_trait("number").expect("number trait exists");
-    assert!(number.accepts_requests);
-    assert!(!number.actuates);
+    assert!(number.accepts_requests());
+    assert!(!number.actuates());
 
     let select = standard_trait("select").expect("select trait exists");
-    assert!(select.accepts_requests);
-    assert!(!select.actuates);
+    assert!(select.accepts_requests());
+    assert!(!select.actuates());
 
     let button = standard_trait("button").expect("button trait exists");
-    assert!(!button.accepts_requests);
-    assert!(!button.actuates);
+    assert!(!button.accepts_requests());
+    assert!(!button.actuates());
 
     assert!(!wrath_plugin_host::traits::is_retained_trait("button"));
     assert!(wrath_plugin_host::traits::is_retained_trait("number"));
@@ -121,7 +121,7 @@ fn accepts_keeps_only_commandable_traits() {
 fn actuating_traits_are_the_moving_ones() {
     let moving: Vec<&str> = STANDARD_TRAITS
         .iter()
-        .filter(|s| s.actuates)
+        .filter(|s| s.actuates())
         .map(|s| s.name)
         .collect();
     assert_eq!(
@@ -144,7 +144,7 @@ fn every_trait_the_hub_holds_critical_actuates() {
     // The hub's Critical set (decision 0014's protected kinds among the standard traits).
     for critical in ["cover", "lock", "valve", "security_system"] {
         assert!(
-            standard_trait(critical).is_some_and(|s| s.actuates),
+            standard_trait(critical).is_some_and(|s| s.actuates()),
             "{critical}"
         );
     }

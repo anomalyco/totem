@@ -198,7 +198,7 @@ impl SlowChange {
         use crate::devices::model::DeviceKind;
         match kind {
             DeviceKind::GarageDoor | DeviceKind::Cover | DeviceKind::Blind => Some(Self::Moves),
-            DeviceKind::Lock | DeviceKind::Valve | DeviceKind::SecuritySystem => Some(Self::Changes),
+            DeviceKind::Lock | DeviceKind::Valve | DeviceKind::Alarm => Some(Self::Changes),
             _ => None,
         }
     }
@@ -651,10 +651,10 @@ mod tests {
         for kind in [DeviceKind::GarageDoor, DeviceKind::Cover, DeviceKind::Blind] {
             assert_eq!(SlowChange::of_kind(kind), Some(SlowChange::Moves), "{kind:?}");
         }
-        for kind in [DeviceKind::Lock, DeviceKind::Valve, DeviceKind::SecuritySystem] {
+        for kind in [DeviceKind::Lock, DeviceKind::Valve, DeviceKind::Alarm] {
             assert_eq!(SlowChange::of_kind(kind), Some(SlowChange::Changes), "{kind:?}");
         }
-        for kind in [DeviceKind::Light, DeviceKind::Switch, DeviceKind::Sensor, DeviceKind::Generic] {
+        for kind in [DeviceKind::Light, DeviceKind::Switch, DeviceKind::Sensor, DeviceKind::Other] {
             assert_eq!(SlowChange::of_kind(kind), None, "{kind:?}");
         }
         // A non-actuating device keeps ordinary unreachable wording.
