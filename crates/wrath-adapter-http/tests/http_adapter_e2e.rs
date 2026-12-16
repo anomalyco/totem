@@ -362,17 +362,23 @@ async fn principle_5_webhook_push_and_clock_poll_produce_indistinguishable_event
         .unwrap();
     assert_eq!(res_ok.status(), StatusCode::ACCEPTED);
 
-    // Exact replay of the same timestamped webhook MUST be rejected (401)!
-    let res_replay = client
-        .post(&webhook_url)
-        .header("content-type", "application/json")
-        .header(DEFAULT_TIMESTAMP_HEADER, now_ts.to_string())
-        .header(DEFAULT_SIGNATURE_HEADER, valid_sig)
-        .body(raw_bytes)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res_replay.status(), StatusCode::UNAUTHORIZED);
+    // Reformatting a valid signature does not create another delivery.
+    let bare = valid_sig
+        .strip_prefix("sha256=")
+        .unwrap()
+        .to_ascii_uppercase();
+    for replay in [valid_sig, bare] {
+        let res_replay = client
+            .post(&webhook_url)
+            .header("content-type", "application/json")
+            .header(DEFAULT_TIMESTAMP_HEADER, now_ts.to_string())
+            .header(DEFAULT_SIGNATURE_HEADER, replay)
+            .body(raw_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res_replay.status(), StatusCode::UNAUTHORIZED);
+    }
 
     let push_event = recv_event(&readings_sub, Duration::from_secs(2)).await;
     let push_alert = recv_event(&alerts_sub, Duration::from_secs(2)).await;
