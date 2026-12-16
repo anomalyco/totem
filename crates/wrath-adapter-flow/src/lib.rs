@@ -88,7 +88,7 @@ pub use script::{
     MIN_SCRIPT_DELAY_MS, MIN_SCRIPT_WAIT_TIMEOUT_MS,
 };
 pub use script_exec::{
-    execute_script, ScriptHost, ScriptRunOutcome, ScriptTrace, MAX_SCRIPT_ERRORS,
+    execute_script, RunStop, ScriptHost, ScriptRunOutcome, ScriptTrace, MAX_SCRIPT_ERRORS,
     MAX_SCRIPT_TRACES,
 };
 pub use simulate::{
@@ -2183,14 +2183,11 @@ fn emit_script_run_fact(
         tracing::debug!(flow_id = %spec.id, "skipped script run fact: adapter path is not mounted");
         return;
     };
-    let status = if outcome.cancelled {
-        "cancelled"
-    } else if outcome.timed_out {
-        "timed_out"
-    } else if outcome.budget_exhausted {
-        "budget_exhausted"
-    } else {
-        "completed"
+    let status = match outcome.stop {
+        Some(RunStop::Cancelled) => "cancelled",
+        Some(RunStop::TimedOut) => "timed_out",
+        Some(RunStop::BudgetExhausted) => "budget_exhausted",
+        None => "completed",
     };
     let mut event = Event::derived_from(
         trigger,
@@ -2201,9 +2198,9 @@ fn emit_script_run_fact(
             "flow_id": spec.id,
             "status": status,
             "steps_executed": outcome.steps_executed,
-            "timed_out": outcome.timed_out,
-            "cancelled": outcome.cancelled,
-            "budget_exhausted": outcome.budget_exhausted,
+            "timed_out": outcome.stop == Some(RunStop::TimedOut),
+            "cancelled": outcome.stop == Some(RunStop::Cancelled),
+            "budget_exhausted": outcome.stop == Some(RunStop::BudgetExhausted),
             "traces": outcome.traces.iter().take(32).collect::<Vec<_>>(),
             "errors": outcome.errors.iter().take(16).collect::<Vec<_>>(),
         }),
@@ -2320,7 +2317,7 @@ fn spawn_script_run(
             tracing::debug!(flow_id = %spec.id, error = %err, "script step reported an error");
         }
 
-        if outcome.cancelled || *cancel_rx.borrow() {
+        if outcome.stop == Some(RunStop::Cancelled) || *cancel_rx.borrow() {
             stats
                 .script_runs_cancelled
                 .fetch_add(1, Ordering::Relaxed);

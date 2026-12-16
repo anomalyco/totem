@@ -21,15 +21,17 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
+#[cfg(test)]
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use wrath_adapter_sdk::wrath_core::{
     CorrelationId, Event, EventKind, Origin, Path, PrincipalId, Provenance, RejectionReason,
     RouteFilter, SchemaName, ThingId,
@@ -102,6 +104,18 @@ pub struct ScriptTrace {
     pub ok: bool,
 }
 
+/// First cause that stopped a script, shared across all its branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStop {
+    /// Run cancellation or loss of the cancellation sender.
+    Cancelled,
+    /// The wall-clock deadline elapsed.
+    TimedOut,
+    /// The run used its entire step budget.
+    BudgetExhausted,
+}
+
 /// Result of one Script run.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ScriptRunOutcome {
@@ -111,12 +125,8 @@ pub struct ScriptRunOutcome {
     pub provenance: Provenance,
     /// Number of steps the executor started.
     pub steps_executed: usize,
-    /// The run hit its wall-clock deadline.
-    pub timed_out: bool,
-    /// The run was cancelled.
-    pub cancelled: bool,
-    /// The run hit [`MAX_SCRIPT_TOTAL_STEPS`].
-    pub budget_exhausted: bool,
+    /// First cause of termination, or none for normal completion.
+    pub stop: Option<RunStop>,
     /// Bounded observability records.
     pub traces: Vec<ScriptTrace>,
     /// Bounded error strings.
@@ -133,32 +143,44 @@ fn bound_text(raw: &str, max_chars: usize) -> String {
     out
 }
 
-/// Run-wide state shared by every branch of one Script run.
-#[derive(Debug, Default)]
+/// Branches borrow this context. The executor owns the two bounded output
+/// queues and drains them only once all the branch futures have been dropped.
 struct RunShared {
-    steps_executed: usize,
-    traces: Vec<ScriptTrace>,
-    errors: Vec<String>,
-    cancelled: bool,
-    timed_out: bool,
-    budget_exhausted: bool,
+    steps_executed: AtomicUsize,
+    traces: mpsc::Sender<ScriptTrace>,
+    errors: mpsc::Sender<String>,
+    stop: OnceLock<RunStop>,
 }
 
 impl RunShared {
+    fn halt(&self, reason: RunStop) {
+        let _ = self.stop.set(reason);
+    }
+
     fn halted(&self) -> bool {
-        self.cancelled || self.timed_out || self.budget_exhausted
+        self.stop.get().is_some()
     }
 
-    fn push_trace(&mut self, trace: ScriptTrace) {
-        if self.traces.len() < MAX_SCRIPT_TRACES {
-            self.traces.push(trace);
+    fn start_step(&self) -> bool {
+        if self.halted() {
+            return false;
         }
+        if self
+            .steps_executed
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |steps| {
+                (steps < MAX_SCRIPT_TOTAL_STEPS).then_some(steps + 1)
+            })
+            .is_err()
+        {
+            self.halt(RunStop::BudgetExhausted);
+            self.push_error(format!("script step budget exhausted ({MAX_SCRIPT_TOTAL_STEPS} steps)"));
+            return false;
+        }
+        true
     }
 
-    fn push_error(&mut self, message: String) {
-        if self.errors.len() < MAX_SCRIPT_ERRORS {
-            self.errors.push(bound_text(&message, MAX_ERROR_CHARS));
-        }
+    fn push_error(&self, message: String) {
+        let _ = self.errors.try_send(bound_text(&message, MAX_ERROR_CHARS));
     }
 }
 
@@ -222,7 +244,7 @@ struct RunCtx<'c> {
     clock: Arc<dyn FlowClock>,
     started_at: Duration,
     deadline: Duration,
-    shared: Mutex<RunShared>,
+    shared: RunShared,
 }
 
 impl<'c> RunCtx<'c> {
@@ -239,19 +261,11 @@ impl<'c> RunCtx<'c> {
             at_ms: self.elapsed_ms(),
             ok,
         };
-        self.shared.lock().push_trace(trace);
+        let _ = self.shared.traces.try_send(trace);
     }
 
     fn error(&self, message: impl Into<String>) {
-        self.shared.lock().push_error(message.into());
-    }
-
-    fn halted(&self) -> bool {
-        self.shared.lock().halted()
-    }
-
-    fn mark_cancelled(&self) {
-        self.shared.lock().cancelled = true;
+        self.shared.push_error(message.into());
     }
 
     fn remaining_ms(&self) -> u64 {
@@ -305,7 +319,7 @@ async fn sleep_or_cancel(
                 // A dropped sender can never signal a future cancellation, so
                 // treat it as cancelled instead of spinning on the select.
                 if changed.is_err() || *cancel.borrow() {
-                    ctx.mark_cancelled();
+                    ctx.shared.halt(RunStop::Cancelled);
                     return false;
                 }
             }
@@ -363,25 +377,14 @@ fn run_step<'a, 'c: 'a>(
         // A dropped cancellation sender can never signal a future cancellation,
         // so it is treated as cancelled rather than letting the run continue.
         if *cancel.borrow() || cancel.has_changed().is_err() {
-            ctx.mark_cancelled();
+            ctx.shared.halt(RunStop::Cancelled);
             return StepResult::new(StepStatus::Stop, prov);
         }
-        {
-            let mut shared = ctx.shared.lock();
-            if shared.halted() {
-                return StepResult::new(StepStatus::Stop, prov);
-            }
-            if shared.steps_executed >= MAX_SCRIPT_TOTAL_STEPS {
-                shared.budget_exhausted = true;
-                let message =
-                    format!("script step budget exhausted ({MAX_SCRIPT_TOTAL_STEPS} steps)");
-                shared.push_error(message);
-                return StepResult::new(StepStatus::Stop, prov);
-            }
-            shared.steps_executed = shared.steps_executed.saturating_add(1);
+        if !ctx.shared.start_step() {
+            return StepResult::new(StepStatus::Stop, prov);
         }
         if ctx.clock.now() >= ctx.deadline {
-            ctx.shared.lock().timed_out = true;
+            ctx.shared.halt(RunStop::TimedOut);
             return StepResult::new(StepStatus::Stop, prov);
         }
 
@@ -482,7 +485,7 @@ fn run_step<'a, 'c: 'a>(
                 let submitted = tokio::select! {
                     changed = cancel.changed() => {
                         let _ = changed;
-                        ctx.mark_cancelled();
+                        ctx.shared.halt(RunStop::Cancelled);
                         ctx.trace(
                             index,
                             step.label(),
@@ -552,7 +555,7 @@ fn run_step<'a, 'c: 'a>(
                 // past the remaining wall-clock budget of the run.
                 let bounded_ms = (*ms).min(MAX_SCRIPT_DELAY_MS).min(ctx.remaining_ms());
                 if bounded_ms == 0 {
-                    ctx.shared.lock().timed_out = true;
+                    ctx.shared.halt(RunStop::TimedOut);
                     ctx.trace(
                         index,
                         step.label(),
@@ -593,7 +596,7 @@ fn run_step<'a, 'c: 'a>(
                     }
                     None => {
                         if *cancel.borrow() || cancel.has_changed().is_err() {
-                            ctx.mark_cancelled();
+                            ctx.shared.halt(RunStop::Cancelled);
                             ctx.trace(index, step.label(), "cancelled while waiting", false);
                             return StepResult::new(StepStatus::Stop, prov);
                         }
@@ -664,7 +667,7 @@ fn run_step<'a, 'c: 'a>(
                 let mut aborted = false;
                 loop {
                     let join = std::future::poll_fn(|cx| {
-                        if ctx.halted() {
+                        if ctx.shared.halted() {
                             // Abort every outstanding branch by dropping its future.
                             for slot in slots.iter_mut() {
                                 *slot = None;
@@ -683,7 +686,9 @@ fn run_step<'a, 'c: 'a>(
                                 }
                             }
                         }
-                        if pending {
+                        // A later branch can halt the run in this poll. An earlier
+                        // sleeping branch need not wake before we drop its future.
+                        if pending && !ctx.shared.halted() {
                             Poll::Pending
                         } else {
                             Poll::Ready(())
@@ -693,7 +698,7 @@ fn run_step<'a, 'c: 'a>(
                         _ = join => break,
                         changed = cancel.changed() => {
                             if changed.is_err() || *cancel.borrow() {
-                                ctx.mark_cancelled();
+                                ctx.shared.halt(RunStop::Cancelled);
                                 aborted = true;
                                 break;
                             }
@@ -719,7 +724,7 @@ fn run_step<'a, 'c: 'a>(
                         StepStatus::Ok => {}
                     }
                 }
-                if stopped || ctx.halted() {
+                if stopped || ctx.shared.halted() {
                     return StepResult::new(StepStatus::Stop, merged);
                 }
                 ctx.trace(
@@ -778,7 +783,7 @@ fn run_step<'a, 'c: 'a>(
                     let submitted = tokio::select! {
                         changed = cancel.changed() => {
                             let _ = changed;
-                            ctx.mark_cancelled();
+                            ctx.shared.halt(RunStop::Cancelled);
                             ctx.trace(
                                 index,
                                 step.label(),
@@ -888,7 +893,7 @@ fn run_step<'a, 'c: 'a>(
                             if attempt < attempts {
                                 let backoff = bounded_backoff_ms.min(ctx.remaining_ms());
                                 if backoff == 0 {
-                                    ctx.shared.lock().timed_out = true;
+                                    ctx.shared.halt(RunStop::TimedOut);
                                     return StepResult::new(StepStatus::Stop, prov);
                                 }
                                 let deadline = ctx
@@ -930,6 +935,8 @@ pub async fn execute_script(
         accumulated = accumulated.merge_parent(extra);
     }
 
+    let (traces, mut trace_rx) = mpsc::channel(MAX_SCRIPT_TRACES);
+    let (errors, mut error_rx) = mpsc::channel(MAX_SCRIPT_ERRORS);
     let ctx = RunCtx {
         host,
         trigger,
@@ -939,29 +946,29 @@ pub async fn execute_script(
         clock,
         started_at,
         deadline,
-        shared: Mutex::new(RunShared::default()),
+        shared: RunShared {
+            steps_executed: AtomicUsize::new(0),
+            traces,
+            errors,
+            stop: OnceLock::new(),
+        },
     };
 
     let result = run_steps(&ctx, steps, &payload, accumulated, 0, cancel.clone()).await;
     let final_provenance = accumulated.merge_parent(&result.provenance);
 
-    // Cancellation is authoritative: if the signal arrived while the last step was
-    // finishing (a trailing wait or request), the run must NOT report success, or a
-    // removed or restarted flow would still fire its terminal emit_actions.
+    // Catch cancellation during the last step without overwriting a prior stop.
     if *cancel.borrow() || cancel.has_changed().is_err() {
-        ctx.shared.lock().cancelled = true;
+        ctx.shared.halt(RunStop::Cancelled);
     }
 
-    let shared = ctx.shared.into_inner();
     ScriptRunOutcome {
         payload,
         provenance: final_provenance,
-        steps_executed: shared.steps_executed,
-        timed_out: shared.timed_out,
-        cancelled: shared.cancelled,
-        budget_exhausted: shared.budget_exhausted,
-        traces: shared.traces,
-        errors: shared.errors,
+        steps_executed: ctx.shared.steps_executed.into_inner(),
+        stop: ctx.shared.stop.into_inner(),
+        traces: std::iter::from_fn(|| trace_rx.try_recv().ok()).collect(),
+        errors: std::iter::from_fn(|| error_rx.try_recv().ok()).collect(),
     }
 }
 
@@ -969,7 +976,6 @@ pub async fn execute_script(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde_json::json;
     use wrath_adapter_sdk::wrath_core::{GrantTarget, PathGlob, RejectionReason, SchemaPattern};
@@ -1247,6 +1253,24 @@ mod tests {
         .await
     }
 
+    #[test]
+    fn competing_branches_keep_only_the_first_stop() {
+        for first in [RunStop::TimedOut, RunStop::BudgetExhausted, RunStop::Cancelled] {
+            let shared = RunShared {
+                steps_executed: AtomicUsize::new(0),
+                traces: mpsc::channel(1).0,
+                errors: mpsc::channel(1).0,
+                stop: OnceLock::new(),
+            };
+            shared.halt(first);
+            shared.halt(RunStop::Cancelled);
+            shared.halt(RunStop::TimedOut);
+            shared.halt(RunStop::BudgetExhausted);
+            assert!(!shared.start_step());
+            assert_eq!(shared.stop.into_inner(), Some(first));
+        }
+    }
+
     #[tokio::test]
     async fn delay_advances_the_virtual_clock_and_preserves_causality() {
         let clock = Arc::new(VirtualFlowClock::new());
@@ -1257,9 +1281,7 @@ mod tests {
 
         let outcome = run(&host, &steps, &trigger, json!({ "open": true }), &[]).await;
 
-        assert!(!outcome.cancelled);
-        assert!(!outcome.timed_out);
-        assert!(!outcome.budget_exhausted);
+        assert_eq!(outcome.stop, None);
         assert_eq!(outcome.steps_executed, 2);
         assert!(clock.now() >= Duration::from_millis(5_000));
         assert!(outcome.traces.iter().any(|t| t.kind == "delay" && t.ok));
@@ -1323,9 +1345,25 @@ mod tests {
         assert_eq!(host.facts()[0].path.as_str(), "/actuators/valve-1");
 
         let else_outcome = run(&host, &steps, &trigger, json!({ "mode": "away" }), &[]).await;
-        assert!(!else_outcome.cancelled);
+        assert_eq!(else_outcome.stop, None);
         assert_eq!(host.facts().len(), 2);
         assert_eq!(host.facts()[1].path.as_str(), "/actuators/valve-2");
+    }
+
+    #[tokio::test]
+    async fn a_timeout_finishes_the_join_even_if_an_earlier_branch_is_asleep() {
+        let clock = Arc::new(VirtualFlowClock::new());
+        let host = FakeHost::new(clock.clone());
+        let trigger = trigger_event();
+        let steps = [ScriptStep::Parallel {
+            branches: vec![
+                vec![ScriptStep::Delay { ms: 5_000 }],
+                vec![ScriptStep::Delay { ms: 0 }],
+            ],
+        }];
+        let outcome = run(&host, &steps, &trigger, json!({}), &[]).await;
+        assert_eq!(outcome.stop, Some(RunStop::TimedOut));
+        assert!(clock.now() < Duration::from_millis(5_000));
     }
 
     #[tokio::test]
@@ -1351,7 +1389,7 @@ mod tests {
         ];
         let outcome = run(&host, &steps, &trigger, json!({}), &[]).await;
 
-        assert!(!outcome.cancelled);
+        assert_eq!(outcome.stop, None);
         let facts = host.facts();
         assert_eq!(facts.len(), 2);
         let paths: Vec<&str> = facts.iter().map(|ev| ev.path.as_str()).collect();
@@ -1482,8 +1520,7 @@ mod tests {
             None => fut.await,
         };
 
-        assert!(outcome.cancelled);
-        assert!(!outcome.timed_out);
+        assert_eq!(outcome.stop, Some(RunStop::Cancelled));
         assert!(!outcome.traces.iter().any(|t| t.kind == "delay"));
     }
 
@@ -1499,7 +1536,7 @@ mod tests {
 
         let outcome = run(&host, &steps, &trigger, json!({}), &[]).await;
 
-        assert!(outcome.budget_exhausted);
+        assert_eq!(outcome.stop, Some(RunStop::BudgetExhausted));
         assert_eq!(outcome.steps_executed, MAX_SCRIPT_TOTAL_STEPS);
         assert!(outcome
             .errors
