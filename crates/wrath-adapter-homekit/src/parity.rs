@@ -109,6 +109,13 @@ fn first_text<'a>(payload: &'a Value, keys: &[&str]) -> Option<&'a str> {
 fn enum_value(payload: &Value, keys: &[&str], names: &[&str], max: f64) -> Option<u8> {
     if let Some(text) = first_text(payload, keys) {
         let wanted = text.trim().to_ascii_lowercase();
+        let wanted = match wanted.as_str() {
+            "closing" => "decreasing",
+            "opening" => "increasing",
+            "shower" => "shower_head",
+            "faucet" => "water_faucet",
+            other => other,
+        };
         if let Some(index) = names.iter().position(|name| *name == wanted) {
             return Some(index as u8);
         }
@@ -436,26 +443,22 @@ fn ro_static_tlv8(hap_type: &str, state: &SchemaName, value: Value) -> Character
 
 /// Event-only `uint8` characteristic (`ev` without `pr`), as HAP requires for
 /// `Programmable Switch Event`: a controller can only be told about it, never read it.
-fn ev_only_uint8(
-    hap_type: &str,
+fn switch_event(
     state: &SchemaName,
-    keys: &'static [&'static str],
-    max: f64,
+    extract_state: crate::mapper::StateExtractor,
 ) -> CharacteristicRule {
     CharacteristicRule {
-        hap_type: hap_type.to_string(),
+        hap_type: hap_uuid::PROGRAMMABLE_SWITCH_EVENT.to_string(),
         format: HapFormat::Uint8,
         perms: vec!["ev".to_string()],
         unit: None,
         min_value: Some(0.0),
-        max_value: Some(max),
+        max_value: Some(2.0),
         min_step: Some(1.0),
         default_value: json!(0),
         state_schema: state.clone(),
         request_schema: None,
-        extract_state: Arc::new(move |payload| {
-            first_number(payload, keys).map(|value| json!(round_clamp_u8(value, 0.0, max)))
-        }),
+        extract_state,
         encode_write: None,
     }
 }
@@ -637,6 +640,37 @@ fn position_characteristics(state_schema: &str, request_schema: &str) -> Vec<Cha
     ]
 }
 
+fn valve_flag(
+    hap_type: &str,
+    state: &SchemaName,
+    keys: &'static [&'static str],
+    request: Option<&SchemaName>,
+) -> CharacteristicRule {
+    fn flag(value: &Value) -> Option<bool> {
+        match value {
+            Value::Bool(active) => Some(*active),
+            _ => match as_number(Some(value))? {
+                0.0 => Some(false),
+                1.0 => Some(true),
+                _ => None,
+            },
+        }
+    }
+
+    let mut rule = ro_uint8(hap_type, state, keys, 0.0, 1.0, 0);
+    rule.extract_state = Arc::new(move |payload| {
+        keys.iter()
+            .find_map(|key| flag(payload.get(*key)?))
+            .map(|v| json!(u8::from(v)))
+    });
+    if let Some(request) = request {
+        rule.perms = perms_rw_ev();
+        rule.request_schema = Some(request.clone());
+        rule.encode_write = Some(Arc::new(|value| Some(json!({ "active": flag(value)? }))));
+    }
+    rule
+}
+
 /// `valve@1` -> `Valve` (`D0`) plus the linked `Irrigation System` (`CF`).
 ///
 /// Both services are projected from one Thing because Apple Home expects an irrigation
@@ -654,22 +688,18 @@ fn register_valve_and_irrigation(reg: &mut ProjectionRegistry) {
         excluded_if_present: Vec::new(),
         safety: SafetyClass::Critical,
         characteristics: vec![
-            rw_uint8(
+            valve_flag(
                 hap_uuid::ACTIVE,
                 &state,
-                &request,
                 &["active", "on", "value"],
-                "active",
-                0.0,
-                1.0,
-                0,
+                Some(&request),
             ),
-            ro_uint8(hap_uuid::IN_USE, &state, &["in_use"], 0.0, 1.0, 0),
+            valve_flag(hap_uuid::IN_USE, &state, &["in_use"], None),
             ro_enum_uint8(
                 hap_uuid::VALVE_TYPE,
                 &state,
                 &["valve_type", "type"],
-                &["generic", "irrigation", "shower", "faucet"],
+                &["generic", "irrigation", "shower_head", "water_faucet"],
                 3.0,
                 1,
             ),
@@ -677,8 +707,8 @@ fn register_valve_and_irrigation(reg: &mut ProjectionRegistry) {
                 hap_uuid::SET_DURATION,
                 &state,
                 &request,
-                &["set_duration", "duration"],
-                "set_duration",
+                &["set_duration_secs", "set_duration", "duration"],
+                "set_duration_secs",
                 0.0,
                 3600.0,
                 600,
@@ -695,15 +725,11 @@ fn register_valve_and_irrigation(reg: &mut ProjectionRegistry) {
         excluded_if_present: Vec::new(),
         safety: SafetyClass::Critical,
         characteristics: vec![
-            rw_uint8(
+            valve_flag(
                 hap_uuid::ACTIVE,
                 &state,
-                &request,
-                &["system_active", "active"],
-                "system_active",
-                0.0,
-                1.0,
-                0,
+                &["system_active", "active", "on"],
+                Some(&request),
             ),
             ro_enum_uint8(
                 hap_uuid::PROGRAM_MODE,
@@ -713,7 +739,7 @@ fn register_valve_and_irrigation(reg: &mut ProjectionRegistry) {
                 2.0,
                 0,
             ),
-            ro_uint8(hap_uuid::IN_USE, &state, &["system_in_use"], 0.0, 1.0, 0),
+            valve_flag(hap_uuid::IN_USE, &state, &["system_in_use", "in_use"], None),
             ro_uint32(
                 hap_uuid::REMAINING_DURATION,
                 &state,
@@ -1022,16 +1048,16 @@ fn register_stateless_switch(reg: &mut ProjectionRegistry) {
         any_of_schemas: vec![state.clone()],
         excluded_if_present: Vec::new(),
         safety: SafetyClass::Standard,
-        characteristics: vec![CharacteristicRule {
-            extract_state: Arc::new(|payload: &Value| {
+        characteristics: vec![switch_event(
+            &state,
+            Arc::new(|payload| {
                 payload
                     .get("action")
                     .and_then(Value::as_str)
                     .and_then(switch_event_code)
                     .map(|code| json!(code))
             }),
-            ..ev_only_uint8(hap_uuid::PROGRAMMABLE_SWITCH_EVENT, &state, &[], 2.0)
-        }],
+        )],
     });
 
     reg.register_rule(SchemaProjectionRule {
@@ -1079,11 +1105,18 @@ fn register_doorbell(reg: &mut ProjectionRegistry) {
         excluded_if_present: Vec::new(),
         safety: SafetyClass::Standard,
         characteristics: vec![
-            ev_only_uint8(
-                hap_uuid::PROGRAMMABLE_SWITCH_EVENT,
+            switch_event(
                 &state,
-                &["event", "ring", "value"],
-                2.0,
+                Arc::new(|payload| {
+                    if ["ring_id", "pressed_at", "button"]
+                        .iter()
+                        .any(|key| payload.get(*key).is_some_and(|v| !v.is_null()))
+                    {
+                        return Some(json!(0));
+                    }
+                    first_number(payload, &["event", "ring", "value"])
+                        .map(|value| json!(round_clamp_u8(value, 0.0, 2.0)))
+                }),
             ),
             rw_uint8(
                 hap_uuid::BRIGHTNESS,
@@ -2281,10 +2314,97 @@ mod tests {
         }
     }
 
+    fn characteristic<'a>(rule: &'a SchemaProjectionRule, kind: &str) -> &'a CharacteristicRule {
+        rule.characteristics
+            .iter()
+            .find(|ch| ch.hap_type == kind)
+            .unwrap()
+    }
+
+    #[test]
+    fn position_state_accepts_both_motion_vocabularies() {
+        let reg = registry();
+        for name in ["motorized_door", "motorized_window"] {
+            let ch = characteristic(rule(&reg, name), hap_uuid::POSITION_STATE);
+            for (word, code) in [
+                ("closing", 0),
+                ("opening", 1),
+                ("stopped", 2),
+                ("decreasing", 0),
+                ("increasing", 1),
+            ] {
+                assert_eq!(
+                    (ch.extract_state)(&json!({"state": word})),
+                    Some(json!(code))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn valve_flags_read_boolean_or_numeric_and_write_boolean() {
+        let reg = registry();
+        for name in ["valve", "irrigation_system"] {
+            let service = rule(&reg, name);
+            let active = characteristic(service, hap_uuid::ACTIVE);
+            let in_use = characteristic(service, hap_uuid::IN_USE);
+            for (value, code) in [
+                (json!(true), 1),
+                (json!(false), 0),
+                (json!(1), 1),
+                (json!(0), 0),
+            ] {
+                let fact = json!({"active": value, "in_use": value});
+                assert_eq!((active.extract_state)(&fact), Some(json!(code)));
+                assert_eq!((in_use.extract_state)(&fact), Some(json!(code)));
+                assert_eq!(
+                    active.encode_write.as_ref().unwrap()(&json!(code)),
+                    Some(json!({"active": code == 1}))
+                );
+            }
+            assert_eq!(active.encode_write.as_ref().unwrap()(&json!(2)), None);
+        }
+    }
+
+    #[test]
+    fn valve_type_and_duration_use_the_shared_fields() {
+        let reg = registry();
+        let valve = rule(&reg, "valve");
+        let kind = characteristic(valve, hap_uuid::VALVE_TYPE);
+        for (code, name) in ["generic", "irrigation", "shower_head", "water_faucet"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                (kind.extract_state)(&json!({"valve_type":name})),
+                Some(json!(code))
+            );
+        }
+        let duration = characteristic(valve, hap_uuid::SET_DURATION);
+        let fact = json!({"set_duration_secs":120});
+        assert_eq!((duration.extract_state)(&fact), Some(json!(120)));
+        assert_eq!(
+            duration.encode_write.as_ref().unwrap()(&json!(120)),
+            Some(fact)
+        );
+    }
+
     #[test]
     fn blind_tilt_round_trips_both_axes_in_native_units() {
         let reg = registry();
         let extras = rule(&reg, "window_covering_extras");
+        for (kind, field) in [
+            (hap_uuid::CURRENT_HORIZONTAL_TILT_ANGLE, "tilt"),
+            (hap_uuid::CURRENT_VERTICAL_TILT_ANGLE, "vertical_tilt"),
+        ] {
+            let ch = characteristic(extras, kind);
+            for (fraction, degrees) in [(0., -90.), (0.25, -45.), (0.5, 0.), (1., 90.)] {
+                assert_eq!(
+                    (ch.extract_state)(&json!({field: fraction})),
+                    Some(json!(degrees))
+                );
+            }
+        }
         for (kind, field) in [
             (hap_uuid::TARGET_HORIZONTAL_TILT_ANGLE, "target_tilt"),
             (hap_uuid::TARGET_VERTICAL_TILT_ANGLE, "target_vertical_tilt"),

@@ -2472,6 +2472,51 @@ struct PutCharacteristicItem {
     pid: Option<u64>,
 }
 
+/// Only permute dependent value writes within one accessory. Unrelated items
+/// keep their slots, and each response is indexed by its original position.
+fn write_order(mapper: &BridgeMapper, items: &[PutCharacteristicItem]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..items.len()).collect();
+    if items.len() < 2 {
+        return order;
+    }
+    let mut groups: HashMap<u64, Vec<(usize, bool)>> = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.value.is_none() {
+            continue;
+        }
+        let level = match mapper.characteristic_type(item.aid, item.iid) {
+            Some(
+                hap_uuid::TARGET_HEATING_COOLING_STATE
+                | hap_uuid::ON
+                | hap_uuid::ACTIVE
+                | hap_uuid::TARGET_HEATER_COOLER_STATE
+                | hap_uuid::TARGET_AIR_PURIFIER_STATE
+                | hap_uuid::TARGET_HUMIDIFIER_DEHUMIDIFIER_STATE,
+            ) => false,
+            Some(
+                hap_uuid::TARGET_TEMPERATURE
+                | hap_uuid::HEATING_THRESHOLD_TEMPERATURE
+                | hap_uuid::COOLING_THRESHOLD_TEMPERATURE
+                | hap_uuid::BRIGHTNESS
+                | hap_uuid::COLOR_TEMPERATURE
+                | hap_uuid::HUE
+                | hap_uuid::SATURATION
+                | hap_uuid::ROTATION_SPEED,
+            ) => true,
+            _ => continue,
+        };
+        groups.entry(item.aid).or_default().push((index, level));
+    }
+    for group in groups.values() {
+        let modes = group.iter().filter(|(_, level)| !level);
+        let levels = group.iter().filter(|(_, level)| *level);
+        for ((position, _), (source, _)) in group.iter().zip(modes.chain(levels)) {
+            order[*position] = *source;
+        }
+    }
+    order
+}
+
 /// Body of `PUT /prepare` (HAP R2 Timed Write).
 #[derive(Debug, Deserialize)]
 struct PrepareBody {
@@ -2654,14 +2699,15 @@ async fn handle_put_characteristics(
         return invalid_write_response();
     }
 
-    let mut statuses = Vec::with_capacity(body.characteristics.len());
+    let mut statuses = vec![Value::Null; body.characteristics.len()];
     let mut any_error = false;
     let mut any_write_response = false;
     let deadline = tokio::time::Instant::now() + state.config.put_total_timeout;
 
     let single_write = body.characteristics.len() == 1;
-    let mut items = body.characteristics.into_iter();
-    while let Some(item) = items.next() {
+    let mut items = write_order(&state.snapshot.borrow().mapper, &body.characteristics).into_iter();
+    while let Some(index) = items.next() {
+        let item = &body.characteristics[index];
         // Revocation check before EVERY item: a removed controller must not keep issuing Wrath
         // Requests (locks, garage doors) for the rest of a large body.
         let abort_status =
@@ -2674,13 +2720,14 @@ async fn handle_put_characteristics(
             };
         if let Some(status) = abort_status {
             any_error = true;
-            for skipped in std::iter::once(item).chain(items) {
+            for index in std::iter::once(index).chain(items) {
+                let skipped = &body.characteristics[index];
                 warn!(
                     aid = skipped.aid, iid = skipped.iid, ?status, code = status.as_i32(),
                     "Apple Home write to {}.{} stopped before dispatch: {status:?} ({})",
                     skipped.aid, skipped.iid, status.as_i32()
                 );
-                push_item_status(&mut statuses, skipped.aid, skipped.iid, status, None);
+                statuses[index] = write_status(skipped, status, None);
             }
             break;
         }
@@ -2723,8 +2770,8 @@ async fn handle_put_characteristics(
 
         // 3. Handle characteristic value write -> correlated Wrath Request event!
         if item_status == HapStatus::Success {
-            if let Some(val) = item.value {
-                let resolution = snapshot.mapper.resolve_write(item.aid, item.iid, &val);
+            if let Some(val) = &item.value {
+                let resolution = snapshot.mapper.resolve_write(item.aid, item.iid, val);
                 match resolution {
                     WriteResolution::Identify { aid, thing_id } => {
                         state.emit_identify_event(aid, thing_id);
@@ -2850,7 +2897,7 @@ async fn handle_put_characteristics(
             );
             any_error = true;
         }
-        push_item_status(&mut statuses, item.aid, item.iid, item_status, response_val);
+        statuses[index] = write_status(item, item_status, response_val);
     }
 
     if any_error {
@@ -2862,23 +2909,17 @@ async fn handle_put_characteristics(
     }
 }
 
-/// Appends one HAP per-item status entry (HAP R2 Section 6.7.2) to `statuses`.
-fn push_item_status(
-    statuses: &mut Vec<Value>,
-    aid: u64,
-    iid: u64,
-    status: HapStatus,
-    value: Option<Value>,
-) {
+/// One HAP per-item status entry (HAP R2 Section 6.7.2).
+fn write_status(item: &PutCharacteristicItem, status: HapStatus, value: Option<Value>) -> Value {
     let mut entry = json!({
-        "aid": aid,
-        "iid": iid,
+        "aid": item.aid,
+        "iid": item.iid,
         "status": status.as_i32(),
     });
     if let Some(rv) = value {
         entry["value"] = rv;
     }
-    statuses.push(entry);
+    entry
 }
 
 /// Schema family of the correlated error `Response` Wrath request handlers emit
@@ -2895,6 +2936,14 @@ const VALIDATION_ERROR_CODES: &[&str] = &[
     "validation_error",
     "out_of_range",
     "unsupported_schema",
+    "invalid_brightness",
+    "invalid_level",
+    "setpoint_out_of_range",
+    "no_command",
+    "invalid_command",
+    "range_requires_heat_and_cool",
+    "target_while_off",
+    "invalid_thermostat_mode",
 ];
 
 /// `adapter.error@1` `code` values that mean "the command was sent, but the device did not
@@ -4313,6 +4362,47 @@ mod tests {
         assert!(frames.is_empty());
     }
 
+    #[test]
+    fn mode_and_power_precede_levels_within_each_accessory() {
+        let tree = wrath_adapter_sdk::wrath_core::PathTree::new();
+        let thermostat = tree
+            .register(
+                Path::new("/devices/thermostat").unwrap(),
+                vec![schema("thermostat@1")],
+                vec![schema("thermostat@1")],
+            )
+            .unwrap();
+        let lamp = tree
+            .register(
+                Path::new("/devices/lamp").unwrap(),
+                vec![schema("switch@1"), schema("brightness@1")],
+                vec![schema("switch@1"), schema("brightness@1")],
+            )
+            .unwrap();
+        let mut mapper = BridgeMapper::new(
+            BridgeMetadata::default(),
+            ProjectionRegistry::with_builtins(),
+        );
+        mapper.sync_things(&tree.list());
+        let item = |thing, kind: &str, value: Value| {
+            let (aid, iid) = mapper.find_characteristic(thing, kind).unwrap();
+            serde_json::from_value(json!({"aid":aid, "iid":iid, "value":value})).unwrap()
+        };
+        let items = [
+            item(thermostat, hap_uuid::TARGET_TEMPERATURE, json!(21)),
+            item(lamp, hap_uuid::BRIGHTNESS, json!(70)),
+            item(lamp, hap_uuid::ON, Value::Null),
+            item(
+                thermostat,
+                hap_uuid::COOLING_THRESHOLD_TEMPERATURE,
+                json!(25),
+            ),
+            item(lamp, hap_uuid::ON, json!(true)),
+            item(thermostat, hap_uuid::TARGET_HEATING_COOLING_STATE, json!(2)),
+        ];
+        assert_eq!(write_order(&mapper, &items), [5, 4, 2, 0, 1, 3]);
+    }
+
     #[tokio::test]
     async fn error_response_classifier_flags_only_real_failures() {
         let h = harness().await;
@@ -4362,6 +4452,25 @@ mod tests {
             error_response_status(&err),
             Some(HapStatus::ServiceCommunicationFailure)
         );
+
+        for code in [
+            "invalid_brightness",
+            "invalid_level",
+            "setpoint_out_of_range",
+            "no_command",
+            "invalid_command",
+            "range_requires_heat_and_cool",
+            "target_while_off",
+            "invalid_thermostat_mode",
+        ] {
+            let mut reply = err.clone();
+            reply.payload = json!({ "code": code });
+            assert_eq!(
+                error_response_status(&reply),
+                Some(HapStatus::InvalidValueInRequest),
+                "{code}"
+            );
+        }
 
         // A validation code is the one case reported as InvalidValueInRequest.
         let validation = Event::fact(
@@ -4868,7 +4977,7 @@ mod tests {
             .paths()
             .register(
                 Path::new("/rooms/living/lamp").expect("static path valid"),
-                vec![schema("switch@1")],
+                vec![schema("switch@1"), schema("brightness@1")],
                 vec![schema("switch.request@1")],
             )
             .expect("register lamp thing");
@@ -4883,10 +4992,18 @@ mod tests {
             .put_pairing(admin_controller(b"ios-iphone", 0x11))
             .expect("persist writing controller pairing");
 
-        // Three writes to the same characteristic: the owner revokes the pairing while
-        // answering the first one.
+        // Power executes first and revokes the pairing. The preceding brightness
+        // write must still appear first in the response, with its refusal.
+        let (_, brightness) = h
+            .state
+            .snapshot
+            .borrow()
+            .mapper
+            .find_characteristic(lamp_tid, hap_uuid::BRIGHTNESS)
+            .unwrap();
         let body = serde_json::to_vec(&json!({
             "characteristics": [
+                { "aid": aid, "iid": brightness, "value": 60 },
                 { "aid": aid, "iid": iid, "value": true },
                 { "aid": aid, "iid": iid, "value": false },
                 { "aid": aid, "iid": iid, "value": true },
@@ -4913,19 +5030,21 @@ mod tests {
             .iter()
             .map(|c| c["status"].as_i64().expect("per-item status"))
             .collect();
-        assert_eq!(statuses.len(), 3, "every item must still be answered");
+        assert_eq!(statuses.len(), 4, "every item must still be answered");
+        assert_eq!(parsed["characteristics"][0]["iid"], brightness);
+        assert_eq!(parsed["characteristics"][1]["iid"], iid);
         assert_eq!(
-            statuses[0],
+            statuses[1],
             HapStatus::Success.as_i32() as i64,
             "the item that was already dispatched succeeds"
         );
         assert_eq!(
-            statuses[1],
+            statuses[0],
             HapStatus::InsufficientPrivileges.as_i32() as i64
         );
         assert_eq!(
-            statuses[2],
-            HapStatus::InsufficientPrivileges.as_i32() as i64
+            statuses[2..],
+            [HapStatus::InsufficientPrivileges.as_i32() as i64; 2]
         );
         assert_eq!(
             requests.load(Ordering::SeqCst),

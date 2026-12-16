@@ -2133,7 +2133,7 @@ fn door_state_from_str(raw: &str) -> Option<u8> {
         "closed" => Some(1),
         "opening" => Some(2),
         "closing" => Some(3),
-        "stopped" => Some(4),
+        "stopped" | "open_timeout" | "closed_timeout" => Some(4),
         _ => None,
     }
 }
@@ -3348,6 +3348,12 @@ impl BridgeMapper {
                     .map(|ch| (acc.as_ref(), service, ch))
             })
             .ok_or(HapStatus::ResourceDoesNotExist)
+    }
+
+    pub(crate) fn characteristic_type(&self, aid: u64, iid: u64) -> Option<&str> {
+        self.characteristic(aid, iid)
+            .ok()
+            .map(|(_, _, ch)| ch.hap_type.as_str())
     }
 
     /// Returns whether a HAP controller must open a Timed Write (`PUT /prepare`) before
@@ -4587,6 +4593,15 @@ mod tests {
     }
 
     #[test]
+    fn a_timed_out_door_is_stopped_without_a_confirmed_target() {
+        for state in ["open_timeout", "closed_timeout"] {
+            let fact = json!({ "state": state });
+            assert_eq!(extract_current_door_state(&fact), Some(json!(4)));
+            assert_eq!(extract_target_door_state(&fact), None);
+        }
+    }
+
+    #[test]
     fn garage_door_and_lock_rules_are_safety_critical() {
         let registry = ProjectionRegistry::with_builtins();
         let critical: Vec<&str> = registry
@@ -5811,6 +5826,24 @@ mod tests {
             json!([doorbell["iid"].as_u64().unwrap()])
         );
         assert_eq!(doorbell["linked"], json!([camera["iid"].as_u64().unwrap()]));
+
+        let (_, iid) = mapper
+            .find_characteristic(camera_id, hap_uuid::PROGRAMMABLE_SWITCH_EVENT)
+            .unwrap();
+        for (payload, code) in [
+            (json!({"ring_id": "ring-1"}), 0),
+            (json!({"pressed_at": "2026-01-01T00:00:00Z"}), 0),
+            (json!({"button": "front"}), 0),
+            (json!({"event": 1}), 1),
+            (json!({"ring": 2}), 2),
+            (json!({"value": 0}), 0),
+        ] {
+            let updates = mapper.apply_wrath_event(camera_id, &schema("doorbell.ring@1"), &payload);
+            assert!(
+                updates.contains(&(aid, iid, json!(code))),
+                "{payload}: {updates:?}"
+            );
+        }
 
         // A TLV8 characteristic is advertised with the `tlv8` format and a Base64 value.
         let supported = camera["characteristics"]
