@@ -32,7 +32,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::Utc;
@@ -1025,44 +1025,88 @@ pub fn remote_request_meta(headers: &HeaderMap) -> Option<RemoteRequestMeta> {
     Some(meta)
 }
 
-/// Refuses a request to a protected route whose access token is missing or not valid,
-/// before its path, query or body is read.
+/// The local developer mode has already been downscoped by the host. It
+/// requires the same household agent proof as an ordinary gateway session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionMode {
+    Standard,
+    RequireAgent,
+}
+
+impl SessionMode {
+    fn parse(headers: &HeaderMap) -> Result<Self, ApiError> {
+        let mut modes = headers.get_all(wrath_protocol::AGENT_SESSION_HEADER).iter();
+        match (modes.next(), modes.next()) {
+            (None, _) => Ok(Self::Standard),
+            (Some(mode), None) if mode == "required" || mode == wrath_protocol::AGENT_DEV_SESSION => {
+                Ok(Self::RequireAgent)
+            }
+            _ => Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_agent_session",
+                "Send one valid assistant session mode.",
+            )),
+        }
+    }
+}
+
+/// Only the token middleware inserts this extension. Agent directory access
+/// stays bound to the exact session whose role and grants were checked.
+#[derive(Clone)]
+enum CallerAuth {
+    Standard(PrincipalSession),
+    Agent(PrincipalSession),
+}
+
+impl CallerAuth {
+    fn session(&self) -> &PrincipalSession {
+        match self {
+            Self::Standard(session) | Self::Agent(session) => session,
+        }
+    }
+
+    fn into_session(self) -> PrincipalSession {
+        match self {
+            Self::Standard(session) | Self::Agent(session) => session,
+        }
+    }
+}
+
+/// Refuse unauthorized requests before their path, query or body is read.
 async fn require_token(
     State(state): State<AppState>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    match check_token(&state, request.headers(), remote_request_meta(request.headers()).as_ref()) {
-        Ok(session) => {
-            if request.headers().contains_key(wrath_protocol::AGENT_SESSION_HEADER)
-                && !session.is_household_agent()
-            {
-                use wrath_core::household::PrincipalRole;
-                let code = match session.household_role() {
-                    Ok(Some(PrincipalRole::Admin | PrincipalRole::Family)) => "privileged_token_rejected",
-                    _ => "agent_required",
-                };
-                return ApiError::new(StatusCode::FORBIDDEN, code,
-                    "Use an assistant access token.").into_response();
-            }
+    match authenticate(&state, request.headers()) {
+        Ok(caller) => {
+            request.extensions_mut().insert(caller);
             next.run(request).await
         }
         Err(err) => err.into_response(),
     }
 }
 
-fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<PrincipalSession, ApiError> {
+fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<CallerAuth, ApiError> {
     let remote = remote_request_meta(headers);
+    let session = check_token(state, headers, remote.as_ref())?;
+    let caller = match SessionMode::parse(headers)? {
+        SessionMode::Standard => CallerAuth::Standard(session),
+        SessionMode::RequireAgent if session.is_household_agent() => CallerAuth::Agent(session),
+        SessionMode::RequireAgent => {
+            use wrath_core::household::PrincipalRole;
+            let code = match session.household_role() {
+                Ok(Some(PrincipalRole::Admin | PrincipalRole::Family)) => "privileged_token_rejected",
+                _ => "agent_required",
+            };
+            return Err(ApiError::new(StatusCode::FORBIDDEN, code, "Use an assistant access token."));
+        }
+    };
     if let Some(meta) = remote.as_ref() {
         let (transport, auth, device_key) = meta.audit_fields();
-        tracing::info!(
-            auth = auth,
-            transport = transport,
-            device_key = device_key,
-            "authenticated request provenance"
-        );
+        tracing::info!(auth, transport, device_key, "authenticated request provenance");
     }
-    check_token(state, headers, remote.as_ref())
+    Ok(caller)
 }
 
 /// The session the request's access token opens, without logging where it came from.
@@ -1185,9 +1229,9 @@ async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
 
 async fn handle_list_integrations(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
 ) -> Result<Json<IntegrationsResponse>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     let sub = session
         .subscribe(integration_filter(), snapshot_delivery())
         .map_err(ApiError::from_core)?;
@@ -1271,19 +1315,19 @@ struct DevicesQuery {
 async fn handle_list_devices(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<DevicesQuery>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
 ) -> Result<Json<DevicesResponse>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.session();
     let layout = rooms::current_layout(&state).await;
-    let Directory { devices, records, mut retained } = session_devices(&session, &layout)?;
+    let Directory { devices, records, mut retained } = session_devices(session, &layout)?;
     let mut integration_scenes = Vec::new();
     let mut policies = Vec::new();
     if query.policy {
         integration_scenes = devices::integration_scenes(&records, &retained, &layout);
         let scene = wrath_adapter_sdk::schemas::scene();
         integration_scenes.retain(|s| session.may_receive_at(&s.path, &scene));
-        let live = if headers.contains_key(wrath_protocol::AGENT_SESSION_HEADER) {
-            Some(session.list_schemas().map_err(ApiError::from_core)?.into_iter()
+        let live = if let CallerAuth::Agent(agent) = &caller {
+            Some(agent.list_schemas().map_err(ApiError::from_core)?.into_iter()
                 .filter(wrath_core::kernel::is_retained_schema)
                 .map(|s| s.name).collect::<std::collections::HashSet<_>>())
         } else {
@@ -1323,9 +1367,9 @@ async fn handle_list_devices(
 
 async fn handle_list_rooms(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
 ) -> Result<Json<RoomsResponse>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     let layout = rooms::current_layout(&state).await;
     let (not_loaded, notes) = match state.rooms.as_ref() {
         Some(rooms) => (rooms.store.not_loaded().await, rooms.store.notes().await),
@@ -1402,10 +1446,10 @@ impl ApprovalJob {
 
 async fn handle_request_approval(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiJson(mut body): ApiJson<wrath_protocol::RequestApproval>,
 ) -> Result<(StatusCode, Json<wrath_protocol::ApprovalTicket>), ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     if !session.is_household_agent() {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "not_allowed", "An assistant account is required."));
     }
@@ -1427,9 +1471,9 @@ async fn handle_request_approval(
 
 async fn handle_list_approvals(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
 ) -> Result<Json<ApprovalsResponse>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     let index = state.approvals.snapshot(Utc::now()).await?;
     let tracked = index.tracked();
     let grants = session.list_grants().map_err(ApiError::from_core)?;
@@ -1534,10 +1578,10 @@ async fn handle_stream_events(
     parent: Option<axum::Extension<ParentEpoch>>,
     State(state): State<AppState>,
     shutdown: Option<axum::Extension<watch::Receiver<bool>>>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiQuery(query): ApiQuery<EventStreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.session();
 
     let glob_str = query.path_glob.as_deref().unwrap_or("/**");
     let glob = PathGlob::new(glob_str).map_err(ApiError::from_core)?;
@@ -1573,14 +1617,15 @@ async fn handle_stream_events(
         }
     };
 
-    let agent_directory = headers.contains_key(wrath_protocol::AGENT_SESSION_HEADER)
-        && glob == PathGlob::any() && schema == SchemaPattern::Any;
-    let mut policy = agent_directory.then(|| session.watch_policy());
-    let mut layout = state.rooms.as_ref().filter(|_| agent_directory).map(|r| r.watch_layout());
-    let filter = if agent_directory {
-        session.scope_filter()
-    } else {
-        RouteFilter::new(GrantTarget::PathGlob(glob), schema)
+    let agent = match &caller {
+        CallerAuth::Agent(agent) if glob == PathGlob::any() && schema == SchemaPattern::Any => Some(agent),
+        CallerAuth::Agent(_) | CallerAuth::Standard(_) => None,
+    };
+    let mut policy = agent.map(PrincipalSession::watch_policy);
+    let mut layout = agent.and(state.rooms.as_ref()).map(|r| r.watch_layout());
+    let filter = match agent {
+        Some(agent) => agent.scope_filter(),
+        None => RouteFilter::new(GrantTarget::PathGlob(glob), schema),
     }.with_retained(include_retained);
 
     let sub = session
@@ -1781,11 +1826,10 @@ async fn handle_stream_events(
 }
 
 async fn handle_emit_event(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiJson(body): ApiJson<EmitEventRequest>,
 ) -> Result<(StatusCode, Json<EmitEventResponse>), ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     // C1: Resolve thing_id authoritatively from PathTree (never caller-supplied).
     let thing_id = session
         .resolve_path(&body.path)
@@ -1859,23 +1903,21 @@ fn request_event(session: &PrincipalSession, body: SubmitRequestBody) -> Result<
 }
 
 async fn handle_preview_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiJson(body): ApiJson<SubmitRequestBody>,
 ) -> Result<Json<wrath_core::safety::ActuationPlan>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     let event = request_event(&session, body)?;
     session.preview(event).map(Json).map_err(ApiError::from_core)
 }
 
 async fn handle_undo_action(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiJson(body): ApiJson<wrath_protocol::UndoAction>,
 ) -> Result<Json<wrath_protocol::UndoReport>, ApiError> {
     use futures_util::StreamExt;
     use wrath_core::adapter::UndoFailure;
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     let targets = session.take_undo(body.undo_token).map_err(|_| ApiError::new(
         StatusCode::NOT_FOUND, "undo_expired_or_not_found", "No current undo receipt for this change.",
     ))?;
@@ -1895,10 +1937,11 @@ async fn handle_undo_action(
 
 async fn handle_submit_request(
     State(state): State<AppState>,
+    Extension(caller): Extension<CallerAuth>,
     headers: HeaderMap,
     ApiJson(body): ApiJson<SubmitRequestBody>,
 ) -> Result<Json<RequestResponse>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     let event = request_event(&session, body)?;
     if let Some(expected) = headers.get(wrath_protocol::EXPECTED_DEVICE) {
         if expected.to_str().ok().and_then(|s| Uuid::parse_str(s).ok()) != Some(event.thing_id.id) {
@@ -1967,59 +2010,35 @@ async fn submit_bound_request(state:&AppState, session:&PrincipalSession, event:
              household with full access.",
         ));
     }
-    // A change the hub could not keep on disk (its data folder cannot be written) was not made:
-    // a refusal at the HTTP level, in the sentence the hub's own integration wrote, which
-    // names the folder and why.
-    if matches!(outcome.kind, EventKind::Response { .. })
-        && outcome.payload.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
-        && outcome.payload.get("code").and_then(serde_json::Value::as_str) == Some("not_kept")
-    {
-        let said = outcome
-            .payload
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .map(integration_reason)
-            .filter(|said| !said.is_empty())
-            .map_or_else(
-                || "The hub could not keep that change, so nothing was changed. The hub's log says why.".to_owned(),
-                |said| format!("{said}."),
-            );
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "not_kept", said));
-    }
-    // A payload the device cannot read is the caller's mistake: say so in the envelope, in
-    // plain words, never the integration's own parser message.
-    if matches!(outcome.kind, EventKind::Response { .. })
-        && wrath_protocol::answer::Refusal::of(&outcome.payload)
-            == Some(wrath_protocol::answer::Refusal::NotAccepted)
-    {
-        // A value outside the range a device takes: the range is the answer, so say it.
-        let out_of_range = outcome.payload.get("code").and_then(serde_json::Value::as_str) == Some("out_of_range");
-        if let Some(said) = outcome
-            .payload
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .filter(|_| out_of_range)
-        {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_payload",
-                format!("The device does not take that value: {}.", integration_reason(said)),
-            ));
+    use wrath_protocol::answer::{DeviceAnswer, Refusal, RefusalCode, RefusalDetail};
+    let answer = matches!(outcome.kind, EventKind::Response { .. })
+        .then(|| DeviceAnswer::parse(&outcome.payload));
+    let change = match answer {
+        Some(DeviceAnswer::Refused(RefusalDetail { code: RefusalCode::NotKept, message, .. })) => {
+            let said = message
+                .map(integration_reason)
+                .filter(|said| !said.is_empty())
+                .map_or_else(
+                    || "The hub could not keep that change, so nothing was changed. The hub's log says why.".to_owned(),
+                    |said| format!("{said}."),
+                );
+            return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "not_kept", said));
         }
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_payload",
-            "The device does not take that payload. GET /v1/schemas lists the fields each \
-             schema takes.",
-        ));
-    }
-    let change = if matches!(outcome.kind, EventKind::Response { .. })
-        && wrath_protocol::answer::Refusal::of(&outcome.payload).is_none()
-        && session.is_household_agent()
-    {
-        session.change_receipt(request_id).map_err(ApiError::from_core)?
-    } else {
-        None
+        Some(DeviceAnswer::Refused(RefusalDetail { class: Refusal::NotAccepted, code, message })) => {
+            // Only range errors have a public explanation. Never echo parser diagnostics.
+            let detail = match (code, message) {
+                (RefusalCode::OutOfRange, Some(said)) => format!(
+                    "The device does not take that value: {}.", integration_reason(said)
+                ),
+                _ => "The device does not take that payload. GET /v1/schemas lists the fields each \
+                      schema takes.".to_owned(),
+            };
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_payload", detail));
+        }
+        Some(DeviceAnswer::Accepted { .. }) if session.is_household_agent() => {
+            session.change_receipt(request_id).map_err(ApiError::from_core)?
+        }
+        Some(DeviceAnswer::Accepted { .. } | DeviceAnswer::Refused(_)) | None => None,
     };
     Ok(Json(RequestResponse {
         change,
@@ -2029,28 +2048,25 @@ async fn submit_bound_request(state:&AppState, session:&PrincipalSession, event:
 }
 
 async fn handle_list_paths(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
 ) -> Result<Json<PathsResponse>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     let paths = visible_records(&session)?;
     Ok(Json(PathsResponse { paths }))
 }
 
 async fn handle_list_schemas(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
 ) -> Result<Json<SchemasResponse>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     let schemas = session.list_schemas().map_err(ApiError::from_core)?;
     Ok(Json(SchemasResponse { schemas }))
 }
 
 async fn handle_list_grants(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
 ) -> Result<Json<GrantsResponse>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     let grants = session.list_grants().map_err(ApiError::from_core)?;
     let (kind, subscriber_class, critical_rule) = session.classification().map_err(ApiError::from_core)?;
     Ok(Json(GrantsResponse {
@@ -2065,12 +2081,11 @@ async fn handle_list_grants(
 }
 
 async fn handle_submit_approval(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiPath(approval_id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<ApprovalDecisionRequest>,
 ) -> Result<Json<ApprovalDecisionResponse>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     let decision = wrath_core::safety::ApprovalDecision::parse(body.approved, body.reason)
         .map_err(ApiError::from_core)?;
     let event_id = session
@@ -2086,6 +2101,22 @@ async fn handle_submit_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_session_modes_never_fall_back_to_standard_access() {
+        use wrath_protocol::{AGENT_DEV_SESSION, AGENT_SESSION_HEADER};
+
+        let mut headers = HeaderMap::new();
+        assert_eq!(SessionMode::parse(&headers).unwrap(), SessionMode::Standard);
+        for mode in ["required", AGENT_DEV_SESSION] {
+            headers.insert(AGENT_SESSION_HEADER, HeaderValue::from_static(mode));
+            assert_eq!(SessionMode::parse(&headers).unwrap(), SessionMode::RequireAgent);
+        }
+        headers.append(AGENT_SESSION_HEADER, HeaderValue::from_static("required"));
+        assert!(SessionMode::parse(&headers).is_err());
+        headers.insert(AGENT_SESSION_HEADER, HeaderValue::from_static("unknown"));
+        assert!(SessionMode::parse(&headers).is_err());
+    }
 
     #[tokio::test]
     async fn approvals_drain_without_readers_and_survive_lag_and_cancellation() {

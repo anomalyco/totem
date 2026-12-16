@@ -1,10 +1,9 @@
 //! One-device rollups. The server holds a statistics-only capability; no recorder
 //! permission, query event or response event is issued to the bearer.
 
-use super::{authenticate, devices, visible_records, ApiError, ApiJson, AppState};
+use super::{CallerAuth, devices, visible_records, ApiError, ApiJson};
 use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     Extension, Json,
 };
 use chrono::{Duration, Utc};
@@ -60,12 +59,11 @@ pub(super) fn target(
 }
 
 pub(super) async fn handle(
-    State(state): State<AppState>,
     grant: Option<Extension<StatisticsGrant>>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiJson(body): ApiJson<DeviceStatisticsRequest>,
 ) -> Result<Json<DeviceStatisticsResponse>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     let record = target(&session, body.device_id, body.path.as_ref())?;
     let (resolution, span) = match body.bucket {
         StatisticsBucket::FiveMinutes => (StatsResolution::ShortTerm, Duration::days(1)),

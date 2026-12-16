@@ -11,17 +11,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use wrath_protocol::{
     AddIntegrationRequest, ApiErrorDetail, ApiErrorEnvelope, CatalogResponse,
     ChangeIntegrationRequest, ContinuePairingRequest, FoundResponse, HomekitPairingResponse,
     IntegrationChangeResponse, IntegrationSettings, PairingResponse, RemovedIntegrationResponse,
 };
 
-use crate::{authenticate, ApiJson, ApiPath, AppState};
+use crate::{CallerAuth, ApiJson, ApiPath, AppState};
 
 /// A refusal from [`IntegrationAdmin`], answered as the error envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,9 +162,8 @@ pub(crate) fn routes() -> Router<AppState> {
         )
 }
 
-/// Authenticates the caller, requires the owner or an admin and returns the admin.
-fn admin_for(state: &AppState, headers: &HeaderMap) -> Result<Arc<dyn IntegrationAdmin>, Response> {
-    let session = authenticate(state, headers).map_err(IntoResponse::into_response)?;
+/// Require an owner or admin before exposing integration controls.
+fn admin_for(state: &AppState, session: &wrath_core::PrincipalSession) -> Result<Arc<dyn IntegrationAdmin>, Response> {
     // The owner, or an admin: the hub trusts both alike.
     if !state.ctx.acts_as_owner(session.principal()) {
         tracing::info!("refused an integration change from a member token");
@@ -183,15 +182,15 @@ fn answer<T: serde::Serialize>(status: StatusCode, result: AdminResult<T>) -> Re
     }
 }
 
-async fn handle_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match admin_for(&state, &headers) {
+async fn handle_catalog(State(state): State<AppState>, Extension(caller): Extension<CallerAuth>) -> Response {
+    match admin_for(&state, caller.session()) {
         Ok(admin) => answer(StatusCode::OK, admin.catalog().await),
         Err(response) => response,
     }
 }
 
-async fn handle_found(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match admin_for(&state, &headers) {
+async fn handle_found(State(state): State<AppState>, Extension(caller): Extension<CallerAuth>) -> Response {
+    match admin_for(&state, caller.session()) {
         Ok(admin) => answer(StatusCode::OK, admin.found().await),
         Err(response) => response,
     }
@@ -199,10 +198,10 @@ async fn handle_found(State(state): State<AppState>, headers: HeaderMap) -> Resp
 
 async fn handle_settings(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiPath(id): ApiPath<String>,
 ) -> Response {
-    match admin_for(&state, &headers) {
+    match admin_for(&state, caller.session()) {
         Ok(admin) => answer(StatusCode::OK, admin.settings(&id).await),
         Err(response) => response,
     }
@@ -210,11 +209,11 @@ async fn handle_settings(
 
 async fn handle_add(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiPath(id): ApiPath<String>,
     body: Result<ApiJson<AddIntegrationRequest>, crate::ApiError>,
 ) -> Response {
-    let admin = match admin_for(&state, &headers) {
+    let admin = match admin_for(&state, caller.session()) {
         Ok(admin) => admin,
         Err(response) => return response,
     };
@@ -226,11 +225,11 @@ async fn handle_add(
 
 async fn handle_change(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiPath(id): ApiPath<String>,
     body: Result<ApiJson<ChangeIntegrationRequest>, crate::ApiError>,
 ) -> Response {
-    let admin = match admin_for(&state, &headers) {
+    let admin = match admin_for(&state, caller.session()) {
         Ok(admin) => admin,
         Err(response) => return response,
     };
@@ -242,10 +241,10 @@ async fn handle_change(
 
 async fn handle_remove(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiPath(id): ApiPath<String>,
 ) -> Response {
-    match admin_for(&state, &headers) {
+    match admin_for(&state, caller.session()) {
         Ok(admin) => answer(StatusCode::OK, admin.remove(&id).await),
         Err(response) => response,
     }
@@ -253,11 +252,11 @@ async fn handle_remove(
 
 async fn start_pairing_for(
     state: &AppState,
-    headers: &HeaderMap,
+    session: &wrath_core::PrincipalSession,
     id: &str,
     body: Result<ApiJson<AddIntegrationRequest>, crate::ApiError>,
 ) -> Response {
-    let admin = match admin_for(state, headers) {
+    let admin = match admin_for(state, session) {
         Ok(admin) => admin,
         Err(response) => return response,
     };
@@ -269,28 +268,28 @@ async fn start_pairing_for(
 
 async fn handle_start_pairing(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiPath(id): ApiPath<String>,
     body: Result<ApiJson<AddIntegrationRequest>, crate::ApiError>,
 ) -> Response {
-    start_pairing_for(&state, &headers, &id, body).await
+    start_pairing_for(&state, caller.session(), &id, body).await
 }
 
 /// `/v1/integrations/homekit/pairing` is a fixed route for `GET`, so its `POST` lands here.
 async fn handle_start_homekit_pairing(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     body: Result<ApiJson<AddIntegrationRequest>, crate::ApiError>,
 ) -> Response {
-    start_pairing_for(&state, &headers, "homekit", body).await
+    start_pairing_for(&state, caller.session(), "homekit", body).await
 }
 
 async fn handle_get_pairing(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiPath(pairing_id): ApiPath<String>,
 ) -> Response {
-    match admin_for(&state, &headers) {
+    match admin_for(&state, caller.session()) {
         Ok(admin) => answer(StatusCode::OK, admin.pairing(&pairing_id).await),
         Err(response) => response,
     }
@@ -298,11 +297,11 @@ async fn handle_get_pairing(
 
 async fn handle_continue_pairing(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiPath(pairing_id): ApiPath<String>,
     body: Result<ApiJson<ContinuePairingRequest>, crate::ApiError>,
 ) -> Response {
-    let admin = match admin_for(&state, &headers) {
+    let admin = match admin_for(&state, caller.session()) {
         Ok(admin) => admin,
         Err(response) => return response,
     };
@@ -317,17 +316,17 @@ async fn handle_continue_pairing(
 
 async fn handle_cancel_pairing(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiPath(pairing_id): ApiPath<String>,
 ) -> Response {
-    match admin_for(&state, &headers) {
+    match admin_for(&state, caller.session()) {
         Ok(admin) => answer(StatusCode::OK, admin.cancel_pairing(&pairing_id).await),
         Err(response) => response,
     }
 }
 
-async fn handle_homekit_pairing(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match admin_for(&state, &headers) {
+async fn handle_homekit_pairing(State(state): State<AppState>, Extension(caller): Extension<CallerAuth>) -> Response {
+    match admin_for(&state, caller.session()) {
         Ok(admin) => answer(StatusCode::OK, admin.homekit_pairing().await),
         Err(response) => response,
     }

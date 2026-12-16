@@ -8,17 +8,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use wrath_protocol::{
     ErrorLogSettingsRequest, ErrorLogSettingsResponse, ErrorLogsClearResponse, ErrorLogsQuery,
     ErrorLogsResponse,
 };
 
 use crate::integration_admin::{AdminError, AdminResult};
-use crate::{authenticate, ApiJson, ApiQuery, AppState};
+use crate::{CallerAuth, ApiJson, ApiQuery, AppState};
 
 /// Host-side backing store for `/v1/admin/error-logs*`.
 #[async_trait]
@@ -60,9 +60,8 @@ fn not_available() -> AdminError {
     )
 }
 
-/// Authenticates the caller, requires the owner or an admin, and returns the error log store.
-fn admin_for(state: &AppState, headers: &HeaderMap) -> Result<Arc<dyn ErrorLogAdmin>, Response> {
-    let session = authenticate(state, headers).map_err(IntoResponse::into_response)?;
+/// Require an owner or admin before exposing the error log store.
+fn admin_for(state: &AppState, session: &wrath_core::PrincipalSession) -> Result<Arc<dyn ErrorLogAdmin>, Response> {
     if !state.ctx.acts_as_owner(session.principal()) {
         tracing::info!("refused a local error log request from a non-admin token");
         return Err(root_only().into_response());
@@ -82,10 +81,10 @@ fn answer<T: serde::Serialize>(result: AdminResult<T>) -> Response {
 
 async fn handle_get_error_logs(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     query: Result<ApiQuery<ErrorLogsQuery>, crate::ApiError>,
 ) -> Response {
-    let admin = match admin_for(&state, &headers) {
+    let admin = match admin_for(&state, caller.session()) {
         Ok(admin) => admin,
         Err(response) => return response,
     };
@@ -97,10 +96,10 @@ async fn handle_get_error_logs(
 
 async fn handle_put_error_log_settings(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     body: Result<ApiJson<ErrorLogSettingsRequest>, crate::ApiError>,
 ) -> Response {
-    let admin = match admin_for(&state, &headers) {
+    let admin = match admin_for(&state, caller.session()) {
         Ok(admin) => admin,
         Err(response) => return response,
     };
@@ -110,8 +109,8 @@ async fn handle_put_error_log_settings(
     }
 }
 
-async fn handle_clear_error_logs(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let admin = match admin_for(&state, &headers) {
+async fn handle_clear_error_logs(State(state): State<AppState>, Extension(caller): Extension<CallerAuth>) -> Response {
+    let admin = match admin_for(&state, caller.session()) {
         Ok(admin) => admin,
         Err(response) => return response,
     };

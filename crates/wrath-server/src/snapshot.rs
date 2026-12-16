@@ -1,9 +1,8 @@
 //! Snapshot access follows the live device identity and its owner's retained fact.
-use super::{authenticate, devices, drain_retained, statistics, ApiError, ApiPath, AppState};
+use super::{CallerAuth, devices, drain_retained, statistics, ApiError, ApiPath};
 use async_trait::async_trait;
 use axum::{
-    extract::State,
-    http::{header, HeaderMap},
+    http::header,
     response::{IntoResponse, Response},
     Extension,
 };
@@ -50,12 +49,11 @@ fn camera(session: &PrincipalSession, id: Uuid) -> Result<Event, ApiError> {
 }
 
 pub(super) async fn handle(
-    State(state): State<AppState>,
     fetcher: Option<Extension<Arc<dyn SnapshotFetcher>>>,
-    headers: HeaderMap,
+    Extension(caller): Extension<CallerAuth>,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
-    let session = authenticate(&state, &headers)?;
+    let session = caller.into_session();
     let id = Uuid::parse_str(&id).map_err(|_| statistics::unavailable())?;
     let fact = camera(&session, id)?;
     let Extension(fetcher) = fetcher.ok_or_else(statistics::unavailable)?;

@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{patch, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use wrath_core::{PrincipalId, PrincipalSession};
 use wrath_protocol::{
     CreateRoomRequest, Device, DeviceNameRequest, DeviceResponse, DeviceRoomRequest,
@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::integration_admin::AdminError;
-use crate::{authenticate, ApiJson, ApiPath, AppState};
+use crate::{CallerAuth, ApiJson, ApiPath, AppState};
 
 /// Where the host keeps what the person set, and who may change it.
 #[async_trait]
@@ -271,11 +271,7 @@ async fn forget(store: &dyn RoomsStore, paths: Vec<wrath_core::Path>, saved: &wa
     Ok(())
 }
 
-async fn submit(state: AppState, headers: HeaderMap, change: Change) -> Response {
-    let session = match authenticate(&state, &headers) {
-        Ok(session) => session,
-        Err(error) => return error.into_response(),
-    };
+async fn submit(state: AppState, session: PrincipalSession, change: Change) -> Response {
     let Some(actor) = state.rooms else {
         return AdminError::new(StatusCode::NOT_IMPLEMENTED, "not_available",
             "This hub keeps no rooms, so they cannot be changed here.").into_response();
@@ -287,29 +283,29 @@ async fn submit(state: AppState, headers: HeaderMap, change: Change) -> Response
 }
 
 async fn handle_create_room(
-    State(state): State<AppState>, headers: HeaderMap, ApiJson(body): ApiJson<CreateRoomRequest>,
+    State(state): State<AppState>, Extension(caller): Extension<CallerAuth>, ApiJson(body): ApiJson<CreateRoomRequest>,
 ) -> impl IntoResponse {
-    submit(state, headers, Change::Create(body.name)).await
+    submit(state, caller.into_session(), Change::Create(body.name)).await
 }
 
 async fn handle_rename_room(
-    State(state): State<AppState>, headers: HeaderMap,
+    State(state): State<AppState>, Extension(caller): Extension<CallerAuth>,
     ApiPath(id): ApiPath<String>, ApiJson(body): ApiJson<RenameRoomRequest>,
 ) -> impl IntoResponse {
-    submit(state, headers, Change::Rename(id, body.name)).await
+    submit(state, caller.into_session(), Change::Rename(id, body.name)).await
 }
 
 async fn handle_delete_room(
-    State(state): State<AppState>, headers: HeaderMap, ApiPath(id): ApiPath<String>,
+    State(state): State<AppState>, Extension(caller): Extension<CallerAuth>, ApiPath(id): ApiPath<String>,
 ) -> impl IntoResponse {
-    submit(state, headers, Change::Delete(id)).await
+    submit(state, caller.into_session(), Change::Delete(id)).await
 }
 
 async fn handle_protect_load(
-    State(state): State<AppState>, headers: HeaderMap,
+    State(state): State<AppState>, Extension(caller): Extension<CallerAuth>,
     ApiPath(id): ApiPath<Uuid>, ApiJson(body): ApiJson<wrath_protocol::SetProtectedLoad>,
 ) -> impl IntoResponse {
-    submit(state, headers, Change::Protection(id, body.protected)).await
+    submit(state, caller.into_session(), Change::Protection(id, body.protected)).await
 }
 
 async fn protect_load(store: &dyn RoomsStore, session: &PrincipalSession, id: Uuid, protect: bool) -> Response {
@@ -340,17 +336,17 @@ async fn protect_load(store: &dyn RoomsStore, session: &PrincipalSession, id: Uu
 }
 
 async fn handle_set_device_room(
-    State(state): State<AppState>, headers: HeaderMap,
+    State(state): State<AppState>, Extension(caller): Extension<CallerAuth>,
     ApiPath(id): ApiPath<String>, ApiJson(body): ApiJson<DeviceRoomRequest>,
 ) -> impl IntoResponse {
-    submit(state, headers, Change::Move(id, body)).await
+    submit(state, caller.into_session(), Change::Move(id, body)).await
 }
 
 async fn handle_rename_device(
-    State(state): State<AppState>, headers: HeaderMap,
+    State(state): State<AppState>, Extension(caller): Extension<CallerAuth>,
     ApiPath(id): ApiPath<String>, ApiJson(body): ApiJson<DeviceNameRequest>,
 ) -> impl IntoResponse {
-    submit(state, headers, Change::Name(id, body)).await
+    submit(state, caller.into_session(), Change::Name(id, body)).await
 }
 
 async fn prepare(

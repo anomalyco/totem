@@ -21,22 +21,64 @@ pub fn has_scene_results(answer: &crate::Event) -> bool {
         })
 }
 
-/// Codes an adapter answers with when a change may have been sent and its end was not seen.
-///
-/// Includes `not_confirmed` (command sent, device did not yet show the new state) and
-/// `device_unreachable` (integration gave up waiting for the device's reply after sending):
-/// for protected / actuating devices, neither means nothing changed.
-const NOT_CONFIRMED: &[&str] = &[
-    "confirmation_timeout",
-    "device_timeout",
-    "timeout",
-    "door_reversed",
-    "not_confirmed",
-    "device_unreachable",
-];
+/// A response decoded once at the boundary. Successful state reports may omit
+/// `ok`; only an explicit refusal overrides the reported state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceAnswer<'a> {
+    Accepted { payload: &'a Value },
+    Refused(RefusalDetail<'a>),
+}
 
-/// Of [`NOT_CONFIRMED`], the codes only an adapter that already sent the change answers with.
-const SENT_THEN_UNCONFIRMED: &[&str] = &["confirmation_timeout", "door_reversed"];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusalDetail<'a> {
+    pub class: Refusal,
+    pub code: RefusalCode<'a>,
+    /// Untrusted integration text. Only display it for errors with a public message.
+    pub message: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalCode<'a> {
+    NotKept,
+    OutOfRange,
+    SentUnconfirmed,
+    PossiblyUnconfirmed,
+    Obstruction,
+    DeviceFault,
+    OpenTimeout,
+    ClosedTimeout,
+    NotConfigured,
+    Other(Option<&'a str>),
+}
+
+impl<'a> DeviceAnswer<'a> {
+    #[must_use]
+    pub fn parse(payload: &'a Value) -> Self {
+        let Some(class) = Refusal::of(payload) else {
+            return Self::Accepted { payload };
+        };
+        let field = |key: &str| payload.get(key).and_then(Value::as_str);
+        let code = match field("code") {
+            Some("not_kept") => RefusalCode::NotKept,
+            Some("out_of_range") => RefusalCode::OutOfRange,
+            Some("confirmation_timeout" | "door_reversed") => RefusalCode::SentUnconfirmed,
+            Some("device_timeout" | "timeout" | "not_confirmed" | "device_unreachable") => {
+                RefusalCode::PossiblyUnconfirmed
+            }
+            Some("obstruction" | "obstructed") => RefusalCode::Obstruction,
+            Some("device_fault") => match field("fault") {
+                Some("open_timeout") => RefusalCode::OpenTimeout,
+                Some("closed_timeout") => RefusalCode::ClosedTimeout,
+                _ => RefusalCode::DeviceFault,
+            },
+            Some("open_timeout") => RefusalCode::OpenTimeout,
+            Some("closed_timeout") => RefusalCode::ClosedTimeout,
+            Some("device_not_configured") => RefusalCode::NotConfigured,
+            other => RefusalCode::Other(other),
+        };
+        Self::Refused(RefusalDetail { class, code, message: field("message") })
+    }
+}
 
 /// A device whose change takes time to finish, so a change that was not confirmed in time
 /// may still be happening.
@@ -117,39 +159,36 @@ pub fn effective_kind(kind: DeviceKind, schema: &str) -> DeviceKind {
 /// apply.
 #[must_use]
 pub fn device_answer_words(payload: &Value, name: &str, kind: DeviceKind) -> Option<(&'static str, String)> {
-    if payload.get("ok").and_then(Value::as_bool) != Some(false) {
+    let DeviceAnswer::Refused(detail) = DeviceAnswer::parse(payload) else {
         return None;
-    }
-    let code = payload.get("code").and_then(Value::as_str).unwrap_or_default();
-    let fault = payload.get("fault").and_then(Value::as_str).unwrap_or_default();
-    let code = if code == "device_fault" && matches!(fault, "open_timeout" | "closed_timeout") { fault } else { code };
-    if NOT_CONFIRMED.contains(&code) {
-        let slow = SlowChange::of(kind)
-            .or_else(|| SENT_THEN_UNCONFIRMED.contains(&code).then_some(SlowChange::Moves))?;
-        return Some(("not_confirmed", slow.may_still_be_going(name)));
-    }
-    let (code, message) = match code {
-        "obstruction" | "obstructed" => (
+    };
+    let (code, message) = match detail.code {
+        RefusalCode::SentUnconfirmed | RefusalCode::PossiblyUnconfirmed => {
+            let slow = SlowChange::of(kind)
+                .or_else(|| (detail.code == RefusalCode::SentUnconfirmed).then_some(SlowChange::Moves))?;
+            return Some(("not_confirmed", slow.may_still_be_going(name)));
+        }
+        RefusalCode::Obstruction => (
             "obstruction",
             format!("{name} stopped because something is in the way. Check it before trying again."),
         ),
-        "device_fault" => ("device_fault", format!("{name} reported a fault. Check it before trying again.")),
-        "open_timeout" => (
+        RefusalCode::DeviceFault => ("device_fault", format!("{name} reported a fault. Check it before trying again.")),
+        RefusalCode::OpenTimeout => (
             "open_timeout",
             format!("{name} didn't finish opening. Check it before trying again."),
         ),
-        "closed_timeout" => (
+        RefusalCode::ClosedTimeout => (
             "closed_timeout",
             format!("{name} didn't finish closing. Check it before trying again."),
         ),
-        "device_not_configured" => (
+        RefusalCode::NotConfigured => (
             "device_not_configured",
             format!(
                 "{name} isn't fully set up in its maker's app. Finish setting it up there, then check \
                  it before trying again."
             ),
         ),
-        _ => return None,
+        RefusalCode::NotKept | RefusalCode::OutOfRange | RefusalCode::Other(_) => return None,
     };
     Some((code, message))
 }
@@ -195,6 +234,26 @@ mod tests {
 
     use crate::DeviceKind;
     use serde_json::json;
+
+    #[test]
+    fn reports_and_unknown_refusals_keep_their_wire_meaning() {
+        for payload in [json!({"on": true}), json!({"ok": true, "code": "not_kept"}), json!(null)] {
+            assert_eq!(DeviceAnswer::parse(&payload), DeviceAnswer::Accepted { payload: &payload });
+        }
+        for (code, expected, class) in [
+            ("out_of_range", RefusalCode::OutOfRange, Refusal::NotAccepted),
+            ("not_kept", RefusalCode::NotKept, Refusal::Failed),
+            ("offline", RefusalCode::Other(Some("offline")), Refusal::Unreachable),
+            ("new", RefusalCode::Other(Some("new")), Refusal::Failed),
+        ] {
+            let payload = json!({"ok": false, "code": code, "message": "detail"});
+            assert_eq!(DeviceAnswer::parse(&payload), DeviceAnswer::Refused(RefusalDetail {
+                class, code: expected, message: Some("detail"),
+            }));
+        }
+        assert!(matches!(DeviceAnswer::parse(&json!({"ok": false, "code": 1})),
+            DeviceAnswer::Refused(RefusalDetail { class: Refusal::Failed, code: RefusalCode::Other(None), .. })));
+    }
 
     fn words(payload: serde_json::Value, kind: DeviceKind) -> Option<(&'static str, String)> {
         device_answer_words(&payload, "Garage Door", kind)
