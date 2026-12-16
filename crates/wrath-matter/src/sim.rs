@@ -247,7 +247,7 @@ impl SimCommissioningState {
         }
     }
     fn remove(&mut self, index: FabricIndex) -> bool {
-        if !matches!(self,Self::Commissioned {fabric,..} if fabric.index==index) {
+        if !matches!(self, Self::Commissioned { fabric, .. } if fabric.index == index) {
             return false;
         }
         let Self::Commissioned { fabric, .. } =

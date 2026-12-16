@@ -881,8 +881,14 @@ enum Channel {
     },
     Secure {
         link: Link,
-        operational: bool,
+        kind: SessionKind,
     },
+}
+
+#[derive(Debug)]
+enum SessionKind {
+    Pase,
+    Case,
 }
 
 #[derive(Debug)]
@@ -961,17 +967,13 @@ enum CommissioningState {
         reported: ReportedIdentity,
         pai: Vec<u8>,
     },
-    VerifyingAttestation {
-        reported: ReportedIdentity,
-        pai: Vec<u8>,
-        dac: Vec<u8>,
-    },
+    VerifyingAttestation(AttestedDevice),
     RequestingCsr(AttestedDevice),
     AddingTrustedRoot {
         device: ReportedIdentity,
         noc: Vec<u8>,
     },
-    AddingNoc(ReportedIdentity),
+    AwaitingNocResponse(ReportedIdentity),
     EstablishingCase {
         device: ReportedIdentity,
         fabric_index: FabricIndex,
@@ -998,10 +1000,10 @@ impl CommissioningState {
             Self::RequestingPai(_) | Self::RequestingDac { .. } => {
                 CommissionStep::RequestingCertificates
             }
-            Self::VerifyingAttestation { .. } => CommissionStep::VerifyingAttestation,
+            Self::VerifyingAttestation(_) => CommissionStep::VerifyingAttestation,
             Self::RequestingCsr(_) => CommissionStep::RequestingCsr,
             Self::AddingTrustedRoot { .. } => CommissionStep::AddingTrustedRoot,
-            Self::AddingNoc(_) => CommissionStep::AddingNoc,
+            Self::AwaitingNocResponse(_) => CommissionStep::AddingNoc,
             Self::EstablishingCase { .. } => CommissionStep::EstablishingCase,
             Self::UpdatingFabricLabel { .. } => CommissionStep::UpdatingFabricLabel,
             Self::Completing { .. } => CommissionStep::CompletingCommissioning,
@@ -1111,7 +1113,7 @@ impl Node {
         matches!(
             self.channel,
             Channel::Secure {
-                operational: true,
+                kind: SessionKind::Case,
                 ..
             }
         )
@@ -1545,7 +1547,7 @@ fn on_tick<R: CryptoRng + ?Sized>(node: &mut Node, cx: &mut Cx<'_, R>) {
         };
     }
 
-    if matches!(node.channel, Channel::Offline { retry_at:Some(t) } if t<=now)
+    if matches!(node.channel, Channel::Offline { retry_at: Some(t) } if t <= now)
         && node.record().is_some()
     {
         start_case(node, cx);
@@ -1787,7 +1789,7 @@ fn on_handshake_frame<R: CryptoRng + ?Sized>(node: &mut Node, frame: MrpFrame, c
                             first,
                             seed,
                         ),
-                        operational: false,
+                        kind: SessionKind::Pase,
                     };
                     commission_after_pase(node, cx);
                 }
@@ -1863,7 +1865,7 @@ fn on_handshake_frame<R: CryptoRng + ?Sized>(node: &mut Node, frame: MrpFrame, c
                             first,
                             seed,
                         ),
-                        operational: true,
+                        kind: SessionKind::Case,
                     };
                     on_operational(node, resumption, cx);
                 }
@@ -2166,7 +2168,7 @@ fn advance<R: CryptoRng + ?Sized>(
     cx: &mut Cx<'_, R>,
 ) -> Result<(), ControllerError> {
     let result = result?;
-    use CommissioningState as State;
+    use self::CommissioningState as State;
     let NodeLifecycle::Commissioning(c) = &node.lifecycle else {
         return Err(ControllerError::Cancelled);
     };
@@ -2235,39 +2237,30 @@ fn advance<R: CryptoRng + ?Sized>(
         }
         State::RequestingDac { reported, pai } => {
             let response: CertificateChainResponse = response_command(result)?;
-            let request = AttestationRequest {
-                attestation_nonce: c.attestation_nonce,
-            };
-            progress(
-                node,
-                State::VerifyingAttestation {
-                    reported: *reported,
-                    pai: pai.clone(),
-                    dac: response.certificate,
-                },
-                cx,
-            );
-            commission_invoke(node, &request, cx);
-        }
-        State::VerifyingAttestation { reported, pai, dac } => {
-            let response: AttestationResponse = response_command(result)?;
-            let challenge = attestation_challenge(node).ok_or(ControllerError::Unreachable)?;
-            // Fail closed: the chain to a trusted PAA, revocation check, ids consistent with
-            // Basic Information, the signature over this session's challenge, our nonce, and
-            // Certification Declaration verification when a CD trust store is configured.
+            // Only a chain anchored in a trusted PAA, consistent with Basic
+            // Information and checked for revocation, can reach the challenge.
             let device = verify_device_attestation_with_revocation(
-                dac,
+                &response.certificate,
                 pai,
                 &cx.config.trust,
                 &cx.config.revocation,
                 cx.now.unix,
                 Some(*reported),
             )?;
+            let request = AttestationRequest {
+                attestation_nonce: c.attestation_nonce,
+            };
+            progress(node, State::VerifyingAttestation(device), cx);
+            commission_invoke(node, &request, cx);
+        }
+        State::VerifyingAttestation(device) => {
+            let response: AttestationResponse = response_command(result)?;
+            let challenge = attestation_challenge(node).ok_or(ControllerError::Unreachable)?;
             verify_attestation_signature(
                 &response.attestation_elements,
                 &response.attestation_signature,
                 &challenge,
-                &device,
+                device,
             )?;
             if elements_nonce(&response.attestation_elements) != Some(c.attestation_nonce) {
                 return Err(ControllerError::AttestationNonce);
@@ -2279,10 +2272,10 @@ fn advance<R: CryptoRng + ?Sized>(
                             "missing certification_declaration in attestation_elements".into(),
                         )
                     })?;
-                verify_certification_declaration(&cd_der, cd_trust, cx.now.unix, &device)?;
+                verify_certification_declaration(&cd_der, cd_trust, cx.now.unix, device)?;
             }
             let csr_nonce = c.csr_nonce;
-            progress(node, State::RequestingCsr(device), cx);
+            progress(node, State::RequestingCsr(device.clone()), cx);
             let request = CsrRequest {
                 csr_nonce,
                 is_for_update_noc: None,
@@ -2333,7 +2326,7 @@ fn advance<R: CryptoRng + ?Sized>(
         State::AddingTrustedRoot { device, noc } => {
             invoke_ok(result)?;
             let noc = noc.clone();
-            progress(node, State::AddingNoc(*device), cx);
+            progress(node, State::AwaitingNocResponse(*device), cx);
             let request = AddNoc {
                 noc_value: noc,
                 icac_value: None,
@@ -2343,7 +2336,7 @@ fn advance<R: CryptoRng + ?Sized>(
             };
             commission_invoke(node, &request, cx);
         }
-        State::AddingNoc(device) => {
+        State::AwaitingNocResponse(device) => {
             let response: NocResponse = response_command(result)?;
             if response.status_code != NocStatus::Ok {
                 return Err(refused(response.status_code.raw()));

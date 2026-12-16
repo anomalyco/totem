@@ -627,6 +627,7 @@ fn an_untrusted_attestation_chain_fails_closed_and_rolls_the_fail_safe_back() {
         })
         .collect();
     assert!(steps.contains(&CommissionStep::RollingBack));
+    assert!(!steps.contains(&CommissionStep::VerifyingAttestation));
     assert!(!steps.contains(&CommissionStep::RequestingCsr));
     assert!(!world.node.fail_safe_armed(), "the fail-safe was disarmed");
     assert!(!world.node.is_commissioned());
