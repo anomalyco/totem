@@ -534,7 +534,7 @@ impl McpServer {
                     };
                     // Requests are tracked, and cancellations acted on, in the order they were
                     // read: a cancellation always finds the request sent before it.
-                    let prepared = self.prepare(message, Some(&events));
+                    let prepared = self.prepare(message, Some(&events)).await;
 
                     // Reap completed tasks without blocking the reader loop.
                     while tasks.try_join_next().is_some() {}
@@ -570,9 +570,9 @@ impl McpServer {
 
     /// Reads one line's message: a request, a notification or a batch of them. Requests are
     /// tracked so a client can cancel them, and a cancellation is acted on at once.
-    fn prepare(&self, message: Value, events: Option<impl Into<EventSource>>) -> Prepared {
+    async fn prepare(&self, message: Value, events: Option<impl Into<EventSource>>) -> Prepared {
         let events = events.map(Into::into);
-        let one = |message: Value| {
+        let one = async |message: Value| {
             let incoming = Incoming::read(message);
             let cancel = match &incoming {
                 Incoming::Call { id: Some(id), method, .. } if method != "initialize" => {
@@ -582,7 +582,7 @@ impl McpServer {
                     if let Some(id) = params.as_ref().and_then(|p| p.get("requestId")) {
                         self.cancels.cancel(id);
                         if let Some(hub) = events.as_ref().and_then(EventSource::active) {
-                            hub.cancel_stream(id);
+                            hub.cancel_stream(id).await;
                         }
                     }
                     None
@@ -593,9 +593,15 @@ impl McpServer {
         };
         match message {
             Value::Array(members) if members.is_empty() => Prepared::EmptyBatch,
-            Value::Array(members) => Prepared::Batch(members.into_iter().map(one).collect()),
+            Value::Array(members) => {
+                let mut prepared = Vec::with_capacity(members.len());
+                for member in members {
+                    prepared.push(one(member).await);
+                }
+                Prepared::Batch(prepared)
+            }
             single => {
-                let (incoming, cancel) = one(single);
+                let (incoming, cancel) = one(single).await;
                 Prepared::One(incoming, cancel)
             }
         }
@@ -657,7 +663,7 @@ impl McpServer {
         let Ok(message) = serde_json::from_str::<Value>(raw) else {
             return Some(JsonRpcResponse::err(Value::Null, ERR_PARSE, "The message is not valid JSON.", None));
         };
-        match self.prepare(message, None::<EventSource>) {
+        match self.prepare(message, None::<EventSource>).await {
             Prepared::One(incoming, cancel) => self.handle_incoming(incoming, cancel, None).await,
             Prepared::EmptyBatch | Prepared::Batch(_) => Some(JsonRpcResponse::err(
                 Value::Null,
@@ -695,7 +701,7 @@ impl McpServer {
                     // happen on the hub).
                     Ok(()) = cancelled => {
                         if let Some(hub) = events.and_then(EventSource::active) {
-                            hub.cancel_stream(&id);
+                            hub.cancel_stream(&id).await;
                         }
                         None
                     }

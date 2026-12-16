@@ -281,17 +281,10 @@ impl EventHub {
         Ok(())
     }
 
-    /// The input parser must cancel synchronously, including inside a batch.
-    /// Fail closed if the bounded queue cannot accept a cancellation.
-    pub fn cancel_stream(&self, id: &Value) {
+    /// Acknowledge removal before the next message can reuse this request id.
+    pub async fn cancel_stream(&self, id: &Value) {
         let key = id.to_string();
-        if let Err(mpsc::error::TrySendError::Full(_)) =
-            self.updates.try_send(Box::new(move |state| {
-                state.streams.remove(&key);
-            }))
-        {
-            self.stop();
-        }
+        self.update(move |state| state.streams.remove(&key)).await;
     }
 
     pub async fn subscribe_resource(&self, uri: ResourceUri) -> Result<(), (i32, String)> {
@@ -895,7 +888,7 @@ mod tests {
         hub.register_stream(id.clone(), request()).await.unwrap();
         let original = hub.snapshot();
         assert!(hub.register_stream(id.clone(), request()).await.is_err());
-        hub.cancel_stream(&id);
+        hub.cancel_stream(&id).await;
         hub.register_stream(id.clone(), request()).await.unwrap();
         assert!(!Arc::ptr_eq(
             &original.streams["1"].request,

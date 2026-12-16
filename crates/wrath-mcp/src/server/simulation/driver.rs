@@ -159,7 +159,7 @@ impl Driver {
     }
 
     async fn rpc(&mut self, message: Value) -> Option<Value> {
-        let prepared = self.server.prepare(message, Some(&self.events));
+        let prepared = self.server.prepare(message, Some(&self.events)).await;
         let response = self.server.clone().answer(prepared, Some(&self.events));
         drive(&mut self.home, &mut self.requests, response).await
     }
