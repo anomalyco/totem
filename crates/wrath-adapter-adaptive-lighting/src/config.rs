@@ -463,6 +463,10 @@ impl ZoneConfig {
 pub struct AdaptiveLightingConfig {
     /// Adapter name, also the last segment of the derived principal.
     pub adapter_name: String,
+    #[cfg(feature = "host")]
+    /// Private runtime checkpoint in the hub's data directory, when configured.
+    #[serde(skip)]
+    pub state_file: Option<std::path::PathBuf>,
     /// Prefix the adapter owns on the bus.
     pub owned_prefix: String,
     /// Zones to adapt.
@@ -491,6 +495,8 @@ impl Default for AdaptiveLightingConfig {
     fn default() -> Self {
         Self {
             adapter_name: DEFAULT_ADAPTER_NAME.to_string(),
+            #[cfg(feature = "host")]
+            state_file: None,
             owned_prefix: DEFAULT_OWNED_PREFIX.to_string(),
             zones: Vec::new(),
             curve: CircadianCurve::default(),

@@ -541,7 +541,7 @@ impl AdaptiveLightingReducer {
     }
 
     /// Seeds configured zones, lights and the startup sleep default into `state`.
-    fn seed(&self, state: &mut AdaptiveLightingState) {
+    pub(crate) fn seed(&self, state: &mut AdaptiveLightingState) {
         if !state.initialized {
             state.sleep_mode = self.config.sleep.default_on;
             state.initialized = true;

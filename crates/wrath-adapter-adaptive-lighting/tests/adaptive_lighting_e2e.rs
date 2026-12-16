@@ -97,6 +97,30 @@ async fn fixture(config: AdaptiveLightingConfig) -> Fixture {
 }
 
 #[tokio::test]
+async fn restart_keeps_sleep_disabled_zones_and_manual_overrides() {
+    let file = std::env::temp_dir().join(format!("lighting-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let mut config = common::config();
+    config.state_file = Some(file.clone());
+    let first = fixture(config.clone()).await;
+    first.stub.wait_for(LAMP_A, "brightness@1", 1).await;
+    first.light_fact(LAMP_A, brightness(), json!({"level":0.9}));
+    common::fact_where(&first.harness, ZONE, schemas::zone(), |value| value["overridden_lights"] == 1).await;
+    for command in [json!({"action":"set_zone_enabled","zone":"living","enabled":false}), json!({"action":"set_sleep_mode","sleep":true})] {
+        let response = first.harness.request(ZONE, schemas::request(), command).await.unwrap();
+        assert_eq!(response.payload["ok"], true);
+    }
+    first.harness.shutdown();
+    let next = fixture(config).await;
+    let zone = common::retained(&next.harness, ZONE, &schemas::zone()).unwrap();
+    assert_eq!(zone["enabled"], false);
+    assert_eq!(zone["sleep_mode"], true);
+    assert_eq!(zone["overridden_lights"], 1);
+    assert_eq!(next.stub.count(LAMP_A, "brightness@1"), 0);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[tokio::test]
 async fn explicit_lights_outside_the_room_glob_receive_all_three_reports() {
     let mut config = common::config();
     config.light_glob = "/other/**".into();

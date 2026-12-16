@@ -9,7 +9,7 @@
 //! `color_temp@1`, and writes only under its own owned prefix plus `brightness@1` /
 //! `color_temp@1` Requests to the configured light paths.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -126,6 +126,21 @@ pub fn build_adapter(config: AdaptiveLightingConfig) -> SdkResult<Arc<AdapterApp
         }
     }
 
+    let (saved, _) = watch::channel(None);
+    let loaded = saved.clone();
+    if let Some(path) = config.state_file.clone() {
+        builder = builder.on_init(move |_| {
+            let path = path.clone();
+            let loaded = loaded.clone();
+            async move {
+                if let Some(saved) = Preferences::load(&path).await? {
+                    loaded.send_replace(Some(Arc::new(saved)));
+                }
+                Ok(())
+            }
+        });
+    }
+
     // A fresh inbox on each supervised start. Request handlers never touch the reducer.
     let (publish, inbox) = watch::channel::<Option<mpsc::Sender<Command>>>(None);
     builder = builder.on_request_json(
@@ -152,9 +167,93 @@ pub fn build_adapter(config: AdaptiveLightingConfig) -> SdkResult<Arc<AdapterApp
     builder = builder.on_run(move |runtime| {
         let (sender, commands) = mpsc::channel(32);
         publish.send_replace(Some(sender));
-        run(runtime, config.clone(), dynamic, commands)
+        run(runtime, config.clone(), dynamic, commands, saved.clone())
     });
     Ok(Arc::new(builder.build()?))
+}
+
+/// Keep user choices only. Old light readings and pending requests cannot
+/// establish what is on after a restart.
+#[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Preferences {
+    sleep: bool,
+    enabled: BTreeMap<String, bool>,
+    overrides: BTreeMap<String, (Option<ThingId>, Option<crate::reducer::OverrideReason>)>,
+}
+
+impl Preferences {
+    fn capture(state: &AdaptiveLightingState, mounts: &Mounts) -> Self {
+        Self {
+            sleep: state.sleep_mode,
+            enabled: state
+                .zones
+                .iter()
+                .map(|(name, zone)| (name.clone(), zone.enabled))
+                .collect(),
+            overrides: state
+                .lights
+                .iter()
+                .filter(|(_, light)| light.manually_overridden)
+                .map(|(path, light)| {
+                    (
+                        path.clone(),
+                        (mounts.get(path).copied(), light.override_reason),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn restore(&self, reducer: &AdaptiveLightingReducer, mounts: &Mounts) -> AdaptiveLightingState {
+        let mut state = AdaptiveLightingState::default();
+        reducer.seed(&mut state);
+        state.sleep_mode = self.sleep;
+        for (name, zone) in &mut state.zones {
+            if let Some(enabled) = self.enabled.get(name) {
+                zone.enabled = *enabled;
+            }
+        }
+        for (path, light) in &mut state.lights {
+            if let Some((id, reason)) = self.overrides.get(path) {
+                if id.as_ref() == mounts.get(path) {
+                    light.manually_overridden = true;
+                    light.override_reason = *reason;
+                }
+            }
+        }
+        state
+    }
+
+    async fn load(file: &std::path::Path) -> SdkResult<Option<Self>> {
+        match tokio::fs::read(file).await {
+            Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn save(&self, path: &std::path::Path) -> SdkResult<()> {
+        use tokio::io::AsyncWriteExt;
+        let staged = path.with_extension(format!(
+            "{}.tmp",
+            wrath_adapter_sdk::wrath_core::CorrelationId::mint()
+        ));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&staged).await?;
+        file.write_all(&serde_json::to_vec(self)?).await?;
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(staged, path).await?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            tokio::fs::File::open(parent).await?.sync_all().await?;
+        }
+        Ok(())
+    }
 }
 
 struct Command {
@@ -165,6 +264,7 @@ struct Command {
 struct Shell {
     runtime: AdapterRuntime,
     reducer: AdaptiveLightingReducer,
+    preferences: watch::Sender<Option<Arc<Preferences>>>,
     state: AdaptiveLightingState,
     mounts: Mounts,
     pending: VecDeque<LightRequest>,
@@ -194,6 +294,7 @@ async fn run(
     mut config: AdaptiveLightingConfig,
     dynamic: bool,
     mut commands: mpsc::Receiver<Command>,
+    saved: watch::Sender<Option<Arc<Preferences>>>,
 ) -> SdkResult<()> {
     let observe = |glob: &str, schema| {
         runtime.subscribe_observer(
@@ -220,6 +321,7 @@ async fn run(
     let mut shell = Shell {
         runtime,
         reducer: AdaptiveLightingReducer::new(config.clone()),
+        preferences: saved.clone(),
         state: AdaptiveLightingState::default(),
         mounts: Mounts::new(),
         pending: VecDeque::new(),
@@ -232,9 +334,15 @@ async fn run(
             layout = serde_json::from_value(fact.event.payload)?;
         }
         selection::bind_rooms(&mut config, &layout);
-        shell.refresh(&config, &layout, &glob)?;
+        let records = session(shell.runtime.ctx())?.list_paths()?;
+        let (selected, mounts) = selection::select(&config, &layout, records, &glob);
+        shell.mounts = mounts;
+        shell.reducer = AdaptiveLightingReducer::new(selected);
     }
-    shell.step(AdaptiveLightingInput::Init, None);
+    if let Some(saved) = saved.borrow().as_ref() {
+        shell.state = saved.restore(&shell.reducer, &shell.mounts);
+    }
+    shell.step(AdaptiveLightingInput::Init, None).await?;
     // A silent mount or rename need not publish a Fact. Reconcile those too,
     // even in a home with no clock schedule.
     let mut rescan = tokio::time::interval(Duration::from_secs(3));
@@ -250,12 +358,12 @@ async fn run(
                 continue;
             }
             Some(cmd) = commands.recv() => {
-                let _ = cmd.reply.send(shell.command(&cmd.event));
+                let _ = cmd.reply.send(shell.command(&cmd.event).await);
                 continue;
             }
             _ = rescan.tick(), if dynamic => {
-                if shell.refresh(&config, &layout, &glob)? {
-                    shell.step(AdaptiveLightingInput::Tick, None);
+                if shell.refresh(&config, &layout, &glob).await? {
+                    shell.step(AdaptiveLightingInput::Tick, None).await?;
                 }
                 continue;
             }
@@ -278,8 +386,10 @@ async fn run(
         if event.schema.as_str() == LAYOUT_SCHEMA {
             layout = serde_json::from_value(event.payload.clone())?;
             selection::bind_rooms(&mut config, &layout);
-            shell.refresh(&config, &layout, &glob)?;
-            shell.step(AdaptiveLightingInput::Tick, Some(&event));
+            shell.refresh(&config, &layout, &glob).await?;
+            shell
+                .step(AdaptiveLightingInput::Tick, Some(&event))
+                .await?;
             continue;
         }
         let Some(input) = input_from_fact(event.schema.as_str(), path, &event.payload) else {
@@ -292,7 +402,7 @@ async fn run(
             ) || matches!(input, AdaptiveLightingInput::Switch { .. })
                 && !shell.state.lights.contains_key(path)
             {
-                shell.refresh(&config, &layout, &glob)?;
+                shell.refresh(&config, &layout, &glob).await?;
             }
             if !matches!(
                 input,
@@ -306,13 +416,13 @@ async fn run(
                 continue;
             }
         }
-        shell.step(input, Some(&event));
+        shell.step(input, Some(&event)).await?;
     }
     Ok(())
 }
 
 impl Shell {
-    fn refresh(
+    async fn refresh(
         &mut self,
         config: &AdaptiveLightingConfig,
         layout: &HomeLayout,
@@ -346,14 +456,14 @@ impl Shell {
                 if let Some(input) =
                     input_from_fact(d.event.schema.as_str(), &path, &d.event.payload)
                 {
-                    self.step(input, Some(&d.event));
+                    self.step(input, Some(&d.event)).await?;
                 }
             }
         }
         Ok(true)
     }
 
-    fn command(&mut self, event: &Event) -> SdkResult<HandlerResponse> {
+    async fn command(&mut self, event: &Event) -> SdkResult<HandlerResponse> {
         let command: AdaptiveLightingCommand = serde_json::from_value(event.payload.clone())
             .map_err(|error| {
                 SdkError::handler(
@@ -363,17 +473,38 @@ impl Shell {
             })?;
         validate_command(self.reducer.config(), &command)
             .map_err(|error| SdkError::handler("invalid_command", error.to_string()))?;
-        self.step(AdaptiveLightingInput::Command(command), Some(event));
+        self.step(AdaptiveLightingInput::Command(command), Some(event))
+            .await?;
         Ok(HandlerResponse::json(json!({
             "ok":true, "sleep_mode":self.state.sleep_mode,
             "zones":self.state.last_status.values().collect::<Vec<_>>(),
         })))
     }
 
-    fn step(&mut self, input: AdaptiveLightingInput, parent: Option<&Event>) {
+    async fn step(
+        &mut self,
+        input: AdaptiveLightingInput,
+        parent: Option<&Event>,
+    ) -> SdkResult<()> {
+        let may_change_choices = !matches!(
+            input,
+            AdaptiveLightingInput::Init
+                | AdaptiveLightingInput::Tick
+                | AdaptiveLightingInput::Sun(_)
+        );
         let (next, effects) = self.reducer.step(&self.state, input);
+        if may_change_choices {
+            let preferences = Preferences::capture(&next, &self.mounts);
+            if preferences != Preferences::capture(&self.state, &self.mounts) {
+                if let Some(path) = self.reducer.config().state_file.as_deref() {
+                    preferences.save(path).await?;
+                }
+                self.preferences.send_replace(Some(Arc::new(preferences)));
+            }
+        }
         self.state = next;
         self.apply(effects, parent);
+        Ok(())
     }
 
     fn apply(&mut self, effects: Vec<AdaptiveLightingEffect>, parent: Option<&Event>) {
