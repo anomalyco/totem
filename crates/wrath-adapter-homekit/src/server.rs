@@ -515,10 +515,14 @@ struct PairSetupLeaseEntry {
     peer: IpAddr,
     /// Absolute expiry of the current grant.
     expires_at: Instant,
-    /// `true` until a valid M3 proof extends the grant to the configured TTL.
-    provisional: bool,
-    /// `true` once any M3 (valid or not) arrived under this grant.
-    saw_m3: bool,
+    phase: PairLeasePhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairLeasePhase {
+    ProvisionalAwaitingM3,
+    ProvisionalSawM3,
+    Extended,
 }
 
 /// Per-peer-IP Pair-Setup M1 cooldown record.
@@ -1338,13 +1342,16 @@ impl BridgeState {
         let mut guard = self.pair_setup_lease.lock();
         match guard.as_mut() {
             Some(entry) if entry.owner == owner => {
-                if kind == PairSetupRequestKind::M3 {
-                    entry.saw_m3 = true;
+                if kind == PairSetupRequestKind::M3
+                    && entry.phase == PairLeasePhase::ProvisionalAwaitingM3
+                {
+                    entry.phase = PairLeasePhase::ProvisionalSawM3;
                 }
                 if kind.starts_handshake() {
                     // A fresh M1 on our own live grant replaces the SRP challenge but must not
                     // push the deadline out, otherwise a peer could renew the lease forever.
-                    entry.provisional = true;
+                    entry.phase = PairLeasePhase::ProvisionalAwaitingM3;
+                    entry.expires_at = entry.expires_at.min(now + provisional_ttl);
                 }
                 true
             }
@@ -1359,8 +1366,7 @@ impl BridgeState {
                     owner,
                     peer,
                     expires_at: now + provisional_ttl,
-                    provisional: true,
-                    saw_m3: false,
+                    phase: PairLeasePhase::ProvisionalAwaitingM3,
                 });
                 true
             }
@@ -1381,7 +1387,7 @@ impl BridgeState {
             if let Some(entry) = guard.as_mut() {
                 if entry.owner == owner && now < entry.expires_at {
                     entry.expires_at = now + full_ttl;
-                    entry.provisional = false;
+                    entry.phase = PairLeasePhase::Extended;
                 }
             }
         }
@@ -1428,7 +1434,7 @@ impl BridgeState {
 
     /// Records an unprogressed M1 for `entry`'s peer, if the grant never saw an M3.
     fn record_unprogressed_m1(&self, entry: &PairSetupLeaseEntry, now: Instant) {
-        if !entry.saw_m3 {
+        if entry.phase == PairLeasePhase::ProvisionalAwaitingM3 {
             self.arm_pair_setup_m1_cooldown_at(entry.peer, now);
         }
     }
@@ -4872,6 +4878,28 @@ mod tests {
             PairSetupRequestKind::M1,
             after_expiry + DEFAULT_PAIR_SETUP_M1_PEER_COOLDOWN + Duration::from_millis(1)
         ));
+    }
+
+    #[tokio::test]
+    async fn fresh_m1_after_m3_must_earn_its_own_progress() {
+        let h = harness().await;
+        let peer = test_ip(3);
+        let owner = Uuid::now_v7();
+        let now = Instant::now();
+        use PairSetupRequestKind::{M1, M3};
+        for kind in [M1, M3, M1] {
+            assert!(h
+                .state
+                .try_acquire_pair_setup_lease_at(owner, peer, kind, now));
+        }
+        let expiry = now + DEFAULT_PAIR_SETUP_M1_LEASE_TTL;
+        assert!(!h
+            .state
+            .try_acquire_pair_setup_lease_at(owner, peer, M1, expiry));
+        assert!(!h.state.allow_pair_setup_m1_at(peer, expiry));
+        assert!(h
+            .state
+            .try_acquire_pair_setup_lease_at(Uuid::now_v7(), test_ip(4), M1, expiry));
     }
 
     #[tokio::test]
