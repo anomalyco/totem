@@ -43,7 +43,8 @@ use std::fmt;
 use serde_json::{json, Map, Value};
 use wrath_adapter_sdk::pure::{AlgebraError, SchemaTag, ThingKey};
 use wrath_adapter_sdk::traits::{
-    thermostat_fields as thermostat, DisplayUnits, FieldSpec, SetpointError, ThermostatSetpointC,
+    thermostat_fields as thermostat, Celsius, DisplayUnits, FieldSpec, HumidityPercent,
+    SetpointError, ThermostatSetpointC,
 };
 use wrath_adapter_sdk::{name_payload, MAX_NAME_LEN, NAME_SCHEMA};
 
@@ -1010,35 +1011,31 @@ pub fn thermostat_payload(traits: &ThermostatTraits, online: Option<bool>) -> Op
     if let Some(hvac) = traits.hvac_status {
         object.insert(thermostat::HVAC_ACTION.to_string(), json!(hvac.as_str()));
     }
-    if let Some(ambient) = traits.ambient_celsius {
-        object.insert(thermostat::CURRENT_C.to_string(), json!(ambient));
+    if let Some(ambient) = traits.ambient_celsius.and_then(Celsius::try_new) {
+        object.insert(thermostat::CURRENT_C.into(), json!(ambient));
     }
-    if let Some(humidity) = traits.humidity_percent {
-        object.insert("humidity".to_string(), json!(humidity));
+    if let Some(humidity) = traits.humidity_percent.and_then(HumidityPercent::try_new) {
+        object.insert("humidity".into(), json!(humidity));
     }
-    // Publish the shared state keys alongside the legacy Nest spellings.
-    // Reports are not subject to the narrower command safety range.
+    // Reports can be outside command limits. Keep the legacy keys for subscribers.
     let (heat_key, cool_key) = thermostat::RangeKeys::HeatCool.keys();
-    if let Some(heat) = traits.heat_celsius {
-        object.insert(thermostat::HEAT.canonical.into(), json!(heat));
-        object.insert(heat_key.to_string(), json!(heat));
-    }
-    if let Some(cool) = traits.cool_celsius {
-        object.insert(thermostat::COOL.canonical.into(), json!(cool));
-        object.insert(cool_key.to_string(), json!(cool));
-    }
-    match traits.mode {
-        Some(ThermostatMode::Heat) => {
-            if let Some(heat) = traits.heat_celsius {
-                object.insert(thermostat::TARGET_C.to_string(), json!(heat));
-            }
+    let heat = traits.heat_celsius.and_then(Celsius::try_new);
+    let cool = traits.cool_celsius.and_then(Celsius::try_new);
+    let target = match traits.mode {
+        Some(ThermostatMode::Heat) => heat,
+        Some(ThermostatMode::Cool) => cool,
+        Some(ThermostatMode::HeatCool | ThermostatMode::Off) | None => None,
+    };
+    for (key, point) in [
+        (thermostat::HEAT.canonical, heat),
+        (thermostat::COOL.canonical, cool),
+        (thermostat::TARGET.canonical, target),
+        (heat_key, heat),
+        (cool_key, cool),
+    ] {
+        if let Some(celsius) = point {
+            object.insert(key.into(), json!(celsius));
         }
-        Some(ThermostatMode::Cool) => {
-            if let Some(cool) = traits.cool_celsius {
-                object.insert(thermostat::TARGET_C.to_string(), json!(cool));
-            }
-        }
-        _ => {}
     }
     if let Some(eco) = traits.eco {
         object.insert(thermostat::ECO.to_string(), json!(eco.is_on()));
