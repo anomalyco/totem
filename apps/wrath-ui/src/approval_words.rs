@@ -12,7 +12,8 @@ use serde_json::Value;
 /// The requested change in words, for the approval card.
 pub fn change_words(unit: TempUnit, schema: &str, payload: &Value) -> String {
     let family = schema.split_once('@').map_or(schema, |(family, _)| family);
-    let base = [".request", ".command", ".set", ".control"]
+    let family = family.strip_suffix(".request").unwrap_or(family);
+    let base = [".command", ".set", ".control"]
         .iter()
         .find_map(|suffix| family.strip_suffix(suffix))
         .unwrap_or(family);
@@ -20,24 +21,17 @@ pub fn change_words(unit: TempUnit, schema: &str, payload: &Value) -> String {
     let words = match base {
         "lock" => field("locked").and_then(Value::as_bool).map(|locked| {
             if locked { "Lock" } else { "Unlock" }.to_owned()
+        }).or_else(|| match field("action")?.as_str()? {
+            "lock" => Some("Lock".into()),
+            "unlock" => Some("Unlock".into()),
+            _ => None,
         }),
-        "cover" | "garage_door" | "blind" | "window_covering" => {
-            match field("action").or_else(|| field("target_state")).and_then(Value::as_str) {
-                Some("open") => Some("Open".to_owned()),
-                Some("close" | "closed") => Some("Close".to_owned()),
-                Some("stop") => Some("Stop".to_owned()),
-                _ => field("position")
-                    .and_then(Value::as_f64)
-                    .map(|p| match percent(p) {
-                        100 => "Open".to_owned(),
-                        0 => "Close".to_owned(),
-                        n => format!("Move to {n}%"),
-                    }),
-            }
-        }
-        "brightness" => field("level")
-            .and_then(Value::as_f64)
-            .map(|level| format!("Set brightness to {}%", percent(level))),
+        "cover" | "garage_door" | "blind" | "window_covering" =>
+            crate::devices::command::CoverMove::parse(payload).map(|movement| movement.words("")),
+        "brightness" => field("level").and_then(Value::as_f64).map(|level| {
+            let pct = if schema == "brightness.request@1" { level } else { level * 100.0 };
+            format!("Set brightness to {}%", pct.round())
+        }),
         "security_system" | "alarm" => field("target_state")
             .or_else(|| field("mode"))
             .or_else(|| field("action"))
@@ -157,6 +151,11 @@ mod tests {
 
     #[test]
     fn common_changes_read_as_words() {
+        let unit = TempUnit::default();
+        assert_eq!(change_words(unit, "brightness.request@1", &json!({"level":1})), "Set brightness to 1%");
+        assert_eq!(change_words(unit, "brightness@1", &json!({"level":1})), "Set brightness to 100%");
+        assert_eq!(change_words(unit, "blind@1", &json!({"target_position":0.4})), "Move to 40%");
+        assert_eq!(change_words(unit, "cover.request@1", &json!({"action":"stop"})), "Stop");
         assert_eq!(change_words(TempUnit::default(), "lock@1", &json!({ "locked": false })), "Unlock");
         assert_eq!(change_words(TempUnit::default(), "lock.request@1", &json!({ "locked": true })), "Lock");
         assert_eq!(change_words(TempUnit::default(), "cover@1", &json!({ "position": 1.0 })), "Open");

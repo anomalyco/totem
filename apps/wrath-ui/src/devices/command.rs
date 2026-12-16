@@ -279,7 +279,7 @@ impl Target<'_> {
     }
 
     /// `family@1` when accepted, else `family.request@1` when accepted.
-    fn pick(&self, family: &str) -> Option<String> {
+    pub(crate) fn pick(&self, family: &str) -> Option<String> {
         let direct = format!("{family}@1");
         let request = format!("{family}.request@1");
         if self.accepts(&direct) {
@@ -297,6 +297,44 @@ impl Target<'_> {
 
     fn range_keys(&self) -> RangeKeys {
         self.get("thermostat@1").and_then(RangeKeys::reported).unwrap_or_default()
+    }
+}
+
+/// A position is always a fraction on the wire. Actions take precedence over
+/// the current position in a report that also names a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoverMove {
+    Open,
+    Close,
+    Stop,
+    Position(u8),
+}
+
+impl CoverMove {
+    pub(crate) fn parse(payload: &Value) -> Option<Self> {
+        match payload.get("action").or_else(|| payload.get("target_state")).and_then(Value::as_str) {
+            Some("open") => Some(Self::Open),
+            Some("close" | "closed") => Some(Self::Close),
+            Some("stop") => Some(Self::Stop),
+            _ => {
+                let position = payload.get("target_position").or_else(|| payload.get("position"))?.as_f64()?;
+                match position {
+                    0.0 => Some(Self::Close),
+                    1.0 => Some(Self::Open),
+                    p if (0.0..1.0).contains(&p) => Some(Self::Position((100.0 * p).round() as u8)),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn words(self, name: &str) -> String {
+        match self {
+            Self::Open => format!("Open{name}"),
+            Self::Close => format!("Close{name}"),
+            Self::Stop => format!("Stop{name}"),
+            Self::Position(pct) => format!("Move{name} to {pct}%"),
+        }
     }
 }
 

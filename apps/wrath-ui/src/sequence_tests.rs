@@ -429,6 +429,16 @@ fn optional_controls_follow_the_reported_capabilities() {
 }
 
 #[test]
+fn carbon_dioxide_history_selects_the_canonical_level() {
+    let mut s = State { preview_mode: false, ..demo() };
+    let path = paths::HALL_SENSOR.to_owned();
+    s.values.retain(|(p, _), _| p != &path);
+    s.values.insert((path.clone(), "co2@1".into()), serde_json::json!({"level": 800}));
+    let effects = update(&mut s, Msg::Device(DeviceMsg::ToggleExpanded(path)));
+    assert!(matches!(effects.as_slice(), [crate::state::Effect::LoadStatistics {metric: Some("level"), ..}]));
+}
+
+#[test]
 fn sensor_history_keeps_means_and_extrema_and_drops_late_replies() {
     use crate::state::Effect;
     let mut s = State { preview_mode: false, ..demo() };

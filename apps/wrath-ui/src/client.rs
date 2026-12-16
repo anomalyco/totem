@@ -692,7 +692,7 @@ mod native {
                 post_json(&http, &url, config.token.as_deref(), &body);
             match result {
                 Ok(resp) => {
-                    deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false);
+                    deliver_msg(&handle, Msg::RequestAnswered { correlation_id: resp.correlation_id, outcome: Box::new(resp.outcome) }, false);
                 }
                 Err(err) => {
                     let message = config.sentence(&err);
@@ -1178,7 +1178,7 @@ mod web {
                 Err(err) => Err(err),
             };
             match result {
-                Ok(resp) => deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false),
+                Ok(resp) => deliver_msg(&handle, Msg::RequestAnswered { correlation_id: resp.correlation_id, outcome: Box::new(resp.outcome) }, false),
                 Err(err) => {
                     let message = config.sentence(&err);
                     let msg = crate::state::request_failed(&body.path, &err, message, rollback);

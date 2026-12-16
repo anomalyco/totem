@@ -34,6 +34,7 @@ pub const IDENTIFIED_TICKS: u32 = 120;
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingCommand {
     pub action: DeviceAction,
+    pub correlation_id: Option<String>,
     pub ticks_left: u32,
     /// The hub holds it until someone allows it: it waits as long as the approval does.
     pub awaiting_approval: bool,
@@ -125,6 +126,7 @@ impl DeviceUi {
             path.to_owned(),
             PendingCommand {
                 action,
+                correlation_id: None,
                 ticks_left: PENDING_TICKS,
                 awaiting_approval: false,
             },
@@ -458,6 +460,9 @@ pub fn observe_event(state: &mut State, event: &Event) -> bool {
     let Some(pending) = state.devices.pending.get(&event.path).cloned() else {
         return false;
     };
+    if pending.correlation_id.as_deref().is_none_or(|id| event.kind.correlation_id() != Some(id)) {
+        return false;
+    }
     match &event.kind {
         EventKind::Rejection { reason, .. } => {
             state.devices.pending.remove(&event.path);
@@ -469,7 +474,7 @@ pub fn observe_event(state: &mut State, event: &Event) -> bool {
             );
             true
         }
-        EventKind::Response { .. } if event.schema == "adapter.error@1" => {
+        EventKind::Response { .. } if event.schema == "adapter.error@1" || event.payload.get("ok") == Some(&Value::Bool(false)) => {
             state.devices.pending.remove(&event.path);
             let ok = event.payload.get("ok").and_then(Value::as_bool) == Some(true);
             if ok {
@@ -494,11 +499,11 @@ pub fn observe_event(state: &mut State, event: &Event) -> bool {
             }
             false
         }
-        EventKind::Response { .. } | EventKind::Fact => {
+        EventKind::Response { .. } => {
             state.devices.pending.remove(&event.path);
             false
         }
-        EventKind::Request { .. } => false,
+        EventKind::Request { .. } | EventKind::Fact => false,
     }
 }
 
@@ -680,18 +685,44 @@ mod tests {
             json!("disarmed")
         );
 
+        let mut telemetry = response(ALARM, "battery@1", json!({"level": 50}));
+        telemetry.kind = EventKind::Fact;
+        app_update(&mut s, Msg::EventReceived(Box::new(telemetry)));
+        let other = response(ALARM, "alarm.control@1", json!({"ok": true}));
+        app_update(&mut s, Msg::EventReceived(Box::new(other)));
+        assert!(s.devices.pending.contains_key(ALARM));
         let err = response(
             ALARM,
             "adapter.error@1",
             json!({ "ok": false, "code": "open_sensor_refused", "message": "open sensors: back-door" }),
         );
-        app_update(&mut s, Msg::EventReceived(Box::new(err)));
+        app_update(&mut s, Msg::RequestAnswered { correlation_id: "c-1".into(), outcome: Box::new(err) });
         assert!(s.devices.pending.is_empty());
         assert_eq!(
             s.devices.failures.get(ALARM).unwrap(),
             "Something is still open. Close it, then arm again."
         );
         assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
+    }
+
+    #[test]
+    fn the_first_answer_does_not_settle_a_queued_change() {
+        let mut s = connected();
+        let path = "/home/living/thermostat".to_owned();
+        let step = || DeviceMsg::StepThermostat { path: path.clone(), which: Setpoint::Target, steps: 1 };
+        assert_eq!(dev(&mut s, step()).len(), 1);
+        assert!(dev(&mut s, step()).is_empty());
+        let first = response(&path, "thermostat@1", json!({"ok":true}));
+        app_update(&mut s, Msg::RequestAnswered { correlation_id: "c-1".into(), outcome: Box::new(first) });
+        assert!(s.devices.pending.contains_key(&path));
+        assert_eq!(app_update(&mut s, Msg::RequestSettled {path: path.clone()}).len(), 1);
+        let mut second = response(&path, "thermostat@1", json!({"ok":true}));
+        second.id = "second".into();
+        second.kind = EventKind::Response {correlation_id: "c-2".into()};
+        app_update(&mut s, Msg::EventReceived(Box::new(second.clone())));
+        assert!(s.devices.pending.contains_key(&path));
+        app_update(&mut s, Msg::RequestAnswered {correlation_id: "c-2".into(), outcome: Box::new(second)});
+        assert!(!s.devices.pending.contains_key(&path));
     }
 
     #[test]
@@ -754,7 +785,7 @@ mod tests {
             correlation_id: "c-1".to_owned(),
             reason: json!({ "code": "grant_denied" }),
         };
-        app_update(&mut s, Msg::EventReceived(Box::new(rejection)));
+        app_update(&mut s, Msg::RequestAnswered { correlation_id: "c-1".into(), outcome: Box::new(rejection) });
         assert_eq!(s.latest_value(&path, "thermostat@1").unwrap()["target_celsius"], json!(21.5));
         assert_eq!(
             s.devices.failures.get(&path).unwrap(),
@@ -875,7 +906,7 @@ mod tests {
 
         // Response confirms identify and shows brief confirmed feedback.
         let ok = response(&path, "identify.request@1", json!({ "duration_s": 10 }));
-        app_update(&mut s, Msg::EventReceived(Box::new(ok)));
+        app_update(&mut s, Msg::RequestAnswered { correlation_id: "c-1".into(), outcome: Box::new(ok) });
         assert!(!s.devices.is_identifying(&path));
         assert!(s.devices.is_identified(&path));
         assert!(s.devices.failures.is_empty());

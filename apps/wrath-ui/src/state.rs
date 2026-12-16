@@ -14,6 +14,7 @@ use crate::connection::{
 };
 use crate::fixtures::build_preview_bundle;
 use crate::devices::format::{self, TempUnit};
+use crate::devices::command::CoverMove;
 use crate::hub_error::{HubError, Plain, describe};
 use crate::integrations::{HubInfo, INTEGRATION_PATH_PREFIX, INTEGRATION_STATUS_SCHEMA};
 use crate::protocol::{
@@ -1110,6 +1111,8 @@ pub enum Msg {
     SnapshotLoaded(Box<ServerSnapshot>),
     SseControl(StreamControl),
     EventReceived(Box<Event>),
+    /// The response to this client's POST, including the hub-assigned request ID.
+    RequestAnswered { correlation_id: String, outcome: Box<Event> },
     ApprovalConfirmed {
         approval_id: String,
         approved: bool,
@@ -2248,34 +2251,15 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 row_offline(state, &path);
                 return Vec::new();
             }
-            let target_schema = state
-                .things
-                .iter()
-                .find(|t| t.primary_path == path)
-                .map(|t| {
-                    if t.schemas_accepted
-                        .iter()
-                        .any(|s| s == "outlet@1" || s == "outlet.request@1")
-                    {
-                        "outlet@1"
-                    } else if t
-                        .schemas_accepted
-                        .iter()
-                        .any(|s| s == "fan@1" || s == "fan.request@1")
-                    {
-                        "fan@1"
-                    } else {
-                        "switch@1"
-                    }
-                })
-                .unwrap_or("switch@1");
+            let target_schema = request_schema(state, &path, &["outlet", "fan", "switch"], "switch@1");
+            let fact = fact_schema(&target_schema);
             let payload = json!({ "on": on });
-            let key = (path.clone(), target_schema.to_owned());
+            let key = (path.clone(), fact.clone());
             let previous = state.values.insert(key, payload.clone());
             if state.connection.is_connected() {
                 let rollback = OptimisticRollback {
                     path: path.clone(),
-                    schema: target_schema.to_owned(),
+                    schema: fact,
                     previous,
                     optimistic: Some(json!({ "on": on })),
                 };
@@ -2295,7 +2279,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     rollback: Some(rollback),
                 }]
             } else {
-                push_local_preview_event(state, &path, target_schema, payload);
+                push_local_preview_event(state, &path, &target_schema, payload);
                 Vec::new()
             }
         }
@@ -2313,7 +2297,8 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             let clamped = (f64::from(level.clamp(0.0, 1.0)) * 100.0).round() / 100.0;
             let is_on = clamped > 0.0;
             let bright_key = (path.clone(), "brightness@1".to_owned());
-            let switch_key = (path.clone(), "switch@1".to_owned());
+            let switch_schema = request_schema(state, &path, &["switch", "outlet", "fan"], "switch@1");
+            let switch_key = (path.clone(), fact_schema(&switch_schema));
 
             // Stash pre-drag originals once per drag so rollback restores the true prior value.
             state
@@ -2381,14 +2366,14 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     } else {
                         OptimisticRollback {
                             path: path.clone(),
-                            schema: "switch@1".to_owned(),
+                            schema: switch_key.1.clone(),
                             previous: prev_switch.clone(),
                             optimistic: Some(switch_payload.clone()),
                         }
                     };
                     let switch_rollback = OptimisticRollback {
                         path: path.clone(),
-                        schema: "switch@1".to_owned(),
+                        schema: switch_key.1.clone(),
                         previous: prev_switch,
                         optimistic: Some(switch_payload.clone()),
                     };
@@ -2405,11 +2390,17 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                             .push(switch_rollback.clone());
                     }
                     if is_on {
+                        let schema = request_schema(state, &path, &["brightness"], "brightness@1");
+                        let payload = if schema == "brightness.request@1" {
+                            json!({"level": (clamped * 100.0).round() as u8})
+                        } else {
+                            bright_payload
+                        };
                         return vec![Effect::SendRequest {
                             body: SubmitRequestBody {
                                 path,
-                                schema: "brightness@1".to_owned(),
-                                payload: bright_payload,
+                                schema,
+                                payload,
                                 deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
                                 caused_by: None,
                             },
@@ -2419,7 +2410,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     return vec![Effect::SendRequest {
                         body: SubmitRequestBody {
                             path,
-                            schema: "switch@1".to_owned(),
+                            schema: switch_schema,
                             payload: switch_payload,
                             deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
                             caused_by: None,
@@ -2603,20 +2594,20 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             let (target_schema, req_payload) = cover_request_payload(state, &path, clamped);
             // `cover@1` / `blind@1` are safety-critical: a committed write is refused here so the
             // only sender is `Msg::ConfirmCover`, behind the inline confirm strip.
-            if commit && state.is_critical_schema(target_schema) {
+            if commit && (state.is_critical_schema(&target_schema) || state.is_critical_schema(&fact_schema(&target_schema))) {
                 state.cover_confirm = None;
                 row_failure(state, &path, "Confirm the move first. Nothing was sent.");
                 return Vec::new();
             }
             let label = if clamped <= 0.01 { "closed" } else { "open" };
-            let set_key = (path.clone(), target_schema.to_owned());
+            let set_key = (path.clone(), fact_schema(&target_schema));
             if !state.connection.is_connected() {
                 state.values.insert(
-                    (path.clone(), target_schema.to_owned()),
+                    (path.clone(), fact_schema(&target_schema)),
                     json!({ "position": clamped, "state": label }),
                 );
                 if commit {
-                    push_local_preview_event(state, &path, target_schema, req_payload);
+                    push_local_preview_event(state, &path, &target_schema, req_payload);
                 }
                 return Vec::new();
             }
@@ -3822,6 +3813,33 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::EventReceived(event) => apply_incoming_event(state, *event),
+        Msg::RequestAnswered { correlation_id, outcome } => {
+            if outcome.kind.correlation_id() != Some(correlation_id.as_str()) {
+                return Vec::new();
+            }
+            // The row represents the newest command. Earlier POSTs are still
+            // draining in order, and must not settle the one waiting behind them.
+            if newer_command_waits(state, &outcome.path) {
+                return apply_incoming_event(state, *outcome);
+            }
+            if let Some(pending) = state.devices.pending.get_mut(&outcome.path) {
+                if pending.correlation_id.as_ref().is_some_and(|id| id != &correlation_id) {
+                    return apply_incoming_event(state, *outcome);
+                }
+                pending.correlation_id = Some(correlation_id);
+            }
+            // The stream may have delivered this event before the POST returned its ID.
+            if state.events.iter().any(|e| e.id == outcome.id) {
+                crate::devices::ui::observe_event(state, &outcome);
+                if is_adapter_error_response(&outcome) || matches!(outcome.kind, EventKind::Rejection { .. }) {
+                    clear_pending_for_path(state, &outcome.path);
+                    rollback_inflight(state, &outcome.path);
+                }
+                Vec::new()
+            } else {
+                apply_incoming_event(state, *outcome)
+            }
+        }
         Msg::ApprovalConfirmed {
             approval_id,
             approved,
@@ -3890,6 +3908,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             }]
         }
         Msg::RequestRefused { path, message } => {
+            if newer_command_waits(state, &path) {
+                return Vec::new();
+            }
             if is_routines_path(&path) {
                 // The hub refused to list or change routines for this token (a guest's):
                 // nothing changed, so no banner; Routines says why it is empty.
@@ -3912,36 +3933,15 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             rollback,
             approval_id,
         } => {
+            if rollback.as_ref().is_some_and(|rb| newer_command_waits(state, &rb.path)) {
+                return Vec::new();
+            }
             if !crate::devices::ui::observe_request_failed(state, rollback.as_ref()) {
                 state.last_error = Some(message);
             }
             if let Some(rb) = rollback {
-                let is_dimmer = rb.schema == "brightness@1";
-                let rb_path = rb.path.clone();
-                let key = (rb.path, rb.schema);
-                state.inflight_rollbacks.remove(&key.0);
-                // A rejected write ends the compare-and-set hold so the restored value sticks.
-                clear_pending_for_path(state, &key.0);
-                // Only restore if the server has not already spoken: a newer real fact must
-                // never be overwritten by an older optimistic value.
-                let superseded = state
-                    .values
-                    .get(&key)
-                    .is_some_and(|current| Some(current) != rb.optimistic.as_ref());
-                if !superseded {
-                    match rb.previous {
-                        Some(prev) => {
-                            state.values.insert(key, prev);
-                        }
-                        None => {
-                            state.values.remove(&key);
-                        }
-                    }
-                }
-                // Every key this request touched was registered in `inflight_rollbacks`, so a
-                // dimmer write restores `switch@1` as well. Nothing reads `drag_origin` here: it
-                // was already consumed at commit and may belong to a newer gesture.
-                let _ = (is_dimmer, rb_path);
+                clear_pending_for_path(state, &rb.path);
+                rollback_inflight(state, &rb.path);
             }
             if let Some(id) = approval_id
                 && let Some(item) = state.approvals.iter_mut().find(|a| a.ask.approval_id == id)
@@ -4025,7 +4025,13 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
         // Adapter management traffic never becomes thing state and never raises the banner.
         effects = apply_management_response(state, &event);
     } else {
-        if matches!(event.kind, EventKind::Rejection { .. }) && is_routines_path(&event.path) {
+        let unrelated = matches!(event.kind, EventKind::Response { .. } | EventKind::Rejection { .. })
+            && (newer_command_waits(state, &event.path)
+                || state.devices.pending.get(&event.path).is_some_and(|pending|
+                    pending.correlation_id.as_deref() != event.kind.correlation_id()));
+        if unrelated {
+            // Only the POST result or an approval identifies our request on this path.
+        } else if matches!(event.kind, EventKind::Rejection { .. }) && is_routines_path(&event.path) {
             // The hub refused to list or change routines for this token (a guest's): nothing
             // changed, so no banner; Routines says why it is empty.
             state.routines_status = Some(ROUTINES_NOT_ALLOWED.to_owned());
@@ -4075,7 +4081,12 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
             && event.schema != "request.rejected@1"
         {
             if fact_confirms_pending(state, &event) {
-                state.inflight_rollbacks.remove(&event.path);
+                if let Some(rollbacks) = state.inflight_rollbacks.get_mut(&event.path) {
+                    rollbacks.retain(|rb| rb.schema != event.schema);
+                    if rollbacks.is_empty() {
+                        state.inflight_rollbacks.remove(&event.path);
+                    }
+                }
                 let key = (event.path.clone(), event.schema.clone());
                 let prev = state.values.insert(key, event.payload.clone());
                 if prev.as_ref() == Some(&event.payload) {
@@ -4087,7 +4098,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
             }
         }
         // A device command's answer is shown on its own row, not in the global banner.
-        if crate::devices::ui::observe_event(state, &event) {
+        if !unrelated && crate::devices::ui::observe_event(state, &event) {
             state.last_error = None;
         }
 
@@ -4105,7 +4116,11 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                     .replace(&human_thing_name(&ask.path), &state.device_name(&ask.path))
             };
             // This app's own change is held: its row says so until someone answers.
-            if asked_by_me && let Some(pending) = state.devices.pending.get_mut(&ask.path) {
+            if asked_by_me && !newer_command_waits(state, &ask.path)
+                && let Some(pending) = state.devices.pending.get_mut(&ask.path)
+                && pending.correlation_id.is_none()
+            {
+                pending.correlation_id = Some(ask.correlation_id.clone());
                 pending.awaiting_approval = true;
             }
             if !state
@@ -4635,6 +4650,10 @@ fn clear_pending_for_path(state: &mut State, path: &str) {
     state.pending_sets.retain(|(pending_path, _), _| pending_path != path);
 }
 
+fn newer_command_waits(state: &State, path: &str) -> bool {
+    state.device_sends.get(path).is_some_and(|queue| !queue.is_empty())
+}
+
 /// Restores the values an in-flight optimistic write put on `path`, unless the server has
 /// already spoken with something newer.
 fn rollback_inflight(state: &mut State, path: &str) {
@@ -4662,8 +4681,8 @@ fn rollback_inflight(state: &mut State, path: &str) {
 
 /// True for a correlated adapter error response (`adapter.error@1` with `ok: false`).
 fn is_adapter_error_response(event: &Event) -> bool {
-    event.schema == "adapter.error@1"
-        && matches!(event.kind, EventKind::Response { .. })
+    matches!(event.kind, EventKind::Response { .. })
+        && (event.schema == "adapter.error@1" || event.payload.get("ok") == Some(&Value::Bool(false)))
         && event.payload.get("ok").and_then(Value::as_bool) != Some(true)
 }
 
@@ -4703,11 +4722,11 @@ fn fact_confirms_pending(state: &mut State, event: &Event) -> bool {
 fn pending_numeric_value(schema: &str, payload: &Value) -> Option<f32> {
     let raw = match schema {
         "brightness@1" => payload.get("level").and_then(Value::as_f64)?,
-        "cover@1" | "blind@1" => payload
+        "cover@1" | "blind@1" | "garage_door@1" => payload
             .get("position")
             .or_else(|| payload.get("target_position"))
             .and_then(Value::as_f64)?,
-        "switch@1" => {
+        "switch@1" | "fan@1" | "outlet@1" => {
             let on = payload.get("on").and_then(Value::as_bool)?;
             return Some(if on { 1.0 } else { 0.0 });
         }
@@ -4757,6 +4776,12 @@ fn send_lock_request(state: &mut State, path: String, locked: bool) -> Vec<Effec
     }
     let payload = json!({ "locked": locked });
     if state.connection.is_connected() {
+        let schema = request_schema(state, &path, &["lock", "lock.command"], "lock@1");
+        let payload = if schema == "lock.command.request@1" {
+            json!({"action": if locked { "lock" } else { "unlock" }})
+        } else {
+            payload
+        };
         let rollback = row_rollback(state, &path, "lock@1");
         let action = if locked {
             crate::devices::command::DeviceAction::Lock
@@ -4767,7 +4792,7 @@ fn send_lock_request(state: &mut State, path: String, locked: bool) -> Vec<Effec
         vec![Effect::SendRequest {
             body: SubmitRequestBody {
                 path,
-                schema: "lock@1".to_owned(),
+                schema,
                 payload,
                 deadline_ms: state.request_deadline(true, DEFAULT_REQUEST_DEADLINE_MS),
                 caused_by: None,
@@ -5512,7 +5537,7 @@ fn routine_spec_from_raw(state: &State, raw: &Value) -> RoutineSpec {
             trigger_predicate_seen = true;
             continue;
         }
-        if let Some(condition) = condition_from_predicate(predicate) {
+        if let Some(condition) = condition_from_predicate(predicate, schema_value, target_value) {
             spec.conditions.push(condition);
         }
     }
@@ -5552,7 +5577,7 @@ fn is_editor_owned_predicate(predicate: &Value, trigger_schema: &str) -> bool {
 }
 
 /// Projects one predicate onto an editable condition, or `None` when it cannot be expressed.
-fn condition_from_predicate(predicate: &Value) -> Option<RoutineCondition> {
+fn condition_from_predicate(predicate: &Value, trigger_schema: &str, target: &str) -> Option<RoutineCondition> {
     let op = str_field(predicate, "op")?;
     match op {
         "time_of_day" => {
@@ -5591,12 +5616,13 @@ fn condition_from_predicate(predicate: &Value) -> Option<RoutineCondition> {
             let (schema, field) = match pointer {
                 "on" => ("switch@1", "on"),
                 "locked" => ("lock@1", "locked"),
-                "open" => ("cover@1", "open"),
+                "open" if trigger_schema == "contact@1" => (trigger_schema, "open"),
+                "state" | "position" if matches!(trigger_schema, "cover@1" | "blind@1") => (trigger_schema, pointer),
                 "level" => ("brightness@1", "level"),
                 _ => return None,
             };
             Some(RoutineCondition::DeviceState {
-                target: String::new(),
+                target: target.to_owned(),
                 schema: schema.to_owned(),
                 field: field.to_owned(),
                 value,
@@ -5765,11 +5791,8 @@ fn describe_emit_action(action: &Value) -> String {
             Some(false) => format!("Unlock {name}"),
             _ => format!("Lock {name}"),
         },
-        "cover@1" => match field("position").and_then(Value::as_f64) {
-            Some(position) if position >= 0.5 => format!("Open {name}"),
-            Some(_) => format!("Close {name}"),
-            None => format!("Move {name}"),
-        },
+        "cover@1" | "blind@1" | "garage_door@1" | "cover.request@1" | "blind.request@1" | "garage_door.request@1" =>
+            payload.and_then(CoverMove::parse).map_or_else(|| format!("Move {name}"), |movement| movement.words(&format!(" {name}"))),
         "notify.send.request@1" => match field("message").and_then(Value::as_str) {
             Some(message) if !message.trim().is_empty() => {
                 format!("Notify \"{}\"", message.trim())
@@ -6304,25 +6327,30 @@ fn synthesise_flow_spec(
     Some(merged)
 }
 
+fn request_schema(state: &State, path: &str, families: &[&str], fallback: &str) -> String {
+    state.things.iter().find(|t| t.primary_path == path).and_then(|thing| {
+        let target = crate::devices::target_for(state, thing);
+        families.iter().find_map(|family| target.pick(family))
+    }).unwrap_or_else(|| fallback.to_owned())
+}
+
+fn fact_schema(request: &str) -> String {
+    request.replace(".request@1", "@1")
+}
+
 /// Resolves the request schema and payload for one cover or blind position.
-fn cover_request_payload(state: &State, path: &str, clamped: f64) -> (&'static str, Value) {
-    let is_blind = state.things.iter().any(|t| {
-        t.primary_path == path
-            && t.schemas_accepted
-                .iter()
-                .any(|s| s == "blind@1" || s == "blind.request@1")
-    });
-    if is_blind {
-        // `blind@1` counts from 0.0 fully closed to 1.0 fully open, like `cover@1`.
-        ("blind@1", json!({ "target_position": clamped }))
+fn cover_request_payload(state: &State, path: &str, clamped: f64) -> (String, Value) {
+    let schema = request_schema(state, path, &["blind", "cover", "garage_door"], "cover@1");
+    let payload = if fact_schema(&schema) == "blind@1" {
+        json!({ "target_position": clamped })
     } else if clamped <= 0.01 {
-        // An action or a position, never both: Shelly and Zigbee covers refuse the pair.
-        ("cover@1", json!({ "action": "close" }))
+        json!({ "action": "close" })
     } else if clamped >= 0.99 {
-        ("cover@1", json!({ "action": "open" }))
+        json!({ "action": "open" })
     } else {
-        ("cover@1", json!({ "position": clamped }))
-    }
+        json!({ "position": clamped })
+    };
+    (schema, payload)
 }
 
 /// Sends one cover or blind position request.
@@ -6336,13 +6364,13 @@ fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Eff
     if !state.connection.is_connected() {
         let label = if clamped <= 0.01 { "closed" } else { "open" };
         state.values.insert(
-            (path.clone(), target_schema.to_owned()),
+            (path.clone(), fact_schema(&target_schema)),
             json!({ "position": clamped, "state": label }),
         );
-        push_local_preview_event(state, &path, target_schema, req_payload);
+        push_local_preview_event(state, &path, &target_schema, req_payload);
         return Vec::new();
     }
-    let set_key = (path.clone(), target_schema.to_owned());
+    let set_key = (path.clone(), fact_schema(&target_schema));
     state.pending_sets.insert(
         set_key,
         PendingSet {
@@ -6353,7 +6381,7 @@ fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Eff
             optimistic: None,
         },
     );
-    let rollback = row_rollback(state, &path, target_schema);
+    let rollback = row_rollback(state, &path, &fact_schema(&target_schema));
     let pct = (clamped * 100.0).round() as u32;
     state
         .devices
@@ -6590,26 +6618,23 @@ pub fn human_event_headline(unit: TempUnit, ev: &Event) -> String {
                 }
             }
         }
-        "cover@1" => {
-            let opening = ev
-                .payload
-                .get("position")
-                .and_then(Value::as_f64)
-                .is_some_and(|p| p >= 0.5);
-            match ev.kind {
-                EventKind::Request { .. } => {
-                    if opening {
-                        format!("{actor} requested open")
-                    } else {
-                        format!("{actor} requested close")
-                    }
-                }
-                _ => {
-                    if opening {
-                        "Opened".to_owned()
-                    } else {
-                        "Closed".to_owned()
-                    }
+        "cover@1" | "blind@1" | "garage_door@1" | "cover.request@1" | "blind.request@1" | "garage_door.request@1" => {
+            if matches!(ev.kind, EventKind::Request { .. }) {
+                let movement = CoverMove::parse(&ev.payload).map_or_else(|| "move".to_owned(), |m| m.words("").to_lowercase());
+                format!("{actor} requested {movement}")
+            } else {
+                match ev.payload.get("state").and_then(Value::as_str) {
+                    Some("open") => "Opened".into(),
+                    Some("closed") => "Closed".into(),
+                    Some("opening") => "Opening".into(),
+                    Some("closing") => "Closing".into(),
+                    Some("stopped") => "Stopped".into(),
+                    _ => match CoverMove::parse(&ev.payload) {
+                        Some(CoverMove::Open) => "Opened".into(),
+                        Some(CoverMove::Close) => "Closed".into(),
+                        Some(CoverMove::Position(pct)) => format!("At {pct}%"),
+                        _ => "Stopped".into(),
+                    },
                 }
             }
         }
@@ -7105,13 +7130,20 @@ mod tests {
         const { assert!(APPROVAL_WAIT_MS >= SAFETY_CONFIRM_BUDGET_MS) };
     }
 
+    fn answered(event: Event) -> Msg {
+        Msg::RequestAnswered {
+            correlation_id: event.kind.correlation_id().unwrap().to_owned(),
+            outcome: Box::new(event),
+        }
+    }
+
     /// Sends a close to the door and answers it with `answer`; returns the row's sentence.
     fn door_row_after(path: &str, answer: Event) -> Option<String> {
         let mut s = connected_with_cover(path);
         s.values.insert((path.to_owned(), "cover@1".to_owned()), json!({ "position": 1.0, "state": "open" }));
         let _ = update(&mut s, Msg::ArmCoverConfirm { path: path.to_owned(), position: 0.0 });
         let _ = update(&mut s, Msg::ConfirmCover { path: path.to_owned(), position: 0.0 });
-        let _ = update(&mut s, Msg::EventReceived(Box::new(answer)));
+        let _ = update(&mut s, answered(answer));
         assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
         s.devices.failures.get(path).cloned()
     }
@@ -7160,7 +7192,7 @@ mod tests {
             correlation_id: "0196a1ee-0000-7000-8000-0000000000c3".to_owned(),
             reason: json!({ "code": "timeout" }),
         };
-        let _ = update(&mut s, Msg::EventReceived(Box::new(late.clone())));
+        let _ = update(&mut s, answered(late.clone()));
         assert_eq!(
             s.devices.failures.get(path).map(String::as_str),
             Some("Main Door may still be moving. Check it before trying again.")
@@ -7438,9 +7470,9 @@ mod tests {
     fn a_cover_is_opened_and_closed_by_its_action_alone_and_moved_by_its_position_alone() {
         let path = "/home/garage/main-door";
         let s = connected_with_cover(path);
-        assert_eq!(cover_request_payload(&s, path, 0.0), ("cover@1", json!({ "action": "close" })));
-        assert_eq!(cover_request_payload(&s, path, 1.0), ("cover@1", json!({ "action": "open" })));
-        assert_eq!(cover_request_payload(&s, path, 0.4), ("cover@1", json!({ "position": 0.4 })));
+        assert_eq!(cover_request_payload(&s, path, 0.0), ("cover@1".to_owned(), json!({ "action": "close" })));
+        assert_eq!(cover_request_payload(&s, path, 1.0), ("cover@1".to_owned(), json!({ "action": "open" })));
+        assert_eq!(cover_request_payload(&s, path, 0.4), ("cover@1".to_owned(), json!({ "position": 0.4 })));
     }
 
     /// `blind@1` counts from 0.0 fully closed to 1.0 fully open, like `cover@1`.
@@ -7451,12 +7483,47 @@ mod tests {
         s.things.last_mut().expect("the blind").schemas_accepted = vec!["blind@1".to_owned()];
         assert_eq!(
             cover_request_payload(&s, path, 0.4),
-            ("blind@1", json!({ "target_position": 0.4 }))
+            ("blind@1".to_owned(), json!({ "target_position": 0.4 }))
         );
         assert_eq!(
             cover_request_payload(&s, path, 1.0),
-            ("blind@1", json!({ "target_position": 1.0 }))
+            ("blind@1".to_owned(), json!({ "target_position": 1.0 }))
         );
+    }
+
+    #[test]
+    fn request_only_devices_keep_their_wire_schema_and_canonical_display() {
+        let path = "/home/room/device";
+        let mut s = connected_with_cover(path);
+        s.things.last_mut().unwrap().schemas_accepted = vec!["blind.request@1".into(), "switch.request@1".into(), "brightness.request@1".into(), "lock.command.request@1".into()];
+        assert_eq!(cover_request_payload(&s, path, 0.4), ("blind.request@1".into(), json!({"target_position":0.4})));
+        let key = (path.to_owned(), "switch@1".to_owned());
+        s.values.insert(key.clone(), json!({"on":false}));
+        let effects = update(&mut s, Msg::SetDimmer { path: path.into(), level: 0.01, commit: true });
+        let [Effect::SendRequest { body, rollback }] = effects.as_slice() else { panic!() };
+        assert_eq!(body.schema, "brightness.request@1");
+        assert_eq!(body.payload, json!({"level":1}));
+        let _ = update(&mut s, Msg::RequestFailed { message: "offline".into(), rollback: rollback.clone(), approval_id: None });
+        assert_eq!(s.values[&key], json!({"on":false}));
+        assert!(s.latest_value(path, "brightness@1").is_none());
+        let effects = send_lock_request(&mut s, path.into(), false);
+        let [Effect::SendRequest { body, .. }] = effects.as_slice() else { panic!() };
+        assert_eq!(body.schema, "lock.command.request@1");
+        assert_eq!(body.payload, json!({"action":"unlock"}));
+    }
+
+    #[test]
+    fn routines_and_timeline_describe_the_requested_movement() {
+        let action = json!({"target_path":"/home/room/shade", "schema":"blind.request@1","payload_override":{"target_position":0.4}});
+        assert_eq!(describe_emit_action(&action), "Move Shade to 40%");
+        let mut event = adapter_error_event("move", "/home/room/shade", "x", "x");
+        event.schema = "cover@1".into();
+        event.kind = EventKind::Request { correlation_id: "c".into(), deadline_ms: 1000 };
+        event.payload = json!({"action":"open"});
+        assert!(human_event_headline(TempUnit::default(), &event).ends_with("requested open"));
+        let predicate = json!({"op":"field_equals","pointer":"open","value":true});
+        assert!(matches!(condition_from_predicate(&predicate, "contact@1", "/home/room/contact"),
+            Some(RoutineCondition::DeviceState { schema, target, .. }) if schema == "contact@1" && target == "/home/room/contact"));
     }
 
     const HUB_REFUSAL: &str = "Your access does not allow that change, or no one approved it. \
@@ -7561,12 +7628,12 @@ mod tests {
         );
         let _ = update(
             &mut s,
-            Msg::EventReceived(Box::new(adapter_error_event(
+            answered(adapter_error_event(
                 "ev-confirm-timeout",
                 path,
                 "confirmation_timeout",
                 "command was accepted but the requested end state was never observed",
-            ))),
+            )),
         );
 
         let row = s.devices.failures.get(path).map(String::as_str);

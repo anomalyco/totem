@@ -94,8 +94,13 @@ pub fn condition_sources(state: &State) -> Vec<ConditionSource> {
             }
             for schema in ["contact@1", "cover@1", "blind@1"] {
                 if has(schema) {
-                    states.push(cond(schema, "open", serde_json::json!(true)));
-                    states.push(cond(schema, "open", serde_json::json!(false)));
+                    if schema == "contact@1" {
+                        states.push(cond(schema, "open", serde_json::json!(true)));
+                        states.push(cond(schema, "open", serde_json::json!(false)));
+                    } else {
+                        states.push(cond(schema, "state", serde_json::json!("open")));
+                        states.push(cond(schema, "state", serde_json::json!("closed")));
+                    }
                     break;
                 }
             }
@@ -138,6 +143,8 @@ pub fn state_chip_label(condition: &RoutineCondition) -> &'static str {
         ("locked", _) => "Unlocked",
         ("open", serde_json::Value::Bool(true)) => "Open",
         ("open", _) => "Closed",
+        ("state", v) if v == "open" => "Open",
+        ("state", v) if v == "closed" => "Closed",
         ("on", serde_json::Value::Bool(true)) => "On",
         ("on", _) => "Off",
         ("occupied", serde_json::Value::Bool(true)) => "Someone home",

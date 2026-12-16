@@ -74,7 +74,7 @@ const READINGS: &[(&str, &str)] = &[
     ("temperature@1", "celsius"),
     ("humidity@1", "percent"),
     ("illuminance@1", "lux"),
-    ("co2@1", "ppm"),
+    ("co2@1", "level"),
     ("battery@1", "level"),
 ];
 

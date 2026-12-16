@@ -1365,14 +1365,14 @@ struct CoverLive {
 
 impl CoverLive {
     fn read(s: &State, path: &str) -> Self {
-        let val = s.latest_value(path, "cover@1");
+        let val = s.latest_value(path, "cover@1").or_else(|| s.latest_value(path, "blind@1"));
         Self {
             state: val
                 .and_then(|v| v.get("state"))
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             obstruction: val
-                .and_then(|v| v.get("obstruction"))
+                .and_then(|v| v.get("obstructed").or_else(|| v.get("obstruction")))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             fault: val
@@ -1542,6 +1542,9 @@ mod tests {
 
     #[test]
     fn obstruction_and_fault_win_over_motion_in_the_status_badge() {
+        let mut s = State::default();
+        s.values.insert(("/home/door".into(), "cover@1".into()), serde_json::json!({"obstructed":true}));
+        assert!(CoverLive::read(&s, "/home/door").obstruction);
         // An obstruction is the most important thing a door can report: it outranks both a
         // fault string and a moving state.
         assert_eq!(

@@ -482,7 +482,7 @@ pub(super) fn slot_control(
                 &value,
                 &format!("{name} target temperature"),
                 128.0_f32.min(slot_w),
-                t.target_c.is_none(),
+                busy || t.target_c.is_none(),
                 device_msg(DeviceMsg::StepThermostat { path: path.to_owned(), which: Setpoint::Target, steps: -1 }),
                 device_msg(DeviceMsg::StepThermostat { path: path.to_owned(), which: Setpoint::Target, steps: 1 }),
             ))
