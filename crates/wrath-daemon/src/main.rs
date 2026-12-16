@@ -1339,14 +1339,15 @@ fn restored_data_dir(config_path: &Path) -> Option<String> {
     config.get("daemon")?.get("data_dir")?.as_str().map(str::to_owned)
 }
 
-/// What to do with a restored folder: it holds the backup's files, and its configuration still
-/// names the data folder of the hub the backup was made on.
+/// Restore recreates the data layout but leaves the saved configuration unchanged.
 fn restore_next_words(config_data_dir: Option<&str>) -> String {
     let names = config_data_dir
-        .map(|dir| format!(" Its wrath.toml still names {dir} as its data folder, so a hub started with it as it is reads that folder, not this one."))
+        .map(|dir| format!(" The restored wrath.toml still names {dir} as its data folder."))
         .unwrap_or_default();
     format!(
-        "this folder holds the backup's files; it is not a hub's data folder yet.{names} Put the files in place as the Restore steps of the Backup and restore guide say, then run wrathd check and start the hub."
+        "use the whole restored folder as the hub's data folder.{names} Follow the Restore steps in \
+         the Backup and restore guide to check the paths in wrath.toml and put it in place. \
+         Run wrathd check before starting the hub."
     )
 }
 

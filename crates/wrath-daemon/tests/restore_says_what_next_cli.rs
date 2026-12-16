@@ -1,9 +1,4 @@
-//! A restore says what the restored folder is and what to do next: its `wrath.toml` still
-//! names the data folder of the hub the backup was made on, so starting a hub with it as it
-//! is does not start the restored home.
-//!
-//! Before, the restore printed only what it wrote, and a hub started on the restored
-//! configuration opened the old data folder or made an empty one.
+//! Restore recreates the data folder and reminds the user to check the saved paths.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -77,6 +72,7 @@ fn a_restore_says_its_configuration_still_names_the_old_data_folder_and_what_to_
         .lines()
         .find_map(|line| line.trim().strip_prefix("data_dir = \"").and_then(|rest| rest.strip_suffix('"')))
         .expect("the restored configuration names a data folder");
+    assert!(words.contains("whole restored folder"), "{words}");
     assert!(words.contains(&format!("still names {data_dir} as its data folder")), "{words}");
     assert!(words.contains("wrathd check"), "{words}");
     assert!(words.contains("Backup and restore"), "names the guide: {words}");

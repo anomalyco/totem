@@ -77,13 +77,21 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
    wrathd backup restore --passphrase-stdin --archive ~/wrath-backups/home-2026-12-03.wrathbak --target-dir ~/wrath-restore
    ```
 
-   The folder then holds `wrath.toml`, `state.db`, `vault.bin`, `rooms.toml` with your rooms
-   and device names, the Apple Home pairing if there was one, and `keys/` with `vault.key`,
-   `access-token`, one `integration-<name>.toml` for each integration you added from the app,
-   and `helpers.json` if you use switches, numbers, counters or timers that live in the hub.
-
    The folder must be empty or not exist yet. If it already has files, `restore` lists them
    and stops without changing anything; add `--replace` to write the backup's files over them.
+
+   The restored folder has the hub's data layout. With the default paths, look for these
+   files if they were in the backup:
+
+   - `wrath.toml`, `state.db`, `vault.bin`, `vault.key` and `access-token` at the top level.
+   - `helpers.json`, `energy.json`, `homekit-pairings.json` and
+     `homekit-controller-pairings.json` at the top level too.
+   - `config/rooms.toml` for rooms and device names, `config/home.toml` for home settings
+     and `config/flows/` for routines, each with its original file name.
+   - `integrations/<id>.toml` for each integration added from the app.
+
+   `keys/` holds a compatibility copy of `vault.key` and any unrecognized keys.
+   You can leave it in place.
 
    A restore either completes or changes nothing. It opens and checks the backup first, then
    builds the restored folder beside the target (with a copy of any files of yours already
@@ -96,37 +104,41 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
    into the same folder removes those, and `wrathd check` lists any it finds beside the hub's
    data folder with how much they hold.
 
-3. The restored folder is not a hub's data folder yet: its `wrath.toml` still names the data
-   folder of the hub the backup was made on, and `restore` ends by saying so. Move your current
-   data folder aside and put the restored files in a fresh one. With the default locations:
+3. Check `~/wrath-restore/wrath.toml` before moving anything. `restore` leaves the paths
+   in this file unchanged. Set `[daemon] data_dir` to the final data folder on this
+   computer. For the example below, run `echo "$HOME/.local/share/wrath"` to see the
+   full path. Check custom paths too, including `[config] root`. Files inside the original
+   data folder keep their relative locations. Files configured outside it go to their
+   default locations inside the restored folder. Update their settings to match.
+   Relative paths in `wrath.toml` resolve from its final location.
+
+4. Move the whole restored folder into place, then put `wrath.toml` where the hub reads
+   it. For the default per-user paths, these commands save the previous data and
+   configuration in `~/.local/share/wrath.before-restore` first. If that folder already
+   exists, choose a new name for `before`.
 
    ```sh
-   mv ~/.local/share/wrath ~/.local/share/wrath.before-restore
-   mkdir -m 700 ~/.local/share/wrath ~/.local/share/wrath/integrations ~/.local/share/wrath/config
-   [ -e ~/wrath-restore/rooms.toml ] && cp ~/wrath-restore/rooms.toml ~/.local/share/wrath/config/
-   cp ~/wrath-restore/state.db ~/wrath-restore/vault.bin ~/wrath-restore/keys/vault.key ~/wrath-restore/keys/access-token ~/.local/share/wrath/
-   for f in ~/wrath-restore/keys/integration-*.toml; do [ -e "$f" ] && cp "$f" ~/.local/share/wrath/integrations/"${f#*/keys/integration-}"; done
-   for f in ~/wrath-restore/keys/helpers.json ~/wrath-restore/keys/homekit-controller-pairings.json; do [ -e "$f" ] && cp "$f" ~/.local/share/wrath/; done
-   [ -e ~/wrath-restore/keys/config-home.toml ] && cp ~/wrath-restore/keys/config-home.toml ~/.local/share/wrath/config/home.toml
-   mkdir -m 700 ~/.local/share/wrath/config/flows
-   for f in ~/wrath-restore/keys/config-flow-*.toml; do [ -e "$f" ] && cp "$f" ~/.local/share/wrath/config/flows/"${f#*/keys/config-flow-}"; done
-   cp ~/wrath-restore/wrath.toml ~/.config/wrath/wrath.toml
+   (
+     set -e
+     test -f "$HOME/wrath-restore/wrath.toml"
+     data="$HOME/.local/share/wrath"
+     config="$HOME/.config/wrath/wrath.toml"
+     before="$data.before-restore"
+     mkdir -p "$HOME/.local/share" "$HOME/.config/wrath"
+     mkdir -m 700 "$before"
+     if [ -e "$data" ]; then mv "$data" "$before/data"; fi
+     if [ -e "$config" ]; then mv "$config" "$before/wrath.toml"; fi
+     mv "$HOME/wrath-restore" "$data"
+     mv "$data/wrath.toml" "$config"
+   )
    ```
 
-   The loop puts each integration you added from the app back in the data folder's
-   `integrations/` folder, as `<name>.toml`. `rooms.toml`, `config-home.toml` (as `home.toml`)
-   and each `config-flow-<name>.toml` (as `flows/<name>.toml`) go in the data folder's
-   `config/` folder, or in the folder set in `[config] root`.
+5. Run `wrathd check --config ~/.config/wrath/wrath.toml`. If it passes, start the hub
+   and check your rooms, integrations and routines in the app. If the backup included
+   `access-token`, the app stays signed in.
 
-   If there is a `homekit-pairings.json`, copy it into the data folder too. On a different
-   computer, check that `data_dir` and the other file names in the restored `wrath.toml` match
-   the new machine.
-
-4. Run `wrathd check`, then start the hub. Your devices, integrations, routines and sign-in are
-   back. The
-   access token is the same as before, so the app stays signed in.
-
-When everything works, delete `~/.local/share/wrath.before-restore` and `~/wrath-restore`.
+Keep `~/.local/share/wrath.before-restore` until you have confirmed everything works
+and saved any files you still need from it, such as earlier backups.
 
 ## Backups from the app or a routine
 
