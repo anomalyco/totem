@@ -604,7 +604,7 @@ async fn large_mdns_packet_over_4kb_is_received_and_parsed_without_truncation() 
 }
 
 #[tokio::test]
-async fn short_srv_refresh_replaces_existing_candidate_deadline() {
+async fn short_srv_refresh_preserves_existing_candidate_deadline() {
     let bus = EventBus::new("discovery-ttl-preserve-test");
     let sup = Supervisor::new(Arc::clone(&bus));
     let mock_listener = MockDiscoveryListener::new("eth0");
@@ -620,40 +620,34 @@ async fn short_srv_refresh_replaces_existing_candidate_deadline() {
 
     sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn wrath_core::Adapter>)
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
-
-    // Initial full announcement with long TTL (3600s).
-    let initial = encode_mdns_response(&MdnsServiceRecord {
-        service_type: "_hue._tcp.local".to_string(),
-        instance_name: "Philips Hue._hue._tcp.local".to_string(),
-        host: Some("hue.local".to_string()),
-        port: Some(443),
-        addresses: vec!["192.168.1.50".to_string()],
-        txt: BTreeMap::new(),
-        ttl_secs: 3600,
-    });
-    mock_listener.push_mdns_bytes(&initial).unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    let first_expiry = adapter.active_candidates()[0].expires_at;
-
-    // Subsequent short-TTL refresh (1s) must replace the previous lease.
-    let short_refresh = encode_mdns_response(&MdnsServiceRecord {
-        service_type: "_hue._tcp.local".to_string(),
-        instance_name: "Philips Hue._hue._tcp.local".to_string(),
-        host: Some("hue.local".to_string()),
-        port: Some(443),
-        addresses: vec!["192.168.1.50".to_string()],
-        txt: BTreeMap::new(),
-        ttl_secs: 1,
-    });
-    mock_listener.push_mdns_bytes(&short_refresh).unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    let after_expiry = adapter.active_candidates()[0].expires_at;
-
-    assert!(
-        after_expiry < first_expiry,
-        "the latest service lease must replace the old expiry"
-    );
+    for ttl_secs in [3600, 1] {
+        let wire = encode_mdns_response(&MdnsServiceRecord {
+            service_type: "_test._tcp.local".to_string(),
+            instance_name: "device._test._tcp.local".to_string(),
+            host: Some("device.local".to_string()),
+            port: Some(443),
+            addresses: vec!["192.0.2.1".to_string()],
+            txt: BTreeMap::new(),
+            ttl_secs,
+        });
+        mock_listener.push_mdns_bytes(&wire).unwrap();
+        // Wait for this specific refresh even when the payload is coalesced.
+        let current = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(found) = adapter
+                    .active_candidates()
+                    .pop()
+                    .filter(|c| c.ttl_secs == ttl_secs)
+                {
+                    break found;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!((current.expires_at - current.first_seen).num_seconds(), 3600);
+    }
 
     sup.shutdown_all();
 }

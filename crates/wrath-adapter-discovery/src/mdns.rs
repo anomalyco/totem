@@ -63,7 +63,7 @@ pub struct MdnsServiceRecord {
     pub addresses: Vec<String>,
     /// Key-value properties decoded from TXT record.
     pub txt: BTreeMap<String, String>,
-    /// Minimum service record TTL in seconds (`0` indicates an RFC 6762 goodbye packet).
+    /// Longest service record TTL in seconds (`0` indicates an RFC 6762 goodbye packet).
     pub ttl_secs: u32,
 }
 
@@ -410,9 +410,13 @@ fn is_ignored_ptr_service(name: &str) -> bool {
         || lower.contains("._sub.")
 }
 
-/// A service snapshot is valid only while all of its contributing records are live.
+/// The browse interval can outlast a short SRV or TXT lease. Keep the
+/// longest service lease unless a goodbye explicitly withdraws it.
 fn combine_ttls(ttls: &[Option<u32>]) -> u32 {
-    ttls.iter().flatten().copied().min().unwrap_or(0)
+    if ttls.contains(&Some(0)) {
+        return 0;
+    }
+    ttls.iter().flatten().copied().max().unwrap_or(0)
 }
 
 fn infer_service_type_from_instance(instance: &str) -> Option<String> {
@@ -802,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn long_ptr_cannot_extend_short_srv_and_txt_leases() {
+    fn long_ptr_keeps_service_live_without_extending_address_leases() {
         let mut buf = Vec::new();
         // Header: response, 5 answers including independent A and AAAA leases.
         buf.extend_from_slice(&0u16.to_be_bytes());
@@ -844,10 +848,8 @@ mod tests {
         assert_eq!(candidate.address_leases["::1"], 7.into());
         let parsed = parse_mdns_packet(&buf).expect("valid mDNS packet");
         assert_eq!(parsed.len(), 1);
-        assert_eq!(
-            parsed[0].ttl_secs, 120,
-            "the service snapshot expires with its SRV and TXT records"
-        );
+        assert_eq!(parsed[0].ttl_secs, 4500);
+        assert_eq!(candidate.ttl_secs, 4500);
     }
 
     #[test]
@@ -895,6 +897,6 @@ mod tests {
     fn goodbye_zero_ttl_overrides_other_non_zero_ttls() {
         assert_eq!(combine_ttls(&[Some(0), Some(4500), Some(120)]), 0);
         assert_eq!(combine_ttls(&[Some(4500), Some(0), Some(120)]), 0);
-        assert_eq!(combine_ttls(&[Some(4500), Some(120), Some(120)]), 120);
+        assert_eq!(combine_ttls(&[Some(4500), Some(120), Some(120)]), 4500);
     }
 }

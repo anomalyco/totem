@@ -308,10 +308,7 @@ impl ActiveState {
             existing.properties = cand.properties;
             existing.ttl_secs = ttl;
             existing.last_seen = now;
-            existing.expires_at = match cand.transport {
-                DiscoveryTransport::Mdns => expires_at,
-                DiscoveryTransport::Ssdp => existing.expires_at.max(expires_at),
-            };
+            existing.expires_at = existing.expires_at.max(expires_at);
             existing.matched_adapters = matched_adapters;
 
             return Ok(material_change.then(|| existing.clone()));
