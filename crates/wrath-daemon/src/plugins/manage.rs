@@ -533,7 +533,7 @@ pub(crate) fn settings(
 ) -> AdminResult<IntegrationSettings> {
     let saved = saved_settings(runtime, installed)?;
     let keys = if digest::grouped(&installed.derived) {
-        digest::keys(&saved.values).collect()
+        digest::keys(&installed.derived, &saved.values).collect()
     } else {
         installed.derived.secret_fields.clone()
     };

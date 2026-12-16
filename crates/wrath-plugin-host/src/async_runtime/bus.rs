@@ -250,10 +250,25 @@ impl<'a> Devices<'a> {
 
     fn refuse(&mut self) -> HostResult {
         if let Some(request) = self.pending.take() {
+            // A device already known to be offline is unreachable. For physical
+            // controls keep the uncertain outcome: the write may have taken effect.
+            let offline = self.mounted.values().any(|device| {
+                device.thing == request.thing_id
+                    && !self.derived.profiles[&device.profile].actuates()
+                    && device
+                        .retained
+                        .get("availability")
+                        .is_some_and(|v| v["status"] == "down")
+            });
+            let payload = if offline {
+                json!({"ok":false,"code":"offline","message":"The device did not answer"})
+            } else {
+                json!({"ok":false,"code":"not_confirmed","message":"No matching state was reported"})
+            };
             let response = Event::response_to(
                 &request,
                 SchemaName::parse(ADAPTER_ERROR_SCHEMA).expect("static schema"),
-                json!({"ok":false,"code":"not_confirmed","message":"No matching state was reported"}),
+                payload,
                 self.ctx.principal().clone(),
                 Origin::Adapter,
             );

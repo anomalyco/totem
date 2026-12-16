@@ -556,11 +556,6 @@ const INSTEON_FIELDS: &[FieldSpec] = &[{
     field
 }];
 
-const WLED_ITEMS: &[FieldSpec] = &[
-    DEVICE_NAME,
-    host("Address", "The controller's address, for example 192.168.1.91."),
-];
-
 const SONOS_ITEMS: &[FieldSpec] = &[
     host("Address", "The speaker's address, for example 192.168.1.90."),
     text(
@@ -569,44 +564,6 @@ const SONOS_ITEMS: &[FieldSpec] = &[
         "Starts with RINCON_. The Sonos app shows it under the speaker's details.",
     )
     .required(),
-];
-
-const MEROSS_ITEMS: &[FieldSpec] = &[
-    DEVICE_NAME,
-    host("Address", "The device's address, for example 192.168.1.102."),
-    select(
-        "family",
-        "Type",
-        "What the device is.",
-        &[
-            ("plug", "Plug"),
-            ("outlet", "Power strip"),
-            ("bulb", "Bulb"),
-            ("garage", "Garage door opener"),
-        ],
-    ),
-    secret("key", "Device key", "The device's key. Saved in the hub's vault.").required(),
-];
-
-const SONOFF_ITEMS: &[FieldSpec] = &[
-    DEVICE_NAME,
-    host("Address", "The device's address, for example 192.168.1.101."),
-    text("device_id", "Device ID", "The device's eWeLink ID.").required(),
-    toggle("dimmer", "Dimmer", "Turn on for a dimmer.", false),
-    secret(
-        "key",
-        "Device key",
-        "Only for a device that encrypts its messages. Saved in the hub's vault.",
-    ),
-];
-
-const LIFX_ITEMS: &[FieldSpec] = &[
-    DEVICE_NAME,
-    host(
-        "Address",
-        "A bulb's address, for example 192.168.1.40. Only needed when a bulb is not found on its own.",
-    )
-    .ip_only(),
 ];
 
 const TUYA_ITEMS: &[FieldSpec] = &[
@@ -650,15 +607,6 @@ const CAMERA_ITEMS: &[FieldSpec] = &[
         "The camera's sign-in, saved in the hub's vault. With a password the hub uses a secure connection.",
     )
     .needs("username"),
-];
-
-const UPS_ITEMS: &[FieldSpec] = &[
-    host(
-        "Address",
-        "The computer running Network UPS Tools, as an IP address like 192.168.1.5.",
-    )
-    .ip_only(),
-    port(3493.0, "It is usually 3493."),
 ];
 
 const APPLETV_ITEMS: &[FieldSpec] = &[
@@ -849,10 +797,7 @@ const HELPERS_FIELDS: &[FieldSpec] = &[group(
     HELPER_SWITCH_ITEMS,
     MAX_DEVICES,
 )];
-const WLED_FIELDS: &[FieldSpec] = device_group!(WLED_ITEMS, "One entry per WLED controller.");
 const SONOS_FIELDS: &[FieldSpec] = device_group!(SONOS_ITEMS, "One entry per speaker.");
-const MEROSS_FIELDS: &[FieldSpec] = device_group!(MEROSS_ITEMS, "One entry per Meross device.");
-const SONOFF_FIELDS: &[FieldSpec] = device_group!(SONOFF_ITEMS, "One entry per Sonoff device in DIY mode.");
 const TUYA_FIELDS: &[FieldSpec] = device_group!(TUYA_ITEMS, "One entry per plug or switch.");
 const BAMBU_FIELDS: &[FieldSpec] = device_group!(
     BAMBU_ITEMS,
@@ -874,25 +819,6 @@ const CAMERA_FIELDS: &[FieldSpec] = &[group(
     CAMERA_ITEMS,
     MAX_DEVICES,
 )];
-const UPS_FIELDS: &[FieldSpec] = &[group(
-    "servers",
-    "UPS servers",
-    "One entry per computer running Network UPS Tools.",
-    UPS_ITEMS,
-    MAX_DEVICES,
-)];
-const LIFX_FIELDS: &[FieldSpec] = &[{
-    let mut field = group(
-        "lights",
-        "Bulbs to ask directly",
-        "Bulbs are found on their own. Add one here only if it is not.",
-        LIFX_ITEMS,
-        MAX_DEVICES,
-    );
-    field.required = false;
-    field
-}];
-
 const UNIFI_FIELDS: &[FieldSpec] = &[
     host("Console address", "The UniFi console's address, for example 192.168.1.1."),
     port(443.0, "It is usually 443."),
@@ -1058,7 +984,6 @@ pub fn spec(id: &str) -> Option<Spec> {
                 | "ble"
                 | "frigate"
                 | "solar"
-                | "ups"
                 | "powercalc"
                 | "room_presence"
                 | "ha_bridge"
@@ -1073,17 +998,12 @@ pub fn spec(id: &str) -> Option<Spec> {
         "weather" | "sun" => (Engine::Generic, LOCATION_FIELDS, &[]),
         "zwave" => (Engine::Generic, ZWAVE_FIELDS, &[]),
         "zigbee" => (Engine::Generic, ZIGBEE_FIELDS, &[]),
-        "lifx" => (Engine::Generic, LIFX_FIELDS, &[]),
         "ble" => (Engine::Generic, &[], &[]),
         "insteon" => (Engine::Generic, INSTEON_FIELDS, &[]),
-        "wled" => (Engine::Generic, WLED_FIELDS, &[]),
         "sonos" => (Engine::Generic, SONOS_FIELDS, &[]),
-        "meross" => (Engine::Generic, MEROSS_FIELDS, &[]),
-        "sonoff" => (Engine::Generic, SONOFF_FIELDS, &[]),
         "tuya" => (Engine::Generic, TUYA_FIELDS, &[]),
         "bambu" => (Engine::Generic, BAMBU_FIELDS, &[]),
         "camera" => (Engine::Generic, CAMERA_FIELDS, &[]),
-        "ups" => (Engine::Generic, UPS_FIELDS, &[]),
         "appletv" => (Engine::Generic, APPLETV_FIELDS, &[]),
         "cast" => (Engine::Generic, CAST_FIELDS, &[]),
         "tv" => (Engine::Generic, TV_FIELDS, &[]),
@@ -1159,8 +1079,6 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "voice" => ("voice", "other", "Talk to the hub through a voice satellite."),
         "zigbee" => ("zigbee", "hubs", "Zigbee devices through Zigbee2MQTT."),
         "sonos" => ("sonos", "media", "Sonos speakers."),
-        "wled" => ("wled", "lights", "Light strips running WLED."),
-        "lifx" => ("lifx", "lights", "LIFX lights on your network. They are found on their own."),
         "appletv" => ("appletv", "media", "Apple TV."),
         "cast" => ("cast", "media", "Google Cast speakers and screens."),
         "unifi" => ("unifi", "security", "UniFi network and camera status."),
@@ -1172,15 +1090,12 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "ev" => ("ev", "energy", "EV chargers."),
         "irrigation" => ("irrigation", "other", "Garden watering with OpenSprinkler."),
         "vacuum" => ("vacuum", "other", "Robot vacuums running Valetudo."),
-        "ups" => ("ups", "energy", "Battery backups through Network UPS Tools."),
         "alarm" => ("alarm", "security", "A home alarm with codes and sirens."),
         "adaptive_lighting" => ("adaptive_lighting", "lights", "Lights that follow the sun through the day."),
         "powercalc" => ("powercalc", "energy", "Estimates of what your devices use."),
         "scheduler" => ("scheduler", "other", "Weekly schedules and bin days."),
         "room_presence" => ("room_presence", "sensors", "Which room people are in, from Bluetooth."),
         "nest" => ("nest", "climate", "Google Nest thermostats and cameras."),
-        "sonoff" => ("sonoff", "lights", "Sonoff switches and plugs on your network."),
-        "meross" => ("meross", "lights", "Meross plugs and switches on your network."),
         "bambu" => ("bambu", "other", "Bambu Lab 3D printers."),
         "hvac" => ("hvac", "climate", "Thermostats, heat pumps and air conditioners."),
         "federation" => ("federation", "hubs", "Other Wrath hubs linked to this one."),
@@ -2018,7 +1933,7 @@ pub fn section_key(id: &str) -> &str {
     }
 }
 
-/// Name of the adapter a device of a per-device integration runs as (`wled-kitchen`).
+/// Name of the adapter a device of a per-device integration runs as (`vacuum-kitchen`).
 pub fn device_adapter_name(id: &str, slug: &str) -> String {
     format!("{}-{slug}", id.replace('_', "-"))
 }
@@ -2036,8 +1951,6 @@ fn shared_adapter_name(id: &str) -> Option<&'static str> {
         "unifi" => "unifi",
         "media" => "media",
         "calendar" => "calendar",
-        "ups" => "ups",
-        "lifx" => "lifx",
         "ble" => "ble",
         _ => return None,
     })
@@ -2052,7 +1965,7 @@ pub fn runs_one_adapter_per_device(id: &str) -> bool {
 fn per_device(id: &str) -> bool {
     matches!(
         id,
-        "wled" | "meross" | "sonoff" | "tuya" | "bambu" | "frigate" | "solar"
+        "tuya" | "bambu" | "frigate" | "solar"
             | "ev" | "irrigation" | "vacuum" | "hvac"
     )
 }
@@ -2193,33 +2106,6 @@ pub fn build_section(
             }
             table.insert("latitude".into(), toml::Value::Float(values.f64("latitude")?));
             table.insert("longitude".into(), toml::Value::Float(values.f64("longitude")?));
-        }
-        "lifx" => {
-            let port = 56700;
-            let lights = values.items("lights");
-            if !lights.is_empty() {
-                let targets: Vec<String> = lights
-                    .iter()
-                    .filter_map(|light| light.get("host").and_then(Value::as_str))
-                    .map(|host| format!("{}:{port}", url_host(host)))
-                    .collect();
-                table.insert("static_targets".into(), strings(targets));
-            }
-            // A named bulb is listed from the start.
-            let entered: Vec<toml::Value> = lights
-                .iter()
-                .filter_map(|light| {
-                    let name = light.get("name")?.as_str()?;
-                    let host = light.get("host")?.as_str()?;
-                    let mut entry = toml::Table::new();
-                    entry.insert("id".into(), toml::Value::String(name.to_string()));
-                    entry.insert("target".into(), toml::Value::String(format!("{}:{port}", url_host(host))));
-                    Some(toml::Value::Table(entry))
-                })
-                .collect();
-            if !entered.is_empty() {
-                table.insert("lights".into(), toml::Value::Array(entered));
-            }
         }
         "ble" => {}
         "insteon" => {
@@ -2369,26 +2255,6 @@ pub fn build_section(
                 put_str(&mut table, "secret_handle", token);
             }
             pin(&mut table);
-        }
-        "ups" => {
-            let servers = values.items("servers");
-            let targets: Vec<String> = servers
-                .iter()
-                .filter_map(|server| {
-                    let host = server.get("host")?.as_str()?;
-                    let port = server.get("port").and_then(Value::as_u64).unwrap_or(3493);
-                    Some(format!("{}:{port}", url_host(host)))
-                })
-                .collect();
-            if targets.is_empty() {
-                return None;
-            }
-            put_str(&mut table, "name", "ups".into());
-            table.insert("targets".into(), strings(targets));
-            table.insert(
-                "allowed_cidrs".into(),
-                strings(pinned_all(item_hosts(&servers), ctx.local_cidrs)),
-            );
         }
         "sonos" | "appletv" | "cast" | "tv" => {
             let devices = values.items("devices");
@@ -2586,25 +2452,7 @@ fn device_entry(
     put("allowed_cidrs", strings(pinned_cidrs(host, ctx.local_cidrs)));
     let base = |scheme: &str| format!("{scheme}://{}", url_host(host));
     match id {
-        "wled" => put("device_base_url", text(base("http"))),
         "vacuum" => put("device_base_url", text(base("http"))),
-        "meross" => {
-            put("host", text(host.to_string()));
-            put("family", text(get("family")?));
-            put("secret_handle", text(secret("key")?));
-        }
-        "sonoff" => {
-            put("host", text(host.to_string()));
-            put("device_id", text(get("device_id")?));
-            put(
-                "dimmer",
-                toml::Value::Boolean(device.get("dimmer").and_then(Value::as_bool).unwrap_or(false)),
-            );
-            if let Some(key) = secret("key") {
-                put("sealed", toml::Value::Boolean(true));
-                put("secret_handle", text(key));
-            }
-        }
         "tuya" => {
             put("host", text(host.to_string()));
             put("device_id", text(get("device_id")?));
@@ -2714,7 +2562,7 @@ pub struct SavedValues {
     pub handles: BTreeMap<String, String>,
 }
 
-/// The device name a per-device adapter name was made from (`wled-kitchen` -> `kitchen`).
+/// The device name a per-device adapter name was made from (`vacuum-kitchen` -> `kitchen`).
 fn device_slug<'a>(id: &str, adapter_name: &'a str) -> &'a str {
     let prefix = format!("{}-", id.replace('_', "-"));
     adapter_name.strip_prefix(prefix.as_str()).unwrap_or(adapter_name)
@@ -2837,15 +2685,6 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             }
         }
     }
-    fn split_target(target: &str) -> (String, Option<u16>) {
-        match target.trim().rsplit_once(':') {
-            Some((host, port)) => (
-                host.trim_matches(['[', ']']).to_string(),
-                port.parse().ok(),
-            ),
-            None => (target.trim().to_string(), None),
-        }
-    }
     let mut secrets: Vec<(String, Option<String>)> = Vec::new();
     let mut items: Vec<Value> = Vec::new();
     let enabled = match id {
@@ -2860,20 +2699,6 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             let section = config.sun.as_ref()?;
             put(values, "latitude", number_value(section.latitude));
             put(values, "longitude", number_value(section.longitude));
-            section.enabled
-        }
-        "lifx" => {
-            let section = config.lifx.as_ref()?;
-            for light in &section.lights {
-                items.push(serde_json::json!({"name": light.id, "host": split_target(&light.target).0}));
-            }
-            // Saved before lights were named: an address alone.
-            for target in &section.static_targets {
-                if !section.lights.iter().any(|light| &light.target == target) {
-                    items.push(serde_json::json!({"host": split_target(target).0}));
-                }
-            }
-            put(values, "lights", Value::Array(std::mem::take(&mut items)));
             section.enabled
         }
         "ble" => config.ble.as_ref()?.enabled,
@@ -3009,15 +2834,6 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             secrets.push(("token".into(), section.secret_handle.clone()));
             section.enabled
         }
-        "ups" => {
-            let section = config.ups.as_ref()?;
-            for target in &section.targets {
-                let (host, port) = split_target(target);
-                items.push(serde_json::json!({"host": host, "port": port.unwrap_or(3493)}));
-            }
-            put(values, "servers", Value::Array(std::mem::take(&mut items)));
-            section.enabled
-        }
         "sonos" => {
             let section = config.sonos.as_ref()?;
             for speaker in &section.speakers {
@@ -3080,19 +2896,6 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
             section.enabled
         }
-        "wled" => {
-            let section = config.wled.as_ref()?;
-            for device in &section.devices {
-                let name = device_slug(id, &device.name).to_string();
-                let mut item = serde_json::json!({"name": name});
-                if let Some(host) = url_host_of(&device.device_base_url) {
-                    item["host"] = Value::from(host);
-                }
-                items.push(item);
-            }
-            put(values, "devices", Value::Array(std::mem::take(&mut items)));
-            section.enabled
-        }
         "vacuum" => {
             let section = config.vacuum.as_ref()?;
             for robot in &section.robots {
@@ -3102,28 +2905,6 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
                     item["host"] = Value::from(host);
                 }
                 items.push(item);
-            }
-            put(values, "devices", Value::Array(std::mem::take(&mut items)));
-            section.enabled
-        }
-        "meross" => {
-            let section = config.meross.as_ref()?;
-            for device in &section.devices {
-                let name = device_slug(id, &device.name).to_string();
-                items.push(serde_json::json!({"name": name, "host": device.host, "family": device.family}));
-                secrets.push((format!("devices.{name}.key"), device.secret_handle.clone()));
-            }
-            put(values, "devices", Value::Array(std::mem::take(&mut items)));
-            section.enabled
-        }
-        "sonoff" => {
-            let section = config.sonoff.as_ref()?;
-            for device in &section.devices {
-                let name = device_slug(id, &device.name).to_string();
-                items.push(serde_json::json!({
-                    "name": name, "host": device.host, "device_id": device.device_id, "dimmer": device.dimmer,
-                }));
-                secrets.push((format!("devices.{name}.key"), device.secret_handle.clone()));
             }
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
             section.enabled
@@ -3470,7 +3251,6 @@ mod tests {
             "weather" | "sun" => json!({"latitude": 52.37, "longitude": 4.9}),
             "zwave" => json!({"host": "192.168.1.30"}),
             "zigbee" => json!({"host": "192.168.1.31", "username": "wrath", "password": "pw"}),
-            "lifx" => json!({"lights": [{"name": "Desk lamp", "host": "192.168.1.40"}]}),
             "ble" => json!({}),
             "insteon" => json!({"serial_port": "/dev/ttyUSB0"}),
             "ha_bridge" => json!({"host": "192.168.1.40", "token": "t"}),
@@ -3480,16 +3260,12 @@ mod tests {
             "hue" | "lutron" => json!({"host": "192.168.1.10"}),
             "homekit_controller" => json!({"host": "192.168.1.60", "port": 5001, "setup_code": "482-91-375"}),
             "homekit" => json!({}),
-            "wled" => json!({"devices": [{"name": "Shelf", "host": "192.168.1.91"}, {"name": "Desk", "host": "192.168.1.92"}]}),
             "sonos" => json!({"devices": [{"host": "192.168.1.90", "speaker_id": "RINCON_000E58000001"}]}),
-            "meross" => json!({"devices": [{"name": "Garage", "host": "192.168.1.102", "family": "garage", "key": "k"}]}),
-            "sonoff" => json!({"devices": [{"name": "Basement", "host": "192.168.1.101", "device_id": "1000abcdef", "key": "k"}]}),
             "tuya" => json!({"devices": [{"name": "Fan", "host": "192.168.1.95", "device_id": "bf0123456789abcdef", "local_key": "0123456789abcdef", "version": "3.3"}]}),
             "bambu" => json!({"devices": [{"name": "X1", "host": "192.168.1.96", "serial": "01S00A000000001", "access_code": "12345678"}]}),
             "camera" => json!({"devices": [
                 {"name": "Porch", "host": "192.168.1.80", "username": "viewer", "password": "pw"},
                 {"name": "Garden", "host": "192.168.1.81", "port": 2020}]}),
-            "ups" => json!({"servers": [{"host": "192.168.1.5"}]}),
             "appletv" => json!({"devices": [{"name": "Living room", "host": "192.168.1.92"}]}),
             "cast" => json!({"devices": [{"name": "Kitchen speaker", "host": "192.168.1.93"}]}),
             "tv" => json!({"devices": [{"name": "Living room", "host": "192.168.1.94", "brand": "bravia", "key": "0000"}]}),
@@ -3576,7 +3352,9 @@ mod tests {
                 (None, None) => panic!("{id} has neither an add path nor a reason"),
             }
         }
-        assert!(forms >= 38, "only {forms} integrations can be added from the app");
+        let dir = tempfile::tempdir().unwrap();
+        forms += crate::plugins::Plugins::new(dir.path(), None).all().len();
+        assert!(forms >= 56, "only {forms} integrations can be added from the app");
         // Cloud sign-ins stay in wrath.toml, with the wording the app shows.
         assert_eq!(spec("nest").unwrap().config_file_reason(), NEEDS_CLOUD_SIGN_IN_MESSAGE);
         assert!(spec("nest").unwrap().needs_cloud_sign_in());
@@ -3741,12 +3519,12 @@ mod tests {
 
         let long = check("helpers", json!({"switches": [{"name": "x".repeat(41)}]})).unwrap_err();
         assert_eq!((long.field.as_str(), long.message.as_str()), ("switches.0.name", "Use a device name of 40 characters or fewer."));
-        let unseen = check("wled", json!({"devices": [{"name": "\u{200b}", "host": "192.168.1.91"}]})).unwrap_err();
+        let unseen = check("vacuum", json!({"devices": [{"name": "\u{200b}", "host": "192.168.1.91"}]})).unwrap_err();
         assert_eq!((unseen.field.as_str(), unseen.message.as_str()), ("devices.0.name", "Give the device a name."));
         let close = check("helpers", json!({"switches": [{"name": "Bob's lamp"}, {"name": "Bob s lamp"}]})).unwrap_err();
         assert_eq!(close.field, "switches.1.name");
         // Any integration takes a name in any language.
-        assert!(check("wled", json!({"devices": [{"name": "客厅", "host": "192.168.1.91"}]})).is_ok());
+        assert!(check("vacuum", json!({"devices": [{"name": "客厅", "host": "192.168.1.91"}]})).is_ok());
     }
 
     #[test]
@@ -3825,21 +3603,21 @@ mod tests {
 
     #[test]
     fn devices_are_named_by_the_person_and_kept_apart() {
-        let dup = check("wled", json!({"devices": [{"name": "Desk", "host": "192.168.1.91"}, {"name": "desk!", "host": "192.168.1.92"}]}));
+        let dup = check("vacuum", json!({"devices": [{"name": "Desk", "host": "192.168.1.91"}, {"name": "desk!", "host": "192.168.1.92"}]}));
         let err = dup.unwrap_err();
         assert_eq!(err.field.as_str(), "devices.1.name");
         assert!(err.message.starts_with(CLOSE_NAME_MESSAGE), "{}", err.message);
-        let outside = check("wled", json!({"devices": [{"name": "Desk", "host": "8.8.8.8"}]})).unwrap_err();
+        let outside = check("vacuum", json!({"devices": [{"name": "Desk", "host": "8.8.8.8"}]})).unwrap_err();
         assert_eq!((outside.code, outside.field.as_str()), ("host_not_local", "devices.0.host"));
-        let unknown = check("wled", json!({"devices": [{"name": "Desk", "host": "192.168.1.91", "owned_prefix": "/x"}]})).unwrap_err();
+        let unknown = check("vacuum", json!({"devices": [{"name": "Desk", "host": "192.168.1.91", "owned_prefix": "/x"}]})).unwrap_err();
         assert_eq!(unknown.field, "devices.0.owned_prefix");
-        assert_eq!(check("wled", json!({"devices": []})).unwrap_err().field, "devices");
+        assert_eq!(check("vacuum", json!({"devices": []})).unwrap_err().field, "devices");
         let many: Vec<Value> = (0..33).map(|n| json!({"name": format!("d{n}"), "host": "192.168.1.91"})).collect();
-        assert_eq!(check("wled", json!({"devices": many})).unwrap_err().field, "devices");
+        assert_eq!(check("vacuum", json!({"devices": many})).unwrap_err().field, "devices");
         let cameras: Vec<Value> = (0..33).map(|n| json!({"name": format!("c{n}"), "host": "192.168.1.80"})).collect();
         assert_eq!(check("camera", json!({"devices": cameras})).unwrap_err().field, "devices");
-        let missing_key = check("meross", json!({"devices": [{"name": "Garage", "host": "192.168.1.102", "family": "garage"}]})).unwrap_err();
-        assert_eq!(missing_key.field, "devices.0.key");
+        let missing_key = check("tuya", json!({"devices": [{"name": "Garage", "host": "192.168.1.102", "device_id": "sample", "version": "3.3"}]})).unwrap_err();
+        assert_eq!(missing_key.field, "devices.0.local_key");
         assert_eq!(slug("  Kitchen  relay #2 "), Some("kitchen-relay-2".to_string()));
         assert!(slug("!!!").is_some_and(|id| id.starts_with("device-")));
         assert_eq!(slug("\u{200b}"), None);
@@ -3925,25 +3703,25 @@ mod tests {
 
     #[test]
     fn a_change_keeps_the_saved_secrets_of_devices_that_stay() {
-        let saved_secrets: BTreeSet<String> = ["devices.garage.key".to_string()].into();
+        let saved_secrets: BTreeSet<String> = ["devices.garage.local_key".to_string()].into();
         let current: BTreeMap<String, Value> =
-            [("devices".to_string(), json!([{"name": "garage", "host": "192.168.1.102", "family": "garage"}]))].into();
+            [("devices".to_string(), json!([{"name": "garage", "host": "192.168.1.102", "device_id": "sample", "version": "3.3"}]))].into();
         let renamed = check_with(
-            "meross",
-            json!({"devices": [{"name": "Garage", "host": "192.168.1.103", "family": "garage"}]}),
+            "tuya",
+            json!({"devices": [{"name": "Garage", "host": "192.168.1.103", "device_id": "sample", "version": "3.3"}]}),
             &current,
             &saved_secrets,
         )
         .unwrap();
         assert!(renamed.secrets.is_empty());
-        assert!(secret_in_use("devices.garage.key", &renamed));
+        assert!(secret_in_use("devices.garage.local_key", &renamed));
         let other = check_with(
-            "meross",
-            json!({"devices": [{"name": "Shed", "host": "192.168.1.104", "family": "plug"}]}),
+            "tuya",
+            json!({"devices": [{"name": "Shed", "host": "192.168.1.104", "device_id": "sample", "version": "3.3"}]}),
             &current,
             &saved_secrets,
         );
-        assert_eq!(other.unwrap_err().field, "devices.0.key", "a new device needs its own key");
+        assert_eq!(other.unwrap_err().field, "devices.0.local_key", "a new device needs its own key");
     }
 
     #[test]
@@ -4001,7 +3779,7 @@ mod tests {
             json!({"id":"press_link_button","title":"Press the link button",
                    "message":"Press the round button on top of the bridge, then select Continue.","physical":true})
         );
-        let group = serde_json::to_value(spec("wled").unwrap().fields[0].form_field()).unwrap();
+        let group = serde_json::to_value(spec("vacuum").unwrap().fields[0].form_field()).unwrap();
         assert_eq!(group["kind"], "group");
         assert_eq!(group["max_items"], 32);
         assert_eq!(group["add_label"], ADD_ANOTHER_LABEL);
@@ -4469,7 +4247,7 @@ mod tests {
     #[test]
     fn every_list_keeps_device_names_exactly_as_typed() {
         let lists = named_lists();
-        for id in ["wled", "camera", "frigate", "helpers", "tuya"] {
+        for id in ["vacuum", "camera", "frigate", "helpers", "tuya"] {
             assert!(lists.iter().any(|(listed, _)| *listed == id), "{id} is not a named list: {lists:?}");
         }
         for (id, group) in lists {

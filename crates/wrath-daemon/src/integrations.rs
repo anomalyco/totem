@@ -288,8 +288,7 @@ fn running_health_named(
 /// Integrations that start one part per device in their list, where every part says on its
 /// first attempt whether its device answered.
 pub const DEVICE_LIST_INTEGRATIONS: &[&str] = &[
-    "camera", "wled", "tuya", "frigate", "solar", "ev", "irrigation", "sonoff",
-    "meross", "bambu", "hvac",
+    "camera", "tuya", "frigate", "solar", "ev", "irrigation", "bambu", "hvac",
 ];
 
 /// How long an integration that reaches a device or a service is given to answer for the first
@@ -302,11 +301,11 @@ pub const DEVICE_LIST_INTEGRATIONS: &[&str] = &[
 /// one attempt of it takes to give up (a request, a connection, a round of polls).
 pub fn first_answer_within(id: &str) -> Option<Duration> {
     let seconds = match id {
-        // A round of UDP polls: a light that is there answers the first one.
-        "lifx" | "ble" => 15,
+        // Time for a Bluetooth scan.
+        "ble" => 15,
         // Local devices asked over HTTP or a short TCP connection.
-        "wled" | "tuya" | "sonoff" | "meross" | "camera" | "tv" | "appletv"
-        | "cast" | "sonos" | "media" | "esphome" | "ups" | "vacuum" | "irrigation" | "ev" | "solar"
+        "tuya" | "camera" | "tv" | "appletv"
+        | "cast" | "sonos" | "media" | "esphome" | "vacuum" | "irrigation" | "ev" | "solar"
         | "hvac" | "bambu" | "frigate" | "hue" | "lutron" | "homekit_controller" | "insteon" => 20,
         // Brokers, bridges and services that take a connection and a first sync.
         "mqtt" | "zigbee" | "zwave" | "matter" | "unifi" | "ha_bridge" | "weather" | "calendar"
@@ -330,7 +329,7 @@ pub fn integration_health(
 }
 
 /// The names given to the devices a report of integration `id` is about: the device a part
-/// kept for it reaches (`wled-cafe-strip` is `cafe-strip`); or, for a part every device shares,
+/// kept for it reaches (`tuya-cafe-strip` is `cafe-strip`); or, for a part every device shares,
 /// its one device, or every device when it reaches none of them.
 fn part_names(
     id: &str,
@@ -474,8 +473,6 @@ pub const INTEGRATION_IDS: &[&str] = &[
     "voice",
     "zigbee",
     "sonos",
-    "wled",
-    "lifx",
     "appletv",
     "cast",
     "unifi",
@@ -487,7 +484,6 @@ pub const INTEGRATION_IDS: &[&str] = &[
     "ev",
     "irrigation",
     "vacuum",
-    "ups",
     "alarm",
     "adaptive_lighting",
     "powercalc",
@@ -495,8 +491,6 @@ pub const INTEGRATION_IDS: &[&str] = &[
     "scheduler",
     "room_presence",
     "nest",
-    "sonoff",
-    "meross",
     "bambu",
     "hvac",
     "federation",
@@ -541,8 +535,6 @@ pub fn display_name(id: &str) -> &str {
         "voice" => "Voice control",
         "zigbee" => "Zigbee",
         "sonos" => "Sonos",
-        "wled" => "WLED",
-        "lifx" => "LIFX",
         "appletv" => "Apple TV",
         "cast" => "Google Cast",
         "unifi" => "UniFi",
@@ -554,7 +546,6 @@ pub fn display_name(id: &str) -> &str {
         "ev" => "EV chargers",
         "irrigation" => "Irrigation",
         "vacuum" => "Robot vacuums",
-        "ups" => "Battery backup (UPS)",
         "alarm" => "Alarm panel",
         "adaptive_lighting" => "Adaptive lighting",
         "powercalc" => "Power estimates",
@@ -562,8 +553,6 @@ pub fn display_name(id: &str) -> &str {
         "scheduler" => "Schedules",
         "room_presence" => "Room presence",
         "nest" => "Google Nest",
-        "sonoff" => "Sonoff",
-        "meross" => "Meross",
         "bambu" => "Bambu Lab printers",
         "hvac" => "Heating and cooling",
         "federation" => "Linked hubs",
@@ -1030,17 +1019,17 @@ mod tests {
             ("hall-plug".to_string(), "Hall plug".to_string()),
         ]);
         let soon = Duration::from_secs(1);
-        let strip = HealthReport::disconnected("wled-cafe-strip", "I/O: Connection refused (os error 61)");
-        let plug = HealthReport::disconnected("wled-hall-plug", "operation timed out");
-        let up = HealthReport::running("wled-hall-plug");
+        let strip = HealthReport::disconnected("tuya-cafe-strip", "I/O: Connection refused (os error 61)");
+        let plug = HealthReport::disconnected("tuya-hall-plug", "operation timed out");
+        let up = HealthReport::running("tuya-hall-plug");
 
-        let (state, message, _) = integration_health_named("wled", &[strip.clone(), up], 2, soon, &names);
+        let (state, message, _) = integration_health_named("tuya", &[strip.clone(), up], 2, soon, &names);
         assert_eq!(state, IntegrationState::Running);
         assert_eq!(
             message.as_deref(),
             Some("Café Strip is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right")
         );
-        let (state, message, _) = integration_health_named("wled", &[strip.clone(), plug], 2, soon, &names);
+        let (state, message, _) = integration_health_named("tuya", &[strip.clone(), plug], 2, soon, &names);
         assert_eq!(state, IntegrationState::Retrying);
         assert_eq!(
             message.as_deref(),
@@ -1048,10 +1037,10 @@ mod tests {
         );
         // A device that answered as something else is named in what it says.
         let otherwise = HealthReport::degraded(
-            "wled-cafe-strip",
+            "tuya-cafe-strip",
             "It answered as a bulb, not a plug or switch: change its type to Bulb in the integration's settings",
         );
-        let (_, message, _) = integration_health_named("wled", &[otherwise], 1, soon, &names);
+        let (_, message, _) = integration_health_named("tuya", &[otherwise], 1, soon, &names);
         assert_eq!(
             message.as_deref(),
             Some("Café Strip answered as a bulb, not a plug or switch: change its type to Bulb in the integration's settings")
@@ -1062,25 +1051,25 @@ mod tests {
         let (_, message, _) = integration_health_named("tv", &[tv], 1, soon, &one);
         assert!(message.as_deref().is_some_and(|m| m.starts_with("Bedroom TV is not answering: check")), "{message:?}");
         // A part every device shares that reaches none of them names them all.
-        let lights = HealthReport::disconnected("lifx", "no device answered");
-        let (_, message, _) = integration_health_named("lifx", &[lights], 1, soon, &names);
+        let lights = HealthReport::disconnected("ble", "no device answered");
+        let (_, message, _) = integration_health_named("ble", &[lights], 1, soon, &names);
         assert!(message.as_deref().is_some_and(|m| m.starts_with("Café Strip and Hall plug are not answering: check")), "{message:?}");
         // A device that never answered within its time is named too.
         let late = Duration::from_secs(60);
-        let (_, message, _) = integration_health_named("wled", &[], 2, late, &names);
+        let (_, message, _) = integration_health_named("tuya", &[], 2, late, &names);
         assert_eq!(
             message.as_deref(),
             Some("Café Strip and Hall plug are not answering: check that they are switched on and connected to the network, and that their addresses in the integration's settings are right")
         );
         // An integration that could not start because its devices did not answer names them.
         assert_eq!(
-            named_failure("wled", "adapter 'wled' did not become ready within 10s", &one),
+            named_failure("tuya", "adapter 'tuya' did not become ready within 10s", &one),
             "Bedroom TV is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right"
         );
-        assert_eq!(named_failure("wled", "401 Unauthorized", &one), "The device refused the saved sign-in");
+        assert_eq!(named_failure("tuya", "401 Unauthorized", &one), "The device refused the saved sign-in");
         // A wrong password is not a device that does not answer.
-        let refused = HealthReport::disconnected("wled-cafe-strip", "401 Unauthorized");
-        let (_, message, _) = integration_health_named("wled", &[refused], 1, soon, &names);
+        let refused = HealthReport::disconnected("tuya-cafe-strip", "401 Unauthorized");
+        let (_, message, _) = integration_health_named("tuya", &[refused], 1, soon, &names);
         assert_eq!(message.as_deref(), Some("The device refused the saved sign-in"));
     }
 
@@ -1197,7 +1186,7 @@ mod tests {
         );
         // A device integration still says the device.
         assert_eq!(
-            named_failure("wled", "timed out", &Default::default()),
+            named_failure("tuya", "timed out", &Default::default()),
             "Could not connect: the device did not answer in time"
         );
     }
@@ -1228,8 +1217,8 @@ mod tests {
         }
         // One of two devices answered and the other never did: says so once the time is up.
         let up = HealthReport::running("a");
-        let within = first_answer_within("wled").expect("wled reaches devices");
-        let (state, message, _) = integration_health("wled", std::slice::from_ref(&up), 2, within);
+        let within = first_answer_within("tuya").expect("tuya reaches devices");
+        let (state, message, _) = integration_health("tuya", std::slice::from_ref(&up), 2, within);
         assert_eq!(state, IntegrationState::Running);
         assert!(message.is_some_and(|m| m.starts_with("1 of 2 devices is not answering")));
     }

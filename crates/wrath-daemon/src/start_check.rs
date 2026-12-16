@@ -20,7 +20,7 @@ use crate::integrations::display_name;
 /// An integration that will not start, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WontStart {
-    /// Its id, for example `wled`.
+    /// Its id, for example `tuya`.
     pub id: String,
     /// What is wrong.
     pub problem: String,
@@ -163,7 +163,6 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
         "hue" | "insteon" | "lutron" => sdk::common_schemas(),
         "hvac" => wrath_adapter_hvac::adapter::hvac_schemas(),
         "irrigation" => wrath_adapter_irrigation::adapter::irrigation_schemas(),
-        "lifx" => wrath_adapter_lifx::schemas::lifx_schemas(),
         "matter" => match config.matter.as_ref().map(|matter| matter.mode) {
             Some(crate::config::MatterMode::Native) => {
                 wrath_adapter_matter::native::native_matter_schemas()
@@ -175,7 +174,6 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
             all.extend(one(wrath_adapter_media::media_status_schema()));
             all
         }
-        "meross" => wrath_adapter_meross::adapter::meross_schemas(),
         "mqtt" => wrath_adapter_mqtt::schemas::all_mqtt_schemas(),
         "nest" => wrath_adapter_nest::adapter::nest_schemas_with_history(history),
         "notify" => {
@@ -196,17 +194,14 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
         "scheduler" => wrath_adapter_scheduler::schemas::all_schemas(),
         "setup" => wrath_adapter_setup::schemas::all_setup_schemas(),
         "solar" => wrath_adapter_solar::adapter::solar_schemas(),
-        "sonoff" => wrath_adapter_sonoff::adapter::sonoff_schemas(),
         "sonos" => ok(wrath_adapter_sonos::sonos_schemas()),
         "sun" => vec![sdk::sun_schema(), wrath_adapter_sun::host::sun_transition_schema()],
         "tuya" => wrath_adapter_tuya::adapter::tuya_schemas(),
         "tv" => ok(wrath_adapter_tv::host_tv_schemas()),
         "unifi" => wrath_adapter_unifi::schemas::unifi_schemas_with_history(history),
-        "ups" => wrath_adapter_ups::schemas::ups_schemas(),
         "vacuum" => wrath_adapter_vacuum::schemas::vacuum_schemas(),
         "voice" => wrath_adapter_voice::schemas::voice_schemas(),
         "weather" => vec![wrath_adapter_weather::host::weather_schema()],
-        "wled" => wrath_adapter_wled::schemas::wled_schemas(),
         "zigbee" => match config.zigbee.as_ref().map(|zigbee| zigbee.mode) {
             Some(crate::config::ZigbeeMode::Native) => {
                 wrath_adapter_zigbee::schemas::zigbee_schemas()
@@ -471,7 +466,7 @@ mod tests {
     fn two_integrations_that_describe_one_message_differently_are_named() {
         let config = DaemonConfig::default();
         // One integration alone never clashes with itself.
-        assert!(definition_clashes(&["wled"], &config).is_empty());
+        assert!(definition_clashes(&["tuya"], &config).is_empty());
         assert!(definition_clashes(&["zigbee"], &config).is_empty());
     }
 

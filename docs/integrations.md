@@ -4,8 +4,8 @@ What each integration connects and how to add it. In the `wrath.toml` examples, 
 like `192.168.1.11` are placeholders for your own network.
 
 Open **Settings > Integrations > Add an integration** and search by name. The hub includes
-the [15 integrations below](#bundled-integrations) and the integrations in the
-[configuration reference](#all-integrations). Of those with a `wrath.toml` section, 39 are
+the [20 integrations below](#bundled-integrations) and the integrations in the
+[configuration reference](#all-integrations). Of those with a `wrath.toml` section, 34 are
 added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 8
 need settings in `wrath.toml`, such as rules or a cloud sign-in (see
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file)).
@@ -23,19 +23,24 @@ the hub's vault first if the form asks for a password, key or token.
 | Choose | Connection | What you need |
 | --- | --- | --- |
 | [August and Yale Access](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | US August access token and API key |
+| [Battery backup (UPS)](#battery-backup-ups) | Home network | Network UPS Tools server address |
 | [CAME Connect](#came-connect) | Cloud | Client ID, client secret, username and password |
 | [Ecobee](#ecobee) | Cloud | Existing developer API key and refresh token |
 | Govee Cloud | Cloud | API key from Govee Home under **Profile > Settings > Apply for API Key** |
 | [Govee LAN](#govee) | Home network | Lights with LAN Control on |
+| [LIFX](#lifx) | Home network | Bulbs or strips on your network |
+| [Meross](#meross) | Home network | Address and local key of each device |
 | Nuki | Home network | Bridge address and token from **Manage Bridge > HTTP API** in the Nuki app |
 | [Rachio](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | API key from **Profile** in the Rachio app |
 | [Ring](#ring) | Cloud | Refresh token and matching hardware ID |
 | [Schlage Encode](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | Allegion access token and API key |
 | [Shelly](#shelly) | Home network | Address of each relay, dimmer or shutter and its password if set |
 | Somfy TaHoma | Home network | Hub address and local API token from Developer Mode |
+| [Sonoff](#sonoff) | Home network | Address, device ID and optional key |
 | [Tesla](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | North American Fleet API client ID and refresh token |
 | [TP-Link Kasa](#tp-link-kasa-and-tapo) | Home network | Bulb, plug or power strip on your network. Its address is optional. |
 | [WiZ](#wiz) | Home network | Lights and plugs on your network |
+| [WLED](#wled) | Home network | Controller address |
 | Yeelight | Home network | Name and address of each bulb or strip |
 
 Nuki and Somfy TaHoma send their tokens unencrypted over your home network. Use them
@@ -44,16 +49,24 @@ the hub keeps its files and uses its form.
 
 ### Moving from the old device settings
 
-The hub reads old `[shelly]`, `[wiz]`, `[govee]` and `[tplink]` tables at startup.
+The hub reads old `[shelly]`, `[wiz]`, `[govee]`, `[tplink]`, `[wled]`, `[lifx]`,
+`[meross]`, `[sonoff]` and `[ups]` tables at startup.
 Review their devices in **Settings > Integrations**. The hub leaves `wrath.toml`
-alone. When you edit that file, use `[integrations.shelly]`, `[integrations.wiz]`,
-`[integrations.govee]` or `[integrations.kasa]`. The new table takes precedence.
+alone. When you edit that file, use `[integrations.<id>]` as shown below.
+The new table takes precedence. Use `kasa` for `tplink`. Use private IPv4 addresses.
+Review routines that use custom paths, zones or segments. Custom network ranges
+and timeouts no longer apply. The hub moves host-bound keys saved through the
+app. For keys named in an old hand-written file, save each one again under
+`/adapters/meross` or `/adapters/sonoff` as `devices.<device-name>.key`,
+using the lowercase name with spaces replaced by hyphens.
 These integrations use the standard device ports and polling intervals.
 When the hub upgrades settings saved from the app, it keeps a copy of the old file
 beside the new one. If both `tplink.toml` and `kasa.toml` exist, review the old
 file and add any missing devices to TP-Link Kasa.
 
-The hub keeps the old channel paths as aliases for named Shelly and Kasa devices.
+For named devices the hub keeps standard channel paths as aliases for Shelly,
+Kasa, Meross and Sonoff, along with WLED strips and segments and configured
+LIFX zones. Check the new paths for power readings and custom device names.
 For commands, use the current device path in the app. For example,
 `/shelly/kitchen-relay/switch/0` becomes `/shelly/kitchen-relay-switch0`.
 
@@ -110,6 +123,75 @@ white temperature and colour according to the model.
 lights = [{ name = "Porch", host = "192.168.1.60" }]
 ```
 
+### WLED
+
+Enter one name and IPv4 address per controller. The hub polls the
+[JSON API](https://kno.wled.ge/interfaces/json-api/) over HTTP on port 80. It
+shows the strip and, when there are several, its segments. You can change power,
+brightness, color and white temperature. The strip uses its main segment for
+color. Live WebSocket updates, presets, effects and palettes are unavailable.
+
+```toml
+[integrations.wled]
+devices = [{ name = "Shelf", host = "192.168.1.91" }]
+```
+
+### LIFX
+
+The hub looks for lights by broadcasting on UDP port 56700. You can also enter
+addresses to ask directly. The hub reads the light's current color and brightness
+before changing either. Individual zones have their own controls.
+
+```toml
+[integrations.lifx]
+lights = [{ name = "Desk", host = "192.168.1.40" }]
+```
+
+### Sonoff
+
+For each LAN or DIY device, enter its IPv4 address and eWeLink device ID.
+Enter a device key for encrypted LAN mode. Leave the key empty only for plain
+DIY mode. In a hand-written file use the same key format as Meross below,
+with `/adapters/sonoff` as the owner. The hub reads switches, dimmers and available power and climate
+readings on port 8081. A switch with multiple outlets lists each separately.
+
+```toml
+[integrations.sonoff]
+devices = [{ name = "Lamp", host = "192.168.1.101", device_id = "1000abcdef", dimmer = true }]
+```
+
+### Meross
+
+Enter the device's name, IPv4 address and local device key. The hub signs
+requests on port 80 and verifies reply signatures. Use a trusted network:
+the signature covers the message ID and timestamp, and the payload travels
+in plain text. Choose the device type if needed.
+For a garage opener, give the number of doors. A door waits for approval and
+the hub checks its position after sending a command.
+
+```toml
+[integrations.meross]
+devices = [{ name = "Garage", host = "192.168.1.102", family = "garage" }]
+"devices.garage.key" = "secret://devices.garage.key"
+```
+
+```sh
+wrathd vault seal-secret --adapter /adapters/meross --name devices.garage.key --kind password --allowed-host 192.168.1.102
+```
+
+### Battery backup (UPS)
+
+Enter the IPv4 address of each Network UPS Tools server. The hub reads the
+list of units and their variables on TCP port 3493 without signing in.
+It reports battery charge, low battery, charging, runtime and power when
+available. It cannot switch the UPS off. The former `ups.status` reading
+is unavailable.
+
+```toml
+[integrations.ups]
+devices = [{ host = "192.168.1.5" }]
+```
+
 ## All integrations
 
 Integrations with a `wrath.toml` section, by category. For the other integrations, see
@@ -124,13 +206,9 @@ checks this table against the hub's own list.
 | --- | --- | --- | --- | --- |
 | [Adaptive lighting](#adaptive-lighting) | `adaptive_lighting` | Lights | Form | Simulated devices |
 | [Insteon](#insteon) | `insteon` | Lights | Form | Real equipment |
-| [LIFX](#lifx) | `lifx` | Lights | Form | Simulated devices |
 | [Lutron Caseta](#lutron-caseta) | `lutron` | Lights | Button press | Real equipment |
-| [Meross](#meross) | `meross` | Lights | Form | Simulated devices |
 | [Philips Hue](#philips-hue) | `hue` | Lights | Button press | Real equipment |
-| [Sonoff](#sonoff) | `sonoff` | Lights | Form | Simulated devices |
 | [Tuya](#tuya) | `tuya` | Lights | Form | Simulated devices |
-| [WLED](#wled) | `wled` | Lights | Form | Simulated devices |
 | [Apple Home](#apple-home) | `homekit` | Bridges and hubs | Form | Simulated devices |
 | [Home Assistant](#home-assistant) | `ha_bridge` | Bridges and hubs | Form | Real equipment |
 | [HomeKit accessories](#homekit-accessories) | `homekit_controller` | Bridges and hubs | Form | Simulated devices |
@@ -141,7 +219,6 @@ checks this table against the hub's own list.
 | [Zigbee](#zigbee) | `zigbee` | Bridges and hubs | Form | Simulated devices |
 | [Google Nest](#google-nest) | `nest` | Climate | Config file | Simulated devices |
 | [Heating and cooling](#heating-and-cooling) | `hvac` | Climate | Form | Simulated devices |
-| [Battery backup (UPS)](#battery-backup-ups) | `ups` | Energy | Form | Simulated devices |
 | [Energy](#energy) | `energy` | Energy | Form | Simulated devices |
 | [EV chargers](#ev-chargers) | `ev` | Energy | Form | Simulated devices |
 | [Power estimates](#power-estimates) | `powercalc` | Energy | Config file | Simulated devices |
@@ -194,7 +271,7 @@ The command finds the integration that uses that name in `wrath.toml` and saves 
 where the hub reads it. Each section below shows the full command for its example. A saved
 value belongs to one reader, written `--adapter /adapters/<reader>`:
 
-- an integration with one entry per device (Tuya, Meross, Sonoff, Solar,
+- an integration with one entry per device (Tuya, Solar,
   EV chargers, Irrigation, Bambu, HVAC, Frigate and Cameras) reads each device's value as that
   device: `/adapters/<the device's name>`;
 - any other integration reads it as itself: `/adapters/<its name setting>`, or the section name
@@ -341,147 +418,6 @@ serial_port = "/dev/ttyUSB0"
 | `ignore_addresses` | `[]` | Skip old modem links without contacting them. For example, `ignore_addresses = ["AA.BB.CC", "112233"]`. |
 | `hide_unresponsive` | `false` | Check devices before listing them. A device that does not answer stays hidden until the next discovery. This can slow startup. |
 | `poll_initial_status` | `true` | Ask every device for its state when the hub starts. |
-
-### WLED
-
-`[wled]`. Connects to LED strips running WLED on your home network. One entry per controller.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **WLED**. It asks
-for each controller's name and address. Select **Add another device** for each one after the
-first. The configuration file below is the alternative.
-
-**You need:** each controller's address.
-
-**Devices that appear:** the strip, with on and off, brightness, color, color temperature,
-effect and preset. A strip with two or more segments also shows each segment as a device of its
-own, named after the strip and the segment's number, with the same controls but the preset.
-
-```toml
-[wled]
-enabled = true
-
-[[wled.devices]]
-name = "shelf-leds"
-device_base_url = "http://192.168.1.91"
-owned_prefix = "/wled/shelf-leds"
-allowed_cidrs = ["192.168.1.91/32"]
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `device_base_url` | none | The controller's address. |
-| `initial_segments` | none | Segment numbers to show from the start. |
-| `websocket` | `true` | Get changes as they happen. `false` reads the strip every `poll_interval_secs`. |
-
-### LIFX
-
-`[lifx]`. Finds and controls LIFX bulbs on your home network, with no cloud account.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **LIFX**. It asks
-for nothing; bulbs are found on their own. You can list bulbs to ask directly, each with a name
-and its address. The configuration file below is the alternative.
-
-**You need:** nothing. The bulbs must be on the same network as the hub.
-
-**Devices that appear:** every LIFX bulb, with on and off, brightness, color and color
-temperature. A bulb you list is there from the moment it is added, under the name you gave it,
-before it answers, so it can be put in a room and used in a routine while it is switched off.
-
-```toml
-[lifx]
-enabled = true
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `static_targets` | none | Bulb addresses to ask directly, like `"192.168.1.40:56700"`, if they are not found on their own. |
-| `lights` | none | Bulbs listed from the start, each `{ id = "desk-lamp", target = "192.168.1.40:56700" }`: shown at `/lifx/<id>` before it answers, and asked directly. |
-| `transition_ms` | built in | How long a change of color or brightness takes. |
-| `discovery_interval_secs` | `30` | How often to look for new bulbs. |
-| `poll_interval_secs` | `15` | How often to read each bulb. |
-
-### Sonoff
-
-`[sonoff]`. Connects to Sonoff switches and plugs in DIY (LAN) mode, with no cloud account. One
-entry per device.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Sonoff**. It asks
-for each device's name, address, device ID, whether it is a dimmer, and its device key. Select
-**Add another device** for each one after the first. The configuration file below is the
-alternative.
-
-**You need:** each device's address and device ID. Devices that encrypt their messages also
-need their device key, saved in the vault.
-
-**Devices that appear:** switches, plugs, dimmers, and power, temperature and humidity
-readings. Each device is listed as a switch, or a dimmer when **Dimmer** is on, from the moment
-it is added, before it answers; its readings follow when it does. A device that answers as
-something else (a dimmer, or a switch with several channels) says so on the integration's
-status line.
-
-```toml
-[sonoff]
-enabled = true
-
-[[sonoff.devices]]
-name = "basement-switch"
-owned_prefix = "/sonoff/basement-switch"
-host = "192.168.1.101"
-device_id = "1000abcdef"
-allowed_cidrs = ["192.168.1.101/32"]
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `host` | none | The device's address. |
-| `device_id` | none | The device's eWeLink ID. |
-| `sealed` | `false` | `true` when the device encrypts its messages. Needs `secret_handle`. |
-| `dimmer` | `false` | `true` for a dimmer. |
-| `secret_handle` | none | The device key from the vault. |
-
-### Meross
-
-`[meross]`. Connects to Meross plugs, power strips, bulbs and garage door openers on your home
-network. One entry per device.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Meross**. It asks
-for each device's name, address, type and device key. Select **Add another device** for each one
-after the first. The configuration file below is the alternative.
-
-**You need:** each device's address and its device key, saved in the vault.
-
-**Devices that appear:** switches and outlets, bulbs with brightness and color, power
-readings, and garage doors (which ask you to confirm before they move). Each device is listed as
-the type you chose from the moment it is added, before it answers; a power strip's other outlets
-follow when it does. A device that answers as another type says so on the integration's status
-line.
-
-```toml
-[meross]
-enabled = true
-
-[[meross.devices]]
-name = "garage"
-owned_prefix = "/meross/garage"
-host = "192.168.1.102"
-family = "garage"
-secret_handle = "secret://meross_garage_key"
-allowed_cidrs = ["192.168.1.102/32"]
-```
-
-Save the device key as the device: the hub reads each Meross key as `/adapters/<the device's
-name>`, here `/adapters/garage`:
-
-```sh
-wrathd vault seal-secret --adapter /adapters/garage --name meross_garage_key --kind password --allowed-host 192.168.1.102
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `host` | none | The device's address. |
-| `family` | detected | Force `"plug"`, `"outlet"`, `"bulb"` or `"garage"`. |
-| `garage_channels` | `1` | How many garage doors the opener controls. |
-| `secret_handle` | none | The device key from the vault. Required. |
 
 ### Tuya
 
@@ -1243,31 +1179,6 @@ model = { kind = "fixed", on_watts = 9.0, standby_watts = 0.4 }
 | `devices.key` | none | A short name for the estimate. |
 | `devices.source_path` | none | The device's full name in the hub. |
 | `devices.model` | none | `kind = "fixed"` with `on_watts` and `standby_watts`, or `kind = "linear"` for dimmers. |
-
-### Battery backup (UPS)
-
-`[ups]`. Reads uninterruptible power supplies through a Network UPS Tools server. It only reads.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Battery backup
-(UPS)**. It asks for each Network UPS Tools server's address and port. Select **Add another
-device** for each one after the first. The configuration file below is the alternative.
-
-**You need:** Network UPS Tools running with your UPS, and its address.
-
-**Devices that appear:** each UPS with its status (on mains or on battery), battery level and
-power.
-
-```toml
-[ups]
-enabled = true
-targets = ["192.168.1.50:3493"]
-allowed_cidrs = ["192.168.1.50/32"]
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `targets` | none | Network UPS Tools servers, as `"address:port"`. |
-| `poll_interval_secs` | built in | How often to read. |
 
 ## Security and cameras
 

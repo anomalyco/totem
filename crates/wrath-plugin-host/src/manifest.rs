@@ -168,6 +168,8 @@ pub enum AuthDecl {
     Digest { user: String, secret: String },
     Bearer { secret: String },
     OAuth2(Box<OAuthDecl>),
+    SignedMd5 { secret: String },
+    EncryptedCbc { secret: String },
 }
 
 /// `[discovery]`.
@@ -358,6 +360,13 @@ pub struct StreamPlan {
     pub path: String,
 }
 
+/// A JSON request and response protected with a vault key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyAuth {
+    SignedMd5,
+    EncryptedCbc,
+}
+
 /// The HTTP rules the broker applies for this plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HttpPlan {
@@ -366,6 +375,7 @@ pub struct HttpPlan {
     /// Added to every call's query; `secret://<field>` values are injected by the broker.
     pub query: BTreeMap<String, String>,
     pub auth: Option<HttpAuth>,
+    pub body_auth: Option<(BodyAuth, String)>,
     pub oauth: Option<OAuthPlan>,
     pub cleartext: bool,
     /// Optional host-owned SSE or WebSocket push stream.
@@ -829,6 +839,10 @@ impl PluginManifest {
                     &fields,
                     script_tls.unwrap_or(false),
                 )?;
+                if http.body_auth.is_some() && (script_tls.is_none() || section.base_url.is_some())
+                {
+                    return problem("JSON body authentication requires a LAN HTTP script");
+                }
                 (transport, None, cidrs, http)
             }
         };
@@ -839,7 +853,11 @@ impl PluginManifest {
         // Every secret field is sent somewhere.
         for secret in &secret_fields {
             let named = |value: &String| secrets_named(value).iter().any(|s| s == secret);
-            let used = http.oauth.as_ref().is_some_and(|o| o.uses_secret(secret))
+            let used = http
+                .body_auth
+                .as_ref()
+                .is_some_and(|(_, key)| key == secret)
+                || http.oauth.as_ref().is_some_and(|o| o.uses_secret(secret))
                 || http.headers.values().any(named)
                 || http.query.values().any(named)
                 || http
@@ -1235,7 +1253,16 @@ fn http_transport(
         Ok(user.to_string())
     };
     let mut oauth = None;
+    let mut body_auth = None;
     let auth = match &section.auth {
+        Some(AuthDecl::SignedMd5 { secret }) => {
+            body_auth = Some((BodyAuth::SignedMd5, checked_secret(secret)?));
+            None
+        }
+        Some(AuthDecl::EncryptedCbc { secret }) => {
+            body_auth = Some((BodyAuth::EncryptedCbc, checked_secret(secret)?));
+            None
+        }
         None => None,
         Some(AuthDecl::OAuth2(decl)) => {
             if section.base_url.is_none() {
@@ -1304,6 +1331,7 @@ fn http_transport(
         headers: section.headers.clone(),
         query: section.query.clone(),
         auth: auth.clone(),
+        body_auth: body_auth.clone(),
         oauth: oauth.clone(),
         cleartext,
         stream: stream.clone(),

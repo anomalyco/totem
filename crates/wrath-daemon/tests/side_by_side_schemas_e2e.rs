@@ -206,7 +206,14 @@ struct Hub {
 impl Hub {
     async fn start() -> Self {
         let dir = TempDir::new();
-        let daemon = DaemonRuntime::start(config(&dir.0)).await.expect("hub starts");
+        let daemon = DaemonRuntime::start_with_options(config(&dir.0), wrath_daemon::runtime::DaemonOptions {
+            plugin_network: Some(wrath_daemon::plugins::PluginNetwork {
+                lan_ranges: vec!["127.0.0.0/8".into()],
+                bind: std::net::Ipv4Addr::LOCALHOST,
+                broadcast: std::net::Ipv4Addr::LOCALHOST,
+            }),
+            ..Default::default()
+        }).await.expect("hub starts");
         let (listener, heard) = Listener::new();
         daemon.start_adapter(listener).expect("listener starts");
         Self {

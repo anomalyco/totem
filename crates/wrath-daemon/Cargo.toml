@@ -79,8 +79,6 @@ wrath-adapter-camera = { path = "../wrath-adapter-camera" }
 wrath-adapter-voice = { path = "../wrath-adapter-voice" }
 wrath-adapter-zigbee = { path = "../wrath-adapter-zigbee" }
 wrath-adapter-sonos = { path = "../wrath-adapter-sonos" }
-wrath-adapter-wled = { path = "../wrath-adapter-wled" }
-wrath-adapter-lifx = { path = "../wrath-adapter-lifx" }
 wrath-adapter-appletv = { path = "../wrath-adapter-appletv" }
 wrath-adapter-cast = { path = "../wrath-adapter-cast" }
 wrath-adapter-unifi = { path = "../wrath-adapter-unifi" }
@@ -92,7 +90,6 @@ wrath-adapter-solar = { path = "../wrath-adapter-solar" }
 wrath-adapter-ev = { path = "../wrath-adapter-ev" }
 wrath-adapter-irrigation = { path = "../wrath-adapter-irrigation" }
 wrath-adapter-vacuum = { path = "../wrath-adapter-vacuum" }
-wrath-adapter-ups = { path = "../wrath-adapter-ups" }
 wrath-adapter-alarm = { path = "../wrath-adapter-alarm" }
 wrath-adapter-adaptive-lighting = { path = "../wrath-adapter-adaptive-lighting" }
 wrath-adapter-powercalc = { path = "../wrath-adapter-powercalc" }
@@ -100,8 +97,6 @@ wrath-adapter-health = { path = "../wrath-adapter-health" }
 wrath-adapter-scheduler = { path = "../wrath-adapter-scheduler" }
 wrath-adapter-room-presence = { path = "../wrath-adapter-room-presence" }
 wrath-adapter-nest = { path = "../wrath-adapter-nest" }
-wrath-adapter-sonoff = { path = "../wrath-adapter-sonoff" }
-wrath-adapter-meross = { path = "../wrath-adapter-meross" }
 wrath-adapter-bambu = { path = "../wrath-adapter-bambu" }
 wrath-adapter-hvac = { path = "../wrath-adapter-hvac" }
 wrath-plugin-host = { path = "../wrath-plugin-host" }

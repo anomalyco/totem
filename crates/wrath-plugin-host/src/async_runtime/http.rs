@@ -1,6 +1,8 @@
 //! The script chooses a relative resource. Rust fixes the origin, credentials,
 //! redirect policy, body limit and timeout before contacting it.
 
+mod envelope;
+
 use super::{bytes, error, text, tls_pin, V};
 use crate::manifest::Transport;
 use crate::{KvStore, ScriptPackage};
@@ -197,11 +199,12 @@ pub(super) async fn fetch(
     kv: &mut KvStore,
     args: &[V],
 ) -> HostResult {
-    let req = request(
+    let mut req = request(
         script,
         args.first().ok_or_else(|| error("expected request"))?,
     )?;
-    let response = if let Some(tls) = script
+    let auth = envelope::seal(script, broker, &mut req)?;
+    let mut response = if let Some(tls) = script
         .tls
         .as_ref()
         .filter(|t| t.tofu || t.spki_sha256.is_some())
@@ -215,6 +218,9 @@ pub(super) async fn fetch(
             .await
             .map_err(|_| error("HTTP request failed"))?
     };
+    if let Some(auth) = auth {
+        response.body = auth.open(&response.body)?;
+    }
     Ok(V::object([
         ("status", V::Number(response.status.into())),
         (

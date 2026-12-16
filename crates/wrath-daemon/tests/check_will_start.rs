@@ -69,9 +69,9 @@ const NOTIFY: &str = "[notify]\nenabled = true\ndefault_channel = \"phones\"\nal
                       [[notify.channels]]\nname = \"phones\"\nkind = \"ntfy\"\nurl = \"http://192.168.1.25\"\n\
                       topic = \"home-alerts\"\nsecret_handle = \"secret://ntfy_token\"\n";
 
-const MEROSS: &str = "[meross]\nenabled = true\n\n[[meross.devices]]\nname = \"garage\"\n\
-                      owned_prefix = \"/meross/garage\"\nhost = \"192.168.1.102\"\nfamily = \"garage\"\n\
-                      secret_handle = \"secret://meross_garage_key\"\nallowed_cidrs = [\"192.168.1.102/32\"]\n";
+const TUYA: &str = "[tuya]\nenabled = true\n\n[[tuya.devices]]\nname = \"garage\"\n\
+                      owned_prefix = \"/tuya/garage\"\nhost = \"192.168.1.102\"\ndevice_id = \"sample\"\ndp_map = '{\"bindings\":[{\"dp\":1,\"surface\":\"switch\"}]}'\n\
+                      secret_handle = \"secret://tuya_garage_key\"\nallowed_cidrs = [\"192.168.1.102/32\"]\n";
 
 #[test]
 fn a_saved_secret_with_the_vault_off_will_not_start() {
@@ -102,15 +102,15 @@ fn an_address_outside_the_home_network_will_not_start() {
 #[test]
 fn a_secret_missing_from_the_vault_names_the_command_that_saves_it() {
     let home = Home::new("missing");
-    let config = home.config(true, MEROSS);
+    let config = home.config(true, TUYA);
     // Make the vault exist, with the key saved under the integration instead of the device,
     // as the docs used to say (wrathd vault seal-secret now refuses that owner).
     let variable = format!("CHECK_KEY_{}", uuid::Uuid::now_v7().simple());
     std::env::set_var(&variable, "a-device-key");
     wrath_daemon::vault_cli::seal_secret(
         &config,
-        "/adapters/meross",
-        "meross_garage_key",
+        "/adapters/tuya",
+        "tuya_garage_key",
         "password",
         &["192.168.1.102".to_string()],
         Some(&variable),
@@ -120,9 +120,9 @@ fn a_secret_missing_from_the_vault_names_the_command_that_saves_it() {
     let said = text(&out);
     assert_eq!(out.status.code(), Some(2), "{said}");
     assert!(said.contains("Integrations that will not start (1)"), "{said}");
-    assert!(said.contains("saved for /adapters/meross, but the hub reads it as /adapters/garage"), "{said}");
+    assert!(said.contains("saved for /adapters/tuya, but the hub reads it as /adapters/garage"), "{said}");
     assert!(
-        said.contains("wrathd vault seal-secret --adapter /adapters/garage --name meross_garage_key"),
+        said.contains("wrathd vault seal-secret --adapter /adapters/garage --name tuya_garage_key"),
         "{said}"
     );
 
@@ -130,7 +130,7 @@ fn a_secret_missing_from_the_vault_names_the_command_that_saves_it() {
     let sealed = home.wrathd(
         &config,
         &[
-            "vault", "seal-secret", "--adapter", "/adapters/garage", "--name", "meross_garage_key",
+            "vault", "seal-secret", "--adapter", "/adapters/garage", "--name", "tuya_garage_key",
             "--kind", "password", "--allowed-host", "192.168.1.102", "--value-env", "CHECK_KEY",
         ],
         &[("CHECK_KEY", "a-device-key")],
@@ -152,8 +152,12 @@ fn two_integrations_that_describe_one_reading_differently_are_named() {
     let config = home.config(false, body);
     let loaded = DaemonConfig::load(&config).expect("valid");
     let color = |id: &str| {
-        integration_definitions(id, &loaded)
-            .expect("known")
+        integration_definitions(id, &loaded).unwrap_or_else(|| {
+            let plugins = wrath_daemon::plugins::Plugins::new(&home.dir, None);
+            let plugin = plugins.get(id).expect("known plugin");
+            plugin.derived.emitted_schemas().iter()
+                .filter_map(|name| wrath_daemon::plugins::schemas::descriptor(name.family())).collect()
+        })
             .into_iter()
             .find(|schema| schema.name.to_string() == "color@1")
     };

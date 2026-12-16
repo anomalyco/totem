@@ -27,7 +27,7 @@
 //!     sections and boots with them.
 //! 12. `side_by_side_readonly` refuses every write-capable newer section
 //!     (`config`, `backup`, `helpers`, `media`, `camera`, `voice`,
-//!     `zigbee`, `sonos`, `wled`, `lifx`),
+//!     `zigbee`, `sonos`),
 //!     each document otherwise valid under the `standard` profile.
 //! 13. Configuration hygiene for the newer secret fields: a literal
 //!     `backup.passphrase` or `camera.cameras[].password` is rejected before
@@ -2845,25 +2845,6 @@ host = "192.168.0.70"
 "#,
     ),
     (
-        "wled",
-        r#"[wled]
-enabled = true
-
-[[wled.devices]]
-name = "e2e-strip"
-device_base_url = "http://192.168.0.72"
-owned_prefix = "/wled/e2e-strip"
-allowed_cidrs = ["192.168.0.0/16"]
-"#,
-    ),
-    (
-        "lifx",
-        r#"[lifx]
-enabled = true
-allowed_cidrs = ["192.168.0.0/16"]
-"#,
-    ),
-    (
         "nest",
         r#"[vault]
 enabled = true
@@ -2876,45 +2857,6 @@ name = "e2e-nest"
 owned_prefix = "/nest/e2e"
 project_id = "e2e-project"
 secret_handle = "secret://e2e-nest"
-"#,
-    ),
-    (
-        "sonoff",
-        r#"[vault]
-enabled = true
-path = "/var/lib/wrath-e2e-readonly/vault.bin"
-passphrase = "${WRATH_VAULT_KEY}"
-
-[sonoff]
-enabled = true
-
-[[sonoff.devices]]
-name = "e2e-sonoff"
-owned_prefix = "/sonoff/e2e"
-host = "192.168.0.95"
-device_id = "1000abc"
-sealed = true
-secret_handle = "secret://e2e-sonoff"
-allowed_cidrs = ["192.168.0.0/16"]
-"#,
-    ),
-    (
-        "meross",
-        r#"[vault]
-enabled = true
-path = "/var/lib/wrath-e2e-readonly/vault.bin"
-passphrase = "${WRATH_VAULT_KEY}"
-
-[meross]
-enabled = true
-
-[[meross.devices]]
-name = "e2e-meross"
-owned_prefix = "/meross/e2e"
-host = "192.168.0.96"
-garage_channels = 1
-secret_handle = "secret://e2e-meross"
-allowed_cidrs = ["192.168.0.0/16"]
 "#,
     ),
     (

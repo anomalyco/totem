@@ -21,11 +21,6 @@ use regex::Regex;
 /// Mentions that are not paths in this repository, each with the reason.
 const NOT_REPO_PATHS: &[(&str, &str, &str)] = &[
     (
-        "crates/wrath-adapter-ups/src/nut.rs",
-        "docs/net-protocol.txt",
-        "a file in the upstream NUT repository, linked on the next line",
-    ),
-    (
         "crates/wrath-cli/tests/adapter_new.rs",
         "demo/README.md",
         "the README `wrath dev adapter new` writes into a temporary folder",

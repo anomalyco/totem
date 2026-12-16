@@ -26,7 +26,6 @@
 //!   `frigate.sources[].secret_handle`, `solar.devices[].secret_handle`,
 //!   `ev.chargers[].secret_handle`,
 //!   `irrigation.controllers[].secret_handle`, `nest.secret_handle`,
-//!   `sonoff.devices[].secret_handle`, `meross.devices[].secret_handle`,
 //!   `alarm.users[].pin_secret_handle`,
 //!   `bambu.printers[].access_code_handle` and
 //!   `hvac.controllers[].secret_handle`
@@ -317,7 +316,7 @@ pub enum LogFormat {
 /// `frigate`, `solar` and `ups` are read-only in the same sense: none of the three
 /// accepts a Request schema or exposes an actuator. Frigate publishes motion, detection
 /// and doorbell facts and credential-free snapshot metadata; solar publishes meter and
-/// inverter readings; UPS publishes unit status, battery and power. A mirror that reads
+/// inverter readings; UPS publishes battery and power. A mirror that reads
 /// them writes nothing to the house.
 ///
 /// `powercalc`, `health` and `room_presence` are observers too. PowerCalc only derives
@@ -855,10 +854,6 @@ pub struct DaemonConfig {
     pub zigbee: Option<ZigbeeSection>,
     /// Optional Sonos UPnP/SOAP Adapter section.
     pub sonos: Option<SonosSection>,
-    /// Optional WLED Adapter section.
-    pub wled: Option<WledSection>,
-    /// Optional LIFX LAN UDP Adapter section.
-    pub lifx: Option<LifxSection>,
     /// Optional Apple TV / AirPlay 2 Adapter section.
     pub appletv: Option<AppleTvSection>,
     /// Optional Google Cast (CastV2) Adapter section.
@@ -881,8 +876,6 @@ pub struct DaemonConfig {
     pub irrigation: Option<IrrigationSection>,
     /// Optional Valetudo robot vacuum Adapter section.
     pub vacuum: Option<VacuumSection>,
-    /// Optional read-only Network UPS Tools Adapter section.
-    pub ups: Option<UpsSection>,
     /// Optional security and alarm panel Adapter section.
     pub alarm: Option<AlarmSection>,
     /// Optional Circadian Adaptive Lighting Adapter section.
@@ -897,10 +890,6 @@ pub struct DaemonConfig {
     pub room_presence: Option<RoomPresenceSection>,
     /// Optional Google Nest SDM OAuth Adapter section.
     pub nest: Option<NestSection>,
-    /// Optional Sonoff LAN / eWeLink DIY Adapter section.
-    pub sonoff: Option<SonoffSection>,
-    /// Optional Meross LAN Adapter section.
-    pub meross: Option<MerossSection>,
     /// Optional Bambu Lab LAN-mode printer Adapter section.
     pub bambu: Option<BambuSection>,
     /// Optional local HVAC and thermal-comfort Adapter section.
@@ -1089,7 +1078,7 @@ impl DaemonConfig {
         refuse_newer_file(&value, raw)?;
         reject_plaintext_secrets(&value)?;
         expand_value(&mut value, &lookup)?;
-        crate::plugins::legacy::translate(&mut value);
+        crate::plugins::legacy::translate(&mut value)?;
         let named = NamedFiles::read(&value);
         let mut config: Self = value.try_into()?;
         config.place_unnamed_files(&named);
@@ -1947,14 +1936,6 @@ max_active_candidates = 128
             validate_sonos_section(section, &mut adapter_names)?;
         }
 
-        if let Some(section) = &self.wled {
-            validate_wled_section(section, &mut adapter_names)?;
-        }
-
-        if let Some(section) = &self.lifx {
-            validate_lifx_section(section, &mut adapter_names)?;
-        }
-
         if let Some(section) = &self.appletv {
             validate_appletv_section(section, &mut adapter_names)?;
         }
@@ -1999,10 +1980,6 @@ max_active_candidates = 128
             validate_vacuum_section(section, &mut adapter_names)?;
         }
 
-        if let Some(section) = &self.ups {
-            validate_ups_section(section, &mut adapter_names)?;
-        }
-
         if let Some(section) = &self.alarm {
             validate_alarm_section(section, &mut adapter_names)?;
         }
@@ -2029,14 +2006,6 @@ max_active_candidates = 128
 
         if let Some(section) = &self.nest {
             validate_nest_section(section, &mut adapter_names)?;
-        }
-
-        if let Some(section) = &self.sonoff {
-            validate_sonoff_section(section, &mut adapter_names)?;
-        }
-
-        if let Some(section) = &self.meross {
-            validate_meross_section(section, &mut adapter_names)?;
         }
 
         if let Some(section) = &self.bambu {
@@ -2177,24 +2146,6 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
     if let Some(section) = config.nest.as_ref().filter(|section| section.enabled) {
         if secret_handle_of(Some(&section.secret_handle)).is_some() {
             declared.push("nest.secret_handle");
-        }
-    }
-    if let Some(section) = config.sonoff.as_ref().filter(|section| section.enabled) {
-        if section
-            .devices
-            .iter()
-            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
-        {
-            declared.push("sonoff.devices[].secret_handle");
-        }
-    }
-    if let Some(section) = config.meross.as_ref().filter(|section| section.enabled) {
-        if section
-            .devices
-            .iter()
-            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
-        {
-            declared.push("meross.devices[].secret_handle");
         }
     }
     if let Some(section) = config.alarm.as_ref().filter(|section| section.enabled) {
@@ -3165,7 +3116,7 @@ fn validate_media_section(
 /// Every one of these Adapters reaches a device on the house network only, so a
 /// configuration that names no CIDR, or one that is not strictly local, is
 /// refused rather than silently given a wider egress than the operator asked for.
-fn require_strictly_local_cidrs(field: &str, cidrs: &[String]) -> Result<(), ConfigError> {
+pub(crate) fn require_strictly_local_cidrs(field: &str, cidrs: &[String]) -> Result<(), ConfigError> {
     if cidrs.is_empty() {
         return Err(ConfigError::Validation(format!(
             "{field} must not be empty: this Adapter is only reachable on a strictly local network"
@@ -3177,24 +3128,6 @@ fn require_strictly_local_cidrs(field: &str, cidrs: &[String]) -> Result<(), Con
                 "{field} entry '{cidr}' is not a strictly local CIDR"
             )));
         }
-    }
-    Ok(())
-}
-
-/// Requires a `host:port` socket address whose IP is strictly local.
-fn require_local_socket_addr(value: &str, field: &str) -> Result<(), ConfigError> {
-    let addr: SocketAddr = value.trim().parse().map_err(|err| {
-        ConfigError::Validation(format!("{field} must be a host:port socket address: {err}"))
-    })?;
-    let cidr = if addr.ip().is_ipv4() {
-        format!("{}/32", addr.ip())
-    } else {
-        format!("{}/128", addr.ip())
-    };
-    if !is_strictly_local_cidr(&cidr) {
-        return Err(ConfigError::Validation(format!(
-            "{field} must be a strictly local address"
-        )));
     }
     Ok(())
 }
@@ -3386,107 +3319,6 @@ fn validate_sonos_section(
         wrath_adapter_sonos::validate_port(speaker.port)
             .map_err(|err| ConfigError::Validation(format!("{field}.port is not usable: {err}")))?;
     }
-    Ok(())
-}
-
-fn validate_wled_section(
-    section: &WledSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    let mut prefixes: HashSet<String> = HashSet::new();
-    for (index, device) in section.devices.iter().enumerate() {
-        let field = format!("wled.devices[{index}]");
-        require_url_hygiene(
-            Some(device.device_base_url.as_str()),
-            &format!("{field}.device_base_url"),
-        )?;
-        if !section.enabled {
-            continue;
-        }
-        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
-        require_endpoint_url(&device.device_base_url, &format!("{field}.device_base_url"))?;
-        require_owned_prefix_outside_reserved(
-            &device.owned_prefix,
-            &format!("{field}.owned_prefix"),
-        )?;
-        require_wrath_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
-        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.owned_prefix duplicates another WLED device prefix"
-            )));
-        }
-        if device.poll_interval_secs == 0
-            || device.request_timeout_secs == 0
-            || device.connect_timeout_secs == 0
-        {
-            return Err(ConfigError::Validation(format!(
-                "{field} poll_interval_secs, request_timeout_secs and connect_timeout_secs must all be greater than zero"
-            )));
-        }
-        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &device.allowed_cidrs)?;
-        for segment in &device.initial_segments {
-            if *segment > wrath_adapter_wled::MAX_SEGMENT_INDEX {
-                return Err(ConfigError::Validation(format!(
-                    "{field}.initial_segments entry {segment} exceeds the maximum segment index"
-                )));
-            }
-        }
-    }
-    if section.enabled && section.devices.is_empty() {
-        return Err(ConfigError::Validation(
-            "wled.devices must not be empty when the WLED Adapter is enabled".to_string(),
-        ));
-    }
-    if section.devices.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "wled.devices must declare at most {MAX_DECLARED_DEVICES} devices"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_lifx_section(
-    section: &LifxSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    if !section.enabled {
-        return Ok(());
-    }
-    require_adapter_name(&section.name, "lifx.name", adapter_names)?;
-    require_owned_prefix_outside_reserved(&section.owned_prefix, "lifx.owned_prefix")?;
-    require_wrath_path(&section.owned_prefix, "lifx.owned_prefix")?;
-    for (field, value) in [
-        ("lifx.bind_addr", section.bind_addr.as_str()),
-        ("lifx.broadcast_addr", section.broadcast_addr.as_str()),
-    ] {
-        value.trim().parse::<SocketAddr>().map_err(|err| {
-            ConfigError::Validation(format!("{field} must be a host:port socket address: {err}"))
-        })?;
-    }
-    for target in &section.static_targets {
-        require_local_socket_addr(target, "lifx.static_targets[]")?;
-    }
-    if section.transition_ms == 0 {
-        return Err(ConfigError::Validation(
-            "lifx.transition_ms must be greater than zero".to_string(),
-        ));
-    }
-    if section.discovery_interval_secs == 0
-        || section.poll_interval_secs == 0
-        || section.request_timeout_ms == 0
-        || section.discovery_wait_secs == 0
-    {
-        return Err(ConfigError::Validation(
-            "lifx discovery_interval_secs, poll_interval_secs, request_timeout_ms and discovery_wait_secs must all be greater than zero".to_string(),
-        ));
-    }
-    if section.max_retries > wrath_adapter_lifx::MAX_RETRY_LIMIT {
-        return Err(ConfigError::Validation(format!(
-            "lifx.max_retries must not exceed {}",
-            wrath_adapter_lifx::MAX_RETRY_LIMIT
-        )));
-    }
-    require_strictly_local_cidrs("lifx.allowed_cidrs", &section.allowed_cidrs)?;
     Ok(())
 }
 
@@ -4450,8 +4282,6 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
         ("voice", config.voice.as_ref().is_some_and(|s| s.enabled)),
         ("zigbee", config.zigbee.as_ref().is_some_and(|s| s.enabled)),
         ("sonos", config.sonos.as_ref().is_some_and(|s| s.enabled)),
-        ("wled", config.wled.as_ref().is_some_and(|s| s.enabled)),
-        ("lifx", config.lifx.as_ref().is_some_and(|s| s.enabled)),
         (
             "appletv",
             config.appletv.as_ref().is_some_and(|s| s.enabled),
@@ -4475,8 +4305,6 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
             config.scheduler.as_ref().is_some_and(|s| s.enabled),
         ),
         ("nest", config.nest.as_ref().is_some_and(|s| s.enabled)),
-        ("sonoff", config.sonoff.as_ref().is_some_and(|s| s.enabled)),
-        ("meross", config.meross.as_ref().is_some_and(|s| s.enabled)),
         ("bambu", config.bambu.as_ref().is_some_and(|s| s.enabled)),
         ("hvac", config.hvac.as_ref().is_some_and(|s| s.enabled)),
     ];
@@ -6750,128 +6578,6 @@ impl Default for SonosSection {
     }
 }
 
-/// One WLED controller.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct WledDevice {
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Device origin (`http://` or `https://`, no userinfo, no query, no path).
-    pub device_base_url: String,
-    /// Path prefix this device owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// Segment ids mounted before the Adapter signals readiness.
-    pub initial_segments: Vec<u32>,
-    /// Whether the WebSocket push channel is used.
-    pub websocket: bool,
-    /// Cadence of the fallback poll when the push channel is disabled, in seconds.
-    pub poll_interval_secs: u64,
-    /// Per-request timeout in seconds.
-    pub request_timeout_secs: u64,
-    /// TCP connect and WebSocket handshake timeout in seconds.
-    pub connect_timeout_secs: u64,
-    /// Strictly local CIDRs the device may be reached on.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for WledDevice {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            device_base_url: String::new(),
-            owned_prefix: String::new(),
-            initial_segments: Vec::new(),
-            websocket: true,
-            poll_interval_secs: 30,
-            request_timeout_secs: 5,
-            connect_timeout_secs: 5,
-            allowed_cidrs: Vec::new(),
-        }
-    }
-}
-
-/// WLED Adapter settings: one Adapter per declared controller.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct WledSection {
-    /// Whether the Adapters are started.
-    pub enabled: bool,
-    /// Declared controllers.
-    pub devices: Vec<WledDevice>,
-}
-
-/// LIFX LAN UDP Adapter settings.
-///
-/// LIFX needs no account and no credential: a device answers any host on the
-/// same link, so this section declares no secret field at all.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct LifxSection {
-    /// Whether the Adapter is started.
-    pub enabled: bool,
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Path prefix this Adapter owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// `host:port` the UDP socket binds to; port `0` picks an ephemeral port.
-    pub bind_addr: String,
-    /// `host:port` destination of the discovery probe.
-    pub broadcast_addr: String,
-    /// Extra unicast `host:port` destinations probed in addition to the broadcast.
-    pub static_targets: Vec<String>,
-    /// Lights the person entered, each listed from the start under `<owned_prefix>/<id>`,
-    /// before it answers, and asked directly at its address.
-    pub lights: Vec<LifxLight>,
-    /// Transition duration requested for colour and power changes, in milliseconds.
-    pub transition_ms: u32,
-    /// Interval between discovery broadcasts in seconds.
-    pub discovery_interval_secs: u64,
-    /// Interval between state refreshes in seconds.
-    pub poll_interval_secs: u64,
-    /// How long a command waits for its reply before it is retried, in milliseconds.
-    pub request_timeout_ms: u64,
-    /// How long startup waits for the first device before reporting readiness, in seconds.
-    pub discovery_wait_secs: u64,
-    /// Extra sends of a command before it is declared failed.
-    pub max_retries: u8,
-    /// Strictly local CIDRs declared as the Adapter's only permitted egress.
-    pub allowed_cidrs: Vec<String>,
-}
-
-/// One LIFX light the person entered.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct LifxLight {
-    /// The id the light is kept by: the last segment of its path.
-    pub id: String,
-    /// Its `address:port`, a local address literal.
-    pub target: String,
-}
-
-impl Default for LifxSection {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            name: "lifx".to_string(),
-            owned_prefix: "/lifx".to_string(),
-            bind_addr: wrath_adapter_lifx::DEFAULT_BIND_ADDR.to_string(),
-            broadcast_addr: wrath_adapter_lifx::DEFAULT_BROADCAST_ADDR.to_string(),
-            static_targets: Vec::new(),
-            lights: Vec::new(),
-            transition_ms: wrath_adapter_lifx::DEFAULT_TRANSITION_MS,
-            discovery_interval_secs: 30,
-            poll_interval_secs: 15,
-            request_timeout_ms: 750,
-            discovery_wait_secs: 2,
-            max_retries: wrath_adapter_lifx::DEFAULT_MAX_RETRIES,
-            allowed_cidrs: wrath_adapter_lifx::DEFAULT_LOCAL_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
-        }
-    }
-}
-
 /// One Apple TV the Adapter may reach.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -8255,50 +7961,6 @@ pub struct VacuumSection {
     pub robots: Vec<VacuumRobot>,
 }
 
-/// Read-only Network UPS Tools Adapter settings.
-///
-/// The Adapter sends only the two read-only `LIST` commands and accepts no Request at all, so
-/// this section is safe under [`SafetyProfile::SideBySideReadonly`]. NUT read access is
-/// anonymous, so no credential exists to configure.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct UpsSection {
-    /// Whether the Adapter is started.
-    pub enabled: bool,
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Path prefix this Adapter owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// Data servers to dial, each `ip:port` or a bare private IPv4 literal.
-    pub targets: Vec<String>,
-    /// Interval between refreshes in seconds.
-    pub poll_interval_secs: u64,
-    /// How long a dial may take, in seconds.
-    pub connect_timeout_secs: u64,
-    /// How long startup waits for the first unit, in seconds.
-    pub discovery_wait_secs: u64,
-    /// Strictly local CIDRs the data servers may be reached on.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for UpsSection {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            name: "ups".to_string(),
-            owned_prefix: wrath_adapter_ups::DEFAULT_PREFIX.to_string(),
-            targets: Vec::new(),
-            poll_interval_secs: wrath_adapter_ups::DEFAULT_POLL_INTERVAL.as_secs(),
-            connect_timeout_secs: wrath_adapter_ups::DEFAULT_CONNECT_TIMEOUT.as_secs(),
-            discovery_wait_secs: wrath_adapter_ups::DEFAULT_DISCOVERY_WAIT.as_secs(),
-            allowed_cidrs: wrath_adapter_ups::DEFAULT_LOCAL_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
-        }
-    }
-}
-
 /// Security and alarm panel Adapter settings.
 ///
 /// The Adapter can arm, disarm, trigger panic, switch siren targets and send notifications, so
@@ -9426,174 +9088,6 @@ impl fmt::Debug for NestSection {
     }
 }
 
-/// One Sonoff LAN / eWeLink DIY device.
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct SonoffDevice {
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Path prefix this device owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
-    pub host: String,
-    /// Device HTTP port; `0` means the eWeLink default (8081).
-    pub port: u16,
-    /// eWeLink device identifier sent in every request.
-    pub device_id: String,
-    /// Whether payloads are sealed with `MD5(devicekey)`.
-    pub sealed: bool,
-    /// Whether the device exposes a dimmer surface.
-    pub dimmer: bool,
-    /// Opaque `secret://` handle holding the eWeLink device key. Required when sealed.
-    pub secret_handle: Option<String>,
-    /// Interval between polls in seconds.
-    pub poll_interval_secs: u64,
-    /// Per-exchange timeout in seconds.
-    pub request_timeout_secs: u64,
-    /// Strictly local CIDRs the device may be reached on.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for SonoffDevice {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            owned_prefix: String::new(),
-            host: String::new(),
-            port: wrath_adapter_sonoff::net_policy::DEFAULT_SONOFF_PORT,
-            device_id: String::new(),
-            sealed: false,
-            dimmer: false,
-            secret_handle: None,
-            poll_interval_secs: wrath_adapter_sonoff::DEFAULT_POLL_INTERVAL.as_secs(),
-            request_timeout_secs: wrath_adapter_sonoff::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-            allowed_cidrs: wrath_adapter_sonoff::DEFAULT_DEVICE_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
-        }
-    }
-}
-
-impl fmt::Debug for SonoffDevice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SonoffDevice")
-            .field("name", &self.name)
-            .field("owned_prefix", &self.owned_prefix)
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("device_id", &self.device_id)
-            .field("sealed", &self.sealed)
-            .field("dimmer", &self.dimmer)
-            .field(
-                "secret_handle",
-                &self.secret_handle.as_ref().map(|_| REDACTED),
-            )
-            .field("poll_interval_secs", &self.poll_interval_secs)
-            .field("request_timeout_secs", &self.request_timeout_secs)
-            .field("allowed_cidrs", &self.allowed_cidrs)
-            .finish()
-    }
-}
-
-/// Sonoff LAN / eWeLink DIY Adapter settings: one Adapter per declared device.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct SonoffSection {
-    /// Whether the Adapters are started.
-    pub enabled: bool,
-    /// Declared devices.
-    pub devices: Vec<SonoffDevice>,
-}
-
-/// One Meross LAN device.
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct MerossDevice {
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Path prefix this device owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
-    pub host: String,
-    /// Device HTTP port; `0` means the Meross default (80).
-    pub port: u16,
-    /// Forces a device family: `"plug"`, `"outlet"`, `"bulb"`, `"garage"` or empty to detect.
-    pub family: String,
-    /// Number of leading channels the device exposes as `cover@1` garage doors. Defaults to the
-    /// Adapter's own one-channel default; a plug ignores it.
-    pub garage_channels: u32,
-    /// Opaque `secret://` handle holding the per-device key. Required when enabled.
-    pub secret_handle: Option<String>,
-    /// Interval between polls in seconds.
-    pub poll_interval_secs: u64,
-    /// Per-exchange timeout in seconds.
-    pub request_timeout_secs: u64,
-    /// Wait between garage end-state observations, in milliseconds.
-    pub verification_interval_ms: u64,
-    /// Total wait for a garage end state, in milliseconds.
-    pub verification_timeout_ms: u64,
-    /// Strictly local CIDRs the device may be reached on.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for MerossDevice {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            owned_prefix: String::new(),
-            host: String::new(),
-            port: wrath_adapter_meross::net_policy::DEFAULT_MEROSS_PORT,
-            family: String::new(),
-            garage_channels: 1,
-            secret_handle: None,
-            poll_interval_secs: wrath_adapter_meross::DEFAULT_POLL_INTERVAL.as_secs(),
-            request_timeout_secs: wrath_adapter_meross::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-            verification_interval_ms: wrath_adapter_meross::DEFAULT_VERIFICATION_INTERVAL_MS,
-            verification_timeout_ms: wrath_adapter_meross::DEFAULT_VERIFICATION_TIMEOUT_MS,
-            allowed_cidrs: wrath_adapter_meross::DEFAULT_DEVICE_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
-        }
-    }
-}
-
-impl fmt::Debug for MerossDevice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MerossDevice")
-            .field("name", &self.name)
-            .field("owned_prefix", &self.owned_prefix)
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("family", &self.family)
-            .field("garage_channels", &self.garage_channels)
-            .field(
-                "secret_handle",
-                &self.secret_handle.as_ref().map(|_| REDACTED),
-            )
-            .field("poll_interval_secs", &self.poll_interval_secs)
-            .field("request_timeout_secs", &self.request_timeout_secs)
-            .field("verification_interval_ms", &self.verification_interval_ms)
-            .field("verification_timeout_ms", &self.verification_timeout_ms)
-            .field("allowed_cidrs", &self.allowed_cidrs)
-            .finish()
-    }
-}
-
-/// Meross LAN Adapter settings: one Adapter per declared device.
-///
-/// A garage door is `cover@1` and therefore `SafetyClass::Critical`, so this section is refused
-/// under [`SafetyProfile::SideBySideReadonly`].
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct MerossSection {
-    /// Whether the Adapters are started.
-    pub enabled: bool,
-    /// Declared devices.
-    pub devices: Vec<MerossDevice>,
-}
-
 /// One Bambu Lab LAN-mode printer.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -9807,150 +9301,6 @@ fn validate_nest_section(
         return Err(ConfigError::Validation(format!(
             "nest.max_messages must be in 1..={}",
             wrath_adapter_nest::MAX_MESSAGES
-        )));
-    }
-    Ok(())
-}
-
-fn validate_sonoff_section(
-    section: &SonoffSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    let mut prefixes: HashSet<String> = HashSet::new();
-    for (index, device) in section.devices.iter().enumerate() {
-        let field = format!("sonoff.devices[{index}]");
-        require_flat_secret_handle(
-            device.secret_handle.as_deref(),
-            &format!("{field}.secret_handle"),
-        )?;
-        if !section.enabled {
-            continue;
-        }
-        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
-        require_owned_prefix_outside_reserved(
-            &device.owned_prefix,
-            &format!("{field}.owned_prefix"),
-        )?;
-        require_wrath_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
-        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.owned_prefix duplicates another Sonoff device prefix"
-            )));
-        }
-        wrath_adapter_sonoff::net_policy::validate_host(device.host.trim()).map_err(|err| {
-            ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
-        })?;
-        if device.port != 0 {
-            wrath_adapter_sonoff::net_policy::validate_port(device.port).map_err(|err| {
-                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
-            })?;
-        }
-        if device.device_id.len() > wrath_adapter_sonoff::codec::MAX_TEXT_BYTES
-            || !device
-                .device_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        {
-            return Err(ConfigError::Validation(format!(
-                "{field}.device_id must be empty or a short device identifier"
-            )));
-        }
-        if device.sealed && secret_handle_of(device.secret_handle.as_deref()).is_none() {
-            return Err(ConfigError::Validation(format!(
-                "{field}.secret_handle is required for a sealed device"
-            )));
-        }
-        if device.poll_interval_secs == 0 || device.request_timeout_secs == 0 {
-            return Err(ConfigError::Validation(format!(
-                "{field} poll_interval_secs and request_timeout_secs must both be greater than zero"
-            )));
-        }
-        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &device.allowed_cidrs)?;
-    }
-    if section.enabled && section.devices.is_empty() {
-        return Err(ConfigError::Validation(
-            "sonoff.devices must not be empty when the Sonoff Adapter is enabled".to_string(),
-        ));
-    }
-    if section.devices.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "sonoff.devices must declare at most {MAX_DECLARED_DEVICES} devices"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_meross_section(
-    section: &MerossSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    let mut prefixes: HashSet<String> = HashSet::new();
-    for (index, device) in section.devices.iter().enumerate() {
-        let field = format!("meross.devices[{index}]");
-        require_flat_secret_handle(
-            device.secret_handle.as_deref(),
-            &format!("{field}.secret_handle"),
-        )?;
-        if !section.enabled {
-            continue;
-        }
-        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
-        require_owned_prefix_outside_reserved(
-            &device.owned_prefix,
-            &format!("{field}.owned_prefix"),
-        )?;
-        require_wrath_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
-        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.owned_prefix duplicates another Meross device prefix"
-            )));
-        }
-        wrath_adapter_meross::net_policy::validate_host(device.host.trim()).map_err(|err| {
-            ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
-        })?;
-        if device.port != 0 {
-            wrath_adapter_meross::net_policy::validate_port(device.port).map_err(|err| {
-                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
-            })?;
-        }
-        if !matches!(
-            device.family.trim().to_ascii_lowercase().as_str(),
-            "" | "plug" | "outlet" | "bulb" | "garage"
-        ) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.family must be plug, outlet, bulb, garage or empty"
-            )));
-        }
-        if !(1..=wrath_adapter_meross::MAX_CHANNEL_INDEX + 1).contains(&device.garage_channels) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.garage_channels must be in 1..={}",
-                wrath_adapter_meross::MAX_CHANNEL_INDEX + 1
-            )));
-        }
-        if secret_handle_of(device.secret_handle.as_deref()).is_none() {
-            return Err(ConfigError::Validation(format!(
-                "{field}.secret_handle must be set when the Meross Adapter is enabled"
-            )));
-        }
-        if device.poll_interval_secs == 0
-            || device.request_timeout_secs == 0
-            || device.verification_interval_ms == 0
-            || device.verification_timeout_ms == 0
-        {
-            return Err(ConfigError::Validation(format!(
-                "{field} poll_interval_secs, request_timeout_secs and both verification timeouts must be greater than zero"
-            )));
-        }
-        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &device.allowed_cidrs)?;
-    }
-    if section.enabled && section.devices.is_empty() {
-        return Err(ConfigError::Validation(
-            "meross.devices must not be empty when the Meross Adapter is enabled".to_string(),
-        ));
-    }
-    if section.devices.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "meross.devices must declare at most {MAX_DECLARED_DEVICES} devices"
         )));
     }
     Ok(())
@@ -10675,69 +10025,6 @@ fn validate_vacuum_section(
             "vacuum.robots must declare at most {MAX_DECLARED_DEVICES} robots"
         )));
     }
-    Ok(())
-}
-
-fn validate_ups_section(
-    section: &UpsSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    if !section.enabled {
-        return Ok(());
-    }
-    require_adapter_name(&section.name, "ups.name", adapter_names)?;
-    require_owned_prefix_outside_reserved(&section.owned_prefix, "ups.owned_prefix")?;
-    require_wrath_path(&section.owned_prefix, "ups.owned_prefix")?;
-    if section.targets.is_empty() {
-        return Err(ConfigError::Validation(
-            "ups.targets must not be empty when the UPS Adapter is enabled".to_string(),
-        ));
-    }
-    if section.targets.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "ups.targets must declare at most {MAX_DECLARED_DEVICES} data servers"
-        )));
-    }
-    let mut seen: HashSet<String> = HashSet::new();
-    for (index, target) in section.targets.iter().enumerate() {
-        let field = format!("ups.targets[{index}]");
-        require_non_empty(target, &field)?;
-        let trimmed = target.trim();
-        // The Adapter never resolves a name, so a target must already be an address literal.
-        let (host, port) = match trimmed.rsplit_once(':') {
-            Some((host, port)) => {
-                let port: u16 = port.parse().map_err(|_| {
-                    ConfigError::Validation(format!("{field} port is not a number"))
-                })?;
-                (host, port)
-            }
-            None => (trimmed, wrath_adapter_ups::NUT_DEFAULT_PORT),
-        };
-        if !wrath_adapter_ups::is_local_host(host) {
-            return Err(ConfigError::Validation(format!(
-                "{field} must be a private, loopback or link-local address literal"
-            )));
-        }
-        if port == 0 {
-            return Err(ConfigError::Validation(format!(
-                "{field} port must be greater than zero"
-            )));
-        }
-        if !seen.insert(format!("{host}:{port}")) {
-            return Err(ConfigError::Validation(format!(
-                "{field} duplicates another declared data server"
-            )));
-        }
-    }
-    if section.poll_interval_secs == 0
-        || section.connect_timeout_secs == 0
-        || section.discovery_wait_secs == 0
-    {
-        return Err(ConfigError::Validation(
-            "ups poll_interval_secs, connect_timeout_secs and discovery_wait_secs must all be greater than zero".to_string(),
-        ));
-    }
-    require_strictly_local_cidrs("ups.allowed_cidrs", &section.allowed_cidrs)?;
     Ok(())
 }
 
@@ -11662,14 +10949,6 @@ owned_prefix = "/adapters/ha-bridge"
             "[sonos]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[sonos.speakers]]\nid = \"RINCON_0000000000001400\"\nhost = \"192.168.0.70\"\n",
         ),
         (
-            "wled",
-            "[wled]\nenabled = true\n\n[[wled.devices]]\nname = \"unit-strip\"\ndevice_base_url = \"http://192.168.0.72\"\nowned_prefix = \"/wled/unit-strip\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
-        ),
-        (
-            "lifx",
-            "[lifx]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
-        ),
-        (
             "appletv",
             "[appletv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[appletv.devices]]\nid = \"unit-appletv\"\nhost = \"192.168.0.80\"\n",
         ),
@@ -12095,7 +11374,7 @@ address = "AA:BB:CC:DD:EE:01"
         assert!(config.ble.as_ref().is_some_and(|s| s.enabled));
         assert!(config.frigate.as_ref().is_some_and(|s| s.enabled));
         assert!(config.solar.as_ref().is_some_and(|s| s.enabled));
-        assert!(config.ups.as_ref().is_some_and(|s| s.enabled));
+        assert!(config.integrations["ups"].enabled);
         assert!(config.powercalc.as_ref().is_some_and(|s| s.enabled));
         assert!(config.health.as_ref().is_some_and(|s| s.enabled));
         assert!(config.room_presence.as_ref().is_some_and(|s| s.enabled));
@@ -13339,9 +12618,9 @@ owned_prefix = "/homekit/three"
                     assert_eq!(vacuum.robots[0].device_base_url, "http://192.168.0.88");
                 }
                 "ups" => {
-                    let ups = config.ups.expect("ups section");
+                    let ups = &config.integrations["ups"];
                     assert!(ups.enabled);
-                    assert_eq!(ups.targets.len(), 2);
+                    assert_eq!(ups.fields["devices"].as_array().unwrap().len(), 2);
                 }
                 other => panic!("unexpected section {other}"),
             }
@@ -13401,11 +12680,6 @@ owned_prefix = "/homekit/three"
                 "[vacuum]\nenabled = true\n\n[[vacuum.robots]]\nname = \"unit-vacuum\"\nowned_prefix = \"/vacuum/unit\"\ndevice_base_url = \"http://192.168.0.88/api\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
                 "vacuum.robots[0].device_base_url",
             ),
-            (
-                "ups",
-                "[ups]\nenabled = true\nname = \"unit-ups\"\nowned_prefix = \"/ups/unit\"\ntargets = [\"203.0.113.10\"]\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
-                "ups.targets[0]",
-            ),
         ];
 
         for (section, body, expected) in cases {
@@ -13445,14 +12719,6 @@ owned_prefix = "/homekit/three"
             "[nest]\nenabled = true\nname = \"unit-nest\"\nowned_prefix = \"/nest/unit\"\nproject_id = \"unit-project\"\nsecret_handle = \"secret://nest-unit\"\n",
         ),
         (
-            "sonoff",
-            "[sonoff]\nenabled = true\n\n[[sonoff.devices]]\nname = \"unit-sonoff\"\nowned_prefix = \"/sonoff/unit\"\nhost = \"192.168.0.95\"\ndevice_id = \"1000abc\"\nsealed = true\nsecret_handle = \"secret://sonoff-unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
-        ),
-        (
-            "meross",
-            "[meross]\nenabled = true\n\n[[meross.devices]]\nname = \"unit-meross\"\nowned_prefix = \"/meross/unit\"\nhost = \"192.168.0.96\"\ngarage_channels = 1\nsecret_handle = \"secret://meross-unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
-        ),
-        (
             "bambu",
             "[bambu]\nenabled = true\n\n[[bambu.printers]]\nname = \"unit-bambu\"\nowned_prefix = \"/bambu/unit\"\nhost = \"192.168.0.97\"\nserial = \"01S00C123456789\"\naccess_code_handle = \"secret://bambu-unit\"\ntls_insecure = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
         ),
@@ -13475,20 +12741,6 @@ owned_prefix = "/homekit/three"
                     assert_eq!(nest.project_id, "unit-project");
                     // The handle is a name; the redacting Debug never prints a value.
                     assert!(!format!("{nest:?}").contains("secret://nest-unit"));
-                }
-                "sonoff" => {
-                    let sonoff = config.sonoff.expect("sonoff section");
-                    assert!(sonoff.enabled);
-                    assert_eq!(sonoff.devices.len(), 1);
-                    assert!(sonoff.devices[0].sealed);
-                    assert!(!format!("{sonoff:?}").contains("secret://sonoff-unit"));
-                }
-                "meross" => {
-                    let meross = config.meross.expect("meross section");
-                    assert!(meross.enabled);
-                    assert_eq!(meross.devices.len(), 1);
-                    assert_eq!(meross.devices[0].garage_channels, 1);
-                    assert!(!format!("{meross:?}").contains("secret://meross-unit"));
                 }
                 "bambu" => {
                     let bambu = config.bambu.expect("bambu section");

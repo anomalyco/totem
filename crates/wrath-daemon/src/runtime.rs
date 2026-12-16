@@ -93,7 +93,6 @@ use wrath_adapter_hvac::{
 };
 use wrath_adapter_insteon::{InsteonAdapter, InsteonConfig, SerialPortTransport};
 use wrath_adapter_irrigation::{build_irrigation_adapter_with_vault, IrrigationConfig};
-use wrath_adapter_lifx::{LifxAdapter, LifxAdapterConfig};
 use wrath_adapter_lutron::{build_lutron_tls_adapter, leap_tls_config, LutronConfig};
 use wrath_adapter_matter::{
     build_matter_adapter, MatterConfig, NativeMatterAdapter, NativeMatterConfig,
@@ -101,7 +100,6 @@ use wrath_adapter_matter::{
 use wrath_adapter_media::{
     build_media_http_adapter, HttpJsonMediaTransport, HttpMediaAuth, MediaConfig, MediaEgress,
 };
-use wrath_adapter_meross::{build_meross_adapter_with_vault, MerossConfig, MerossFamily};
 use wrath_adapter_mqtt::{
     MqttAdapter, MqttAdapterConfig, MqttMessage, MqttTransport, MqttTransportEvent, QoS,
     RumqttcConfig, RumqttcTransport,
@@ -124,7 +122,6 @@ use wrath_adapter_setup::{SetupAdapter, SetupAdapterConfig};
 use wrath_adapter_solar::{
     build_solar_adapter_with_vault, dsmr, MeterRole, SolarConfig, SolarDialect, SolarInput, SolarState,
 };
-use wrath_adapter_sonoff::{build_sonoff_adapter_with_vault, SonoffConfig};
 use wrath_adapter_sonos::{build_sonos_adapter, SonosConfig, SpeakerEndpoint};
 use wrath_adapter_state::{
     restore_state_into_bus, PrincipalRecord, PrincipalRole, RoleGrants, StartupRestoreReport, StateAdapter,
@@ -137,7 +134,6 @@ use wrath_adapter_unifi::{
     UnifiAdapter, UnifiAdapterConfig, UnifiAuthKind, UnifiCredential, UnifiError,
     UnifiSecretResolver,
 };
-use wrath_adapter_ups::{build_ups_adapter, UpsAdapterConfig};
 use wrath_adapter_vacuum::{build_vacuum_adapter, VacuumConfig};
 use wrath_adapter_vault::network::ip_in_cidrs;
 use wrath_adapter_vault::{EgressBroker, VaultAdapter, VaultStore};
@@ -147,7 +143,6 @@ use wrath_adapter_voice::{
     TtsConfig, VoiceSatellite, VoiceSatelliteConfig, WakeSource, WhisperHttpBackend,
 };
 use wrath_adapter_weather::{build_weather_adapter, WeatherConfig, WeatherProvider};
-use wrath_adapter_wled::{build_wled_adapter, WledConfig};
 use wrath_adapter_zigbee::{
     build_zigbee_adapter, DeclaredDevice, NativeZigbeeAdapter, NativeZigbeeConfig, StoredNetwork,
     ZigbeeCapability, ZigbeeConfig, ZigbeeMessage, ZigbeeTransport, ZigbeeTransportError,
@@ -991,8 +986,6 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "voice" => on!(voice),
         "zigbee" => on!(zigbee),
         "sonos" => on!(sonos),
-        "wled" => on!(wled),
-        "lifx" => on!(lifx),
         "appletv" => on!(appletv),
         "cast" => on!(cast),
         "unifi" => on!(unifi),
@@ -1004,7 +997,6 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "ev" => on!(ev),
         "irrigation" => on!(irrigation),
         "vacuum" => on!(vacuum),
-        "ups" => on!(ups),
         "alarm" => on!(alarm),
         "adaptive_lighting" => on!(adaptive_lighting),
         "powercalc" => on!(powercalc),
@@ -1012,8 +1004,6 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "scheduler" => on!(scheduler),
         "room_presence" => on!(room_presence),
         "nest" => on!(nest),
-        "sonoff" => on!(sonoff),
-        "meross" => on!(meross),
         "bambu" => on!(bambu),
         "hvac" => on!(hvac),
         "federation" => config.federation.as_ref().is_some_and(|federation| {
@@ -1283,8 +1273,6 @@ async fn start_integration(
             start_zigbee_adapter(supervisor, grants, &zigbee, vault).await
         }
         "sonos" => start_sonos_adapter(supervisor, grants, section!(sonos)).await,
-        "wled" => start_wled_adapters(supervisor, grants, section!(wled)).await,
-        "lifx" => start_lifx_adapter(supervisor, grants, section!(lifx)).await,
         "appletv" => start_appletv_adapter(supervisor, grants, section!(appletv)).await,
         "cast" => start_cast_adapter(supervisor, grants, section!(cast)).await,
         "unifi" => {
@@ -1304,7 +1292,6 @@ async fn start_integration(
             start_irrigation_adapters(supervisor, grants, section!(irrigation), vault).await
         }
         "vacuum" => start_vacuum_adapters(supervisor, grants, section!(vacuum)).await,
-        "ups" => start_ups_adapter(supervisor, grants, section!(ups)).await,
         "alarm" => start_alarm_adapter(supervisor, grants, section!(alarm), vault).await,
         "adaptive_lighting" => {
             start_adaptive_lighting_adapter(supervisor, grants, section!(adaptive_lighting)).await
@@ -1319,8 +1306,6 @@ async fn start_integration(
             let history = config.daemon.camera_event_history();
             start_nest_adapter(supervisor, grants, section!(nest), vault, history).await
         }
-        "sonoff" => start_sonoff_adapters(supervisor, grants, section!(sonoff), vault).await,
-        "meross" => start_meross_adapters(supervisor, &ctx.grants, section!(meross), vault).await,
         "bambu" => start_bambu_adapters(supervisor, &ctx.grants, section!(bambu), vault).await,
         "hvac" => start_hvac_adapters(supervisor, grants, section!(hvac), vault).await,
         "federation" => {
@@ -4466,105 +4451,6 @@ async fn start_sonos_adapter(
     Ok(())
 }
 
-async fn start_wled_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::WledSection,
-) -> Result<(), DaemonError> {
-    let mut started = Vec::new();
-    for device in &section.devices {
-        let mut config = WledConfig::new(device.device_base_url.trim())
-            .map_err(|err| adapter_failed("wled", err))?
-            .with_name(device.name.trim())
-            .with_owned_prefix(device.owned_prefix.trim())
-            .with_egress_cidrs(
-                device
-                    .allowed_cidrs
-                    .iter()
-                    .map(|cidr| cidr.trim().to_string()),
-            )
-            .with_websocket(device.websocket)
-            .with_poll_interval(Duration::from_secs(device.poll_interval_secs.max(1)))
-            .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)))
-            .with_connect_timeout(Duration::from_secs(device.connect_timeout_secs.max(1)));
-        if !device.initial_segments.is_empty() {
-            config = config
-                .with_initial_segments(device.initial_segments.iter().copied())
-                .map_err(|err| adapter_failed("wled", err))?;
-        }
-
-        let app = Arc::new(build_wled_adapter(config).map_err(|err| adapter_failed("wled", err))?);
-        let principal =
-            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-        started.push((principal, app));
-    }
-    // Every device is started before any is waited for, so each one the person entered is
-    // listed at once, not only after the ones before it have answered or given up.
-    for (principal, app) in started {
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async { app.wait_ready().await.map_err(CoreError::from) },
-            "wled",
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-async fn start_lifx_adapter(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::LifxSection,
-) -> Result<(), DaemonError> {
-    let config = LifxAdapterConfig::new()
-        .with_name(section.name.trim())
-        .with_owned_prefix(section.owned_prefix.trim())
-        .with_bind_addr(section.bind_addr.trim())
-        .with_broadcast_addr(section.broadcast_addr.trim())
-        .with_static_targets(
-            section
-                .static_targets
-                .iter()
-                .map(|target| target.trim().to_string()),
-        )
-        .with_entered_lights(
-            section
-                .lights
-                .iter()
-                .map(|light| (light.id.trim().to_string(), light.target.trim().to_string())),
-        )
-        .with_transition_ms(section.transition_ms)
-        .with_intervals(
-            Duration::from_secs(section.discovery_interval_secs.max(1)),
-            Duration::from_secs(section.poll_interval_secs.max(1)),
-        )
-        .with_request_budget(
-            Duration::from_millis(section.request_timeout_ms.max(1)),
-            section.max_retries,
-        )
-        .with_discovery_wait(Duration::from_secs(section.discovery_wait_secs.max(1)))
-        .with_allowed_cidrs(
-            section
-                .allowed_cidrs
-                .iter()
-                .map(|cidr| cidr.trim().to_string()),
-        );
-
-    let adapter = LifxAdapter::build(config).map_err(|err| adapter_failed("lifx", err))?;
-    let app = adapter.app();
-    let principal =
-        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-    wait_adapter_ready(
-        supervisor,
-        &principal,
-        async { app.wait_ready().await.map_err(CoreError::from) },
-        "lifx",
-    )
-    .await?;
-    Ok(())
-}
-
 async fn start_appletv_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
@@ -6660,43 +6546,6 @@ async fn start_vacuum_adapters(
     Ok(())
 }
 
-/// Starts the read-only Network UPS Tools Adapter.
-///
-/// One Adapter owns every declared data server, so an operator may mirror several `upsd`
-/// instances under a single prefix.
-async fn start_ups_adapter(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::UpsSection,
-) -> Result<(), DaemonError> {
-    let config = UpsAdapterConfig::new()
-        .with_name(section.name.trim())
-        .with_owned_prefix(section.owned_prefix.trim())
-        .with_static_targets(section.targets.iter().map(|target| target.trim().to_string()))
-        .with_poll_interval(Duration::from_secs(section.poll_interval_secs.max(1)))
-        .with_connect_timeout(Duration::from_secs(section.connect_timeout_secs.max(1)))
-        .with_discovery_wait(Duration::from_secs(section.discovery_wait_secs.max(1)))
-        .with_allowed_cidrs(
-            section
-                .allowed_cidrs
-                .iter()
-                .map(|cidr| cidr.trim().to_string()),
-        );
-
-    let adapter = build_ups_adapter(config).map_err(|err| adapter_failed("ups", err))?;
-    let app = adapter.app();
-    let principal =
-        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-    wait_adapter_ready(
-        supervisor,
-        &principal,
-        async { app.wait_ready().await.map_err(CoreError::from) },
-        "ups",
-    )
-    .await?;
-    Ok(())
-}
-
 /// Starts the security and alarm panel Adapter.
 ///
 /// User slots with a `secret://` PIN handle are resolved through the Vault and hashed here, so
@@ -6943,148 +6792,6 @@ async fn start_nest_adapter(
         "nest",
     )
     .await?;
-    Ok(())
-}
-
-/// Starts one Sonoff LAN / eWeLink DIY Adapter per declared device.
-async fn start_sonoff_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::SonoffSection,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    let vault = vault_store
-        .cloned()
-        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
-    let mut started = Vec::new();
-    for device in &section.devices {
-        let mut config = SonoffConfig::new(device.host.trim())
-            .map_err(|err| adapter_failed("sonoff", err))?
-            .with_name(device.name.trim())
-            .with_owned_prefix(device.owned_prefix.trim())
-            .with_egress_cidrs(
-                device
-                    .allowed_cidrs
-                    .iter()
-                    .map(|cidr| cidr.trim().to_string()),
-            )
-            .with_poll_interval(Duration::from_secs(device.poll_interval_secs.max(1)))
-            .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)))
-            .with_sealed(device.sealed)
-            .with_dimmer(device.dimmer);
-        // Port `0` in configuration means the protocol's default port, which
-        // `SonoffConfig::new` has already applied.
-        if device.port != 0 {
-            config = config.with_port(device.port);
-        }
-        if !device.device_id.trim().is_empty() {
-            config = config.with_device_id(device.device_id.trim());
-        }
-        if let Some(handle) = device
-            .secret_handle
-            .as_deref()
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty())
-        {
-            config = config
-                .with_secret_handle(handle)
-                .map_err(|err| adapter_failed("sonoff", err))?;
-        }
-
-        let app = build_sonoff_adapter_with_vault(config, Arc::clone(&vault))
-            .map_err(|err| adapter_failed("sonoff", err))?;
-        let principal =
-            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-        started.push((principal, app));
-    }
-    // Every device is started before any is waited for, so each one the person entered is
-    // listed at once, not only after the ones before it have answered or given up.
-    for (principal, app) in started {
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async { app.wait_ready().await.map_err(CoreError::from) },
-            "sonoff",
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-/// Starts one Meross LAN Adapter per declared device.
-///
-/// The shared mount hook pins a garage door even if it first answers after startup.
-async fn start_meross_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &Arc<GrantTable>,
-    section: &crate::config::MerossSection,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    let vault = vault_store
-        .cloned()
-        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
-    let mut started = Vec::new();
-    for device in &section.devices {
-        let mut config = MerossConfig::new(device.host.trim())
-            .map_err(|err| adapter_failed("meross", err))?
-            .with_name(device.name.trim())
-            .with_owned_prefix(device.owned_prefix.trim())
-            .with_egress_cidrs(
-                device
-                    .allowed_cidrs
-                    .iter()
-                    .map(|cidr| cidr.trim().to_string()),
-            )
-            .with_poll_interval(Duration::from_secs(device.poll_interval_secs.max(1)))
-            .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)))
-            .with_verification_timing(
-                Duration::from_millis(device.verification_interval_ms.max(1)),
-                Duration::from_millis(device.verification_timeout_ms.max(1)),
-            );
-        if device.port != 0 {
-            config = config.with_port(device.port);
-        }
-        match device.family.trim().to_ascii_lowercase().as_str() {
-            "plug" => config = config.with_family(MerossFamily::Plug),
-            "outlet" => config = config.with_family(MerossFamily::Outlet),
-            "bulb" => config = config.with_family(MerossFamily::Bulb),
-            "garage" => config = config.with_family(MerossFamily::Garage),
-            _ => {}
-        }
-        config = config.with_garage_channels(device.garage_channels);
-        let handle = device
-            .secret_handle
-            .as_deref()
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty())
-            .ok_or_else(|| {
-                adapter_failed(
-                    "meross",
-                    "meross.devices[].secret_handle is required when the Adapter is enabled",
-                )
-            })?;
-        config = config
-            .with_secret_handle(handle)
-            .map_err(|err| adapter_failed("meross", err))?;
-
-        let app = build_meross_adapter_with_vault(config, Arc::clone(&vault))
-            .map_err(|err| adapter_failed("meross", err))?;
-        let principal =
-            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-        started.push((principal, app));
-    }
-    // Every device is started before any is waited for, so each one the person entered is
-    // listed at once, not only after the ones before it have answered or given up.
-    for (principal, app) in started {
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async { app.wait_ready().await.map_err(CoreError::from) },
-            "meross",
-        )
-        .await?;
-
-    }
     Ok(())
 }
 

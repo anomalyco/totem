@@ -155,8 +155,8 @@ const wrath = (() => {
             const sources = new Map();
             const retries = new Map();
 
-            async function read(device) {
-                const request = await poll(device, ctx);
+            async function read(device, confirming = false) {
+                const request = await poll(device, ctx, confirming);
                 // HTTP polls may return a request descriptor. A custom poll can
                 // also do its own exchange and return the reply to decode.
                 const reply = ctx.http && request?.path
@@ -181,7 +181,7 @@ const wrath = (() => {
                     retries.delete(device.id);
                 } catch (failure) {
                     const count = retry ? retry.count + 1 : 1;
-                    if (count === 3) {
+                    if (count === (options.downAfter ?? 3)) {
                         await ctx.bus.emit(device.id, "availability", { status: "down" });
                     }
                     retries.set(device.id, {
@@ -193,6 +193,16 @@ const wrath = (() => {
 
             async function add(target, fingerprint) {
                 const found = discoverAll ? await discoverAll(ctx) : await discover(ctx, target);
+                if (options.authoritative && found.length) {
+                    const live = new Set(found.map(record => record.id));
+                    for (const [id, old] of devices) {
+                        if (old.host === target.host && !live.has(id)) {
+                            await ctx.bus.unmount(id);
+                            devices.delete(id);
+                            retries.delete(id);
+                        }
+                    }
+                }
                 for (const record of found) {
                     const device = { host: target.host, ...record };
                     await ctx.bus.mount(device);
@@ -229,8 +239,9 @@ const wrath = (() => {
                     await confirmAfterWrite(
                         ctx,
                         () => actuate(ctx, device, cmd),
-                        () => read(device),
+                        () => read(device, true),
                         confirmed => confirmed,
+                        2, options.confirmGapMs,
                     );
                     retries.delete(device.id);
                 } catch (failure) {
@@ -258,7 +269,14 @@ const wrath = (() => {
             let next = ctx.clock.now() + interval;
             while (true) {
                 const wait = Math.max(0, next - ctx.clock.now());
-                const event = await ctx.bus.nextCommand(wait, true);
+                let event;
+                try {
+                    event = await ctx.bus.nextCommand(wait, true);
+                } catch (failure) {
+                    // Per-device vault contexts share a subscription.
+                    if (failure.message === "unknown device") continue;
+                    throw failure;
+                }
                 if (event?.schema) await sighting(event);
                 else if (event) await command(event);
                 if (!event || ctx.clock.now() >= next) {

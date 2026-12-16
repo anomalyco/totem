@@ -120,7 +120,6 @@ single_sections! {
     "adaptive_lighting" => adaptive_lighting,
     "zwave" => zwave,
     "zigbee" => zigbee,
-    "lifx" => lifx,
     "ble" => ble,
     "insteon" => insteon,
     "ha_bridge" => ha_bridge,
@@ -130,14 +129,10 @@ single_sections! {
     "hue" => hue,
     "lutron" => lutron,
     "homekit" => homekit,
-    "wled" => wled,
     "sonos" => sonos,
-    "meross" => meross,
-    "sonoff" => sonoff,
     "tuya" => tuya,
     "bambu" => bambu,
     "camera" => camera,
-    "ups" => ups,
     "appletv" => appletv,
     "cast" => cast,
     "tv" => tv,
@@ -679,16 +674,16 @@ mod tests {
         let files = vec![
             ("sun".to_string(), "[sun]\nenabled = true\nlatitude = 9.0\nlongitude = 9.0\n".to_string()),
             ("weather".to_string(), "[weather]\nenabled = true\nlatitude = 3.0\nlongitude = 4.0\n".to_string()),
-            ("lifx".to_string(), "[lifx]\nenabled = false\n".to_string()),
+            ("ble".to_string(), "[ble]\nenabled = false\n".to_string()),
         ];
         let report = merge_files(&base, files, no_env);
         assert_eq!(report.shadowed, vec!["sun".to_string()]);
         assert!((report.config.sun.as_ref().unwrap().latitude - 1.0).abs() < f64::EPSILON);
         assert!((report.config.weather.as_ref().unwrap().latitude - 3.0).abs() < f64::EPSILON);
         assert_eq!(report.managed["weather"], ManagedEntry { enabled: true, problem: None, names: BTreeMap::new() });
-        assert_eq!(report.managed["lifx"], ManagedEntry { enabled: false, problem: None, names: BTreeMap::new() });
-        assert!(has_section(&report.config, "lifx"));
-        assert!(!section_enabled(&report.config, "lifx"));
+        assert_eq!(report.managed["ble"], ManagedEntry { enabled: false, problem: None, names: BTreeMap::new() });
+        assert!(has_section(&report.config, "ble"));
+        assert!(!section_enabled(&report.config, "ble"));
     }
 
     /// A newcomer adds switches with `wrath integrations add helpers`, then writes numbers,

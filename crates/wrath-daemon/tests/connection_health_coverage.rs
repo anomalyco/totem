@@ -56,11 +56,9 @@ const TABLE: &[(&str, Reports)] = &[
     ("hvac", Reports::RuntimeHelper),
     ("insteon", Reports::RuntimeHelper),
     ("irrigation", Reports::RuntimeHelper),
-    ("lifx", Reports::RuntimeHelper),
     ("lutron", Reports::RuntimeHelper),
     ("matter", Reports::RuntimeHelper),
     ("media", Reports::StreamTransport),
-    ("meross", Reports::RuntimeHelper),
     ("mqtt", Reports::OwnHealthFact),
     ("nest", Reports::RuntimeHelper),
     ("notify", Reports::NoConnection("it sends when asked, and a failed send answers that request")),
@@ -72,19 +70,16 @@ const TABLE: &[(&str, Reports)] = &[
     ("sdk", Reports::NoConnection("the kit integrations are built with")),
     ("setup", Reports::NoConnection("a hub part that guides pairing")),
     ("solar", Reports::RuntimeHelper),
-    ("sonoff", Reports::RuntimeHelper),
     ("sonos", Reports::RuntimeHelper),
     ("state", Reports::NoConnection("a hub part that keeps state")),
     ("sun", Reports::NoConnection("it works sunrise and sunset out from your location")),
     ("tuya", Reports::RuntimeHelper),
     ("tv", Reports::RuntimeHelper),
     ("unifi", Reports::RuntimeHelper),
-    ("ups", Reports::RuntimeHelper),
     ("vacuum", Reports::RuntimeHelper),
     ("vault", Reports::NoConnection("a hub part that keeps secrets")),
     ("voice", Reports::NoConnection("speech services are reached per request, and a failure answers it")),
     ("weather", Reports::PollInterpreter),
-    ("wled", Reports::RuntimeHelper),
     ("zigbee", Reports::RuntimeHelper),
     ("zwave", Reports::RuntimeHelper),
 ];
@@ -169,7 +164,7 @@ fn every_integration_is_placed_and_every_device_integration_reports_its_connecti
 
 #[test]
 fn the_named_integrations_that_kept_looping_quietly_now_report() {
-    for name in ["wled", "sonos"] {
+    for name in ["tuya", "sonos"] {
         let (_, how) = TABLE.iter().find(|(n, _)| *n == name).expect("listed");
         assert!(matches!(how, Reports::RuntimeHelper), "{name}");
     }

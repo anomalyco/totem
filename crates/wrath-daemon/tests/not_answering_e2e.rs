@@ -2,7 +2,7 @@
 //! its devices: WLED (asked over HTTP on a timer), LIFX (UDP), Tuya (a TCP connection it keeps)
 //! and Bambu Lab (MQTT). Each is entered with an address where nothing listens.
 //!
-//! For each: the device list says "Not answering" and since when, and offers no control; a
+//! For each: the device list reports the device as offline, and offers no control; a
 //! change sent to it is refused in words that say it did not answer; a routine that acts on it
 //! keeps a run that did not finish, naming the device; and a scene with it says it did not
 //! answer.
@@ -53,13 +53,7 @@ impl CertificateLearner for FixedCertificate {
     }
 }
 
-/// A local UDP port nothing listens on.
-fn silent_udp() -> String {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
-    socket.local_addr().expect("addr").to_string()
-}
-
-fn load(dir: &FsPath, lifx: &str) -> DaemonConfig {
+fn load(dir: &FsPath) -> DaemonConfig {
     let dir_text = dir.display();
     let toml = format!(
         r#"
@@ -81,17 +75,8 @@ enabled = true
 path = "{dir_text}/vault.bin"
 passphrase = "${{WRATH_VAULT_KEY}}"
 
-[lifx]
-enabled = true
-bind_addr = "127.0.0.1:0"
-broadcast_addr = "{lifx}"
-discovery_interval_secs = 1
-poll_interval_secs = 1
-discovery_wait_secs = 1
-request_timeout_ms = 200
-max_retries = 0
-allowed_cidrs = ["127.0.0.0/8"]
-lights = [{{ id = "porch-bulb", target = "{lifx}" }}]
+[integrations.lifx]
+lights = [{{ name = "Porch Bulb", host = "127.0.0.1" }}]
 "#
     );
     DaemonConfig::from_toml_str_with_env(&toml, |name| match name {
@@ -143,7 +128,7 @@ fn p(raw: &str) -> Path {
 
 /// Where each device is kept, as its integration makes its path from the name it was given.
 const PATHS: [&str; 4] =
-    ["/wled/desk-strip/strip", "/lifx/porch-bulb", "/tuya/hall-plug/channel/0", "/bambu/printer/unit1/chamber-light"];
+    ["/wled/desk-strip-strip0", "/lifx/porch-bulb", "/tuya/hall-plug/channel/0", "/bambu/printer/unit1/chamber-light"];
 
 /// A scene "Evening" that turns every one of them on, saved before the hub starts (a scene
 /// keeps what was captured while its devices answered).
@@ -175,11 +160,18 @@ const DEVICES: [(&str, &str); 4] =
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_that_does_not_answer_is_told_as_such_everywhere_for_each_way_the_hub_reaches_devices() {
     let dir = TempDir::new();
-    let lifx = silent_udp();
     save_evening(&dir.0);
     let daemon = DaemonRuntime::start_with_options(
-        load(&dir.0, &lifx),
-        DaemonOptions { certificate_learner: Some(Arc::new(FixedCertificate)), ..DaemonOptions::default() },
+        load(&dir.0),
+        DaemonOptions {
+            certificate_learner: Some(Arc::new(FixedCertificate)),
+            plugin_network: Some(wrath_daemon::plugins::PluginNetwork {
+                lan_ranges: vec!["127.0.0.0/8".into()],
+                bind: std::net::Ipv4Addr::LOCALHOST,
+                broadcast: std::net::Ipv4Addr::LOCALHOST,
+            }),
+            ..Default::default()
+        },
     )
     .await
     .expect("hub starts");
@@ -200,7 +192,8 @@ async fn a_device_that_does_not_answer_is_told_as_such_everywhere_for_each_way_t
     )
     .await;
 
-    // The device list says each is not answering, since when, and offers none of its controls.
+    // Scripts publish availability per device. Native adapters publish connection health.
+    let script = |device: &Value| matches!(device["integration"].as_str(), Some("wled" | "lifx"));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     let listed: Vec<Value> = loop {
         let (_, body) = call(&daemon, reqwest::Method::GET, "/v1/devices", None).await;
@@ -208,7 +201,7 @@ async fn a_device_that_does_not_answer_is_told_as_such_everywhere_for_each_way_t
         let found: Vec<Value> = DEVICES
             .iter()
             .filter_map(|(_, name)| devices.iter().find(|device| device["name"] == json!(name)).cloned())
-            .filter(|device| device["summary"] == json!("Not answering"))
+            .filter(|device| device["summary"] == if script(device) { "Offline" } else { "Not answering" })
             .collect();
         if found.len() == DEVICES.len() {
             break found;
@@ -222,14 +215,16 @@ async fn a_device_that_does_not_answer_is_told_as_such_everywhere_for_each_way_t
     };
     let started = chrono::Utc::now().timestamp_millis();
     for device in &listed {
-        let since = device["not_answering_since_ms"].as_i64().unwrap_or_default();
-        assert!(since > 0 && since <= started, "since when: {device}");
+        if !script(device) {
+            let since = device["not_answering_since_ms"].as_i64().unwrap_or_default();
+            assert!(since > 0 && since <= started, "since when: {device}");
+        }
         assert_eq!(device["available"], json!(false), "its controls are not offered: {device}");
         assert_eq!(device["state"], json!({}), "{device}");
     }
-    // Each integration's status names its device as it was typed, and says what to check.
+    // Native integrations also name the unreachable device in the integration status.
     let (_, body) = call(&daemon, reqwest::Method::GET, "/v1/integrations", None).await;
-    for (id, name) in [("wled", "Desk strip"), ("tuya", "Hall plug"), ("bambu", "Printer")] {
+    for (id, name) in [("tuya", "Hall plug"), ("bambu", "Printer")] {
         let status = body["integrations"]
             .as_array()
             .and_then(|list| list.iter().find(|item| item["id"] == json!(id)))

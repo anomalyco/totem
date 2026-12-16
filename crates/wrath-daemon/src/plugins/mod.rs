@@ -321,7 +321,9 @@ impl Plugins {
         id: &str,
         config: &crate::config::DaemonConfig,
     ) -> Option<DriverSettings> {
-        if matches!(id, "shelly" | "kasa") && matches!(self.get(id)?.program, Program::Script(_)) {
+        if matches!(id, "shelly" | "kasa" | "meross" | "sonoff" | "wled" | "lifx")
+            && matches!(self.get(id)?.program, Program::Script(_))
+        {
             return config.integrations.get(id).cloned();
         }
         None
@@ -594,6 +596,10 @@ pub fn check_form(
     }
     for spec in derived.fields.iter().filter(|f| f.required) {
         let present = match spec.kind {
+            PluginFieldKind::Secret if digest::grouped(derived) => {
+                digest::keys(derived, &checked.values)
+                    .all(|key| checked.secrets.contains_key(&key) || sealed.contains(&key))
+            }
             PluginFieldKind::Secret => {
                 checked.secrets.contains_key(&spec.key) || sealed.contains(&spec.key)
             }
@@ -616,7 +622,7 @@ pub fn check_form(
     {
         return problem(
             "devices",
-            "Forget the saved password before removing or renaming this device.",
+            "Forget the saved credential before removing or renaming this device.",
         );
     }
     Ok(checked)
@@ -701,7 +707,7 @@ impl IntegrationDriver for Installed {
         }
         let mut secrets = BTreeSet::new();
         let keys = if digest::grouped(&self.derived) {
-            digest::keys(&fields).collect()
+            digest::keys(&self.derived, &fields).collect()
         } else {
             self.derived.secret_fields.clone()
         };
@@ -922,11 +928,11 @@ mod tests {
             .unwrap()
             .contains("part of the hub"));
         assert_eq!(
-            id_problem("wled", false),
+            id_problem("tuya", false),
             None,
             "a device integration not set up yields its id"
         );
-        assert!(id_problem("wled", true)
+        assert!(id_problem("tuya", true)
             .unwrap()
             .contains("remove it before"));
         assert_eq!(id_problem("nuki", false), None);

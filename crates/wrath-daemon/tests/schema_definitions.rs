@@ -260,11 +260,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             "irrigation",
             wrath_adapter_irrigation::adapter::irrigation_schemas(),
         ),
-        source(
-            "wrath-adapter-lifx",
-            "LIFX",
-            wrath_adapter_lifx::schemas::lifx_schemas(),
-        ),
         source("wrath-adapter-lutron", "Lutron", sdk::common_schemas()),
         source("wrath-adapter-matter", "Matter", {
             let mut all = wrath_adapter_matter::schemas::matter_schemas();
@@ -277,11 +272,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
                 one(wrath_adapter_media::media_status_schema(), "media"),
             ]
         }),
-        source(
-            "wrath-adapter-meross",
-            "Meross",
-            wrath_adapter_meross::adapter::meross_schemas(),
-        ),
         source(
             "wrath-adapter-mqtt",
             "MQTT",
@@ -336,11 +326,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             wrath_adapter_solar::adapter::solar_schemas(),
         ),
         source(
-            "wrath-adapter-sonoff",
-            "Sonoff",
-            wrath_adapter_sonoff::adapter::sonoff_schemas(),
-        ),
-        source(
             "wrath-adapter-sonos",
             "Sonos",
             ok(wrath_adapter_sonos::sonos_schemas(), "Sonos"),
@@ -368,11 +353,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             wrath_adapter_unifi::schemas::unifi_schemas_with_history(history),
         ),
         source(
-            "wrath-adapter-ups",
-            "UPS",
-            wrath_adapter_ups::schemas::ups_schemas(),
-        ),
-        source(
             "wrath-adapter-vacuum",
             "vacuum",
             wrath_adapter_vacuum::schemas::vacuum_schemas(),
@@ -387,11 +367,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             "wrath-adapter-weather",
             "weather",
             vec![wrath_adapter_weather::host::weather_schema()],
-        ),
-        source(
-            "wrath-adapter-wled",
-            "WLED",
-            wrath_adapter_wled::schemas::wled_schemas(),
         ),
         source("wrath-adapter-zigbee", "Zigbee", {
             let mut all = wrath_adapter_zigbee::schemas::zigbee_schemas();

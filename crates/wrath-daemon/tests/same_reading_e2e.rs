@@ -405,61 +405,12 @@ async fn a_blind_forty_percent_open_reads_the_same_from_every_integration() {
 /// Hue 230 degrees at 80% saturation, as an RGB triple at full value.
 const BLUE_RGB: (u8, u8, u8) = (51, 85, 255);
 
-fn first_fact<F, T>(facts: Vec<F>, pick: impl Fn(F) -> Option<T>) -> Value
-where
-    T: serde::Serialize,
-{
-    let found = facts.into_iter().find_map(pick).expect("a colour fact");
-    serde_json::to_value(found).expect("payload")
-}
-
 #[tokio::test]
 async fn a_blue_light_reads_the_same_from_every_integration() {
     use wrath_adapter_tuya::WrathSurface;
 
     let hub = Hub::start(vec![wrath_adapter_sdk::schemas::color_schema()]).await;
     let (r, g, b) = BLUE_RGB;
-
-    // LIFX: HSBK with hue and saturation in sixteen bits.
-    let hsbk = wrath_adapter_lifx::Hsbk {
-        hue: wrath_adapter_lifx::hue_degrees_to_raw(230.0),
-        saturation: wrath_adapter_lifx::unit_to_raw(0.8),
-        brightness: u16::MAX,
-        kelvin: 3500,
-    };
-    hub.report(
-        "/home/lifx/light",
-        "color@1",
-        first_fact(wrath_adapter_lifx::pure_codec::hsbk_facts(hsbk), |fact| match fact {
-            wrath_adapter_lifx::LifxFact::Color(color) => Some(color),
-            _ => None,
-        }),
-    );
-
-    // Meross: the light's colour is one packed RGB integer.
-    let packed = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-    let meross = format!(
-        r#"{{"header":{{"namespace":"Appliance.Control.Light","method":"GETACK"}},
-            "payload":{{"light":{{"channel":0,"onoff":1,"luminance":100,"rgb":{packed}}}}}}}"#
-    );
-    let (_, effects) = wrath_adapter_meross::MerossCodec::new().reduce(
-        &wrath_adapter_meross::MerossState::default(),
-        wrath_adapter_meross::MerossInput::Poll {
-            purpose: wrath_adapter_meross::RequestPurpose::Light,
-            channel: Some(0),
-            body: meross.into_bytes(),
-        },
-    );
-    let meross = effects
-        .into_iter()
-        .find_map(|effect| match effect {
-            wrath_adapter_meross::MerossEffect::EmitFact {
-                schema, payload, ..
-            } if schema.as_str() == "color@1" => Some(payload),
-            _ => None,
-        })
-        .expect("Meross reports a colour");
-    hub.report("/home/meross/light", "color@1", meross);
 
     // Tuya: the colour data point is an RGB hex string.
     hub.report(
@@ -510,35 +461,13 @@ async fn a_blue_light_reads_the_same_from_every_integration() {
         ),
     );
 
-    // WLED: the strip's colour is its main segment's primary colour, an RGB triple.
-    let wled = format!(r#"{{"on":true,"bri":255,"mainseg":0,"seg":[{{"id":0,"col":[[{r},{g},{b}]]}}]}}"#);
-    let (_, deltas) = wrath_adapter_wled::WledCodec::new()
-        .decode_state(&wrath_adapter_wled::WledState::default(), 200, wled.as_bytes())
-        .expect("WLED state");
-    let wled = deltas
-        .into_iter()
-        .find_map(|delta| match delta {
-            // The first schema of an upsert is the one its state is published under.
-            wrath_adapter_sdk::pure::ThingDelta::Upsert { schemas, state, .. }
-                if schemas.first().is_some_and(|tag| tag.as_str() == "color@1") =>
-            {
-                Some(state)
-            }
-            _ => None,
-        })
-        .expect("WLED reports a colour");
-    hub.report("/home/wled/light", "color@1", wled);
-
     let states = hub.device_states().await;
     same_reading(
         &states,
         &[
-            "/home/lifx/light",
-            "/home/meross/light",
             "/home/tuya/light",
             "/home/zigbee/light",
             "/home/homekit/light",
-            "/home/wled/light",
         ],
         &json!({ "hue": 230.0, "saturation": 0.8 }),
     );

@@ -8,7 +8,7 @@
 //! integrations must start every time.
 //!
 //! "Started" is read from what each integration does after registering its definitions:
-//! WLED polls and reports that nothing answers, and Helpers mounts its switch and publishes
+//! WLED starts its polling script, and Helpers mounts its switch and publishes
 //! its state. Both are waited for as events (the hub's status watcher and a subscription), so
 //! nothing here polls or sleeps.
 
@@ -33,7 +33,6 @@ use wrath_daemon::runtime::{DaemonRuntime, RunningDaemon};
 const ROOT_TOKEN: &str = "wrath_e2e_root_token_side_by_side_0123456";
 const VAULT_PASSPHRASE: &str = "wrath-e2e-side-by-side-vault";
 const HELPER_SWITCH: &str = "/helpers/guest-mode";
-const NOTHING_ANSWERS: &str = "Kitchen is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right";
 /// Bounds a wait that should end in well under a second, so a broken hub fails instead of hanging.
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
@@ -165,7 +164,14 @@ struct Hub {
 impl Hub {
     async fn start() -> Self {
         let dir = TempDir::new();
-        let daemon = DaemonRuntime::start(config(&dir.0)).await.expect("hub starts");
+        let daemon = DaemonRuntime::start_with_options(config(&dir.0), wrath_daemon::runtime::DaemonOptions {
+            plugin_network: Some(wrath_daemon::plugins::PluginNetwork {
+                lan_ranges: vec!["127.0.0.0/8".into()],
+                bind: std::net::Ipv4Addr::LOCALHOST,
+                broadcast: std::net::Ipv4Addr::LOCALHOST,
+            }),
+            ..Default::default()
+        }).await.expect("hub starts");
         let (listener, heard) = Listener::new();
         daemon.start_adapter(listener).expect("listener starts");
         Self { _dir: dir, daemon, client: reqwest::Client::new(), heard }
@@ -185,14 +191,14 @@ impl Hub {
         assert_eq!(status, StatusCode::CREATED, "adding {id}: {body}");
     }
 
-    /// Adds WLED with one switch where nothing answers, and waits for it to say so: it only
-    /// polls once every definition it needs is registered.
+    /// Wait for the bundled script to start after the hub registers its schemas.
     async fn add_wled(&self) {
         let mut board = self.daemon.integration_watcher();
         self.add("wled", json!({"devices": [{"name": "Kitchen", "host": "127.0.0.1"}]}))
             .await;
-        let said = wait_for_message(&mut board, "wled").await;
-        assert_eq!(said, NOTHING_ANSWERS, "WLED did not start: {said}");
+        tokio::time::timeout(HANG_GUARD, board.wait_for(|statuses| {
+            statuses.get("wled").is_some_and(|s| s.state == IntegrationState::Running)
+        })).await.expect("WLED starts").unwrap();
     }
 
     /// Adds Helpers with one switch and waits for the switch's state, which Helpers publishes
@@ -236,7 +242,7 @@ async fn wled_then_helpers_both_start_on_one_hub() {
     let mut hub = Hub::start().await;
     hub.add_wled().await;
     hub.add_helpers().await;
-    assert_eq!(hub.state_of("wled"), (IntegrationState::Retrying, Some(NOTHING_ANSWERS.to_string())));
+    assert_eq!(hub.state_of("wled").0, IntegrationState::Running);
     assert_eq!(hub.state_of("helpers").0, IntegrationState::Running);
     hub.stop().await;
 }

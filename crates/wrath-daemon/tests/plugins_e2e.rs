@@ -612,19 +612,19 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
 #[test]
 fn overlapping_scan_cannot_refuse_an_already_loaded_plugin() {
     let dir = tempfile::tempdir().unwrap();
-    install(dir.path(), "wiz", "id = \"wiz\"", "id = \"wled\"");
-    std::fs::rename(dir.path().join("plugins/wiz"), dir.path().join("plugins/wled")).unwrap();
+    install(dir.path(), "wiz", "id = \"wiz\"", "id = \"tuya\"");
+    std::fs::rename(dir.path().join("plugins/wiz"), dir.path().join("plugins/tuya")).unwrap();
     let plugins = wrath_daemon::plugins::Plugins::new(dir.path(), None);
     plugins.scan(&|_| true);
-    assert!(plugins.refused().contains_key("wled"));
+    assert!(plugins.refused().contains_key("tuya"));
 
     // Finish a successful scan while the older scan is still checking for a conflict.
     plugins.scan(&|_| {
         plugins.scan(&|_| false);
         true
     });
-    assert!(plugins.get("wled").is_some());
-    assert!(!plugins.refused().contains_key("wled"));
+    assert!(plugins.get("tuya").is_some());
+    assert!(!plugins.refused().contains_key("tuya"));
 }
 
 #[cfg(unix)]
@@ -1816,6 +1816,29 @@ async fn saved_lan_devices_keep_their_names_and_scoped_passwords_across_restarts
             SecretValue::from_utf8(format!("fixture-{name}")), None,
         )).unwrap();
     }
+    for (id, ip, extra) in [
+        ("sonoff", "192.168.2.5", "device_id = \"sample\"\nsealed = true"),
+        ("meross", "192.168.2.6", "family = \"outlet\""),
+    ] {
+        hub.vault_store().unwrap().put(SecretEntry::new(
+            PrincipalId::new(format!("/adapters/{id}-desk")).unwrap(),
+            format!("{id}-desk-key"),
+            vec![ip.to_owned()], SecretKind::StaticToken,
+            SecretValue::from_utf8(format!("fixture-{id}")), None,
+        )).unwrap();
+        std::fs::write(files.join(format!("{id}.toml")), format!(r#"
+            [{id}]
+            enabled = false
+            [[{id}.devices]]
+            name = "{id}-desk"
+            owned_prefix = "/{id}/desk"
+            host = "{ip}"
+            secret_handle = "secret://{id}-desk-key"
+            {extra}
+            [device_names]
+            "devices.desk" = "Desk"
+        "#)).unwrap();
+    }
     hub.shutdown().await.unwrap();
     std::fs::write(files.join("shelly.toml"), r#"
         [shelly]
@@ -1872,7 +1895,17 @@ async fn saved_lan_devices_keep_their_names_and_scoped_passwords_across_restarts
         assert_eq!(kasa["values"]["devices"][0]["name"], "Kettle");
         assert_eq!(kasa["values"]["tcp"], true);
         assert!(!files.join("tplink.toml").exists());
-        assert_eq!(wrath_daemon::managed::kept_copies(dir.path()).len(), 2);
+        for (id, ip) in [("sonoff", "192.168.2.5"), ("meross", "192.168.2.6")] {
+            let settings = api.get(&format!("/v1/integrations/{id}/settings")).await;
+            assert_eq!(settings["values"]["devices"][0]["name"], "Desk", "{settings}");
+            assert_eq!(settings["secrets"]["devices.desk.key"]["saved"], true, "{settings}");
+            assert!(!settings.to_string().contains("fixture-"));
+            let owner = PrincipalId::new(format!("/adapters/{id}")).unwrap();
+            let entry = hub.vault_store().unwrap().get(&owner, "devices.desk.key").unwrap().unwrap();
+            assert_eq!(entry.metadata.allowed_hosts, [ip]);
+            assert_eq!(entry.value.as_bytes(), format!("fixture-{id}").as_bytes());
+        }
+        assert_eq!(wrath_daemon::managed::kept_copies(dir.path()).len(), 4);
         hub.shutdown().await.unwrap();
     }
 }
@@ -1883,6 +1916,24 @@ fn old_lan_tables_translate_without_overwriting_new_settings() {
         [shelly]
         enabled = true
         devices = [{ owned_prefix = "/shelly/hall", device_base_url = "http://192.168.1.7" }]
+        [vault]
+        enabled = true
+        [wled]
+        enabled = true
+        devices = [{ owned_prefix = "/wled/shelf", device_base_url = "http://192.168.1.10" }]
+        [lifx]
+        enabled = true
+        static_targets = ["192.168.1.11:56700"]
+        lights = [{id = "desk", target = "192.168.1.11:56700"}]
+        [ups]
+        enabled = true
+        targets = ["192.168.1.12:3493"]
+        [sonoff]
+        enabled = true
+        devices = [{ name = "lamp", host = "192.168.1.13", device_id = "a123", dimmer = true }]
+        [meross]
+        enabled = true
+        devices = [{ name = "strip", host = "192.168.1.14", family = "outlet", secret_handle = "secret://old" }]
         [wiz]
         enabled = true
         static_targets = ["192.168.1.8:38899"]
@@ -1895,9 +1946,30 @@ fn old_lan_tables_translate_without_overwriting_new_settings() {
         enabled = true
         devices = [{transport = "klap", host = "192.168.1.9", secret_handle = "secret://old"}]
     "#).unwrap();
+    use wrath_daemon::driver::IntegrationDriver;
     let settings = parsed.integrations;
+    let dir = tempfile::tempdir().unwrap();
+    let plugins = wrath_daemon::plugins::Plugins::new(dir.path(), None);
+    for id in ["wled", "lifx", "sonoff", "meross", "ups"] {
+        let plugin = plugins.get(id).unwrap();
+        assert_eq!(plugin.spec().controls_devices, id != "ups", "{id} watch-only policy");
+        plugin.validate(&settings[id]).unwrap_or_else(|err| panic!("{id}: {err}"));
+        let mut public = settings[id].clone();
+        let group = if id == "lifx" { "lights" } else { "devices" };
+        public.fields[group][0]["host"] = json!("8.8.8.8");
+        assert!(plugin.validate(&public).is_err(), "{id} accepted public address");
+    }
+    let mut missing = settings["meross"].clone();
+    missing.fields.remove("devices.strip.key");
+    assert!(plugins.get("meross").unwrap().validate(&missing).is_err());
     assert_eq!(settings["shelly"].fields["devices"][0]["host"], "192.168.1.7");
     assert_eq!(settings["wiz"].fields["lights"], json!([{"name":"porch","host":"192.168.1.8"}]));
+    assert_eq!(settings["wled"].fields["devices"][0], json!({"name":"shelf","host":"192.168.1.10"}));
+    assert_eq!(settings["lifx"].fields["lights"], json!([{"name":"desk","host":"192.168.1.11"}]));
+    assert_eq!(settings["ups"].fields["devices"][0]["host"], "192.168.1.12");
+    assert_eq!(settings["sonoff"].fields["devices"][0]["dimmer"], true);
+    assert_eq!(settings["meross"].fields["devices.strip.key"], "secret://devices.strip.key");
+    assert_eq!(settings["meross"].fields["devices"][0]["family"], "outlet");
     assert!(!settings["govee"].enabled);
     assert!(!settings["kasa"].enabled);
     assert!(!Value::Object(settings["kasa"].fields.clone()).to_string().contains("secret://"));

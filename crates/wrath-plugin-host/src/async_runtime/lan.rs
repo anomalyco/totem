@@ -79,8 +79,13 @@ impl Sockets {
                     return Ok(frame.map_or(V::Null, V::Bytes));
                 }
                 let data = bytes(arg.get("bytes").or(Some(arg)))?;
-                let frame =
+                let mut frame =
                     encode_frame(plan.framing, &data).map_err(|_| error("invalid TCP frame"))?;
+                if plan.framing == crate::manifest::TcpFraming::Newline
+                    && matches!(arg.get("lf"), Some(V::Bool(true)))
+                {
+                    frame.remove(frame.len() - 2);
+                }
                 stream
                     .get_mut()
                     .write_all(&frame)

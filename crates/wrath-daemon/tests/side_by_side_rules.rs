@@ -43,7 +43,6 @@ fn owned_prefixes() -> Vec<(String, String)> {
         ("diagnostics", config::DiagnosticsSection::default().owned_prefix),
         ("helpers", config::HelpersSection::default().owned_prefix),
         ("media", config::MediaSection::default().owned_prefix),
-        ("lifx", config::LifxSection::default().owned_prefix),
         ("calendar", config::CalendarSection::default().owned_prefix),
         ("voice", config::VoiceSttSection::default().owned_prefix),
         ("voice", config::VoiceIntentSection::default().owned_prefix),
@@ -60,7 +59,6 @@ fn owned_prefixes() -> Vec<(String, String)> {
         ("sonos", wrath_adapter_sonos::DEFAULT_OWNED_PREFIX.to_string()),
         ("tv", wrath_adapter_tv::DEFAULT_OWNED_PREFIX.to_string()),
         ("unifi", wrath_adapter_unifi::adapter::DEFAULT_OWNED_PREFIX.to_string()),
-        ("ups", wrath_adapter_ups::pure_codec::DEFAULT_PREFIX.to_string()),
         ("zigbee", wrath_adapter_zigbee::adapter::DEFAULT_OWNED_PREFIX.to_string()),
     ]
     .into_iter()
@@ -132,7 +130,6 @@ fn listening_ports() -> Vec<(&'static str, &'static str, u16)> {
         ("federation", "tcp", config::FederationHubSection::default().bind_addr.port()),
         ("govee", "udp", 4002),
         ("govee", "udp", 4003),
-        ("lifx", "udp", addr(wrath_adapter_lifx::adapter::DEFAULT_BIND_ADDR)),
         ("sonos", "tcp", addr(&config::SonosSection::default().callback_bind)),
     ]
 }

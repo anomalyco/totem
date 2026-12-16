@@ -62,7 +62,7 @@ fn first_party_specs_have_valid_authority_and_profiles() {
         let derived = package.derived();
         assert_eq!(id, derived.id);
         // A port must keep the installed device contract and vault bindings.
-        if id != "govee" {
+        if !matches!(id, "govee" | "wled" | "lifx" | "meross" | "sonoff" | "ups") {
             let legacy = load_plugin(&example(id), None).unwrap().derived;
             assert_eq!(derived.secret_fields, legacy.secret_fields, "{id}");
             if !matches!(id, "kasa" | "shelly") {
@@ -93,7 +93,7 @@ fn first_party_specs_have_valid_authority_and_profiles() {
         count += 1;
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
-    assert_eq!(count, 15);
+    assert_eq!(count, 20);
 }
 
 fn script_source(id: &str) -> String {
@@ -112,6 +112,7 @@ async fn mount_script(
         .with_clock(hub::clock());
     let harness = hub::hub();
     for schema in [
+        wrath_adapter_sdk::schemas::outlet_schema(),
         wrath_adapter_sdk::schemas::contact_schema(),
         wrath_adapter_sdk::schemas::valve_schema(),
         wrath_adapter_sdk::schemas::blind_schema(),
@@ -164,6 +165,380 @@ async fn first_fact(
             )
         })
         .payload
+}
+
+#[tokio::test]
+async fn lan_wled_segments_write_only_the_selected_segment() {
+    let source = format!(
+        r#"{}
+        let bri = 51, pending;
+        ctx.clock.sleep = async () => {{ bri = pending; }};
+        ctx.http.fetch = async req => {{
+            if (req.path !== "/json/state") throw Error("wrong path");
+            if (req.method === "POST") {{
+                if (JSON.stringify(req.body) !== '{{"seg":[{{"id":2,"bri":204}}]}}') throw Error("wrong patch");
+                if (pending !== undefined) throw Error("repeated write");
+                pending = req.body.seg[0].bri;
+            }}
+            return {{ok:true, json:() => ({{on:true, mainseg:2, seg:[
+                {{id:1, on:false}}, {{id:2, bri, cct:255, col:[[51,85,255]]}}
+            ]}})}};
+        }};
+    "#,
+        script_source("wled")
+    );
+    let hub = mount_script(
+        &source,
+        vault_broker("wled", &[]),
+        json!({"devices":[{"name":"Desk","host":"127.0.0.1"}]}),
+    )
+    .await;
+    let color = first_fact(&hub, "/wled/desk-strip0", "color@1").await;
+    assert_eq!(
+        color,
+        json!({"hue":230,"saturation":0.8,"r":51,"g":85,"b":255})
+    );
+    let path = "/wled/desk-seg2";
+    assert_eq!(
+        first_fact(&hub, path, "brightness@1").await,
+        json!({"level":0.2})
+    );
+    let answer = hub
+        .request(path, hub::schema("brightness@1"), json!({"level":0.8}))
+        .await
+        .unwrap();
+    assert_eq!(answer.payload, json!({"level":0.8}));
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_lifx_matches_the_mac_and_sequence_and_preserves_color_on_dim() {
+    let mut brightness = 65535_u16;
+    let mut zone_kelvin = 3500_u16;
+    let port = serve_udp(move |b| {
+        let kind = u16::from_le_bytes([b[32], b[33]]);
+        assert_eq!(b.len(), usize::from(u16::from_le_bytes([b[0], b[1]])));
+        assert_eq!(
+            b[2..8],
+            [
+                0,
+                if kind == 2 { 0x34 } else { 0x14 },
+                0x4d,
+                0x54,
+                0x4f,
+                0x54
+            ]
+        );
+        let mut reply = b[..36].to_vec();
+        let target = [1, 2, 3, 4, 5, 6];
+        if kind != 2 {
+            assert_eq!(b[8..14], target);
+        }
+        reply[8..14].copy_from_slice(&target);
+        let response: u16 = match kind {
+            2 => {
+                reply.extend([1, 124, 221, 0, 0]);
+                3
+            }
+            501 | 502 => {
+                assert_eq!(b[36..38], [0, 0]);
+                if kind == 501 {
+                    assert_eq!(b[38..], [0, 0, 0, 0, 255, 255, 160, 15, 250, 0, 0, 0, 1]);
+                    zone_kelvin = u16::from_le_bytes([b[44], b[45]]);
+                }
+                reply.extend([1, 0, 0, 0, 0, 0, 255, 255]);
+                reply.extend(zone_kelvin.to_le_bytes());
+                503
+            }
+            101 | 102 => {
+                if kind == 102 {
+                    assert_eq!(
+                        b[36..],
+                        [0, 0, 128, 255, 255, 0, 128, 172, 13, 250, 0, 0, 0]
+                    );
+                    brightness = u16::from_le_bytes([b[41], b[42]]);
+                }
+                reply.extend([0, 128, 255, 255]);
+                reply.extend(brightness.to_le_bytes());
+                reply.extend([172, 13, 0, 0, 255, 255]);
+                107
+            }
+            117 => {
+                assert_eq!(b[36..], [0, 0, 250, 0, 0, 0]);
+                reply.extend([0, 0]);
+                118
+            }
+            _ => panic!("unexpected type {kind}"),
+        };
+        reply[0] = reply.len() as u8;
+        reply[32..34].copy_from_slice(&response.to_le_bytes());
+        if kind == 101 {
+            let mut stale = reply.clone();
+            stale[23] = stale[23].wrapping_sub(1);
+            stale[40..42].fill(0);
+            let mut unrelated = reply.clone();
+            unrelated[8] ^= 1;
+            unrelated[40..42].fill(0);
+            vec![stale, unrelated, reply]
+        } else {
+            vec![reply]
+        }
+    })
+    .await;
+    let source = script_source("lifx").replace("port: 56700", &format!("port: {port}"));
+    let hub = mount_script(
+        &source,
+        vault_broker("lifx", &[]),
+        json!({"lights":[{"name":"Desk","host":"127.0.0.1"}]}),
+    )
+    .await;
+    let path = "/lifx/desk";
+    assert_eq!(
+        first_fact(&hub, path, "brightness@1").await,
+        json!({"level":1})
+    );
+    let answer = hub
+        .request(path, hub::schema("brightness@1"), json!({"level":0.5}))
+        .await
+        .unwrap();
+    assert_eq!(answer.payload, json!({"level":32768.0/65535.0}));
+    let zone = "/lifx/desk-zone-0";
+    assert_eq!(first_fact(&hub, zone, "color_temp@1").await["kelvin"], 3500);
+    let answer = hub
+        .request(zone, hub::schema("color_temp@1"), json!({"kelvin":4000}))
+        .await
+        .unwrap();
+    assert_eq!(answer.payload, json!({"kelvin":4000,"mireds":250}));
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_ups_only_lists_units_and_reads_bounded_variables() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        for (command, lines) in [
+            ("LIST UPS", "UPS rack \"Rack \\\"A\\\"\"\r\nUPS invalid/name \"Ignore\"\n"),
+            ("LIST VAR rack", "VAR rack ups.status \"OB LB DISCHRG\"\nVAR rack battery.runtime \"300\"\nVAR rack battery.charge \"12,5\"\nVAR rack ups.realpower \"41\"\nVAR rack input.voltage \"9999\"\n"),
+        ] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, format!("{command}\n"));
+            reader.get_mut().write_all(format!("BEGIN {command}\r\n{lines}END {command}\n").as_bytes()).await.unwrap();
+        }
+    });
+    let source = script_source("ups").replace("port: 3493", &format!("port: {port}"));
+    assert!(wrath_plugin_host::ScriptPackage::compile(&source, None)
+        .unwrap()
+        .derived()
+        .accepted_schemas()
+        .is_empty());
+    let hub = mount_script(
+        &source,
+        vault_broker("ups", &[]),
+        json!({"devices":[{"host":"127.0.0.1"}]}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/ups/rack", "battery@1").await,
+        json!({"level":12.5,"charging":false,"low":true,"replace":false,"runtime_secs":300})
+    );
+    assert_eq!(
+        first_fact(&hub, "/ups/rack", "power@1").await,
+        json!({"watts":41})
+    );
+    server.await.unwrap();
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_meross_signs_the_header_and_reads_back_the_right_outlet() {
+    use md5::{Digest, Md5};
+    let on = Arc::new(AtomicUsize::new(0));
+    let port = listen(Router::new().route("/config", post(move |Json(request): Json<Value>| {
+        let on = on.clone();
+        async move {
+            let mut header = request["header"].clone();
+            let id = header["messageId"].as_str().unwrap();
+            assert_eq!(id.len(),32);
+            let timestamp = header["timestamp"].as_u64().unwrap();
+            let signature = Md5::digest(format!("{id}fixture{timestamp}"));
+            assert_eq!(header["sign"], format!("{signature:x}"));
+            let payload = match (header["namespace"].as_str().unwrap(), header["method"].as_str().unwrap()) {
+                ("Appliance.System.All","GET") => json!({"all":{"system":{"hardware":{"type":"mss"}},"digest":{"togglex":[{"channel":1},{"channel":2}]}}}),
+                ("Appliance.Control.ToggleX","GET") => json!({"togglex":[{"channel":1,"onoff":0},{"channel":2,"onoff":on.load(Ordering::Relaxed)}]}),
+                ("Appliance.Control.ToggleX","SET") => {
+                    assert_eq!(request["payload"],json!({"togglex":{"channel":2,"onoff":1}}));
+                    on.store(1,Ordering::Relaxed);
+                    json!({})
+                }
+                other => panic!("unexpected request {other:?}"),
+            };
+            header["method"] = json!(format!("{}ACK",header["method"].as_str().unwrap()));
+            Json(json!({"header":header,"payload":payload}))
+        }
+    }))).await;
+    let source = script_source("meross").replace("port: 80", &format!("port: {port}"));
+    let hub = mount_script(
+        &source,
+        vault_broker("meross", &[("key", "fixture")]),
+        json!({"devices":[{"name":"Desk","host":"127.0.0.1"}]}),
+    )
+    .await;
+    let path = "/meross/desk-outlet2";
+    assert_eq!(
+        first_fact(&hub, path, "outlet@1").await,
+        json!({"on":false})
+    );
+    let answer = hub
+        .request(path, hub::schema("outlet@1"), json!({"on":true}))
+        .await
+        .unwrap();
+    assert_eq!(answer.payload, json!({"on":true}));
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_sonoff_encrypts_commands_and_decodes_sealed_readings() {
+    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use md5::{Digest, Md5};
+    let level = Arc::new(AtomicUsize::new(25));
+    let port = listen(Router::new().route("/zeroconf/{method}",post(move |AxumPath(method):AxumPath<String>,Json(request):Json<Value>| {
+        let level = level.clone();
+        async move {
+            assert_eq!(request["deviceid"],"sample");
+            assert_eq!(request["encrypt"],true);
+            let key = Md5::digest("fixture");
+            let iv = STANDARD.decode(request["iv"].as_str().unwrap()).unwrap();
+            let ciphertext = STANDARD.decode(request["data"].as_str().unwrap()).unwrap();
+            let plain = cbc::Decryptor::<aes::Aes128>::new_from_slices(&key,&iv).unwrap().decrypt_padded_vec_mut::<Pkcs7>(&ciphertext).unwrap();
+            let body:Value = serde_json::from_slice(&plain).unwrap();
+            if method == "dimmable" {
+                assert_eq!(body,json!({"switch":"on","brightness":75}));
+                level.store(75,Ordering::Relaxed);
+                return Json(json!({"error":0}));
+            }
+            assert_eq!(method,"info");
+            assert_eq!(body,json!({}));
+            let response = json!({"switch":"on","brightness":level.load(Ordering::Relaxed),"power":"8.5"});
+            let iv = [5;16];
+            let cipher = cbc::Encryptor::<aes::Aes128>::new(&key,&iv.into());
+            Json(json!({"error":0,"iv":STANDARD.encode(iv),"encrypt":true,"data":STANDARD.encode(cipher.encrypt_padded_vec_mut::<Pkcs7>(response.to_string().as_bytes()))}))
+        }
+    }))).await;
+    let source = script_source("sonoff").replace("port: 8081", &format!("port: {port}"));
+    let hub = mount_script(
+        &source,
+        vault_broker("sonoff", &[("key", "fixture")]),
+        json!({"devices":[{"name":"Lamp","host":"127.0.0.1","device_id":"sample"}]}),
+    )
+    .await;
+    let path = "/sonoff/lamp-switch0";
+    assert_eq!(
+        first_fact(&hub, path, "brightness@1").await,
+        json!({"level":0.25})
+    );
+    assert_eq!(
+        first_fact(&hub, path, "power@1").await,
+        json!({"watts":8.5})
+    );
+    let answer = hub
+        .request(path, hub::schema("brightness@1"), json!({"level":0.75}))
+        .await
+        .unwrap();
+    assert_eq!(answer.payload, json!({"level":0.75}));
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_meross_door_acknowledgement_alone_does_not_confirm_a_command() {
+    let source = format!(
+        r#"{}
+        let writes = 0;
+        ctx.http.fetch = async req => {{
+            const {{ header, payload }} = req.body;
+            let result = {{}};
+            if (header.namespace === "Appliance.System.All") {{
+                result = {{all:{{system:{{hardware:{{type:"msg100",uuid:"aabbccdd"}}}}}}}};
+            }} else if (header.method === "SET") {{
+                if (++writes > 1 || payload.state.open !== 1 || payload.state.execute !== 1 ||
+                    payload.state.uuid !== "aabbccdd") throw Error("invalid door command");
+            }} else {{
+                result = {{state:{{channel:0,open:0}}}};
+            }}
+            header.method += "ACK";
+            return {{status:200, json:() => ({{header,payload:result}})}};
+        }};
+        ctx.clock.sleep = async () => {{}};
+    "#,
+        script_source("meross")
+    );
+    let hub = mount_script(
+        &source,
+        vault_broker("meross", &[("key", "fixture")]),
+        json!({"devices":[{"name":"Garage","host":"127.0.0.1"}]}),
+    )
+    .await;
+    let path = "/meross/garage-cover0";
+    assert_eq!(
+        first_fact(&hub, path, "cover@1").await,
+        json!({"state":"closed","position":0})
+    );
+    let member = hub::family_member(&hub, "/meross");
+    let answer = hub
+        .assert_ask_required(
+            &member,
+            path,
+            hub::schema("cover@1"),
+            json!({"action":"open"}),
+        )
+        .await
+        .approve()
+        .await
+        .unwrap();
+    assert_eq!(answer.payload["code"], "not_confirmed", "{answer:?}");
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_sonoff_plain_diy_controls_each_outlet_separately() {
+    let source = format!(
+        r#"{}
+        let state = "off";
+        ctx.http.fetch = async req => {{
+            if (req.body.deviceid !== "sample") throw Error("wrong device");
+            if (req.path === "/zeroconf/switches") {{
+                const change = req.body.data.switches[0];
+                if (change.outlet !== 2) throw Error("wrong outlet");
+                state = change.switch;
+            }}
+            const data = {{switches:[{{outlet:0,switch:"on"}},{{outlet:2,switch:state}}]}};
+            return {{ok:true,json:() => ({{error:0,data}})}};
+        }};
+    "#,
+        script_source("sonoff")
+    );
+    let hub = mount_script(
+        &source,
+        vault_broker("sonoff", &[]),
+        json!({"devices":[{"name":"Strip","host":"127.0.0.1","device_id":"sample"}]}),
+    )
+    .await;
+    let path = "/sonoff/strip-outlet2";
+    assert_eq!(
+        first_fact(&hub, path, "outlet@1").await,
+        json!({"on":false})
+    );
+    let answer = hub
+        .request(path, hub::schema("outlet@1"), json!({"on":true}))
+        .await
+        .unwrap();
+    assert_eq!(answer.payload, json!({"on":true}));
+    hub.shutdown();
 }
 
 #[tokio::test]
@@ -645,12 +1020,20 @@ async fn first_party_kasa_uses_length_prefixed_frames_for_a_configured_plug() {
         &source,
         vault_broker("kasa", &[]),
         json!({"tcp":true,"devices":[{"name":"Desk","host":"127.0.0.1"}]}),
-    ).await;
+    )
+    .await;
     let path = "/kasa/desk-plug0";
-    assert_eq!(first_fact(&harness, path, "switch@1").await, json!({"on":false}));
+    assert_eq!(
+        first_fact(&harness, path, "switch@1").await,
+        json!({"on":false})
+    );
     let answer = tokio::time::timeout(
-        WAIT, harness.request(path, hub::schema("switch@1"), json!({"on":true})),
-    ).await.unwrap().unwrap();
+        WAIT,
+        harness.request(path, hub::schema("switch@1"), json!({"on":true})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(answer.payload, json!({"on":true}));
     tokio::time::timeout(WAIT, server).await.unwrap().unwrap();
     harness.shutdown();
@@ -1819,7 +2202,10 @@ async fn ring_hub(origin: &str) -> RingHub {
     );
     let derived = &loaded.derived;
     let plan = derived.http.oauth.as_ref().unwrap();
-    assert!(plan.bootstrap.is_none(), "Ring signs in with a refresh token only");
+    assert!(
+        plan.bootstrap.is_none(),
+        "Ring signs in with a refresh token only"
+    );
     let store = Arc::new(VaultStore::in_memory());
     store
         .put(SecretEntry::new(
@@ -1936,7 +2322,10 @@ async fn ring_publishes_each_press_once_and_keeps_its_rotated_token() {
                 .is_err(),
             "a press already published was published again"
         );
-        assert!(cloud.ring_reads.load(Ordering::SeqCst) > reads, "the history was not read");
+        assert!(
+            cloud.ring_reads.load(Ordering::SeqCst) > reads,
+            "the history was not read"
+        );
     }
 
     // Two more presses before the next read: the history now holds three, newest first. Both
@@ -1968,7 +2357,10 @@ async fn ring_publishes_each_press_once_and_keeps_its_rotated_token() {
                 .is_err(),
             "a press already published was published again"
         );
-        assert!(cloud.ring_reads.load(Ordering::SeqCst) > reads, "the history was not read");
+        assert!(
+            cloud.ring_reads.load(Ordering::SeqCst) > reads,
+            "the history was not read"
+        );
     }
 
     // A press after those is a new event again.
@@ -2101,7 +2493,9 @@ async fn a_gate_whose_board_was_set_up_again_is_not_run_by_the_numbers_it_had() 
 
     // The board is set up again while the hub is off. Started again, the hub reads the gate,
     // then looks again and asks the board for its commands.
-    cloud.board.store(oauth::BOARD_SHARES_A_NUMBER, Ordering::SeqCst);
+    cloud
+        .board
+        .store(oauth::BOARD_SHARES_A_NUMBER, Ordering::SeqCst);
     let (harness, ticks) = start().await;
     ticks.tick().await;
     ticks.tick().await;
@@ -2109,7 +2503,11 @@ async fn a_gate_whose_board_was_set_up_again_is_not_run_by_the_numbers_it_had() 
         let refused = run(&harness, action).await;
         assert_eq!(refused, Err(json!("unsupported_capability")), "{action}");
     }
-    assert_eq!(sent(), 3, "a number the gate had before was sent to its board");
+    assert_eq!(
+        sent(),
+        3,
+        "a number the gate had before was sent to its board"
+    );
     harness.shutdown();
 
     // Nor does another restart bring those numbers back, before the board is asked anything.
@@ -2150,7 +2548,10 @@ async fn a_ring_doorbell_that_came_back_is_heard_before_the_device_list_is_read_
     ticks.tick().await;
     next("name@1").await.unwrap();
     ticks.tick().await;
-    assert_eq!(next("availability@1").await.unwrap().payload["status"], "down");
+    assert_eq!(
+        next("availability@1").await.unwrap().payload["status"],
+        "down"
+    );
 
     // Half a minute after the list said "offline" it is back and has been pressed. The list
     // itself is not read again for a quarter of an hour.

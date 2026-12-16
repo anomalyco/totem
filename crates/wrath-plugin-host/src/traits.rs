@@ -1,10 +1,21 @@
 //! The subset of device capabilities a plugin may declare in its profile.
 
-use wrath_core::{CoreError, DeviceProfile, ManifestError, SchemaName, StandardTrait};
 use wrath_adapter_sdk::schemas::traits::TraitSpec;
 pub use wrath_adapter_sdk::schemas::traits::{
-    EXTENDED_PROFILES as EXTENDED_TRAITS, PLUGIN_PROFILES as ALL_TRAITS,
+    EXTENDED_PROFILES as EXTENDED_TRAITS, OUTLET, PLUGIN_PROFILES,
     STANDARD_PROFILES as STANDARD_TRAITS, STATELESS_PROFILES as STATELESS_TRAITS,
+};
+use wrath_core::{CoreError, DeviceProfile, ManifestError, SchemaName, StandardTrait};
+
+/// Include the shared socket descriptor so multi-channel strips keep outlet@1.
+pub const ALL_TRAITS: &[&TraitSpec] = &{
+    let mut specs = [&OUTLET; PLUGIN_PROFILES.len() + 1];
+    let mut i = 0;
+    while i < PLUGIN_PROFILES.len() {
+        specs[i] = PLUGIN_PROFILES[i];
+        i += 1;
+    }
+    specs
 };
 
 /// Traits a plugin cannot name yet, and why.

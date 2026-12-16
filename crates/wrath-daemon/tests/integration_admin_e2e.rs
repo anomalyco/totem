@@ -35,7 +35,14 @@ async fn start_minimal(dir: &FsPath) -> RunningDaemon {
     config.vault = None;
     config.clock = None;
     config.flows = Default::default();
-    DaemonRuntime::start(config).await.expect("hub starts")
+    DaemonRuntime::start_with_options(config, wrath_daemon::runtime::DaemonOptions {
+        plugin_network: Some(wrath_daemon::plugins::PluginNetwork {
+            lan_ranges: vec!["127.0.0.0/8".into()],
+            bind: std::net::Ipv4Addr::LOCALHOST,
+            broadcast: std::net::Ipv4Addr::LOCALHOST,
+        }),
+        ..Default::default()
+    }).await.expect("hub starts")
 }
 
 /// Announces `payloads` the way the hub's discovery does.
@@ -818,9 +825,16 @@ async fn a_lutron_bridge_pairs_from_the_app_and_its_certificates_stay_in_the_vau
 }
 
 #[tokio::test]
-async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave_with_it() {
+async fn grouped_devices_keep_their_host_bound_keys_and_leave_together() {
     let dir = tempfile::tempdir().unwrap();
-    let daemon = DaemonRuntime::start(load(dir.path())).await.unwrap();
+    let daemon = DaemonRuntime::start_with_options(load(dir.path()), wrath_daemon::runtime::DaemonOptions {
+        plugin_network: Some(wrath_daemon::plugins::PluginNetwork {
+            lan_ranges: vec!["127.0.0.0/8".into()],
+            bind: std::net::Ipv4Addr::LOCALHOST,
+            broadcast: std::net::Ipv4Addr::LOCALHOST,
+        }),
+        ..Default::default()
+    }).await.unwrap();
     let api = Api::new(&daemon, ROOT_TOKEN);
 
     let (_, catalog) = api.get("/v1/integrations/catalog").await;
@@ -839,31 +853,23 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
         .await;
     assert_eq!(status, StatusCode::CREATED, "{added}");
 
-    let fact = tokio::time::timeout(Duration::from_secs(20), async {
-        let mut board = daemon.integration_watcher();
-        board.wait_for(|statuses| statuses.get("sonoff").is_some_and(|status| {
-            status.state == wrath_daemon::integrations::IntegrationState::Retrying
-        })).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let fact = api.status_of("sonoff").await.expect("status fact");
-            if fact["state"] == "retrying" {
-                break fact;
+            let devices = api.devices().await;
+            if devices.iter().filter(|device| device["integration"] == "sonoff" && device["available"] == false).count() == 2 {
+                break;
             }
+            tokio::task::yield_now().await;
         }
-    }).await.expect("never read as not working");
-    assert_eq!(
-        fact["message"],
-        "Kitchen and Porch light are not answering: check that they are switched on and connected to the network, and that their addresses in the integration's settings are right"
-    );
+    }).await.expect("both devices listed as offline");
 
     let (_, settings) = api.get("/v1/integrations/sonoff/settings").await;
     assert_eq!(settings["values"]["devices"][1]["name"], "Porch light", "the name as typed");
-    assert_eq!(settings["values"]["devices"][1]["id"], "porch-light");
     assert_eq!(settings["secrets"], json!({"devices.kitchen.key":{"saved":false},"devices.porch-light.key":{"saved":true}}));
     let saved = std::fs::read_to_string(dir.path().join("integrations/sonoff.toml")).expect("saved file");
     assert!(!saved.contains("e2e-sonoff-key01"));
     let vault = daemon.vault_store().expect("vault");
-    let porch = PrincipalId::new("/adapters/sonoff-porch-light").unwrap();
+    let porch = PrincipalId::new("/adapters/sonoff").unwrap();
     assert_eq!(vault.list_metadata(Some(&porch)).expect("list").len(), 1);
 
     // Each device is listed under the integration's id with the name it was added with.

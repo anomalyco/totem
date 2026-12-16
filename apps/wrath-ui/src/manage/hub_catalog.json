@@ -1031,88 +1031,6 @@
    "steps": []
   },
   {
-   "id": "wled",
-   "name": "WLED",
-   "category": "lights",
-   "summary": "Light strips running WLED.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per WLED controller.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The controller's address, for example 192.168.1.91.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
-   "id": "lifx",
-   "name": "LIFX",
-   "category": "lights",
-   "summary": "LIFX lights on your network. They are found on their own.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "lights",
-     "label": "Bulbs to ask directly",
-     "kind": "group",
-     "required": false,
-     "help": "Bulbs are found on their own. Add one here only if it is not.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "A bulb's address, for example 192.168.1.40. Only needed when a bulb is not found on its own.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
    "id": "appletv",
    "name": "Apple TV",
    "category": "media",
@@ -1785,47 +1703,6 @@
    "steps": []
   },
   {
-   "id": "ups",
-   "name": "Battery backup (UPS)",
-   "category": "energy",
-   "summary": "Battery backups through Network UPS Tools.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "servers",
-     "label": "UPS servers",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per computer running Network UPS Tools.",
-     "default": null,
-     "fields": [
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The computer running Network UPS Tools, as an IP address like 192.168.1.5.",
-       "default": null
-      },
-      {
-       "key": "port",
-       "label": "Port",
-       "kind": "number",
-       "required": false,
-       "help": "It is usually 3493.",
-       "default": 3493
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
    "id": "alarm",
    "name": "Alarm panel",
    "category": "security",
@@ -2121,146 +1998,6 @@
    "allowed": false,
    "blocked_reason": "Google Nest needs a sign-in with your Google account, which the app can't do. You can set it up in the hub's wrath.toml file; the Google Nest guide shows how.",
    "fields": [],
-   "steps": []
-  },
-  {
-   "id": "sonoff",
-   "name": "Sonoff",
-   "category": "lights",
-   "summary": "Sonoff switches and plugs on your network.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per Sonoff device in DIY mode.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The device's address, for example 192.168.1.101.",
-       "default": null
-      },
-      {
-       "key": "device_id",
-       "label": "Device ID",
-       "kind": "text",
-       "required": true,
-       "help": "The device's eWeLink ID.",
-       "default": null
-      },
-      {
-       "key": "dimmer",
-       "label": "Dimmer",
-       "kind": "toggle",
-       "required": false,
-       "help": "Turn on for a dimmer.",
-       "default": false
-      },
-      {
-       "key": "key",
-       "label": "Device key",
-       "kind": "secret",
-       "required": false,
-       "help": "Only for a device that encrypts its messages. Saved in the hub's vault.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
-   "id": "meross",
-   "name": "Meross",
-   "category": "lights",
-   "summary": "Meross plugs and switches on your network.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per Meross device.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The device's address, for example 192.168.1.102.",
-       "default": null
-      },
-      {
-       "key": "family",
-       "label": "Type",
-       "kind": "select",
-       "required": true,
-       "help": "What the device is.",
-       "default": "plug",
-       "options": [
-        {
-         "value": "plug",
-         "label": "Plug"
-        },
-        {
-         "value": "outlet",
-         "label": "Power strip"
-        },
-        {
-         "value": "bulb",
-         "label": "Bulb"
-        },
-        {
-         "value": "garage",
-         "label": "Garage door opener"
-        }
-       ]
-      },
-      {
-       "key": "key",
-       "label": "Device key",
-       "kind": "secret",
-       "required": true,
-       "help": "The device's key. Saved in the hub's vault.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
    "steps": []
   },
   {
@@ -2607,6 +2344,130 @@
    "steps": []
   },
   {
+   "id": "lifx",
+   "name": "LIFX",
+   "category": "lights",
+   "summary": "LIFX bulbs and multizone strips on your network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "lights",
+     "label": "Lights",
+     "kind": "group",
+     "required": false,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "meross",
+   "name": "Meross",
+   "category": "lights",
+   "summary": "Plugs, power strips, bulbs and garage door openers on your network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "family",
+       "label": "Type",
+       "kind": "select",
+       "required": false,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "plug",
+         "label": "plug"
+        },
+        {
+         "value": "outlet",
+         "label": "outlet"
+        },
+        {
+         "value": "bulb",
+         "label": "bulb"
+        },
+        {
+         "value": "garage",
+         "label": "garage"
+        }
+       ]
+      },
+      {
+       "key": "garage_channels",
+       "label": "Number of doors",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "key",
+       "label": "Device key",
+       "kind": "secret",
+       "required": true,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "nuki",
    "name": "Nuki",
    "category": "security",
@@ -2855,6 +2716,71 @@
    "steps": []
   },
   {
+   "id": "sonoff",
+   "name": "Sonoff",
+   "category": "lights",
+   "summary": "Switches, dimmers and plugs in LAN or DIY mode.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "device_id",
+       "label": "Device ID",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "dimmer",
+       "label": "Dimmer",
+       "kind": "toggle",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "key",
+       "label": "Device key",
+       "kind": "secret",
+       "required": false,
+       "help": "For encrypted LAN mode. Leave empty for DIY mode.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "tesla",
    "name": "Tesla",
    "category": "energy",
@@ -2906,6 +2832,47 @@
    "steps": []
   },
   {
+   "id": "ups",
+   "name": "Battery backup (UPS)",
+   "category": "energy",
+   "summary": "Battery charge, runtime and power from Network UPS Tools servers.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "UPS servers",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": false,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "wiz",
    "name": "WiZ",
    "category": "lights",
@@ -2920,6 +2887,47 @@
      "label": "Lights",
      "kind": "group",
      "required": false,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "wled",
+   "name": "WLED",
+   "category": "lights",
+   "summary": "Light strips and individual segments on WLED controllers.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Controllers",
+     "kind": "group",
+     "required": true,
      "help": "",
      "default": null,
      "fields": [
