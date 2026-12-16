@@ -146,7 +146,10 @@ pub struct MdnsAnswers(Vec<(Instant, RawRecord)>);
 impl MdnsAnswers {
     pub fn ingest(&mut self, packet: &[u8]) -> Result<(), MdnsParseError> {
         let now = Instant::now();
-        for mut record in parse_records(packet)? {
+        let mut records = parse_records(packet)?;
+        // A live additional SRV in the same response cannot resurrect a PTR goodbye.
+        records.sort_by_key(|record| record.ttl == 0);
+        for mut record in records {
             if matches!(record.data, RecordData::Other) {
                 continue;
             }
@@ -700,6 +703,16 @@ mod tests {
         assert!(answers.services().is_empty(), "no stale SRV fallback");
         answers.ingest(&encode_mdns_response(&rec)).unwrap();
         assert_eq!(answers.services().len(), 1);
+
+        packet[7] = 2;
+        let mut srv = vec![0, 0, 0, 0, 0, 80];
+        write_dns_name(&mut srv, "device.local");
+        write_rr(&mut packet, &rec.instance_name, TYPE_SRV, 120, &srv);
+        answers.ingest(&packet).unwrap();
+        assert!(
+            answers.services().is_empty(),
+            "goodbye wins within one response"
+        );
     }
 
     #[test]
