@@ -1051,12 +1051,40 @@ fn a_second_button_owns_its_own_thing() {
         other => panic!("expected a button press, got {other:?}"),
     }
 
-    // A press is an edge: the same action again publishes nothing.
-    assert!(reducer
-        .reduce(BleInput::Advertisement(adv(&bthome_payload(&[
-            0x3A, 0x00, 0x3A, 0x01
-        ]))))
-        .is_empty());
+    // With no retransmission token, another press is a new event.
+    let repeated = reducer.reduce(BleInput::Advertisement(adv(&bthome_payload(&[
+        0x3A, 0x00, 0x3A, 0x01,
+    ]))));
+    assert!(matches!(
+        repeated.as_slice(),
+        [BleEffect::EmitFact {
+            fact: BleFact::Button(_),
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn button_presses_repeat_across_packets_but_sensor_values_and_retransmissions_do_not() {
+    let mut reducer = BleReducer::new("/ble", true);
+    let packet = |id| {
+        BleInput::Advertisement(adv(&bthome_payload(&[
+            0x00, id, 0x02, 0xC4, 0x09, 0x3A, 0x01,
+        ])))
+    };
+    let first = reducer.reduce(packet(1));
+    assert_eq!(
+        first
+            .iter()
+            .filter(|e| matches!(e, BleEffect::EmitFact { .. }))
+            .count(),
+        2
+    );
+    assert!(reducer.reduce(packet(1)).is_empty());
+    let second = reducer.reduce(packet(2));
+    assert!(matches!(second.as_slice(), [BleEffect::EmitFact {
+        fact: BleFact::Button(press), ..
+    }] if press.action == "press"));
 }
 
 #[test]

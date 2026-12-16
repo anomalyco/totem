@@ -49,8 +49,8 @@
 //!   sequence numbers all mean "this is the same measurement again". A frame whose token equals
 //!   the previous token from that device is dropped whole. Turn this off with
 //!   [`BleReducer::new`]'s second argument if a device is known to reuse its token.
-//! - **Unchanged values.** A fact is emitted only when it differs from the last fact emitted
-//!   for that capability, so a sensor that repeats itself every second does not flood the bus.
+//! - **Unchanged values.** Only changed sensor readings are published. Each distinct
+//!   button event is published even when its action matches the last one.
 //!
 //! # Readings that have no schema
 //!
@@ -200,7 +200,26 @@ pub enum BleFact {
     Button(ButtonPress),
 }
 
+enum Publication<'a> {
+    State(&'a BleFact),
+    Momentary,
+}
+
 impl BleFact {
+    fn publication(&self) -> Publication<'_> {
+        match self {
+            Self::Button(_) => Publication::Momentary,
+            Self::Temperature(_)
+            | Self::Humidity(_)
+            | Self::Pressure(_)
+            | Self::Illuminance(_)
+            | Self::Contact(_)
+            | Self::Motion(_)
+            | Self::Co2(_)
+            | Self::Battery(_) => Publication::State(self),
+        }
+    }
+
     /// Returns the schema this fact is published under.
     pub const fn schema(&self) -> BleSchema {
         match self {
@@ -838,7 +857,7 @@ pub struct BleDevice {
     pub last_token: Option<DedupToken>,
     /// Capability paths the shell has been asked to mount.
     pub mounted: BTreeSet<String>,
-    /// Last fact emitted per capability.
+    /// Last stateful reading emitted per capability.
     pub emitted: BTreeMap<(BleSchema, u8), BleFact>,
 }
 
@@ -1151,13 +1170,13 @@ fn advertisement_step(state: &mut BleState, advertisement: RawAdvertisement) -> 
                 schema: capability.schema,
             });
         }
-        if device.emitted.get(&(capability.schema, capability.index)) == Some(&capability.fact) {
-            continue;
+        if let Publication::State(reading) = capability.fact.publication() {
+            let key = (capability.schema, capability.index);
+            if device.emitted.get(&key) == Some(reading) {
+                continue;
+            }
+            device.emitted.insert(key, reading.clone());
         }
-        device.emitted.insert(
-            (capability.schema, capability.index),
-            capability.fact.clone(),
-        );
         effects.push(BleEffect::EmitFact {
             path,
             fact: capability.fact,
