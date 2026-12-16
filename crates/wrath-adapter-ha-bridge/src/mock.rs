@@ -213,6 +213,22 @@ impl MockHaServer {
         });
     }
 
+    /// Removes an entity and sends a state change with an explicit null new state.
+    pub fn remove_state(&self, ha_id: &str) {
+        let old_state = {
+            let mut state = self.state.write();
+            let Some(index) = state.states.iter().position(|s| s.ha_id == ha_id) else {
+                return;
+            };
+            state.states.remove(index)
+        };
+        let _ = self.event_tx.send(HaStateChangedData {
+            ha_id: ha_id.to_owned(),
+            old_state: Some(old_state),
+            new_state: None,
+        });
+    }
+
     /// Returns all `call_service` commands recorded so far.
     pub fn recorded_service_calls(&self) -> Vec<RecordedServiceCall> {
         self.state.read().service_calls.clone()

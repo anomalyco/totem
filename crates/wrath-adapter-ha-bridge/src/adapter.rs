@@ -630,6 +630,7 @@ impl BridgeRegistryState {
 struct PendingServiceCall {
     request: Event,
     call: HaServiceCall,
+    follow_up: Option<HaServiceCall>,
 }
 
 /// Wrath Adapter that bridges an existing Home Assistant instance over `/api/websocket`.
@@ -1100,14 +1101,20 @@ impl Adapter for HaBridgeAdapter {
                     incoming = conn.recv_text() => {
                         match incoming {
                             Ok(Some(text)) => {
-                                self.handle_server_frame(
+                                if let Some(pending) = self.handle_server_frame(
                                     &text,
                                     &ctx,
                                     &mut registry_state,
                                     &mut in_flight,
                                     &mut pending_ping,
                                     sub_id,
-                                );
+                                ) {
+                                    if let Err(err) = send_service(
+                                        &mut *conn, &ctx, &mut in_flight, &mut next_id, pending,
+                                    ).await {
+                                        break Some(err.to_string());
+                                    }
+                                }
                             }
                             Ok(None) => {
                                 break Some("remote closed websocket".to_string());
@@ -1199,7 +1206,7 @@ pub async fn read_local_snapshot(
         config.perform_handshake(&mut *conn, &mut shutdown).await?;
         let mut next_id = 1;
         let snapshot = config
-            .read_snapshot(&mut *conn, &mut next_id, &mut shutdown)
+            .read_snapshot(&mut *conn, &mut next_id, &mut shutdown, &mut Vec::new())
             .await?;
         conn.close().await?;
         Ok(snapshot)
@@ -1247,16 +1254,24 @@ impl HaBridgeConfig {
         conn: &mut dyn WsConnection,
         next_id: &mut u64,
         shutdown: &mut watch::Receiver<bool>,
+        events: &mut Vec<HaServerMessage>,
     ) -> Result<HaSnapshot, BridgeError> {
         let mut read = SnapshotReader {
+            events,
             conn,
             next_id,
             shutdown,
             timeout: self.sync_timeout,
         };
         let config = read
-            .optional(|id| HaClientMessage::GetConfig { id })
-            .await?;
+            .request(|id| HaClientMessage::GetConfig { id })
+            .await?
+            .map_err(|err| BridgeError::ServiceRejected {
+                code: err.code,
+                message: err.message,
+            })?
+            .map(serde_json::from_value::<HaConfigRecord>)
+            .transpose()?;
         let areas = read
             .optional(|id| HaClientMessage::AreaRegistryList { id })
             .await?;
@@ -1285,6 +1300,7 @@ impl HaBridgeConfig {
 }
 
 struct SnapshotReader<'a> {
+    events: &'a mut Vec<HaServerMessage>,
     conn: &'a mut dyn WsConnection,
     next_id: &'a mut u64,
     shutdown: &'a mut watch::Receiver<bool>,
@@ -1298,7 +1314,7 @@ impl SnapshotReader<'_> {
     ) -> Result<Result<Option<Value>, HaApiError>, BridgeError> {
         let id = alloc_id(self.next_id);
         send_message(self.conn, &command(id)).await?;
-        await_result_for(self.conn, id, self.timeout, self.shutdown).await
+        await_result_for(self.conn, id, self.timeout, self.shutdown, self.events).await
     }
 
     async fn optional<T: serde::de::DeserializeOwned>(
@@ -1331,14 +1347,43 @@ impl HaBridgeAdapter {
         next_id: &mut u64,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<u64, BridgeError> {
-        let snapshot = self.config.read_snapshot(conn, next_id, shutdown).await?;
-        if let Some(unit) = snapshot
+        let mut events = Vec::new();
+        let sub_req_id = alloc_id(next_id);
+        send_message(
+            conn,
+            &HaClientMessage::SubscribeEvents {
+                id: sub_req_id,
+                event_type: Some("state_changed".into()),
+            },
+        )
+        .await?;
+        await_result_for(
+            conn,
+            sub_req_id,
+            self.config.sync_timeout,
+            shutdown,
+            &mut events,
+        )
+        .await?
+        .map_err(|err| BridgeError::ServiceRejected {
+            code: err.code,
+            message: err.message,
+        })?;
+        let snapshot = self
+            .config
+            .read_snapshot(conn, next_id, shutdown, &mut events)
+            .await?;
+        state.instance_temp_unit = snapshot
             .config
             .and_then(|c| c.unit_system)
             .and_then(|u| u.temperature)
-        {
-            state.instance_temp_unit = TemperatureUnit::from_ha_str(&unit);
-        }
+            .as_deref()
+            .and_then(TemperatureUnit::parse)
+            .ok_or_else(|| {
+                BridgeError::Protocol(
+                    "Home Assistant did not supply a supported temperature unit".into(),
+                )
+            })?;
         if let Some(areas) = snapshot.areas {
             state.areas = areas.into_iter().map(|a| (a.area_id, a.name)).collect();
         }
@@ -1361,22 +1406,53 @@ impl HaBridgeAdapter {
             self.reconcile_and_emit_state(ctx, state, snapshot);
         }
 
-        // 4. Live streaming subscription (`subscribe_events` for `state_changed`).
-        let sub_req_id = alloc_id(next_id);
-        send_message(
-            conn,
-            &HaClientMessage::SubscribeEvents {
-                id: sub_req_id,
-                event_type: Some("state_changed".to_string()),
-            },
-        )
-        .await?;
-        match await_result_for(conn, sub_req_id, self.config.sync_timeout, shutdown).await? {
-            Ok(_) => Ok(sub_req_id),
-            Err(api_err) => Err(BridgeError::ServiceRejected {
-                code: api_err.code,
-                message: api_err.message,
-            }),
+        for message in events {
+            if let HaServerMessage::Event { id, event } = message {
+                if id == sub_req_id && event.event_type == "state_changed" {
+                    self.apply_change(ctx, state, event.data);
+                }
+            }
+        }
+        Ok(sub_req_id)
+    }
+
+    fn apply_change(&self, ctx: &AdapterContext, state: &mut BridgeRegistryState, data: Value) {
+        // Only an explicit null deletes a Thing. A malformed frame must not remove it.
+        if data.get("new_state").is_none() {
+            return;
+        }
+        let Ok(change) = serde_json::from_value::<HaStateChangedData>(data) else {
+            warn!("Home Assistant sent an invalid change");
+            return;
+        };
+        if let Some(new_state) = change.new_state {
+            self.reconcile_and_emit_state(ctx, state, &new_state);
+            return;
+        }
+        let Some(key) = state.ha_id_to_key.remove(&change.ha_id) else {
+            return;
+        };
+        let Some(binding) = state.key_to_binding.remove(&key) else {
+            return;
+        };
+        state.thing_id_to_key.remove(&binding.thing_id);
+        state.path_to_key.remove(&binding.path);
+        state
+            .pending_critical_facts
+            .retain(|(id, _), _| *id != binding.thing_id);
+        let _ = ctx.emit(Event::fact(
+            binding.thing_id,
+            binding.path.clone(),
+            wrath_adapter_sdk::schemas::availability(),
+            json!({"status":"down"}),
+            ctx.principal().clone(),
+            self.manifest.principal_kind.origin(),
+        ));
+        if let Err(err) = ctx.replace_hardware(&binding.path) {
+            warn!(%err, "Could not rotate removed device identity");
+        }
+        if let Err(err) = ctx.unmount_owned(&binding.path) {
+            warn!(%err, "Could not unmount a removed device");
         }
     }
 
@@ -1490,9 +1566,7 @@ impl HaBridgeAdapter {
                     .key_to_binding
                     .get_mut(&active_key)
                     .expect("resolved key must exist");
-                if let Some(unit) = observed_temp_unit {
-                    existing.temperature_unit = Some(unit);
-                }
+                existing.temperature_unit = observed_temp_unit;
                 existing.supports_brightness = supports_brightness;
                 (existing.path.clone(), existing.ha_id.clone())
             };
@@ -1535,7 +1609,8 @@ impl HaBridgeAdapter {
                 .expect("resolved key must exist")
                 .clone()
         } else {
-            let (emitted, accepted) = schemas_for_state(snapshot);
+            let (mut emitted, accepted) = schemas_for_state(snapshot);
+            emitted.push(wrath_adapter_sdk::schemas::availability());
             let thing_id = match ctx.register_thing(desired_path.clone(), emitted, accepted) {
                 Ok(id) => id,
                 Err(err) => {
@@ -1665,28 +1740,19 @@ impl HaBridgeAdapter {
         in_flight: &mut HashMap<u64, PendingServiceCall>,
         pending_ping: &mut Option<(u64, tokio::time::Instant)>,
         subscription_id: u64,
-    ) {
+    ) -> Option<PendingServiceCall> {
         let msg: HaServerMessage = match serde_json::from_str(raw) {
             Ok(m) => m,
             Err(err) => {
                 warn!(error = %err, "ignoring malformed HA websocket frame");
-                return;
+                return None;
             }
         };
 
         match msg {
             HaServerMessage::Event { id, event } => {
                 if id == subscription_id && event.event_type == "state_changed" {
-                    match serde_json::from_value::<HaStateChangedData>(event.data) {
-                        Ok(changed) => {
-                            if let Some(new_state) = changed.new_state {
-                                self.reconcile_and_emit_state(ctx, state, &new_state);
-                            }
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "Home Assistant sent a change the hub could not read");
-                        }
-                    }
+                    self.apply_change(ctx, state, event.data);
                 }
             }
             HaServerMessage::Result {
@@ -1695,8 +1761,25 @@ impl HaBridgeAdapter {
                 result,
                 error,
             } => {
-                if let Some(pending) = in_flight.remove(&id) {
+                if let Some(mut pending) = in_flight.remove(&id) {
                     if success {
+                        if let Some(next) = pending.follow_up.take() {
+                            if is_request_expired(&pending.request, Utc::now())
+                                || state
+                                    .binding_by_thing(pending.request.thing_id)
+                                    .is_none_or(|binding| binding.ha_id != next.target_ha_id)
+                            {
+                                emit_error_response(
+                                    ctx,
+                                    &pending.request,
+                                    "stale_request",
+                                    "The cover request expired or its target changed",
+                                );
+                                return None;
+                            }
+                            pending.call = next;
+                            return Some(pending);
+                        }
                         let payload = service_confirmation_payload(
                             &pending.call,
                             &pending.request.payload,
@@ -1735,6 +1818,7 @@ impl HaBridgeAdapter {
             | HaServerMessage::AuthOk { .. }
             | HaServerMessage::AuthInvalid { .. } => {}
         }
+        None
     }
 
     async fn handle_wrath_request(
@@ -1787,44 +1871,81 @@ impl HaBridgeAdapter {
         }
 
         let target_unit = state.effective_temp_unit(binding);
-        let call = match translate_request_to_service_with_unit(
-            &binding.ha_id,
-            &binding.domain,
-            &request.schema,
-            &request.payload,
-            target_unit,
-        ) {
-            Ok(c) => c,
+        let translate = |payload: &Value| {
+            translate_request_to_service_with_unit(
+                &binding.ha_id,
+                &binding.domain,
+                &request.schema,
+                payload,
+                target_unit,
+            )
+        };
+        // Validate both movements before starting either, then wait for each HA acknowledgement.
+        let plan = if binding.domain == HaDomain::Cover
+            && request.payload.get("position").is_some()
+            && request.payload.get("tilt").is_some()
+            && request.payload.get("action").is_none()
+        {
+            translate(&json!({"position":request.payload["position"]})).and_then(|position| {
+                translate(&json!({"tilt":request.payload["tilt"]}))
+                    .map(|tilt| (position, Some(tilt)))
+            })
+        } else {
+            translate(&request.payload).map(|call| (call, None))
+        };
+        let (call, follow_up) = match plan {
+            Ok(plan) => plan,
             Err(err) => {
                 emit_error_response(ctx, &request, "unsupported_projection", &err.to_string());
                 return Ok(());
             }
         };
-
-        let msg_id = alloc_id(next_id);
-        let wire_msg = HaClientMessage::CallService {
-            id: msg_id,
-            domain: call.domain.clone(),
-            service: call.service.clone(),
-            service_data: call.service_data.clone(),
-            target: Some(HaServiceTarget {
-                ha_id: call.target_ha_id.clone(),
-            }),
-        };
-
-        if let Err(err) = send_message(conn, &wire_msg).await {
-            emit_error_response(
-                ctx,
-                &request,
-                "transport_send_failed",
-                &format!("failed to send call_service over websocket: {err}"),
-            );
-            return Err(err);
-        }
-
-        in_flight.insert(msg_id, PendingServiceCall { request, call });
-        Ok(())
+        send_service(
+            conn,
+            ctx,
+            in_flight,
+            next_id,
+            PendingServiceCall {
+                request,
+                call,
+                follow_up,
+            },
+        )
+        .await
     }
+}
+
+async fn send_service(
+    conn: &mut dyn WsConnection,
+    ctx: &AdapterContext,
+    in_flight: &mut HashMap<u64, PendingServiceCall>,
+    next_id: &mut u64,
+    pending: PendingServiceCall,
+) -> Result<(), BridgeError> {
+    let call = &pending.call;
+    let msg_id = alloc_id(next_id);
+    let wire_msg = HaClientMessage::CallService {
+        id: msg_id,
+        domain: call.domain.clone(),
+        service: call.service.clone(),
+        service_data: call.service_data.clone(),
+        target: Some(HaServiceTarget {
+            ha_id: call.target_ha_id.clone(),
+        }),
+    };
+
+    if let Err(err) = send_message(conn, &wire_msg).await {
+        emit_error_response(
+            ctx,
+            &pending.request,
+            "transport_send_failed",
+            &format!("failed to send call_service over websocket: {err}"),
+        );
+        return Err(err);
+    }
+
+    in_flight.insert(msg_id, pending);
+    Ok(())
 }
 
 /// Returns `true` if a `Request` event's `timestamp + deadline_ms` has already elapsed at `now`.
@@ -1892,6 +2013,7 @@ async fn await_result_for(
     expected_id: u64,
     timeout: Duration,
     shutdown: &mut watch::Receiver<bool>,
+    events: &mut Vec<HaServerMessage>,
 ) -> Result<Result<Option<Value>, HaApiError>, BridgeError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -1917,7 +2039,15 @@ async fn await_result_for(
                     message: "ha command returned success=false".to_string(),
                 })));
             }
-            HaServerMessage::Pong { .. } | HaServerMessage::Event { .. } => continue,
+            event @ HaServerMessage::Event { .. } => {
+                if events.len() >= 4096 {
+                    return Err(BridgeError::Protocol(
+                        "Too many state changes during sync".into(),
+                    ));
+                }
+                events.push(event);
+            }
+            HaServerMessage::Pong { .. } => continue,
             other => {
                 debug!(?other, expected_id, "ignoring unexpected frame during sync");
             }

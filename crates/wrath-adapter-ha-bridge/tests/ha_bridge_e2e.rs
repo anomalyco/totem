@@ -339,6 +339,47 @@ fn seed_full_home_fixture(mock: &MockHaServer) {
 }
 
 #[tokio::test]
+async fn unknown_instance_temperature_unit_blocks_sync_until_reconnect() {
+    let mock = MockHaServer::start("test-token").await;
+    mock.set_temperature_unit("unknown");
+    mock.set_states(vec![HaStateObject::new(
+        "climate.zone",
+        "heat",
+        json!({"temperature":68}),
+    )]);
+    let bus = EventBus::new("bus-unit");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let cfg = HaBridgeConfig::new(
+        mock.ws_url(),
+        SecretToken::from_token("secret://local", "test-token"),
+    )
+    .with_reconnect(fast_reconnect());
+    let bridge = Arc::new(HaBridgeAdapter::try_new(cfg).unwrap());
+    let mut status = bridge.status_watcher();
+    sup.start_root_adapter(bridge).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        status.wait_for(|s| matches!(s, BridgeStatus::Reconnecting { .. })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let path = p("/ha/unassigned/climate.zone");
+    assert!(bus.paths().resolve(&path).is_none());
+    mock.set_temperature_unit("°F");
+    wait_for_sync_count(&mut status, 1).await;
+    let id = bus.paths().resolve(&path).unwrap();
+    assert_eq!(
+        bus.retained_event(id, &schema_thermostat())
+            .unwrap()
+            .payload["target_celsius"],
+        20.0
+    );
+    sup.shutdown_all();
+    mock.shutdown();
+}
+
+#[tokio::test]
 async fn handshake_initial_sync_all_ten_domains_and_live_state_changed() {
     let mock = MockHaServer::start("test-ha-secret-token").await;
     seed_full_home_fixture(&mock);
@@ -484,6 +525,19 @@ async fn handshake_initial_sync_all_ten_domains_and_live_state_changed() {
     assert_eq!(delivery.event.schema, schema_motion());
     assert_eq!(delivery.event.kind, EventKind::Fact);
     assert_eq!(delivery.event.payload["detected"], json!(true));
+    mock.remove_state("binary_sensor.hall_motion");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while bus
+            .paths()
+            .resolve(&p("/ha/hallway/binary_sensor.hall_motion"))
+            .is_some()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(bus.retained_event(motion_tid, &schema_motion()).is_none());
 
     sup.shutdown_all();
     mock.shutdown();
@@ -1665,6 +1719,7 @@ async fn auth_invalid_fails_fast_egress_validation_and_secret_modes_enforced() {
 async fn custom_pluggable_ws_transport_drives_full_sync_with_external_untrusted_tagging() {
     struct ScriptedConnection {
         rx_queue: std::collections::VecDeque<String>,
+        subscription: Option<u64>,
         closed: bool,
     }
 
@@ -1715,12 +1770,15 @@ async fn custom_pluggable_ws_transport_drives_full_sync_with_external_untrusted_
                     }])),
                     error: None,
                 },
-                HaClientMessage::SubscribeEvents { id, .. } => HaServerMessage::Result {
-                    id,
-                    success: true,
-                    result: Some(json!(null)),
-                    error: None,
-                },
+                HaClientMessage::SubscribeEvents { id, .. } => {
+                    self.subscription = Some(id);
+                    HaServerMessage::Result {
+                        id,
+                        success: true,
+                        result: Some(json!(null)),
+                        error: None,
+                    }
+                }
                 HaClientMessage::Ping { id } => HaServerMessage::Pong { id },
                 HaClientMessage::CallService { id, .. } => HaServerMessage::Result {
                     id,
@@ -1729,6 +1787,25 @@ async fn custom_pluggable_ws_transport_drives_full_sync_with_external_untrusted_
                     error: None,
                 },
             };
+            if matches!(msg, HaClientMessage::GetStates { .. }) {
+                let id = self.subscription.expect("subscribe before get_states");
+                // An event received between subscription and the stale get_states result.
+                self.rx_queue.push_back(json!({
+                    "type": "event",
+                    "id": id,
+                    "event": {
+                        "event_type": "state_changed",
+                        "data": {
+                            "entity_id": "switch.desk_fan",
+                            "new_state": {
+                                "entity_id": "switch.desk_fan",
+                                "state": "off",
+                                "attributes": { "friendly_name": "Desk Fan" }
+                            }
+                        }
+                    }
+                }).to_string());
+            }
             self.rx_queue.push_back(serde_json::to_string(&reply)?);
             Ok(())
         }
@@ -1764,6 +1841,7 @@ async fn custom_pluggable_ws_transport_drives_full_sync_with_external_untrusted_
             );
             Ok(Box::new(ScriptedConnection {
                 rx_queue,
+                subscription: None,
                 closed: false,
             }))
         }
@@ -1791,6 +1869,12 @@ async fn custom_pluggable_ws_transport_drives_full_sync_with_external_untrusted_
     assert_eq!(wait_for_sync_count(&mut status_rx, 1).await, 1);
     let fan_tid = bus.paths().resolve(&p("/ha/study/desk_fan")).unwrap();
     let fan_state = bus.retained_event(fan_tid, &schema_state()).unwrap();
+    assert_eq!(
+        bus.retained_event(fan_tid, &schema_switch())
+            .unwrap()
+            .payload["on"],
+        false
+    );
     assert_eq!(fan_state.provenance().origin, Origin::ExternalUntrusted);
     assert!(fan_state.provenance().tainted_by_external);
     assert_eq!(fan_state.payload["source_trust"], json!("external_untrusted"));
@@ -2218,7 +2302,7 @@ async fn cover_projection_and_critical_grant_enforcement_e2e() {
         .unwrap();
 
     for payload in [
-        json!({ "position": 0.4 }),
+        json!({ "position": 0.4, "tilt": 0.8 }),
         json!({ "action": "open" }),
         json!({ "action": "close" }),
     ] {
@@ -2236,11 +2320,13 @@ async fn cover_projection_and_critical_grant_enforcement_e2e() {
     }
 
     let calls = mock.recorded_service_calls();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 4);
     assert_eq!((calls[0].domain.as_str(), calls[0].service.as_str()), ("cover", "set_cover_position"));
     assert_eq!(calls[0].service_data, Some(json!({ "position": 40 })));
-    assert_eq!((calls[1].domain.as_str(), calls[1].service.as_str()), ("cover", "open_cover"));
-    assert_eq!((calls[2].domain.as_str(), calls[2].service.as_str()), ("cover", "close_cover"));
+    assert_eq!(calls[1].service, "set_cover_tilt_position");
+    assert_eq!(calls[1].service_data, Some(json!({"tilt_position":80})));
+    assert_eq!(calls[2].service, "open_cover");
+    assert_eq!(calls[3].service, "close_cover");
 
     sup.shutdown_all();
     mock.shutdown();

@@ -64,6 +64,8 @@ pub fn schema_ha_error() -> SchemaName {
 /// Returns all standard Wrath Schemas emitted or accepted by the Home Assistant bridge Adapter.
 pub fn standard_schemas() -> Vec<Schema> {
     vec![
+        wrath_adapter_sdk::schemas::fan_schema(),
+        wrath_adapter_sdk::schemas::availability_schema(),
         Schema::new(
             schema_switch(),
             json!({
@@ -192,6 +194,8 @@ pub fn standard_schemas() -> Vec<Schema> {
 pub fn emitted_schema_names() -> Vec<SchemaName> {
     vec![
         SchemaName::adapter_health(),
+        wrath_adapter_sdk::schemas::availability(),
+        wrath_adapter_sdk::schemas::fan(),
         schema_switch(),
         schema_brightness(),
         schema_temperature(),
@@ -209,6 +213,7 @@ pub fn emitted_schema_names() -> Vec<SchemaName> {
 /// Returns the list of [`SchemaName`]s accepted by the bridge Adapter for outbound Requests.
 pub fn accepted_schema_names() -> Vec<SchemaName> {
     vec![
+        wrath_adapter_sdk::schemas::fan(),
         schema_switch(),
         schema_brightness(),
         schema_lock(),

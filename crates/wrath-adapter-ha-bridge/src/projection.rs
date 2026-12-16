@@ -29,10 +29,15 @@ pub enum TemperatureUnit {
 impl TemperatureUnit {
     /// Parses a Home Assistant unit string (`°F`, `F`, `°C`, `C`, `K`).
     pub fn from_ha_str(raw: &str) -> Self {
-        match raw.trim() {
-            "°F" | "F" | "fahrenheit" | "Fahrenheit" => Self::Fahrenheit,
-            "K" | "kelvin" | "Kelvin" => Self::Kelvin,
-            _ => Self::Celsius,
+        Self::parse(raw).unwrap_or_default()
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "°f" | "f" | "fahrenheit" => Some(Self::Fahrenheit),
+            "°c" | "c" | "celsius" => Some(Self::Celsius),
+            "k" | "kelvin" => Some(Self::Kelvin),
+            _ => None,
         }
     }
 
@@ -60,6 +65,7 @@ impl TemperatureUnit {
 pub enum HaDomain {
     Light,
     Switch,
+    Fan,
     Sensor,
     BinarySensor,
     Climate,
@@ -76,6 +82,7 @@ impl HaDomain {
     pub fn parse(raw: &str) -> Self {
         match raw {
             "light" => Self::Light,
+            "fan" => Self::Fan,
             "switch" => Self::Switch,
             "sensor" => Self::Sensor,
             "binary_sensor" => Self::BinarySensor,
@@ -93,6 +100,7 @@ impl HaDomain {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Light => "light",
+            Self::Fan => "fan",
             Self::Switch => "switch",
             Self::Sensor => "sensor",
             Self::BinarySensor => "binary_sensor",
@@ -354,7 +362,7 @@ pub fn detect_state_temperature_unit(state: &HaStateObject) -> Option<Temperatur
     state
         .attr_str("temperature_unit")
         .or_else(|| state.attr_str(WIRE_ATTR_UNIT))
-        .map(TemperatureUnit::from_ha_str)
+        .and_then(TemperatureUnit::parse)
 }
 
 /// Returns `true` when a Home Assistant `light.*` entity supports dimming/brightness.
@@ -415,6 +423,14 @@ pub fn schemas_for_state(state: &HaStateObject) -> (Vec<SchemaName>, Vec<SchemaN
                 )
             }
         }
+        HaDomain::Fan => (
+            vec![
+                wrath_adapter_sdk::schemas::fan(),
+                schema_switch(),
+                schema_state(),
+            ],
+            vec![wrath_adapter_sdk::schemas::fan(), schema_switch()],
+        ),
         HaDomain::Switch => (
             vec![schema_switch(), schema_state()],
             vec![schema_switch(), schema_state()],
@@ -510,6 +526,24 @@ pub fn project_ha_state_with_context(
                 }
             }
         }
+        HaDomain::Fan => {
+            let on = state.state.eq_ignore_ascii_case("on");
+            let mut fan = json!({"on":on});
+            if let Some(speed) = state
+                .attr_f64("percentage")
+                .filter(|p| (0.0..=100.0).contains(p))
+            {
+                fan["speed"] = json!(speed);
+            }
+            facts.push(ProjectedFact {
+                schema: wrath_adapter_sdk::schemas::fan(),
+                payload: fan,
+            });
+            facts.push(ProjectedFact {
+                schema: schema_switch(),
+                payload: json!({"on":on}),
+            });
+        }
         HaDomain::Switch => {
             let is_on = state.state.eq_ignore_ascii_case("on");
             facts.push(ProjectedFact {
@@ -555,11 +589,8 @@ pub fn project_ha_state_with_context(
             }
         }
         HaDomain::Climate => {
-            let unit_str = state
-                .attr_str("temperature_unit")
-                .or_else(|| state.attr_str(WIRE_ATTR_UNIT))
-                .unwrap_or_else(|| instance_temp_unit.as_ha_str());
-            let effective_unit = TemperatureUnit::from_ha_str(unit_str);
+            let effective_unit = detect_state_temperature_unit(state).unwrap_or(instance_temp_unit);
+            let unit_str = effective_unit.as_ha_str();
             let unit_code = effective_unit.as_short_code();
             let state_lower = state.state.trim().to_ascii_lowercase();
             let unavailable = matches!(state_lower.as_str(), "unavailable" | "unknown");
@@ -571,6 +602,17 @@ pub fn project_ha_state_with_context(
             obj.insert("unit".to_string(), json!(unit_code));
 
             if !unavailable {
+                for (wire, field) in [
+                    ("target_temp_low", "heat_setpoint_celsius"),
+                    ("target_temp_high", "cool_setpoint_celsius"),
+                ] {
+                    if let Some(value) = state.attr_f64(wire) {
+                        obj.insert(
+                            field.into(),
+                            json!(normalize_temperature_celsius(value, Some(unit_str))),
+                        );
+                    }
+                }
                 let mut target_present = false;
                 if let Some(target) = state.attr_f64("temperature").filter(|v| v.is_finite()) {
                     let is_unset_zero = target == 0.0
@@ -769,6 +811,56 @@ pub fn translate_request_to_service_with_unit(
                 )))
             }
         }
+        HaDomain::Fan => {
+            let (service, service_data) = if *schema == schema_switch() {
+                (
+                    if required_bool(payload, "on")? {
+                        "turn_on"
+                    } else {
+                        "turn_off"
+                    },
+                    None,
+                )
+            } else if *schema == wrath_adapter_sdk::schemas::fan() {
+                let on = payload
+                    .get("on")
+                    .map(|_| required_bool(payload, "on"))
+                    .transpose()?;
+                let speed = payload
+                    .get("speed")
+                    .map(|v| {
+                        v.as_f64()
+                            .filter(|s| (0.0..=100.0).contains(s))
+                            .map(|s| s.round() as u8)
+                            .ok_or_else(|| {
+                                BridgeError::UnsupportedProjection(
+                                    "fan speed must be 0 to 100".into(),
+                                )
+                            })
+                    })
+                    .transpose()?;
+                match (on, speed) {
+                    (Some(false), _) | (_, Some(0)) => ("turn_off", None),
+                    (Some(true), speed) => ("turn_on", speed.map(|p| json!({"percentage":p}))),
+                    (None, Some(p)) => ("set_percentage", Some(json!({"percentage":p}))),
+                    _ => {
+                        return Err(BridgeError::UnsupportedProjection(
+                            "fan needs on or speed".into(),
+                        ))
+                    }
+                }
+            } else {
+                return Err(BridgeError::UnsupportedProjection(
+                    "fan accepts fan@1 or switch@1".into(),
+                ));
+            };
+            Ok(HaServiceCall {
+                domain: "fan".into(),
+                service: service.into(),
+                target_ha_id: target,
+                service_data,
+            })
+        }
         HaDomain::Switch => {
             if *schema == schema_switch() {
                 let on = required_bool(payload, "on")?;
@@ -841,41 +933,45 @@ pub fn translate_request_to_service_with_unit(
         }
         HaDomain::Climate => {
             if *schema == schema_thermostat() {
-                // Convert normalized `target_celsius` into HA's target temperature unit;
-                // if caller explicitly provided raw `temperature`, treat as already in target unit
-                // unless `target_celsius` is present.
-                let ha_temp = if let Some(target_c) =
-                    payload.get("target_celsius").and_then(Value::as_f64)
-                {
-                    Some(celsius_to_ha_unit(target_c, target_temp_unit))
-                } else {
-                    payload.get("temperature").and_then(Value::as_f64)
-                };
-                let mode = payload.get("mode").and_then(Value::as_str);
-
-                match (ha_temp, mode) {
-                    (Some(temp), Some(m)) => Ok(HaServiceCall {
-                        domain: "climate".to_string(),
-                        service: "set_temperature".to_string(),
-                        target_ha_id: target,
-                        service_data: Some(json!({ "temperature": temp, "hvac_mode": m })),
-                    }),
-                    (Some(temp), None) => Ok(HaServiceCall {
-                        domain: "climate".to_string(),
-                        service: "set_temperature".to_string(),
-                        target_ha_id: target,
-                        service_data: Some(json!({ "temperature": temp })),
-                    }),
-                    (None, Some(m)) => Ok(HaServiceCall {
-                        domain: "climate".to_string(),
-                        service: "set_hvac_mode".to_string(),
-                        target_ha_id: target,
-                        service_data: Some(json!({ "hvac_mode": m })),
-                    }),
-                    (None, None) => Err(BridgeError::UnsupportedProjection(
-                        "thermostat@1 request requires 'target_celsius' and/or 'mode'".to_string(),
-                    )),
+                let desired: wrath_adapter_sdk::ThermostatState =
+                    serde_json::from_value(payload.clone())?;
+                let mut data = Map::new();
+                for (wire, celsius) in [
+                    ("temperature", desired.target_celsius),
+                    ("target_temp_low", desired.heat_setpoint_celsius),
+                    ("target_temp_high", desired.cool_setpoint_celsius),
+                ] {
+                    if let Some(c) = celsius {
+                        data.insert(wire.into(), json!(celsius_to_ha_unit(c, target_temp_unit)));
+                    }
                 }
+                if let Some(raw) = payload.get("temperature").and_then(Value::as_f64) {
+                    data.entry("temperature").or_insert(json!(raw));
+                }
+                if data.contains_key("temperature") && data.len() > 1 {
+                    return Err(BridgeError::UnsupportedProjection(
+                        "choose a single target or a low/high range".into(),
+                    ));
+                }
+                let service = if data.is_empty() {
+                    "set_hvac_mode"
+                } else {
+                    "set_temperature"
+                };
+                if let Some(mode) = desired.mode {
+                    data.insert("hvac_mode".into(), json!(mode));
+                }
+                if data.is_empty() {
+                    return Err(BridgeError::UnsupportedProjection(
+                        "thermostat needs a mode or setpoint".into(),
+                    ));
+                }
+                Ok(HaServiceCall {
+                    domain: "climate".into(),
+                    service: service.into(),
+                    target_ha_id: target,
+                    service_data: Some(Value::Object(data)),
+                })
             } else if *schema == schema_state() {
                 let mode = required_str(payload, "state")?;
                 Ok(HaServiceCall {
@@ -895,6 +991,25 @@ pub fn translate_request_to_service_with_unit(
                 return Err(BridgeError::UnsupportedProjection(format!(
                     "cover accepts only 'cover@1' (SafetyClass::Critical), got '{schema}'"
                 )));
+            }
+            if let Some(tilt) = payload.get("tilt") {
+                if payload.get("position").is_some() || payload.get("action").is_some() {
+                    return Err(BridgeError::UnsupportedProjection(
+                        "tilt requires a separate service call".into(),
+                    ));
+                }
+                let fraction = tilt
+                    .as_f64()
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .ok_or_else(|| {
+                        BridgeError::UnsupportedProjection("tilt must be in 0..=1".into())
+                    })?;
+                return Ok(HaServiceCall {
+                    domain: "cover".into(),
+                    service: "set_cover_tilt_position".into(),
+                    target_ha_id: target,
+                    service_data: Some(json!({"tilt_position":(fraction*100.0).round() as u8})),
+                });
             }
             let pos = if let Some(val) = payload.get("position") {
                 let Some(raw) = val.as_f64() else {
@@ -1311,6 +1426,55 @@ mod tests {
         assert!(conf.get("code").is_none());
         assert!(conf.get("pin").is_none());
         assert!(conf["ha_result"].get("token").is_none());
+    }
+
+    #[test]
+    fn climate_range_fan_and_cover_tilt_round_trip() {
+        let state = HaStateObject::new(
+            "climate.zone",
+            "heat_cool",
+            json!({"target_temp_low":68,"target_temp_high":77}),
+        );
+        let facts = project_ha_state_with_context(&state, TemperatureUnit::Fahrenheit, false);
+        let range = &facts
+            .iter()
+            .find(|f| f.schema == schema_thermostat())
+            .unwrap()
+            .payload;
+        assert_eq!(range["heat_setpoint_celsius"], 20.0);
+        assert_eq!(range["cool_setpoint_celsius"], 25.0);
+        let call = translate_request_to_service_with_unit(
+            "climate.zone",
+            &HaDomain::Climate,
+            &schema_thermostat(),
+            range,
+            TemperatureUnit::Fahrenheit,
+        )
+        .unwrap();
+        assert_eq!(
+            call.service_data.unwrap(),
+            json!({"target_temp_low":68.0,"target_temp_high":77.0,"hvac_mode":"heat_cool"})
+        );
+        let fan = HaStateObject::new("fan.zone", "on", json!({"percentage":45}));
+        let schema = wrath_adapter_sdk::schemas::fan();
+        assert!(schemas_for_state(&fan).1.contains(&schema));
+        assert_eq!(
+            project_ha_state(&fan)[0].payload,
+            json!({"on":true,"speed":45.0})
+        );
+        let speed =
+            translate_request_to_service("fan.zone", &HaDomain::Fan, &schema, &json!({"speed":65}))
+                .unwrap();
+        assert_eq!(speed.service, "set_percentage");
+        assert_eq!(speed.service_data.unwrap()["percentage"], 65);
+        let tilt = translate_request_to_service(
+            "cover.zone",
+            &HaDomain::Cover,
+            &schema_cover(),
+            &json!({"tilt":0.8}),
+        )
+        .unwrap();
+        assert_eq!(tilt.service_data.unwrap()["tilt_position"], 80);
     }
 
     #[test]
