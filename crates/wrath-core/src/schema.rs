@@ -17,6 +17,11 @@ use utoipa::ToSchema;
 use crate::error::CoreError;
 use crate::kernel::{KernelSchemaState, SchemaLookup};
 
+/// Shared schema vocabulary. Hosting the catalog here gives adapters and
+/// protocol clients identical types without a dependency on each other.
+#[path = "../../wrath-traits/src/catalog.rs"]
+pub mod traits;
+
 /// Validated versioned schema identifier in the form `name@major` (e.g. `reading@1`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(try_from = "String", into = "String")]

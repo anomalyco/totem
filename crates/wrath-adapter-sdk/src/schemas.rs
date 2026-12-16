@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use wrath_core::{AdapterContext, CoreError, SafetyClass, Schema, SchemaName};
 
+pub use wrath_core::schema::traits;
 pub use wrath_protocol::rooms::layout;
-pub use wrath_protocol::traits;
 
 pub mod home_safety;
 pub use home_safety::install_home_safety;

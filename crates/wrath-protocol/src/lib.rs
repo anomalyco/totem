@@ -20,17 +20,7 @@ pub mod error_logs;
 pub use error_logs::*;
 pub mod readings;
 
-/// The same portable field definitions and catalog as the standalone traits crate.
-pub mod traits {
-    mod fields {
-        include!("../../wrath-traits/src/fields.rs");
-    }
-    pub use fields::*;
-    mod catalog {
-        include!("../../wrath-traits/src/catalog.rs");
-    }
-    pub use catalog::*;
-}
+pub use wrath_core::schema::traits;
 pub mod safety;
 pub mod rooms;
 pub mod statistics;

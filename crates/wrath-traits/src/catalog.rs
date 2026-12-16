@@ -1,7 +1,11 @@
-use super::{thermostat_fields, Bounds, DeviceKind, FieldSpec, FieldType, UiAffordance, Unit};
+//! Canonical device fields, control policy and schema projections.
+#[path = "fields.rs"]
+mod fields;
+pub use fields::*;
+
+pub use crate::schema::Retention;
+use crate::{SafetyClass, Schema, SchemaName, TraitSpec as ProfileTrait};
 use serde_json::{json, Map, Value};
-pub use wrath_core::schema::Retention;
-use wrath_core::{SafetyClass, Schema, SchemaName, TraitSpec as ProfileTrait};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraitControl {
