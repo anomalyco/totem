@@ -207,7 +207,8 @@ pub(super) fn extract(
         let Some(id) = key(device, field) else {
             return problem(&format!("{group}.{i}.name"), "Enter a device name.");
         };
-        if !names.insert(id.clone()) {
+        // Each row owns one path, even if two backends use different secret fields.
+        if !names.insert(id.rsplit_once('.').expect("grouped credential").0.to_owned()) {
             return problem(
                 &format!("{group}.{i}.name"),
                 "Choose a different device name.",

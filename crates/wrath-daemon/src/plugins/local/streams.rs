@@ -50,7 +50,7 @@ impl Stream {
                     .credential()?
                     .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
                     .ok_or("Invalid access code")?;
-                let (config, _) = tls::broker_tls_config(
+                let config = tls::broker_tls_config(
                     target.item["tls_insecure"] == true,
                     target.item["pinned_ca_pem_path"]
                         .as_str()
@@ -75,7 +75,15 @@ impl Stream {
                             .subscribe(format!("device/{serial}/report"), QoS::AtLeastOnce)
                             .await
                             .map_err(|_| "Subscribe failed")?,
-                        Event::Incoming(Packet::SubAck(_)) => break,
+                        Event::Incoming(Packet::SubAck(ack)) => {
+                            if !matches!(
+                                ack.return_codes.as_slice(),
+                                [rumqttc::SubscribeReasonCode::Success(_)]
+                            ) {
+                                return Err("Printer refused subscription".into());
+                            }
+                            break;
+                        }
                         _ => {}
                     }
                 }

@@ -241,7 +241,11 @@ impl Client {
         if target.id == "sonos" {
             let speaker = target.item["devices"]
                 .as_array()
-                .and_then(|rows| rows.iter().find(|r| r["host"] == request["host"]))
+                .and_then(|rows| {
+                    rows.iter().find(|r| {
+                        r["host"] == request["host"] && r["speaker_id"] == request["speaker"]
+                    })
+                })
                 .ok_or("Unknown speaker")?;
             actual.item["host"] = speaker["host"].clone();
             actual.item["port"] = speaker["port"].clone();

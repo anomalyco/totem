@@ -3,10 +3,10 @@
 
 pub mod bundled;
 mod digest;
-pub(crate) mod local;
 mod discovery;
 mod fixed_replies;
 pub(crate) mod legacy;
+pub(crate) mod local;
 pub mod manage;
 pub mod schemas;
 

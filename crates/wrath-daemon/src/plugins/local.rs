@@ -14,17 +14,17 @@ use wrath_adapter_vault::{EgressBroker, VaultStore};
 use wrath_core::{Adapter, Path, PrincipalId};
 use wrath_plugin_host::async_runtime::LocalSession;
 
+const LOCAL: [&str; 5] = ["bambu", "ev", "frigate", "sonos", "unifi"];
+
 pub(crate) fn supported(id: &str) -> bool {
-    matches!(id, "unifi" | "frigate" | "bambu" | "ev" | "sonos")
+    LOCAL.contains(&id)
 }
 
 pub(crate) fn reservation(plugin: &super::Installed) -> Option<&'static str> {
     if !matches!(plugin.program, super::Program::Script(_)) {
         return None;
     }
-    ["unifi", "frigate", "ev", "bambu", "sonos"]
-        .into_iter()
-        .find(|id| *id == plugin.derived.id)
+    LOCAL.into_iter().find(|id| *id == plugin.derived.id)
 }
 
 pub(super) fn check(
@@ -84,6 +84,12 @@ pub(super) fn check(
                 "Choose the normal device port or one from 1024 to 65535.",
             );
         }
+        if id == "frigate" && row.get("authenticated").is_some() {
+            return problem(
+                "devices",
+                "The hub checks whether each camera has a saved sign-in.",
+            );
+        }
         let has_secret = |field| {
             digest::key(row, field)
                 .is_some_and(|key| checked.secrets.contains_key(&key) || sealed.contains(&key))
@@ -126,6 +132,7 @@ pub(super) fn check(
                 }
                 if row["transport"] == "ocpp" {
                     if !row["bind"].is_string()
+                        || row["heartbeat_interval_secs"] == 0
                         || has_secret("password")
                         || row["id_tag"]
                             .as_str()

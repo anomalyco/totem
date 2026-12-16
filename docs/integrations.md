@@ -1072,13 +1072,14 @@ wrathd vault seal-oauth --adapter /adapters/nest --name nest-oauth --token-url h
 
 ### EV chargers
 
-The hub includes this integration as a PsychoScript plugin. For OCPP, choose the hub address and port that the charger should connect to.
+For OCPP, choose the hub address and port that the charger should connect to.
 
 `[ev]`. Controls electric car chargers on your home network: OpenEVSE chargers, and chargers that
 speak OCPP 1.6, which connect to the hub. One entry per charger.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **EV chargers**. It
-asks for each charger's name, address and password. Select **Add another device** for each one
+asks for each charger's name and protocol. For OpenEVSE, enter the charger's address and any
+sign-in it requires. Select **Add another device** for each one
 after the first. The configuration file below is the alternative.
 
 **You need:** an OpenEVSE charger's address, or for OCPP, to point the charger at the hub's
@@ -1297,7 +1298,7 @@ allowed_cidrs = ["127.0.0.1/32", "192.168.1.81/32"]
 
 ### Frigate cameras
 
-The hub includes this integration as a PsychoScript plugin. The hub fetches images on demand for snapshots and live views.
+The hub fetches images on demand for snapshots and live views.
 
 `[frigate]`. Reads motion, people, cars and doorbell presses from a Frigate video recorder or from
 Reolink cameras on your home network. One entry per recorder or camera. It only reads.
@@ -1336,7 +1337,7 @@ allowed_cidrs = ["192.168.1.96/32"]
 
 ### UniFi
 
-The hub includes this integration as a PsychoScript plugin. The hub keeps the console certificate and API key outside the script.
+The hub keeps the console certificate and API key outside the script.
 
 `[unifi]`. Reads a UniFi console on your home network: who is home from the Wi-Fi client list, and
 motion, people and doorbell presses from UniFi Protect cameras. It only reads.
@@ -1376,7 +1377,7 @@ wrathd vault seal-secret --adapter /adapters/unifi --name unifi_key --kind api-k
 
 ### Sonos
 
-The hub includes this integration as a PsychoScript plugin. Speakers can send updates to the hub when `subscribe_events` is on.
+Speakers can send updates to the hub when `subscribe_events` is on.
 
 `[sonos]`. Controls Sonos speakers on your home network.
 
@@ -1552,7 +1553,7 @@ enabled = true
 
 ### Bambu Lab printers
 
-The hub includes this integration as a PsychoScript plugin. The hub checks the printer certificate before sending its access code.
+The hub checks the printer certificate before sending its access code.
 
 `[bambu]`. Reads and controls Bambu Lab 3D printers in LAN mode. One entry per printer.
 

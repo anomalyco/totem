@@ -5,18 +5,11 @@ use wrath_adapter_sdk::tls_pin::PinnedBridgeCertVerifier;
 /// A pinned certificate uses [`PinnedBridgeCertVerifier`], which runs standard WebPKI against
 /// the pinned root and falls back only to an exact DER match for the printer's self-signed
 /// certificate. Accepting any certificate is reachable only through `tls_insecure = true`.
-/// The printer's TLS settings, and for a certificate pinned on first use, the flag its
-/// verifier raises when the printer shows any other certificate.
-pub(super) type BrokerTls = (
-    Arc<rustls::ClientConfig>,
-    Option<Arc<std::sync::atomic::AtomicBool>>,
-);
-
 pub(super) fn broker_tls_config(
     insecure: bool,
     pinned_ca_pem_path: Option<&FsPath>,
     pinned_cert_sha256: Option<&str>,
-) -> Result<BrokerTls, String> {
+) -> Result<Arc<rustls::ClientConfig>, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -25,12 +18,11 @@ pub(super) fn broker_tls_config(
         let verifier =
             wrath_adapter_sdk::tls_pin::FingerprintPinVerifier::new(pin, Arc::clone(&provider))
                 .map_err(|err| err.to_string())?;
-        let changed = verifier.mismatch_seen();
         let config = builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
-        return Ok((Arc::new(config), Some(changed)));
+        return Ok(Arc::new(config));
     }
     let config = if let Some(path) = pinned_ca_pem_path {
         let pem = std::fs::read(path)
@@ -66,7 +58,7 @@ pub(super) fn broker_tls_config(
                 .to_string(),
         );
     };
-    Ok((Arc::new(config), None))
+    Ok(Arc::new(config))
 }
 
 /// A certificate verifier that accepts the printer's self-signed certificate.

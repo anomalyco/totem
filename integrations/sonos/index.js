@@ -32,7 +32,7 @@ async function soap(ctx, d, action, args = {}) {
   const body = '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:' +
     action + ' xmlns:u="' + urn + '">' + Object.entries(fields).map(([k, v]) => "<" + k + ">" + escapeXml(v) + "</" + k + ">").join("") +
     "</u:" + action + "></s:Body></s:Envelope>";
-  const reply = await ctx.http.fetch({ host: d.host, method: "POST", path: (topology ? "/" : "/MediaRenderer/") + service + "/Control",
+  const reply = await ctx.http.fetch({ host: d.host, speaker: d.speaker_id, method: "POST", path: (topology ? "/" : "/MediaRenderer/") + service + "/Control",
     headers: { SOAPACTION: '"' + urn + "#" + action + '"', "Content-Type": 'text/xml; charset="utf-8"' }, body });
   if (!reply.ok || /<(?:s:)?Fault[ >]/.test(reply.text)) throw Error("Speaker unavailable");
   return reply.text;
@@ -128,7 +128,7 @@ async function groups(ctx, d) {
     if (!coordinator) continue;
     const id = "groups/" + coordinator;
     const members = [...group.matchAll(/<ZoneGroupMember [^>]*UUID="([\w-]{1,64})"/g)].slice(0, 64).map(m => m[1]);
-    await ctx.bus.mount({ id, profile: "group" });
+    await ctx.bus.mount({ id, profile: "group", name: coordinator });
     await ctx.bus.emit(id, "speaker.group", { group_id: /\bID="([^"]+)"/.exec(group)?.[1] || coordinator,
       coordinator, members, member_count: members.length, multi_room: members.length > 1 });
     count++;

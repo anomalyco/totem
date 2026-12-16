@@ -7,6 +7,7 @@ use axum::{
     routing::any,
     Router,
 };
+use futures_util::StreamExt;
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
     net::TcpListener,
@@ -69,16 +70,54 @@ struct Subscription {
     renew: Instant,
 }
 
+impl Subscription {
+    async fn renew(&mut self, client: &reqwest::Client, callback: &str) {
+        let request = client
+            .request(Method::from_bytes(b"SUBSCRIBE").expect("method"), &self.url)
+            .header("timeout", "Second-1800");
+        let request = if self.sid.is_empty() {
+            request
+                .header("nt", "upnp:event")
+                .header("callback", callback)
+        } else {
+            request.header("sid", &self.sid)
+        };
+        self.renew = Instant::now() + Duration::from_secs(30);
+        let Ok(response) = request.send().await else {
+            return;
+        };
+        if response.status() == StatusCode::PRECONDITION_FAILED && !self.sid.is_empty() {
+            self.sid.clear();
+            self.renew = Instant::now();
+        }
+        if !response.status().is_success() {
+            return;
+        }
+        let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
+        let Some(sid) = header("sid").filter(|s| !s.is_empty() && s.len() <= 256) else {
+            return;
+        };
+        if self.sid != sid {
+            self.seq = None;
+            self.sid = sid.into();
+        }
+        let ttl = header("timeout")
+            .and_then(|t| t.strip_prefix("Second-"))
+            .and_then(|t| t.parse::<u64>().ok())
+            .unwrap_or(1800)
+            .clamp(60, 86400);
+        self.renew = Instant::now() + Duration::from_secs(ttl / 2);
+    }
+}
+
 pub(super) struct Events {
     server: JoinHandle<()>,
-    task: JoinHandle<()>,
     updates: mpsc::Receiver<String>,
 }
 
 impl Drop for Events {
     fn drop(&mut self) {
         self.server.abort();
-        self.task.abort();
     }
 }
 
@@ -96,7 +135,12 @@ impl Events {
             .local_addr()
             .map_err(|_| "No callback port")?
             .port();
-        let callback = format!("<http://{host}:{port}/gena>");
+        let authority = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        let callback = format!("<http://{authority}:{port}/gena>");
         let mut subscriptions = Vec::new();
         for row in target.item["devices"].as_array().ok_or("No speakers")? {
             let mut speaker = target.clone();
@@ -133,44 +177,44 @@ impl Events {
             .await;
         });
         let (tx, updates) = mpsc::channel(32);
-        let task = tokio::spawn(async move {
+        // The receiver belongs to the script run. Dropping it stops renewals
+        // and releases the speaker's callback leases, even on a restart.
+        tokio::spawn(async move {
             while let Some(next) = subscriptions.iter().map(|s| s.renew).min() {
                 tokio::select! {
-                    Some(msg)=rx.recv()=>{
-                        let found=subscriptions.iter_mut().find(|s|s.peer.ip()==msg.peer.ip() && s.sid==msg.sid);
-                        if let Some(s)=found {
-                            if s.seq.is_none_or(|last|msg.seq!=last && msg.seq.wrapping_sub(last)<1<<31){
-                                s.seq=Some(msg.seq);
-                                let _=tx.try_send(s.speaker.clone());
+                    _ = tx.closed() => break,
+                    Some(msg) = rx.recv() => {
+                        let found = subscriptions.iter_mut().find(|s| s.peer.ip() == msg.peer.ip() && s.sid == msg.sid);
+                        if let Some(s) = found {
+                            if s.seq.is_none_or(|last| msg.seq != last && msg.seq.wrapping_sub(last) < 1 << 31) {
+                                s.seq = Some(msg.seq);
+                                let _ = tx.try_send(s.speaker.clone());
                             }
-                            let _=msg.reply.send(StatusCode::OK);
-                        }else{let _=msg.reply.send(StatusCode::PRECONDITION_FAILED);}
-                    },
-                    _=tokio::time::sleep_until(next)=>{
-                        let Some(sub)=subscriptions.iter_mut().find(|s|s.renew==next) else{continue};
-                        let req=client.request(Method::from_bytes(b"SUBSCRIBE").expect("method"),&sub.url).header("timeout","Second-1800");
-                        let req=if sub.sid.is_empty(){req.header("nt","upnp:event").header("callback",&callback)}else{req.header("sid",&sub.sid)};
-                        sub.renew=Instant::now()+Duration::from_secs(30);
-                        let Ok(response)=req.send().await else{continue};
-                        if response.status()==StatusCode::PRECONDITION_FAILED && !sub.sid.is_empty(){
-                            sub.sid.clear();
-                            sub.renew=Instant::now();
+                            let _ = msg.reply.send(StatusCode::OK);
+                        } else {
+                            let _ = msg.reply.send(StatusCode::PRECONDITION_FAILED);
                         }
-                        if !response.status().is_success(){continue;}
-                        let header=|name:&str|response.headers().get(name).and_then(|v|v.to_str().ok());
-                        let Some(sid)=header("sid").filter(|s|!s.is_empty() && s.len()<=256) else{continue};
-                        if sub.sid!=sid{sub.seq=None;sub.sid=sid.into();}
-                        let ttl=header("timeout").and_then(|t|t.strip_prefix("Second-")).and_then(|t|t.parse::<u64>().ok()).unwrap_or(1800).clamp(60,86400);
-                        sub.renew=Instant::now()+Duration::from_secs(ttl/2);
+                    },
+                    _ = tokio::time::sleep_until(next) => {
+                        if let Some(sub) = subscriptions.iter_mut().find(|s| s.renew == next) {
+                            sub.renew(&client, &callback).await;
+                        }
                     }
                 }
             }
+            let cancel =
+                futures_util::stream::iter(subscriptions.into_iter().filter(|s| !s.sid.is_empty()))
+                    .for_each_concurrent(8, |s| {
+                        let request = client
+                            .request(Method::from_bytes(b"UNSUBSCRIBE").expect("method"), s.url)
+                            .header("sid", s.sid);
+                        async move {
+                            let _ = request.send().await;
+                        }
+                    });
+            let _ = tokio::time::timeout(Duration::from_secs(3), cancel).await;
         });
-        Ok(Self {
-            task,
-            server,
-            updates,
-        })
+        Ok(Self { server, updates })
     }
 
     pub(super) async fn read(&mut self) -> Result<serde_json::Value, String> {
