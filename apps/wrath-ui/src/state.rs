@@ -7492,6 +7492,25 @@ mod tests {
     }
 
     #[test]
+    fn toggles_and_covers_choose_the_accepted_request_family() {
+        let path = "/home/room/device";
+        for family in ["switch", "outlet", "fan"] {
+            let mut s = connected_with_cover(path);
+            let request = format!("{family}.request@1");
+            s.things.last_mut().unwrap().schemas_accepted = vec![request.clone()];
+            let effects = update(&mut s, Msg::ToggleSwitch { path: path.into(), on: true });
+            let [Effect::SendRequest { body, .. }] = effects.as_slice() else { panic!() };
+            assert_eq!(body.schema, request);
+            assert_eq!(s.latest_value(path, &format!("{family}@1")), Some(&json!({"on":true})));
+        }
+        for schema in ["cover.request@1", "garage_door.request@1"] {
+            let mut s = connected_with_cover(path);
+            s.things.last_mut().unwrap().schemas_accepted = vec![schema.into()];
+            assert_eq!(cover_request_payload(&s, path, 1.0), (schema.into(), json!({"action":"open"})));
+        }
+    }
+
+    #[test]
     fn request_only_devices_keep_their_wire_schema_and_canonical_display() {
         let path = "/home/room/device";
         let mut s = connected_with_cover(path);
@@ -8559,7 +8578,16 @@ mod tests {
             emitter: "/adapters/homekit-controller".to_owned(),
             idempotency_key: None,
         };
-        let _ = update(&mut s, Msg::EventReceived(Box::new(rejection)));
+        // The second drag is still queued. A reply to the first must leave
+        // its hold intact until the second POST has actually been sent.
+        let mut earlier = rejection.clone();
+        earlier.id = "earlier".into();
+        earlier.kind = EventKind::Rejection { correlation_id: "earlier".into(), reason: json!("busy") };
+        let _ = update(&mut s, answered(earlier));
+        assert!(s.is_settling("/home/living/ceiling", "brightness@1"));
+        let sends = update(&mut s, Msg::RequestSettled { path: rejection.path.clone() });
+        assert!(matches!(sends.as_slice(), [Effect::SendRequest { .. }]));
+        let _ = update(&mut s, answered(rejection));
         assert!(!s.is_settling("/home/living/ceiling", "brightness@1"));
         assert!(s.last_error.is_some());
     }
