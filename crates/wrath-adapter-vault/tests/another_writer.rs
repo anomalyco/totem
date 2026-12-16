@@ -84,8 +84,11 @@ fn independent_writers_serialize_creation_puts_and_deletes() {
             let path = &path;
             scope.spawn(move || {
                 start.wait();
-                let store =
-                    VaultStore::encrypted_file_with_params(path, KEY, fast_params()).unwrap();
+                let store = VaultStore::encrypted_file_with_params(path, KEY, fast_params());
+                // Derivation happens under the creation lock. Rendezvous again so
+                // the first writer cannot finish its mutations while the rest open.
+                start.wait();
+                let store = store.unwrap();
                 let temporary = format!("temporary-{i}");
                 store.put(entry(&temporary, "old")).unwrap();
                 for j in 0..4 {
