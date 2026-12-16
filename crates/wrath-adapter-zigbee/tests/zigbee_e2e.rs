@@ -309,7 +309,7 @@ async fn a_command_for_a_path_that_is_not_mounted_never_reaches_the_adapter() {
 }
 
 #[tokio::test]
-async fn a_command_for_a_device_that_left_the_bridge_is_a_correlated_error() {
+async fn a_device_that_left_the_bridge_is_unmounted_and_cannot_receive_commands() {
     let switch = "/zigbee/kitchen-lamp/switch";
     let mut rig = Rig::start(ZigbeeConfig::new().expect("config")).await;
     rig.publish("zigbee2mqtt/bridge/devices", LAMP_INVENTORY)
@@ -321,8 +321,8 @@ async fn a_command_for_a_device_that_left_the_bridge_is_a_correlated_error() {
         .await
         .expect("switch fact");
 
-    // The bridge drops the lamp: the adapter stops owning the thing even though the path stays
-    // mounted in the core, so a command on it is answered rather than silently published.
+    let path = wrath_adapter_sdk::wrath_core::Path::new(switch).unwrap();
+    let original = rig.harness.bus().paths().resolve(&path).unwrap();
     rig.publish(
         "zigbee2mqtt/bridge/devices",
         r#"[{ "friendly_name": "remote", "definition": { "exposes": [
@@ -344,14 +344,12 @@ async fn a_command_for_a_device_that_left_the_bridge_is_a_correlated_error() {
         ["remote/availability", "remote/button"]
     );
 
-    let response = rig
+    assert!(rig.harness.bus().paths().resolve(&path).is_none());
+    assert!(rig
         .harness
-        .request(switch, schema("switch@1"), json!({ "on": false }))
+        .request(switch, schema("switch@1"), json!({"on":false}))
         .await
-        .expect("correlated response");
-    assert_eq!(response.schema, schema("adapter.error@1"));
-    assert_eq!(response.payload["ok"], json!(false));
-    assert_eq!(response.payload["code"], json!("unknown_thing"));
+        .is_err());
     assert!(
         tokio::time::timeout(Duration::from_millis(200), rig.outbound.recv())
             .await
@@ -366,6 +364,7 @@ async fn a_command_for_a_device_that_left_the_bridge_is_a_correlated_error() {
         .next_fact_matching(switch, schema("switch@1"), FACT_TIMEOUT)
         .await
         .expect("first value on the remounted switch");
+    assert_ne!(rig.harness.bus().paths().resolve(&path).unwrap(), original);
     let response = rig
         .harness
         .request(switch, schema("switch@1"), json!({ "on": false }))

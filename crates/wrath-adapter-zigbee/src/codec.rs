@@ -816,6 +816,20 @@ impl ZigbeeCodec {
                 ..ZigbeeDevice::default()
             });
 
+        // A new representation supersedes stale channels from the previous mode.
+        if fields.contains_key("color") {
+            for name in ["hue", "saturation", "color_x", "color_y"] {
+                device.fields.remove(name);
+            }
+        } else if fields.contains_key("hue") || fields.contains_key("saturation") {
+            for name in ["color", "color_x", "color_y"] {
+                device.fields.remove(name);
+            }
+        } else if fields.contains_key("color_x") || fields.contains_key("color_y") {
+            for name in ["color", "hue", "saturation"] {
+                device.fields.remove(name);
+            }
+        }
         for (name, value) in fields {
             if device.fields.len() >= MAX_STATE_FIELDS && !device.fields.contains_key(&name) {
                 continue;
@@ -1305,7 +1319,9 @@ pub fn capability_for_property(property: &str) -> Option<ZigbeeCapability> {
     match property.trim().to_ascii_lowercase().as_str() {
         "state" => Some(ZigbeeCapability::Switch),
         "brightness" => Some(ZigbeeCapability::Brightness),
-        "color" | "color_xy" | "color_hs" | "color_rgb" => Some(ZigbeeCapability::Color),
+        "hue" | "saturation" | "color" | "color_xy" | "color_hs" | "color_rgb" => {
+            Some(ZigbeeCapability::Color)
+        }
         "color_temp" | "color_temperature" => Some(ZigbeeCapability::ColorTemp),
         "power" => Some(ZigbeeCapability::Power),
         "energy" => Some(ZigbeeCapability::Energy),
@@ -1638,6 +1654,13 @@ fn color_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
             return Some(hue_saturation_payload(xy_to_hue_saturation(x, y)));
         }
     }
+    let direct: Map<_, _> = ["hue", "saturation"]
+        .into_iter()
+        .filter_map(|key| field_f64(fields, key).map(|v| (key.to_owned(), json!(v))))
+        .collect();
+    if !direct.is_empty() {
+        return Some(Value::Object(direct));
+    }
     let x = field_f64(fields, "color_x")?;
     let y = field_f64(fields, "color_y")?;
     Some(hue_saturation_payload(xy_to_hue_saturation(x, y)))
@@ -1912,25 +1935,14 @@ fn encode_capability_command(
             }
         }
         ZigbeeCapability::Color => {
-            let hue = optional_number(payload, "hue")?;
-            let saturation = optional_number(payload, "saturation")?;
-            if hue.is_none() && saturation.is_none() {
-                return Err(unsupported(
-                    "a colour command requires 'hue' and/or 'saturation'",
-                ));
-            }
+            let (hue, saturation) =
+                wrath_adapter_sdk::parse_color_payload(payload).map_err(unsupported)?;
             let mut color = Map::new();
             if let Some(hue) = hue {
-                if !(0.0..=360.0).contains(&hue) {
-                    return Err(unsupported("hue must be within 0.0..=360.0"));
-                }
                 color.insert("hue".to_string(), json!(round1(hue)));
             }
             if let Some(saturation) = saturation {
                 // `color@1` counts saturation from 0.0 to 1.0; the bridge counts percent.
-                if !(0.0..=1.0).contains(&saturation) {
-                    return Err(unsupported("saturation must be within 0.0..=1.0"));
-                }
                 color.insert("saturation".to_string(), json!(round1(saturation * 100.0)));
             }
             Ok(json!({ "color": Value::Object(color) }))
@@ -1938,13 +1950,8 @@ fn encode_capability_command(
         ZigbeeCapability::ColorTemp => {
             let mireds = optional_number(payload, "mireds")?;
             let kelvin = optional_number(payload, "kelvin")?;
-            if mireds.is_some() && kelvin.is_some() {
-                return Err(unsupported(
-                    "a colour temperature command carries either 'mireds' or 'kelvin', never both",
-                ));
-            }
             let mireds = match (mireds, kelvin) {
-                (Some(mireds), None) => {
+                (Some(mireds), _) => {
                     if !(MIN_MIREDS..=MAX_MIREDS).contains(&mireds) {
                         return Err(unsupported(format!(
                             "mireds must be within {MIN_MIREDS}..={MAX_MIREDS}"
@@ -2438,6 +2445,33 @@ mod tests {
             capability_state(ZigbeeCapability::Motion, &fields),
             None,
             "motion is never inferred from occupancy"
+        );
+    }
+
+    #[test]
+    fn canonical_colours_and_dual_temperature_encode() {
+        for value in [json!({"hex":"#00ff00"}), json!({"r":0,"g":255,"b":0})] {
+            assert_eq!(
+                encode_capability_command(ZigbeeCapability::Color, &value).unwrap(),
+                json!({"color":{"hue":120.0,"saturation":100.0}})
+            );
+        }
+        assert_eq!(
+            encode_capability_command(
+                ZigbeeCapability::ColorTemp,
+                &json!({"mireds":250,"kelvin":5000})
+            )
+            .unwrap(),
+            json!({"color_temp":250})
+        );
+        let fields = BTreeMap::from([
+            ("hue".into(), json!(180.0)),
+            ("saturation".into(), json!(0.5)),
+        ]);
+        assert!(capabilities_from_fields(&fields).contains(&ZigbeeCapability::Color));
+        assert_eq!(
+            color_state(&fields),
+            Some(json!({"hue":180.0,"saturation":0.5}))
         );
     }
 

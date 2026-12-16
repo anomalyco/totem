@@ -525,13 +525,24 @@ pub fn attribute_field(
             Some(("state", json!(if on { "ON" } else { "OFF" })))
         }
         (CLUSTER_LEVEL_CONTROL, 0x0000) => Some(("brightness", json!(value.as_u64()?))),
-        (CLUSTER_COLOR_CONTROL, 0x0000) => {
-            let raw = value.as_f64()?;
-            Some(("color_x", json!(raw / 65_536.0)))
+        (CLUSTER_COLOR_CONTROL, 0x0000 | 0x0001) => {
+            let raw = u8::try_from(value.as_u64()?).ok()?;
+            if raw == 255 {
+                return None;
+            }
+            let fraction = f64::from(raw) / 254.0;
+            Some(if attribute == 0 {
+                ("hue", json!(fraction * 360.0))
+            } else {
+                ("saturation", json!(fraction))
+            })
         }
-        (CLUSTER_COLOR_CONTROL, 0x0001) => {
-            let raw = value.as_f64()?;
-            Some(("color_y", json!(raw / 65_536.0)))
+        (CLUSTER_COLOR_CONTROL, 0x0003 | 0x0004) => {
+            let raw = u16::try_from(value.as_u64()?).ok()?;
+            Some((
+                if attribute == 3 { "color_x" } else { "color_y" },
+                json!(f64::from(raw) / 65536.0),
+            ))
         }
         (CLUSTER_COLOR_CONTROL, 0x0007) => Some(("color_temp", json!(value.as_u64()?))),
         (CLUSTER_THERMOSTAT, 0x0000) => {
@@ -563,7 +574,11 @@ pub fn attribute_field(
             let raw = value.as_f64()?;
             Some(("humidity", json!(raw / 100.0)))
         }
-        (CLUSTER_ILLUMINANCE, 0x0000) => Some(("illuminance_lux", json!(value.as_u64()?))),
+        (CLUSTER_ILLUMINANCE, 0x0000) => {
+            let raw = u16::try_from(value.as_u64()?).ok()?;
+            let light = wrath_zigbee::zcl::clusters::Illuminance::new(raw).ok()?;
+            Some(("illuminance_lux", json!(light.lux())))
+        }
         (CLUSTER_POWER_CONFIGURATION, 0x0021) => {
             let raw = value.as_f64()?;
             Some(("battery", json!((raw / 2.0).clamp(0.0, 100.0))))
@@ -898,6 +913,24 @@ mod tests {
     }
 
     #[test]
+    fn color_and_light_measurements_use_zcl_units() {
+        for (attr, key, expected) in [(0, "hue", 180.0), (1, "saturation", 0.5)] {
+            assert_eq!(
+                attribute_field(CLUSTER_COLOR_CONTROL, attr, ZclValue::Uint8(127)),
+                Some((key, json!(expected)))
+            );
+        }
+        assert_eq!(
+            attribute_field(CLUSTER_COLOR_CONTROL, 4, ZclValue::Uint16(16384)),
+            Some(("color_y", json!(0.25)))
+        );
+        let lux = |raw| attribute_field(CLUSTER_ILLUMINANCE, 0, ZclValue::Uint16(raw));
+        assert_eq!(lux(10001), Some(("illuminance_lux", json!(10.0))));
+        assert_eq!(lux(0), Some(("illuminance_lux", json!(0.0))));
+        assert_eq!(lux(u16::MAX), None);
+    }
+
+    #[test]
     fn attribute_fields_scale_and_refuse_unknown_enumerations() {
         assert_eq!(
             attribute_field(CLUSTER_ON_OFF, 0x0000, ZclValue::Boolean(true)),
@@ -916,7 +949,7 @@ mod tests {
             Some(("battery", json!(75.0)))
         );
         assert_eq!(
-            attribute_field(CLUSTER_COLOR_CONTROL, 0x0000, ZclValue::Uint16(32768)),
+            attribute_field(CLUSTER_COLOR_CONTROL, 0x0003, ZclValue::Uint16(32768)),
             Some(("color_x", json!(0.5)))
         );
         assert_eq!(

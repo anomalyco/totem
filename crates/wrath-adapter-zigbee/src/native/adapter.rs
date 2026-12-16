@@ -1105,7 +1105,9 @@ fn apply_projected_output(
                 }
             }
             ThingDelta::Remove { key } => {
-                state.mounted.remove(key.as_str());
+                if let Some(mounted) = state.mounted.remove(key.as_str()) {
+                    crate::adapter::retire(rt.ctx(), &mounted.handle);
+                }
             }
         }
     }
@@ -1132,32 +1134,25 @@ fn ensure_mounted<'a>(
 ) -> Option<&'a mut MountedThing> {
     if !mounted.contains_key(key.as_str()) {
         let path = thing_path(rt, key)?;
-        // Reuse any pre-declared (and potentially pinned Critical) ThingHandle first.
-        if let Some(handle) = rt.thing(&path) {
-            mounted.insert(
-                key.as_str().to_string(),
-                MountedThing { handle, last: None },
-            );
-        } else {
-            let emitted: Vec<SchemaName> = schemas
-                .iter()
-                .filter_map(|tag| SchemaName::parse(tag.as_str()).ok())
-                .collect();
-            if emitted.is_empty() {
-                return None;
+        // Resolve the live identity even if the SDK cached an earlier mount.
+        let emitted: Vec<SchemaName> = schemas
+            .iter()
+            .filter_map(|tag| SchemaName::parse(tag.as_str()).ok())
+            .collect();
+        if emitted.is_empty() {
+            return None;
+        }
+        let accepted = accepted_schemas(key, &emitted, identifiable);
+        match rt.mount_thing(path, emitted, accepted) {
+            Ok(handle) => {
+                mounted.insert(
+                    key.as_str().to_string(),
+                    MountedThing { handle, last: None },
+                );
             }
-            let accepted = accepted_schemas(key, &emitted, identifiable);
-            match rt.mount_thing(path, emitted, accepted) {
-                Ok(handle) => {
-                    mounted.insert(
-                        key.as_str().to_string(),
-                        MountedThing { handle, last: None },
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(key = %key, error = %err, "could not add native Zigbee device");
-                    return None;
-                }
+            Err(err) => {
+                tracing::warn!(key = %key, error = %err, "could not add native Zigbee device");
+                return None;
             }
         }
     }

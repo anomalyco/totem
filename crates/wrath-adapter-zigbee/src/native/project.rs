@@ -277,43 +277,16 @@ pub fn encode_command(
             )])
         }
         ZigbeeCapability::Color => {
-            let hue = optional_number(payload, "hue")?;
-            let saturation = optional_number(payload, "saturation")?;
-            if hue.is_none() && saturation.is_none() {
-                return Err(ProjectionError::UnsupportedCommand(
-                    "color command requires 'hue' and/or 'saturation'".to_string(),
-                ));
-            }
-            let zcl_hue = match hue {
-                Some(h) if (0.0..=360.0).contains(&h) => {
-                    let raw = (h * 254.0 / 360.0).round().clamp(0.0, 254.0) as u8;
-                    Some(
-                        Hue::new(raw)
-                            .map_err(|err| ProjectionError::UnsupportedCommand(err.to_string()))?,
-                    )
-                }
-                Some(_) => {
-                    return Err(ProjectionError::UnsupportedCommand(
-                        "hue must be within 0.0..=360.0".to_string(),
-                    ))
-                }
-                None => None,
-            };
-            let zcl_sat = match saturation {
-                Some(s) if (0.0..=1.0).contains(&s) => {
-                    let raw = (s * 254.0).round().clamp(0.0, 254.0) as u8;
-                    Some(
-                        Saturation::new(raw)
-                            .map_err(|err| ProjectionError::UnsupportedCommand(err.to_string()))?,
-                    )
-                }
-                Some(_) => {
-                    return Err(ProjectionError::UnsupportedCommand(
-                        "saturation must be within 0.0..=1.0".to_string(),
-                    ))
-                }
-                None => None,
-            };
+            let (hue, saturation) = wrath_adapter_sdk::parse_color_payload(payload)
+                .map_err(ProjectionError::UnsupportedCommand)?;
+            let zcl_hue = hue
+                .map(|h| Hue::new((h * 254.0 / 360.0).round() as u8))
+                .transpose()
+                .map_err(|err| ProjectionError::UnsupportedCommand(err.to_string()))?;
+            let zcl_sat = saturation
+                .map(|s| Saturation::new((s * 254.0).round() as u8))
+                .transpose()
+                .map_err(|err| ProjectionError::UnsupportedCommand(err.to_string()))?;
             let cmd = match (zcl_hue, zcl_sat) {
                 (Some(hue), Some(saturation)) => ColorCommand::MoveToHueAndSaturation {
                     hue,
@@ -342,15 +315,9 @@ pub fn encode_command(
         ZigbeeCapability::ColorTemp => {
             let mireds = optional_number(payload, "mireds")?;
             let kelvin = optional_number(payload, "kelvin")?;
-            if mireds.is_some() && kelvin.is_some() {
-                return Err(ProjectionError::UnsupportedCommand(
-                    "color_temp command accepts either 'mireds' or 'kelvin', never both"
-                        .to_string(),
-                ));
-            }
             let raw_mireds = match (mireds, kelvin) {
-                (Some(m), None) if (MIN_MIREDS..=MAX_MIREDS).contains(&m) => m.round() as u16,
-                (Some(_), None) => {
+                (Some(m), _) if (MIN_MIREDS..=MAX_MIREDS).contains(&m) => m.round() as u16,
+                (Some(_), _) => {
                     return Err(ProjectionError::UnsupportedCommand(format!(
                         "mireds must be within {MIN_MIREDS}..={MAX_MIREDS}"
                     )))
@@ -800,7 +767,15 @@ impl NativeProjector {
                 if let Some(dev) = self.devices.remove(eui64) {
                     self.by_node.remove(&dev.node);
                     self.by_slug.remove(&dev.slug);
+                    for capability in dev.capabilities.keys() {
+                        if let Ok(key) = capability_key(&dev.slug, *capability) {
+                            out.deltas.push(ThingDelta::Remove { key });
+                        }
+                    }
                     push_availability(&dev.slug, "down", &mut out);
+                    if let Ok(key) = availability_key(&dev.slug) {
+                        out.deltas.push(ThingDelta::Remove { key });
+                    }
                 }
             }
             CoordinatorEvent::NetworkDown => {
@@ -1913,6 +1888,25 @@ mod tests {
     }
 
     #[test]
+    fn canonical_color_variants_encode_like_hs_and_mireds() {
+        for value in [json!({"hex":"#00ff00"}), json!({"r":0,"g":255,"b":0})] {
+            assert_eq!(
+                encode_command(ZigbeeCapability::Color, &value).unwrap(),
+                encode_command(ZigbeeCapability::Color, &json!({"hue":120,"saturation":1}))
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            encode_command(
+                ZigbeeCapability::ColorTemp,
+                &json!({"mireds":250,"kelvin":5000})
+            )
+            .unwrap(),
+            encode_command(ZigbeeCapability::ColorTemp, &json!({"mireds":250})).unwrap()
+        );
+    }
+
+    #[test]
     fn encodes_commands_strictly_and_never_emits_optimistic_state() {
         assert_eq!(
             encode_command(ZigbeeCapability::Switch, &json!({ "on": true })).expect("on"),
@@ -1939,7 +1933,7 @@ mod tests {
             ZigbeeCapability::ColorTemp,
             &json!({ "kelvin": 2700, "mireds": 370 })
         )
-        .is_err());
+        .is_ok());
         assert!(
             encode_command(ZigbeeCapability::Temperature, &json!({ "celsius": 20.0 })).is_err()
         );

@@ -651,6 +651,19 @@ async fn pump(
     Ok(())
 }
 
+pub(crate) fn retire(
+    ctx: &wrath_adapter_sdk::wrath_core::AdapterContext,
+    handle: &wrath_adapter_sdk::ThingHandle,
+) {
+    let path = handle.path();
+    if let Err(err) = handle.replace_hardware() {
+        tracing::warn!(%path, %err, "Could not rotate a removed Zigbee device identity");
+    }
+    if let Err(err) = ctx.unmount_owned(path) {
+        tracing::warn!(%path, %err, "Could not unmount a removed Zigbee device");
+    }
+}
+
 fn update_mount(
     rt: &AdapterRuntime<ZigbeeShared>,
     next: &mut Snapshot,
@@ -661,7 +674,23 @@ fn update_mount(
     let schemas = match delta {
         ThingDelta::Remove { .. } => {
             last.remove(key);
-            Arc::make_mut(&mut next.mounted).remove(key);
+            if Arc::make_mut(&mut next.mounted).remove(key).is_some() {
+                let prefix = rt
+                    .ctx()
+                    .manifest()
+                    .owned_prefix
+                    .as_str()
+                    .trim_end_matches('/');
+                if let Some(handle) = rt.thing(format!("{prefix}/{key}")) {
+                    if crate::codec::parse_availability_key(key).is_some() {
+                        let _ = handle.emit(
+                            crate::schemas::availability(),
+                            serde_json::json!({"status":"down"}),
+                        );
+                    }
+                    retire(rt.ctx(), &handle);
+                }
+            }
             return;
         }
         ThingDelta::Upsert { schemas, .. } => schemas.as_slice(),
