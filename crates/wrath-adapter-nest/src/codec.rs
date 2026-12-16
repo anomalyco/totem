@@ -451,7 +451,9 @@ pub struct NestState {
 }
 
 impl NestState {
-    pub(crate) fn mount_failed(&mut self, key: &ThingKey) {
+    /// Roll back an unsuccessful MountThing effect before publishing the snapshot.
+    /// Only failed allocations may be reused: never reuse a previously live path.
+    pub fn mount_failed(&mut self, key: &ThingKey) {
         if let Some(index) = self
             .slots
             .iter()
@@ -1590,6 +1592,34 @@ mod tests {
             effect,
             NestEffect::RemoveThing { key } if key.as_str() == "thermostat/0"
         )));
+    }
+
+    #[test]
+    fn repeated_mount_failures_never_exhaust_or_reassign_live_paths() {
+        let mut state = thermostat_state();
+        let mut list: Value = serde_json::from_slice(&thermostat_document()).unwrap();
+        let other: Value = serde_json::from_slice(&camera_document()).unwrap();
+        list["devices"]
+            .as_array_mut()
+            .unwrap()
+            .push(other["devices"][0].clone());
+        let input = NestInput::Devices {
+            body: serde_json::to_vec(&list).unwrap(),
+        };
+        for _ in 0..=MAX_DEVICES {
+            let (mut next, effects) = codec().reduce(&state, input.clone());
+            let camera = key("camera/1");
+            assert!(effects.iter().any(|effect| matches!(
+                effect, NestEffect::MountThing { key, .. } if *key == camera
+            )));
+            next.mount_failed(&camera);
+            assert_eq!(next.slots, state.slots);
+            assert_eq!(next.next_slot, 2);
+            state = next;
+        }
+        let (mounted, _) = codec().reduce(&state, input);
+        assert_eq!(mounted.slots.len(), 2);
+        assert!(mounted.failed_mounts.is_empty());
     }
 
     #[test]
