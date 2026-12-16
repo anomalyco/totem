@@ -573,7 +573,7 @@ pub(crate) fn migrate_saved(
             if !doc.contains_key(old) {
                 return Ok(());
             }
-            let mut parsed = parse_managed(old, &raw, |_| None).map_err(std::io::Error::other)?;
+            let mut parsed = parse_managed(dir, old, &raw, |_| None).map_err(std::io::Error::other)?;
             let Some(section) = parsed.integrations.get_mut(id) else {
                 return Ok(());
             };

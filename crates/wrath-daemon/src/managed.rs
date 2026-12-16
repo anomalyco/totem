@@ -138,7 +138,12 @@ pub struct MergeReport {
 ///
 /// The file may hold only that integration's section, so a saved file can never change
 /// the hub's own settings or another integration.
-pub fn parse_managed<F>(id: &str, raw: &str, lookup: F) -> Result<DaemonConfig, ConfigError>
+pub fn parse_managed<F>(
+    data_dir: &Path,
+    id: &str,
+    raw: &str,
+    lookup: F,
+) -> Result<DaemonConfig, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -162,7 +167,10 @@ where
         config
     } else {
         let expected = section_key(id);
-        if let Some(other) = table.keys().find(|key| key.as_str() != expected) {
+        let legacy_controller = id == BuiltinIntegration::HomeKitController.id();
+        if let Some(other) = table.keys().find(|key| {
+            key.as_str() != expected && !(legacy_controller && key.as_str() == id)
+        }) {
             return Err(ConfigError::Validation(format!(
                 "the file may only hold [{expected}], but it also has [{other}]"
             )));
@@ -172,7 +180,7 @@ where
                 "the file has no [{expected}] section"
             )));
         }
-        DaemonConfig::parse_unvalidated(raw, lookup)?
+        DaemonConfig::parse_unvalidated(raw, lookup, Some(data_dir))?
     };
     // `<list>.<id>` -> the name as typed, by the device's id.
     let typed: BTreeMap<String, String> = names
@@ -228,7 +236,7 @@ where
             }
             continue;
         }
-        let merged = parse_managed(&id, &raw, lookup).and_then(|fragment| {
+        let merged = parse_managed(&base.daemon.data_dir, &id, &raw, lookup).and_then(|fragment| {
             let enabled = section_enabled(&fragment, &id);
             with_section(&report.config, &id, fragment).map(|config| (config, enabled))
         });
@@ -266,7 +274,7 @@ fn join_helper_switches<F>(config: &DaemonConfig, raw: &str, lookup: F) -> Optio
 where
     F: Fn(&str) -> Option<String>,
 {
-    let fragment = parse_managed("helpers", raw, lookup).ok()?;
+    let fragment = parse_managed(&config.daemon.data_dir, "helpers", raw, lookup).ok()?;
     let saved = fragment.helpers?;
     let mut merged = config.clone();
     let section = merged.helpers.as_mut()?;
@@ -601,6 +609,30 @@ mod tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn managed_pairing_files_use_the_hubs_data_directory() {
+        let base = base("");
+        let dir = &base.daemon.data_dir;
+        for header in ["[homekit_controller]", "[[homekit_controllers]]"] {
+            let files = vec![
+                ("homekit".into(), "[homekit]\nenabled = false".into()),
+                ("homekit_controller".into(), format!("{header}\nenabled = false")),
+            ];
+            let report = merge_files(&base, files, no_env);
+            assert_eq!(
+                report.config.homekit.as_ref().unwrap().pairing_store_path,
+                dir.join(crate::config::HOMEKIT_PAIRINGS_FILE)
+            );
+            assert_eq!(
+                report.config.all_homekit_controllers()[0].pairing_store_path,
+                dir.join(crate::config::CONTROLLER_PAIRINGS_FILE)
+            );
+        }
+        let file = "[homekit]\nenabled = false\npairing_store_path = '/custom/bridge.json'";
+        let report = merge_files(&base, vec![("homekit".into(), file.into())], no_env);
+        assert_eq!(report.config.homekit_pairing_store(), Path::new("/custom/bridge.json"));
     }
 
     #[test]

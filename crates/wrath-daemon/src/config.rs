@@ -878,7 +878,7 @@ impl DaemonConfig {
         F: Fn(&str) -> Option<String>,
     {
         let raw = read_config_file(path)?;
-        let mut config = Self::parse_unvalidated(&raw, lookup)?;
+        let mut config = Self::parse_unvalidated(&raw, lookup, None)?;
         config.resolve_relative_paths(&config_folder(path));
         config.validate()?;
         Ok(config)
@@ -1020,16 +1020,19 @@ impl DaemonConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let config = Self::parse_unvalidated(raw, lookup)?;
+        let config = Self::parse_unvalidated(raw, lookup, None)?;
         config.validate()?;
         Ok(config)
     }
 
     /// Steps 1 to 4 of [`Self::from_toml_str_with_env`], without semantic validation.
     ///
-    /// Used for one-section documents (the files the app saves), which are validated only
-    /// once they are merged into the whole configuration.
-    pub(crate) fn parse_unvalidated<F>(raw: &str, lookup: F) -> Result<Self, ConfigError>
+    /// A managed section inherits the hub's data directory before unnamed files are placed.
+    pub(crate) fn parse_unvalidated<F>(
+        raw: &str,
+        lookup: F,
+        hub_data_dir: Option<&Path>,
+    ) -> Result<Self, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -1041,6 +1044,9 @@ impl DaemonConfig {
         crate::plugins::legacy::translate(&mut value)?;
         let named = NamedFiles::read(&value);
         let mut config: Self = value.try_into()?;
+        if let Some(data_dir) = hub_data_dir {
+            config.daemon.data_dir = data_dir.to_owned();
+        }
         config.place_unnamed_files(&named);
         Ok(config)
     }
@@ -8890,6 +8896,7 @@ mod tests {
         let config = DaemonConfig::parse_unvalidated(
             "[backup]\nenabled = true\n[error_logs]\nenabled = true\n[nest]\nenabled = true\n",
             |_| None,
+            None,
         ).unwrap();
         let mut fields = Vec::new();
         walk_enabled(&config, &mut |field, _| {

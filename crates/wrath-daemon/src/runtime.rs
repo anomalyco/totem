@@ -18,6 +18,8 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_util::future::{BoxFuture, Shared};
+use futures_util::FutureExt as _;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -617,7 +619,7 @@ impl Drop for RecordStarted<'_> {
 const INTEGRATION_STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// One supervised integration: its stop signal and its task.
-type IntegrationTask = (watch::Sender<bool>, tokio::task::JoinHandle<()>);
+type IntegrationTask = (watch::Sender<bool>, Arc<AbortOnDrop>);
 
 /// The live integrations: one supervised task per id, the status board and the current
 /// configuration. Shared by the hub and the app's integration routes.
@@ -627,7 +629,8 @@ pub(crate) struct IntegrationRuntime {
     board: watch::Sender<StatusBoard>,
     /// Latest connection health each Adapter reported.
     health: crate::supervise::HealthInbox,
-    tasks: StdMutex<BTreeMap<String, IntegrationTask>>,
+    /// Closed permanently when shutdown begins.
+    tasks: StdMutex<Option<BTreeMap<String, IntegrationTask>>>,
     mounted: watch::Receiver<std::collections::BTreeSet<String>>,
     /// Every principal each integration has started, to find the Things it mounted.
     principals: StartedByIntegration,
@@ -690,6 +693,7 @@ impl IntegrationRuntime {
         let Ok(mut tasks) = self.tasks.lock() else {
             return;
         };
+        let Some(tasks) = tasks.as_mut() else { return };
         if tasks.contains_key(id) {
             return;
         }
@@ -703,7 +707,7 @@ impl IntegrationRuntime {
             self.health.clone(),
             stop_rx,
         ));
-        tasks.insert(id.to_owned(), (stop_tx, handle));
+        tasks.insert(id.to_owned(), (stop_tx, Arc::new(AbortOnDrop::new(handle))));
     }
 
     /// Stops supervising `id`: its Adapters are stopped and its status becomes `stopped`.
@@ -711,10 +715,17 @@ impl IntegrationRuntime {
         if id == BuiltinIntegration::HomeKit.id() {
             self.context.pins.clear_bridge();
         }
-        let task = self.tasks.lock().ok().and_then(|mut tasks| tasks.remove(id));
+        // Keep the id reserved until cancellation has dropped the old supervisor's future.
+        let task = self.tasks.lock().ok().and_then(|tasks| tasks.as_ref()?.get(id).cloned());
         if let Some((stop_tx, handle)) = task {
             let _ = stop_tx.send(true);
-            let _ = tokio::time::timeout(INTEGRATION_STOP_WAIT, handle).await;
+            handle.finish(INTEGRATION_STOP_WAIT).await;
+            if let Ok(mut tasks) = self.tasks.lock() {
+                let Some(tasks) = tasks.as_mut() else { return };
+                if tasks.get(id).is_some_and(|(_, current)| Arc::ptr_eq(current, &handle)) {
+                    tasks.remove(id);
+                }
+            }
         }
     }
 
@@ -817,13 +828,14 @@ impl IntegrationRuntime {
         let tasks = self
             .tasks
             .lock()
-            .map(|mut tasks| std::mem::take(&mut *tasks))
+            .ok()
+            .and_then(|mut tasks| tasks.take())
             .unwrap_or_default();
         for (stop_tx, _) in tasks.values() {
             let _ = stop_tx.send(true);
         }
         for (_, (_, handle)) in tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            handle.finish(Duration::from_secs(2)).await;
         }
     }
 }
@@ -1096,17 +1108,7 @@ pub(crate) async fn start_builtin(
         }
         Lutron => start_lutron_adapter(supervisor, grants, section!(lutron), vault).await,
         Insteon => start_insteon_adapter(supervisor, grants, section!(insteon)).await,
-        HomeKit => {
-            let mut homekit = section!(homekit).clone();
-            homekit.pairing_store_path = config.homekit_pairing_store();
-            homekit.setup_code = resolve_config_secret(
-                vault,
-                "homekit.setup_code",
-                "/adapters/homekit",
-                &homekit.setup_code,
-            )?;
-            start_homekit_adapter(ctx, &homekit)
-        }
+        HomeKit => start_homekit_adapter(ctx, config, section!(homekit)),
         HomeKitController => {
             for controller in config.all_homekit_controllers() {
                 if !controller.enabled {
@@ -1781,7 +1783,7 @@ impl DaemonRuntime {
             start_fn,
             board: board_tx,
             health: health_inbox,
-            tasks: StdMutex::new(BTreeMap::new()),
+            tasks: StdMutex::new(Some(BTreeMap::new())),
             mounted: mounted_rx,
             principals: Arc::clone(&started_principals),
         });
@@ -1969,27 +1971,30 @@ impl DaemonRuntime {
 }
 
 /// Aborts a background task when dropped, so it never outlives the hub (or a failed start).
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+struct AbortOnDrop {
+    abort: tokio::task::AbortHandle,
+    joined: Shared<BoxFuture<'static, ()>>,
+}
 
 impl AbortOnDrop {
     fn new(handle: tokio::task::JoinHandle<()>) -> Self {
-        Self(Some(handle))
+        Self {
+            abort: handle.abort_handle(),
+            joined: handle.map(|_| ()).boxed().shared(),
+        }
     }
 
-    async fn finish(mut self, timeout: Duration) {
-        if let Some(mut handle) = self.0.take() {
-            if tokio::time::timeout(timeout, &mut handle).await.is_err() {
-                handle.abort();
-            }
+    async fn finish(&self, timeout: Duration) {
+        if tokio::time::timeout(timeout, self.joined.clone()).await.is_err() {
+            self.abort.abort();
+            self.joined.clone().await;
         }
     }
 }
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
+        self.abort.abort();
     }
 }
 
@@ -2661,9 +2666,17 @@ async fn start_insteon_adapter(
 
 fn start_homekit_adapter(
     ctx: &IntegrationContext,
+    config: &DaemonConfig,
     homekit: &crate::config::HomeKitSection,
 ) -> Result<(), DaemonError> {
     let vault = ctx.vault_store.as_ref();
+    let pairing_store_path = config.homekit_pairing_store();
+    let code = resolve_config_secret(
+        vault,
+        "homekit.setup_code",
+        "/adapters/homekit",
+        &homekit.setup_code,
+    )?;
     // Take the port before anything else, so a port another program holds is reported by this
     // start attempt (the integration shows it at once) instead of a moment after it was shown
     // as running, and nothing is created for a bridge that cannot listen.
@@ -2672,11 +2685,11 @@ fn start_homekit_adapter(
 
     // The pairing store keeps the setup code. With none configured, a strong random code
     // is generated the first time the store is created (`wrathd homekit` prints it).
-    let setup_code = if homekit.setup_code.trim().is_empty() {
+    let setup_code = if code.trim().is_empty() {
         crate::homekit_setup::generate_setup_code()
             .map_err(|err| adapter_failed("homekit", err))?
     } else {
-        homekit.setup_code.clone()
+        code
     };
     let pairing_store: Arc<dyn PairingStore> = if let Some(vault_store) = vault {
         let owner = PrincipalId::new("/adapters/homekit")?;
@@ -2685,7 +2698,7 @@ fn start_homekit_adapter(
         let slot = VaultSlot::new(Arc::clone(vault_store), owner, slot_name);
         let (store, outcome) = VaultPairingStore::migrate_from_file_if_present(
             slot,
-            &homekit.pairing_store_path,
+            &pairing_store_path,
             None,
             setup_code,
         )
@@ -2712,7 +2725,7 @@ fn start_homekit_adapter(
         Arc::new(store)
     } else {
         let store =
-            FilePairingStore::load_or_create(&homekit.pairing_store_path, None, setup_code)
+            FilePairingStore::load_or_create(&pairing_store_path, None, setup_code)
                 .map_err(|err| adapter_failed("homekit", err))?;
         Arc::new(store)
     };
@@ -5550,6 +5563,38 @@ pub(crate) async fn resolve_local_addr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_timeouts_join_before_releasing_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DaemonConfig::from_toml_str(&format!(
+            "[daemon]\nbind_addr = '127.0.0.1:0'\ndata_dir = '{}'", dir.path().display()
+        )).unwrap();
+        let daemon = DaemonRuntime::start(config).await.unwrap();
+        let runtime = &daemon.integration_runtime;
+        let install = || {
+            let (stop, rx) = watch::channel(false);
+            let task = Arc::new(AbortOnDrop::new(tokio::spawn(std::future::pending())));
+            let abort = task.abort.clone();
+            runtime.tasks.lock().unwrap().as_mut().unwrap().insert("test".into(), (stop, task));
+            (rx, abort)
+        };
+        let (mut signal, task) = install();
+        tokio::join!(runtime.stop("test"), async {
+            signal.changed().await.unwrap();
+            runtime.spawn("test");
+            let tasks = runtime.tasks.lock().unwrap();
+            assert_eq!(tasks.as_ref().unwrap()["test"].1.abort.id(), task.id());
+        });
+        assert!(task.is_finished());
+        assert!(!runtime.tasks.lock().unwrap().as_ref().unwrap().contains_key("test"));
+        let (_signal, task) = install();
+        runtime.shutdown_all().await;
+        assert!(task.is_finished());
+        runtime.spawn("test");
+        assert!(runtime.tasks.lock().unwrap().is_none());
+        daemon.shutdown().await.unwrap();
+    }
 
     #[test]
     fn stills_only_use_the_configured_camera_and_canonical_target() {

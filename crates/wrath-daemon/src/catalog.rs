@@ -2382,7 +2382,7 @@ mod tests {
             let checked = check(id, sample(id)).unwrap_or_else(|err| panic!("{id}: {err:?}"));
             let (saved, table) = saved_again(id, &checked);
             let file = render_managed_file(id, table.clone(), &checked.names);
-            let parsed = crate::managed::parse_managed(id, &file, |_| None).unwrap();
+            let parsed = crate::managed::parse_managed(std::path::Path::new("/data"), id, &file, |_| None).unwrap();
             assert!(crate::managed::section_enabled(&parsed, id));
             if id == "energy" {
                 assert_eq!(table["currency"].as_str(), Some("USD"));

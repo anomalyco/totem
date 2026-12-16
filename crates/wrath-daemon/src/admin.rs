@@ -1071,7 +1071,7 @@ impl AdminActor {
         let section = catalog::build_section(id, values, handles, enabled, &ctx)
             .ok_or_else(|| internal("missing value for the section"))?;
         let contents = catalog::render_managed_file(id, section, &values.names);
-        let fragment = managed::parse_managed(id, &contents, |_| None).map_err(internal)?;
+        let fragment = managed::parse_managed(&current.daemon.data_dir, id, &contents, |_| None).map_err(internal)?;
         let candidate = managed::with_section(&managed::without_section(&current, id), id, fragment)
             .map_err(|problem| {
                 tracing::debug!(error = %problem, "the new settings were refused");

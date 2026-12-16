@@ -1228,7 +1228,7 @@ fn write_restored(
             .config_toml
             .as_deref()
             .and_then(|text| {
-                crate::config::DaemonConfig::parse_unvalidated(text, |name| Some(format!("${{{name}}}"))).ok()
+                crate::config::DaemonConfig::parse_unvalidated(text, |name| Some(format!("${{{name}}}")), None).ok()
             })
             .unwrap_or_default();
         let names = extra_key_files.iter().map(|(name, _)| name.as_str());
