@@ -1,4 +1,5 @@
 use super::*;
+use wrath_protocol::answer::{DeviceAnswer, RefusalCode};
 
 impl McpServer {
     pub(super) async fn exec_send_request(&self, id: Value, args: Value) -> JsonRpcResponse {
@@ -359,39 +360,49 @@ impl McpServer {
         }
         let sent = self.send_watching(request.clone(), (!plan.is_toggle()).then_some(device.id),
             if parsed.dry_run { None } else { key.clone() }).await;
-        let replaced = match &sent {
-            Sent::Failed(ClientError::Api { status: 409, code, .. }) => code == "device_replaced",
-            Sent::Reply(reply) if plan.is_toggle() => reply.outcome.payload["code"] == "device_replaced",
-            _ => false,
+        let toggle_refusal = match &sent {
+            Sent::Reply(reply) if plan.is_toggle() => match DeviceAnswer::parse(&reply.outcome.payload) {
+                DeviceAnswer::Refused(detail) => Some(detail.code),
+                DeviceAnswer::Accepted { .. } => None,
+            },
+            _ => None,
         };
+        let replaced = toggle_refusal == Some(RefusalCode::DeviceReplaced)
+            || matches!(&sent, Sent::Failed(ClientError::Api { status: 409, code, .. }) if code == "device_replaced");
         if replaced {
             return JsonRpcResponse::ok(id, self.device_replaced().await);
         }
         // The toggle deputy returns the same planned child on a live
         // policy refusal as it does on preview. Never replay a toggle.
-        let toggle_refused = plan.is_toggle() && matches!(&sent, Sent::Reply(reply)
-            if reply.outcome.payload["ok"] == false
-                && reply.outcome.payload["code"] == "not_allowed"
-                && reply.outcome.payload["preview"].is_object());
-        if parsed.dry_run || toggle_refused {
-            let result = match sent {
-                Sent::Reply(reply) => {
-                    let preview = &reply.outcome.payload["preview"];
-                    match (serde_json::from_value::<wrath_core::safety::ActuationPlan>(preview["plan"].clone()),
-                        serde_json::from_value::<SchemaName>(preview["schema"].clone())) {
-                        (Ok(gate), Ok(schema)) if gate.revision.thing_id.id == device.id
-                            && (parsed.dry_run || gate.admit(false).is_err()) => {
-                            request.schema=schema;
-                            request.payload=preview["payload"].clone();
-                            outcomes::preview(&gate,&request,&device,&action,&plan.doing)
-                        }
-                        _ => denied_result(&plan.doing),
-                    }
+        #[derive(Deserialize)]
+        struct Preview {
+            plan: wrath_core::safety::ActuationPlan,
+            schema: SchemaName,
+            payload: Value,
+        }
+        #[derive(Deserialize)]
+        struct Answer {
+            preview: Preview,
+        }
+        let preview = match &sent {
+            Sent::Reply(reply) if parsed.dry_run || toggle_refusal == Some(RefusalCode::NotAllowed) => {
+                Answer::deserialize(&reply.outcome.payload).ok().map(|answer| answer.preview)
+            }
+            _ => None,
+        };
+        if parsed.dry_run || preview.is_some() {
+            let result = match (sent, preview) {
+                (Sent::Reply(_), Some(Preview { plan: gate, schema, payload }))
+                    if gate.revision.thing_id.id == device.id
+                        && (parsed.dry_run || gate.admit(false).is_err()) => {
+                    request.schema = schema;
+                    request.payload = payload;
+                    outcomes::preview(&gate, &request, &device, &action, &plan.doing)
                 }
-                Sent::Failed(err) => self.client_err(&err),
+                (Sent::Failed(err), _) => self.client_err(&err),
                 _ => denied_result(&plan.doing),
             };
-            return JsonRpcResponse::ok(id,result);
+            return JsonRpcResponse::ok(id, result);
         }
         let refused = matches!(sent, Sent::Denied)
             || matches!(&sent, Sent::Failed(ClientError::Api { status: 422, code, .. }) if code == "invalid_payload");
@@ -423,7 +434,7 @@ impl McpServer {
             if let Some(undo) = outcomes::undo(change) { body["undo"] = undo; }
             tool_ok(&body)
         };
-        let result = match sent {
+        let result = match &sent {
             Sent::Reply(_) if group.is_some() => {
                 let group = group.unwrap_or(control::GroupOutcome { changed: Vec::new(), not_done: Vec::new() });
                 let message = group.words(&device.name, done_words, |path| {
@@ -466,7 +477,7 @@ impl McpServer {
                 }
                 EventKind::Response { .. } if plan.is_toggle() => {
                     match (
-                        toggle_refused_for_now(&plan.doing, &reply.outcome.payload)
+                        toggle_refused_for_now(&plan.doing, toggle_refusal, &reply.outcome.payload)
                             .or_else(|| control::toggle_refusal(&device.name, &reply.outcome.payload)),
                         control::toggled(&device.name, &reply.outcome.payload),
                     ) {
@@ -525,7 +536,7 @@ impl McpServer {
                     }
                 }
             },
-            Sent::Pending { approval_id } => pending_result(approval_id, &plan.doing),
+            Sent::Pending { approval_id } => pending_result(*approval_id, &plan.doing),
             // The hub toggles for whoever may turn the device on and off; this access may not.
             Sent::Denied if plan.is_toggle() => tool_error(&json!({
                 "status": "not_allowed",
@@ -541,7 +552,7 @@ impl McpServer {
                 "settlement":Settlement::InFlightSlowChange{idempotency_key:key.as_deref().unwrap_or_default()},
                 "message":"The original change is still in progress. Do not repeat it."
             })),
-            Sent::Failed(err) => self.client_err(&err),
+            Sent::Failed(err) => self.client_err(err),
             Sent::Stopped => worker_stopped(),
         };
         JsonRpcResponse::ok(id, result)
@@ -550,18 +561,20 @@ impl McpServer {
 
 /// A toggle the hub refused for now, with when to try again, worded like every other change
 /// refused for now: `doing` is the change in words ("Toggling Porch light").
-fn toggle_refused_for_now(doing: &str, answer: &Value) -> Option<(&'static str, String)> {
-    if answer.get("ok").and_then(Value::as_bool) != Some(false) {
-        return None;
+fn toggle_refused_for_now(doing: &str, code: Option<RefusalCode<'_>>, answer: &Value) -> Option<(&'static str, String)> {
+    #[derive(Deserialize)]
+    struct Retry {
+        retry_after_secs: u64,
     }
-    let secs = answer.get("retry_after_secs").and_then(Value::as_u64)?.max(1);
+    let code = code?;
+    let secs = Retry::deserialize(answer).ok()?.retry_after_secs.max(1);
     let unit = if secs == 1 { "second" } else { "seconds" };
-    match answer.get("code").and_then(Value::as_str) {
-        Some("too_many_changes") => Some((
+    match code {
+        RefusalCode::TooManyChanges => Some((
             "rate_limited",
             format!("{doing} was refused because too many changes were asked for at once. Try again in {secs} {unit}."),
         )),
-        Some("busy") => Some((
+        RefusalCode::Busy => Some((
             "busy",
             format!("{doing} was refused because too many toggles are waiting. Try again in {secs} {unit}."),
         )),

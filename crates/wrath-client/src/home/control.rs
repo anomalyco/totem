@@ -8,7 +8,9 @@
 //! when toggles arrive together, so a toggle is sent to the hub ([`TOGGLE_PATH`]), which
 //! decides one toggle at a time per device and answers with the state it left.
 
+use serde::Deserialize;
 use serde_json::{json, Value};
+use wrath_protocol::answer::{DeviceAnswer, GroupAnswer, MemberAnswer, RefusalCode};
 use wrath_protocol::{Device, DeviceKind};
 
 /// The three ways an alarm can be armed.
@@ -327,39 +329,104 @@ impl Planned {
     }
 }
 
+#[derive(Deserialize)]
+struct SwitchReport {
+    on: bool,
+}
+
+#[derive(Deserialize)]
+struct NumberReport<'a> {
+    value: f64,
+    #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+    unit: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct CounterReport {
+    value: i64,
+}
+
+#[derive(Deserialize)]
+struct SelectionReport<'a> {
+    option: &'a str,
+}
+
+#[derive(Deserialize)]
+struct TimerReport<'a> {
+    state: &'a str,
+    #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+    remaining_secs: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct BrightnessReport {
+    level: f64,
+}
+
+#[derive(Deserialize)]
+struct TemperatureReport {
+    kelvin: f64,
+}
+
+#[derive(Deserialize)]
+struct ColorReport {
+    #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+    hue: Option<f64>,
+    #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+    saturation: Option<f64>,
+    #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+    r: Option<u64>,
+    #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+    g: Option<u64>,
+    #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+    b: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CoverReport<'a> {
+    #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+    target_position: Option<f64>,
+    #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+    position: Option<f64>,
+    #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+    state: Option<&'a str>,
+}
+
 /// What a toggle did, from the hub's answer: `Ceiling Lamp is on`.
 pub fn toggled(name: &str, answer: &Value) -> Option<String> {
-    let on = answer.get("on").and_then(Value::as_bool)?;
+    let DeviceAnswer::Accepted { payload } = DeviceAnswer::parse(answer) else {
+        return None;
+    };
+    let on = SwitchReport::deserialize(payload).ok()?.on;
     Some(format!("{name} is {}", if on { "on" } else { "off" }))
 }
 
 /// Why the hub did not toggle, in plain words, when it is the hub that said no rather than the
 /// device. `None` for a device's own refusal, which reads like any other device's.
 pub fn toggle_refusal(name: &str, answer: &Value) -> Option<(&'static str, String)> {
-    if answer.get("ok").and_then(Value::as_bool) != Some(false) {
+    let DeviceAnswer::Refused(detail) = DeviceAnswer::parse(answer) else {
         return None;
-    }
-    let code = answer.get("code").and_then(Value::as_str).unwrap_or_default();
-    Some(match code {
-        "state_unknown" => (
+    };
+    Some(match detail.code {
+        RefusalCode::StateUnknown => (
             "state_unknown",
             format!("{name} isn't reporting whether it is on, so it can't be toggled. Turn it on or off instead."),
         ),
-        "not_allowed" => (
+        RefusalCode::NotAllowed => (
             "not_allowed",
             format!("This access can't turn {name} on or off, so it can't toggle it either."),
         ),
-        "busy" => (
+        RefusalCode::Busy => (
             "busy",
             format!("Too many toggles of {name} are waiting. Try again in a moment."),
         ),
-        "cannot_toggle" => ("not_supported", format!("{name} can't be toggled.")),
-        "unknown_device" => (
+        RefusalCode::CannotToggle => ("not_supported", format!("{name} can't be toggled.")),
+        RefusalCode::UnknownDevice => (
             "unknown_device",
             format!("The hub no longer has {name}. Run `wrath devices` to see what it has."),
         ),
-        "too_many_changes" => ("too_many_changes", format!("Too many changes to {name} at once. Try again in a moment.")),
-        "loop_stopped" => (
+        RefusalCode::TooManyChanges => ("too_many_changes", format!("Too many changes to {name} at once. Try again in a moment.")),
+        RefusalCode::LoopStopped => (
             "loop_stopped",
             format!("The hub stopped this change to {name} because it would repeat itself."),
         ),
@@ -911,9 +978,9 @@ fn and_list(items: &[String]) -> String {
 }
 
 /// Why a group's device did not do it, in words, from the reason the group gave.
-fn member_reason(entry: &Value) -> String {
-    let error = entry.get("error").and_then(Value::as_str).unwrap_or_default();
-    if entry.get("answered").and_then(Value::as_bool) == Some(false) || error.starts_with("sent, but") {
+fn member_reason(entry: &MemberAnswer<'_>) -> String {
+    let error = entry.error.unwrap_or_default();
+    if entry.answered == Some(false) || error.starts_with("sent, but") {
         return "sent, but it did not answer in time; it may have changed".to_owned();
     }
     match error {
@@ -930,15 +997,14 @@ fn member_reason(entry: &Value) -> String {
 
 /// What a group did, when `answer` is a group's answer (it lists its devices), else `None`.
 pub fn group_outcome(answer: &Value) -> Option<GroupOutcome> {
-    answer.get("member_count")?;
-    let results = answer.get("results")?.as_array()?;
+    let group = GroupAnswer::deserialize(answer).ok()?;
     let mut changed = Vec::new();
     let mut not_done = Vec::new();
-    for entry in results {
-        let Some(path) = entry.get("path").and_then(Value::as_str) else {
+    for entry in &group.results {
+        let Some(path) = entry.path else {
             continue;
         };
-        if entry.get("ok").and_then(Value::as_bool) == Some(true) {
+        if entry.ok == Some(true) {
             changed.push(path.to_owned());
         } else {
             not_done.push((path.to_owned(), member_reason(entry)));
@@ -950,26 +1016,25 @@ pub fn group_outcome(answer: &Value) -> Option<GroupOutcome> {
 /// Why a number, choice, counter or timer that lives in the hub said no, in words, from its
 /// answer. `None` when the answer is not such a refusal.
 pub fn helper_refusal(name: &str, plan: &Planned, answer: &Value) -> Option<String> {
-    if answer.get("ok").and_then(Value::as_bool) != Some(false) {
+    let DeviceAnswer::Refused(detail) = DeviceAnswer::parse(answer) else {
         return None;
-    }
-    let code = answer.get("code").and_then(Value::as_str).unwrap_or_default();
+    };
     let action = plan.payload.get("action").and_then(Value::as_str).unwrap_or_default();
-    match (plan.schema.as_str(), code) {
-        (TIMER_REQUEST, "invalid_transition") => Some(match action {
+    match (plan.schema.as_str(), detail.code) {
+        (TIMER_REQUEST, RefusalCode::InvalidTransition) => Some(match action {
             "pause" => format!("{name} is not running, so it can't be paused."),
             "resume" => format!("{name} is not paused, so it can't be resumed."),
             "finish" => format!("{name} is not running, so there is nothing to finish."),
             _ => format!("{name} is not running, so there is nothing to cancel."),
         }),
-        (SELECT_REQUEST, "unknown_option") => {
+        (SELECT_REQUEST, RefusalCode::UnknownOption) => {
             let option = plan.payload.get("option").and_then(Value::as_str).unwrap_or_default();
             Some(format!(
                 "{name} has no option \"{option}\". Run `wrath devices` to see its options."
             ))
         }
-        (NUMBER_REQUEST | COUNTER_REQUEST, "out_of_range") => Some(
-            match answer.get("message").and_then(Value::as_str).filter(|said| said.contains(" to ")) {
+        (NUMBER_REQUEST | COUNTER_REQUEST, RefusalCode::OutOfRange) => Some(
+            match detail.message.filter(|said| said.contains(" to ")) {
                 // The helper says the range: `value 101 is outside the range it takes, 0 to 100`.
                 Some(said) => format!("{name} can't be set to that: {}.", said.trim_end_matches('.')),
                 None => format!(
@@ -977,7 +1042,7 @@ pub fn helper_refusal(name: &str, plan: &Planned, answer: &Value) -> Option<Stri
                 ),
             },
         ),
-        (NUMBER_REQUEST | SELECT_REQUEST | COUNTER_REQUEST | TIMER_REQUEST, "missing_value" | "invalid_request") => {
+        (NUMBER_REQUEST | SELECT_REQUEST | COUNTER_REQUEST | TIMER_REQUEST, RefusalCode::MissingValue | RefusalCode::InvalidRequest) => {
             Some(format!("{name} didn't take that, so nothing changed."))
         }
         _ => None,
@@ -989,14 +1054,15 @@ pub fn helper_refusal(name: &str, plan: &Planned, answer: &Value) -> Option<Stri
 /// `Liar is off`. Falls back to the plan's sentence when the answer carries no state value.
 pub fn settled(name: &str, plan: &Planned, answer: &Value) -> String {
     match plan.schema.as_str() {
-        NUMBER_REQUEST => answer.get("value").and_then(Value::as_f64).map(|value| {
-            format!("{name} is {}", value_text(value, answer.get("unit").and_then(Value::as_str)))
+        NUMBER_REQUEST => NumberReport::deserialize(answer).ok().map(|report| {
+            format!("{name} is {}", value_text(report.value, report.unit))
         }),
-        COUNTER_REQUEST => answer.get("value").and_then(Value::as_i64).map(|value| format!("{name} is {value}")),
-        SELECT_REQUEST => answer.get("option").and_then(Value::as_str).map(|option| format!("{name} is {option}")),
-        TIMER_REQUEST => answer.get("state").and_then(Value::as_str).map(|state| {
-            let left = answer.get("remaining_secs").and_then(Value::as_f64);
-            match (state, left) {
+        COUNTER_REQUEST => CounterReport::deserialize(answer).ok()
+            .map(|report| format!("{name} is {}", report.value)),
+        SELECT_REQUEST => SelectionReport::deserialize(answer).ok()
+            .map(|report| format!("{name} is {}", report.option)),
+        TIMER_REQUEST => TimerReport::deserialize(answer).ok().map(|report| {
+            match (report.state, report.remaining_secs) {
                 ("active", Some(left)) => format!("{name} is running, {} left", time_words(left)),
                 ("active", None) => format!("{name} is running"),
                 ("paused", Some(left)) => format!("{name} is paused, {} left", time_words(left)),
@@ -1006,14 +1072,10 @@ pub fn settled(name: &str, plan: &Planned, answer: &Value) -> String {
         }),
         schema if is_cover_family(schema) => cover_settled(name, answer),
         schema => match schema_family(schema) {
-            "switch" | "outlet" | "light" | "power" => answer
-                .get("on")
-                .and_then(Value::as_bool)
-                .map(|on| format!("{name} is {}", if on { "on" } else { "off" })),
+            "switch" | "outlet" | "light" | "power" => toggled(name, answer),
             "brightness" => brightness_settled(name, schema, answer),
-            "color_temp" => answer
-                .get("kelvin")
-                .and_then(Value::as_f64)
+            "color_temp" => TemperatureReport::deserialize(answer).ok()
+                .map(|report| report.kelvin)
                 .filter(|kelvin| kelvin.is_finite() && *kelvin > 0.0)
                 .map(|kelvin| format!("{name} color temperature is {}", Setting::ColorTemperature.show(kelvin))),
             "color" => color_settled(name, answer),
@@ -1030,8 +1092,8 @@ pub fn contradicted(name: &str, plan: &Planned, answer: &Value) -> Option<String
     if !matches!(schema_family(&plan.schema), "switch" | "outlet" | "light" | "power") {
         return None;
     }
-    let wanted = plan.payload.get("on").and_then(Value::as_bool)?;
-    let actual = answer.get("on").and_then(Value::as_bool)?;
+    let wanted = SwitchReport::deserialize(&plan.payload).ok()?.on;
+    let actual = SwitchReport::deserialize(answer).ok()?.on;
     if actual == wanted {
         return None;
     }
@@ -1159,7 +1221,7 @@ fn is_cover_family(schema: &str) -> bool {
 }
 
 fn brightness_settled(name: &str, schema: &str, answer: &Value) -> Option<String> {
-    let level = answer.get("level").and_then(Value::as_f64).filter(|v| v.is_finite())?;
+    let level = BrightnessReport::deserialize(answer).ok()?.level;
     let percent = if schema.contains(".request@") {
         if (0.0..=100.0).contains(&level) {
             if level > 0.0 && level < 1.0 { level * 100.0 } else { level }
@@ -1175,11 +1237,9 @@ fn brightness_settled(name: &str, schema: &str, answer: &Value) -> Option<String
 }
 
 fn color_settled(name: &str, answer: &Value) -> Option<String> {
-    let hue = answer.get("hue").and_then(Value::as_f64).filter(|v| (0.0..=360.0).contains(v));
-    let sat = answer
-        .get("saturation")
-        .and_then(Value::as_f64)
-        .filter(|v| (0.0..=1.0).contains(v));
+    let report = ColorReport::deserialize(answer).ok()?;
+    let hue = report.hue.filter(|v| (0.0..=360.0).contains(v));
+    let sat = report.saturation.filter(|v| (0.0..=1.0).contains(v));
     match (hue, sat) {
         (Some(h), Some(s)) => Some(format!(
             "{name} color is hue {}°, saturation {}%",
@@ -1188,11 +1248,7 @@ fn color_settled(name: &str, answer: &Value) -> Option<String> {
         )),
         (Some(h), None) => Some(format!("{name} color is hue {}°", trim_number(h))),
         (None, _) => {
-            let (r, g, b) = (
-                answer.get("r").and_then(Value::as_u64)?,
-                answer.get("g").and_then(Value::as_u64)?,
-                answer.get("b").and_then(Value::as_u64)?,
-            );
+            let (r, g, b) = (report.r?, report.g?, report.b?);
             Some(format!("{name} color is rgb({r}, {g}, {b})"))
         }
     }
@@ -1202,20 +1258,19 @@ fn color_settled(name: &str, answer: &Value) -> Option<String> {
 /// (now 40%)`, `Blinds position is 50%`, `Garage Door is opening`. Positions are the shared
 /// scale, 0.0 fully closed to 1.0 fully open. `None` when the answer says neither.
 fn cover_settled(name: &str, answer: &Value) -> Option<String> {
-    let percent = |key: &str| {
-        answer
-            .get(key)
-            .and_then(Value::as_f64)
+    let report = CoverReport::deserialize(answer).ok()?;
+    let percent = |value: Option<f64>| {
+        value
             .filter(|fraction| (0.0..=1.0).contains(fraction))
             .map(|fraction| (fraction * 100.0).round())
     };
-    if let Some(target) = percent("target_position") {
-        return Some(match percent("position") {
+    if let Some(target) = percent(report.target_position) {
+        return Some(match percent(report.position) {
             Some(now) if now != target => format!("{name} is moving to {target}% (now {now}%)"),
             _ => format!("{name} position is {target}%"),
         });
     }
-    match answer.get("state").and_then(Value::as_str)? {
+    match report.state? {
         state @ ("open" | "closed" | "opening" | "closing" | "stopped") => Some(format!("{name} is {state}")),
         _ => None,
     }
@@ -1411,6 +1466,7 @@ mod tests {
     fn the_hubs_answer_says_what_a_toggle_did() {
         assert_eq!(toggled("Lamp", &json!({ "ok": true, "on": false })).as_deref(), Some("Lamp is off"));
         assert_eq!(toggled("Lamp", &json!({ "ok": false, "code": "busy" })), None);
+        assert_eq!(toggled("Lamp", &json!({"ok":false, "on":true})), None);
         let (code, message) = toggle_refusal("Lamp", &json!({ "ok": false, "code": "state_unknown" })).unwrap();
         assert_eq!(code, "state_unknown");
         assert!(message.contains("isn't reporting"), "{message}");
@@ -1460,6 +1516,7 @@ mod tests {
         let blinds = device("Bedroom", "Blinds", DeviceKind::Cover);
         let half = plan(&blinds, &accepts(&["blind@1"]), Action::Set(Setting::Position, 50.0)).unwrap();
         let moving = json!({ "position": 0.4, "target_position": 0.5, "state": "opening" });
+        assert_eq!(settled("Blinds", &half, &json!({"position":"bad", "target_position":0.4})), "Blinds position is 40%");
         assert_eq!(settled("Blinds", &half, &moving), "Blinds is moving to 50% (now 40%)");
         let there = json!({ "position": 0.5, "target_position": 0.5, "state": "stopped" });
         assert_eq!(settled("Blinds", &half, &there), "Blinds position is 50%");

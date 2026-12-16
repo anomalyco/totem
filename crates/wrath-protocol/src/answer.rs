@@ -4,6 +4,7 @@
 //! still answers, with a payload that says `"ok": false` and a short code (`adapter.error@1`).
 //! Every client reads that answer the same way: as a refusal, never as done.
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::DeviceKind;
@@ -15,10 +16,37 @@ pub use wrath_core::answer::Refusal;
 /// authorization errors use the same response schema but both counts are zero.
 #[must_use]
 pub fn has_scene_results(answer: &crate::Event) -> bool {
+    #[derive(Deserialize)]
+    struct Counts {
+        #[serde(default, deserialize_with = "crate::optional_field")]
+        requested: Option<u64>,
+        #[serde(default, deserialize_with = "crate::optional_field")]
+        unresolved: Option<u64>,
+    }
     answer.schema.as_str() == "scene.activate.response@1"
-        && ["requested", "unresolved"].into_iter().any(|key| {
-            answer.payload.get(key).and_then(Value::as_u64).is_some_and(|n| n > 0)
+        && Counts::deserialize(&answer.payload).is_ok_and(|counts| {
+            counts.requested.unwrap_or_default() > 0 || counts.unresolved.unwrap_or_default() > 0
         })
+}
+
+/// Per-member responses are meaningful even when the group itself refused.
+#[derive(Debug, Deserialize)]
+pub struct GroupAnswer<'a> {
+    pub member_count: u64,
+    #[serde(borrow)]
+    pub results: Vec<MemberAnswer<'a>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MemberAnswer<'a> {
+    #[serde(default, borrow, deserialize_with = "crate::optional_field")]
+    pub path: Option<&'a str>,
+    #[serde(default, deserialize_with = "crate::optional_field")]
+    pub ok: Option<bool>,
+    #[serde(default, deserialize_with = "crate::optional_field")]
+    pub answered: Option<bool>,
+    #[serde(default, borrow, deserialize_with = "crate::optional_field")]
+    pub error: Option<&'a str>,
 }
 
 /// A response decoded once at the boundary. Successful state reports may omit
@@ -48,6 +76,18 @@ pub enum RefusalCode<'a> {
     OpenTimeout,
     ClosedTimeout,
     NotConfigured,
+    StateUnknown,
+    NotAllowed,
+    Busy,
+    CannotToggle,
+    UnknownDevice,
+    TooManyChanges,
+    LoopStopped,
+    InvalidTransition,
+    UnknownOption,
+    MissingValue,
+    InvalidRequest,
+    DeviceReplaced,
     Other(Option<&'a str>),
 }
 
@@ -57,8 +97,17 @@ impl<'a> DeviceAnswer<'a> {
         let Some(class) = Refusal::of(payload) else {
             return Self::Accepted { payload };
         };
-        let field = |key: &str| payload.get(key).and_then(Value::as_str);
-        let code = match field("code") {
+        #[derive(Default, Deserialize)]
+        struct Details<'a> {
+            #[serde(default, borrow, deserialize_with = "crate::optional_field")]
+            code: Option<&'a str>,
+            #[serde(default, borrow, deserialize_with = "crate::optional_field")]
+            fault: Option<&'a str>,
+            #[serde(default, borrow, deserialize_with = "crate::optional_field")]
+            message: Option<&'a str>,
+        }
+        let details = Details::deserialize(payload).unwrap_or_default();
+        let code = match details.code {
             Some("not_kept") => RefusalCode::NotKept,
             Some("out_of_range") => RefusalCode::OutOfRange,
             Some("confirmation_timeout" | "door_reversed") => RefusalCode::SentUnconfirmed,
@@ -66,7 +115,7 @@ impl<'a> DeviceAnswer<'a> {
                 RefusalCode::PossiblyUnconfirmed
             }
             Some("obstruction" | "obstructed") => RefusalCode::Obstruction,
-            Some("device_fault") => match field("fault") {
+            Some("device_fault") => match details.fault {
                 Some("open_timeout") => RefusalCode::OpenTimeout,
                 Some("closed_timeout") => RefusalCode::ClosedTimeout,
                 _ => RefusalCode::DeviceFault,
@@ -74,9 +123,21 @@ impl<'a> DeviceAnswer<'a> {
             Some("open_timeout") => RefusalCode::OpenTimeout,
             Some("closed_timeout") => RefusalCode::ClosedTimeout,
             Some("device_not_configured") => RefusalCode::NotConfigured,
+            Some("state_unknown") => RefusalCode::StateUnknown,
+            Some("not_allowed") => RefusalCode::NotAllowed,
+            Some("busy") => RefusalCode::Busy,
+            Some("cannot_toggle") => RefusalCode::CannotToggle,
+            Some("unknown_device") => RefusalCode::UnknownDevice,
+            Some("too_many_changes") => RefusalCode::TooManyChanges,
+            Some("loop_stopped") => RefusalCode::LoopStopped,
+            Some("invalid_transition") => RefusalCode::InvalidTransition,
+            Some("unknown_option") => RefusalCode::UnknownOption,
+            Some("missing_value") => RefusalCode::MissingValue,
+            Some("invalid_request") => RefusalCode::InvalidRequest,
+            Some("device_replaced") => RefusalCode::DeviceReplaced,
             other => RefusalCode::Other(other),
         };
-        Self::Refused(RefusalDetail { class, code, message: field("message") })
+        Self::Refused(RefusalDetail { class, code, message: details.message })
     }
 }
 
@@ -188,7 +249,19 @@ pub fn device_answer_words(payload: &Value, name: &str, kind: DeviceKind) -> Opt
                  it before trying again."
             ),
         ),
-        RefusalCode::NotKept | RefusalCode::OutOfRange | RefusalCode::Other(_) => return None,
+        RefusalCode::NotKept | RefusalCode::OutOfRange | RefusalCode::Other(_)
+        | RefusalCode::StateUnknown
+        | RefusalCode::NotAllowed
+        | RefusalCode::Busy
+        | RefusalCode::CannotToggle
+        | RefusalCode::UnknownDevice
+        | RefusalCode::TooManyChanges
+        | RefusalCode::LoopStopped
+        | RefusalCode::InvalidTransition
+        | RefusalCode::UnknownOption
+        | RefusalCode::MissingValue
+        | RefusalCode::InvalidRequest
+        | RefusalCode::DeviceReplaced => return None,
     };
     Some((code, message))
 }
@@ -243,6 +316,9 @@ mod tests {
         for (code, expected, class) in [
             ("out_of_range", RefusalCode::OutOfRange, Refusal::NotAccepted),
             ("not_kept", RefusalCode::NotKept, Refusal::Failed),
+            ("not_allowed", RefusalCode::NotAllowed, Refusal::Failed),
+            ("invalid_request", RefusalCode::InvalidRequest, Refusal::NotAccepted),
+            ("device_replaced", RefusalCode::DeviceReplaced, Refusal::Failed),
             ("offline", RefusalCode::Other(Some("offline")), Refusal::Unreachable),
             ("new", RefusalCode::Other(Some("new")), Refusal::Failed),
         ] {
@@ -251,6 +327,8 @@ mod tests {
                 class, code: expected, message: Some("detail"),
             }));
         }
+        assert!(matches!(DeviceAnswer::parse(&json!({"ok": false, "code":"busy", "message": 1})),
+            DeviceAnswer::Refused(RefusalDetail { code: RefusalCode::Busy, message: None, .. })));
         assert!(matches!(DeviceAnswer::parse(&json!({"ok": false, "code": 1})),
             DeviceAnswer::Refused(RefusalDetail { class: Refusal::Failed, code: RefusalCode::Other(None), .. })));
     }
