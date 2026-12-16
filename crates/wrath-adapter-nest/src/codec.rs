@@ -42,6 +42,9 @@ use std::fmt;
 
 use serde_json::{json, Map, Value};
 use wrath_adapter_sdk::pure::{AlgebraError, SchemaTag, ThingKey};
+use wrath_adapter_sdk::schemas::traits::{
+    thermostat_fields as thermostat, DisplayUnits, FieldSpec, SetpointError, ThermostatSetpointC,
+};
 use wrath_adapter_sdk::{name_payload, MAX_NAME_LEN, NAME_SCHEMA};
 
 use crate::pubsub;
@@ -658,8 +661,8 @@ impl NestCodec {
             .as_object()
             .ok_or(NestError::InvalidCommand("payload_must_be_an_object"))?;
 
-        if let Some(units) = object.get("display_units") {
-            if !matches!(units.as_str(), Some("celsius" | "fahrenheit")) {
+        if let Some(units) = object.get(thermostat::DISPLAY_UNITS) {
+            if units.as_str().and_then(DisplayUnits::parse).is_none() {
                 return Err(NestError::InvalidCommand("invalid_display_units"));
             }
             if object.len() == 1 {
@@ -669,10 +672,10 @@ impl NestCodec {
 
         let mode = optional_mode(object)?;
         let effective = mode.or(slot.thermostat.mode);
-        let target = optional_celsius(object, "target_celsius")?.map(round_celsius);
-        let heat = setpoint(object, "heat_setpoint_celsius", "heat_celsius")?;
-        let cool = setpoint(object, "cool_setpoint_celsius", "cool_celsius")?;
-        let eco = optional_bool(object, "eco")?;
+        let target = setpoint(payload, thermostat::TARGET)?;
+        let heat = setpoint(payload, thermostat::HEAT)?;
+        let cool = setpoint(payload, thermostat::COOL)?;
+        let eco = optional_bool(object, thermostat::ECO)?;
         let fan_seconds = optional_fan_seconds(object)?;
 
         if target.is_some() && (heat.is_some() || cool.is_some()) {
@@ -985,38 +988,40 @@ pub fn slot_key(kind: DeviceKind, slot: u32) -> Option<ThingKey> {
 pub fn thermostat_payload(traits: &ThermostatTraits, online: Option<bool>) -> Option<Value> {
     let mut object = Map::new();
     if let Some(mode) = traits.mode {
-        object.insert("mode".to_string(), json!(mode.as_str()));
+        object.insert(thermostat::MODE.to_string(), json!(mode.as_str()));
     }
     if let Some(hvac) = traits.hvac_status {
-        object.insert("hvac_action".to_string(), json!(hvac.as_str()));
+        object.insert(thermostat::HVAC_ACTION.to_string(), json!(hvac.as_str()));
     }
     if let Some(ambient) = traits.ambient_celsius {
-        object.insert("current_celsius".to_string(), json!(ambient));
+        object.insert(thermostat::CURRENT_C.to_string(), json!(ambient));
     }
     if let Some(humidity) = traits.humidity_percent {
         object.insert("humidity".to_string(), json!(humidity));
     }
+    // Preserve the established state keys for existing subscribers.
+    let (heat_key, cool_key) = thermostat::RangeKeys::HeatCool.keys();
     if let Some(heat) = traits.heat_celsius {
-        object.insert("heat_celsius".to_string(), json!(heat));
+        object.insert(heat_key.to_string(), json!(heat));
     }
     if let Some(cool) = traits.cool_celsius {
-        object.insert("cool_celsius".to_string(), json!(cool));
+        object.insert(cool_key.to_string(), json!(cool));
     }
     match traits.mode {
         Some(ThermostatMode::Heat) => {
             if let Some(heat) = traits.heat_celsius {
-                object.insert("target_celsius".to_string(), json!(heat));
+                object.insert(thermostat::TARGET_C.to_string(), json!(heat));
             }
         }
         Some(ThermostatMode::Cool) => {
             if let Some(cool) = traits.cool_celsius {
-                object.insert("target_celsius".to_string(), json!(cool));
+                object.insert(thermostat::TARGET_C.to_string(), json!(cool));
             }
         }
         _ => {}
     }
     if let Some(eco) = traits.eco {
-        object.insert("eco".to_string(), json!(eco.is_on()));
+        object.insert(thermostat::ECO.to_string(), json!(eco.is_on()));
     }
     if let Some(fan) = traits.fan_timer_mode {
         object.insert("fan_timer_mode".to_string(), json!(fan.as_str()));
@@ -1334,39 +1339,24 @@ fn validate_subscription(subscription: &str) -> Result<(), NestError> {
     Ok(())
 }
 
-fn optional_celsius(object: &Map<String, Value>, name: &str) -> Result<Option<f64>, NestError> {
-    let Some(value) = object.get(name) else {
-        return Ok(None);
-    };
-    if value.is_null() {
-        return Ok(None);
-    }
-    let number = value
-        .as_f64()
-        .filter(|number| number.is_finite())
-        .ok_or(NestError::InvalidCommand("setpoint_must_be_a_number"))?;
-    if !(MIN_SETPOINT_CELSIUS..=MAX_SETPOINT_CELSIUS).contains(&number) {
+fn setpoint(payload: &Value, field: FieldSpec) -> Result<Option<f64>, NestError> {
+    let point = ThermostatSetpointC::read(payload, field).map_err(|reason| {
+        NestError::InvalidCommand(match reason {
+            SetpointError::NotNumber => "setpoint_must_be_a_number",
+            SetpointError::OutOfRange => "setpoint_out_of_range",
+            SetpointError::Conflict => "conflicting_setpoint",
+        })
+    })?;
+    let Some(point) = point else { return Ok(None) };
+    let celsius = point.as_f64();
+    if !(MIN_SETPOINT_CELSIUS..=MAX_SETPOINT_CELSIUS).contains(&celsius) {
         return Err(NestError::InvalidCommand("setpoint_out_of_range"));
     }
-    Ok(Some(number))
-}
-
-fn setpoint(
-    object: &Map<String, Value>,
-    canonical: &str,
-    alias: &str,
-) -> Result<Option<f64>, NestError> {
-    let primary = optional_celsius(object, canonical)?;
-    let legacy = optional_celsius(object, alias)?;
-    // Compare before rounding so distinct inputs cannot silently agree on the wire.
-    if primary.zip(legacy).is_some_and(|(a, b)| a != b) {
-        return Err(NestError::InvalidCommand("conflicting_setpoint"));
-    }
-    Ok(primary.or(legacy).map(round_celsius))
+    Ok(Some(round_celsius(celsius)))
 }
 
 fn optional_mode(object: &Map<String, Value>) -> Result<Option<ThermostatMode>, NestError> {
-    let Some(value) = object.get("mode") else {
+    let Some(value) = object.get(thermostat::MODE) else {
         return Ok(None);
     };
     if value.is_null() {
@@ -1397,8 +1387,8 @@ fn optional_bool(object: &Map<String, Value>, name: &str) -> Result<Option<bool>
 
 fn optional_fan_seconds(object: &Map<String, Value>) -> Result<Option<u64>, NestError> {
     let Some(value) = object
-        .get("fan_timer_seconds")
-        .or_else(|| object.get("fan_timer"))
+        .get(thermostat::FAN_TIMER_SECONDS)
+        .or_else(|| object.get(thermostat::FAN_TIMER_ALIAS))
     else {
         return Ok(None);
     };
@@ -1835,6 +1825,44 @@ mod tests {
             &payload,
         )?;
         Ok(plans.into_iter().map(|plan| plan.command).collect())
+    }
+
+    #[test]
+    fn shared_thermostat_commands_keep_sdm_modes_and_device_limits() {
+        use wrath_adapter_sdk::schemas::traits::{
+            ThermostatCommand as Command, ThermostatMode as Mode,
+        };
+
+        let state = thermostat_state();
+        for (mode, expected) in [
+            (Mode::Off, ThermostatMode::Off),
+            (Mode::Heat, ThermostatMode::Heat),
+            (Mode::Cool, ThermostatMode::Cool),
+            (Mode::Auto, ThermostatMode::HeatCool),
+        ] {
+            assert_eq!(
+                commands(&state, Command::SetMode(mode).to_value()),
+                Ok(vec![SdmCommand::SetMode(expected)])
+            );
+        }
+        for celsius in [8.99, 32.01] {
+            let point = ThermostatSetpointC::try_new(celsius).unwrap();
+            assert_eq!(
+                commands(&state, Command::SetTarget(point).to_value()),
+                Err(NestError::InvalidCommand("setpoint_out_of_range"))
+            );
+        }
+        let range = Command::SetRange {
+            heat: ThermostatSetpointC::try_new(19.5).unwrap(),
+            cool: ThermostatSetpointC::try_new(24.).unwrap(),
+        };
+        assert_eq!(
+            commands(&state, range.to_value()),
+            Ok(vec![SdmCommand::SetRange {
+                heat: 19.5,
+                cool: 24.
+            }])
+        );
     }
 
     #[test]
