@@ -49,6 +49,8 @@ COPY apps/wrath-ui ./apps/wrath-ui
 # The app's path dependencies outside its own folder, and the root manifest they inherit from.
 COPY crates/wrath-routines ./crates/wrath-routines
 COPY crates/wrath-traits ./crates/wrath-traits
+COPY crates/wrath-core ./crates/wrath-core
+COPY crates/wrath-alloc-counter ./crates/wrath-alloc-counter
 
 # The web build needs the wasm target and wasm-bindgen at the version in the app's Cargo.lock.
 RUN rustup target add wasm32-unknown-unknown \
