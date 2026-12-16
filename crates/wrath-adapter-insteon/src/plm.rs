@@ -68,9 +68,11 @@ pub struct Positioned<T> {
     pub message: T,
 }
 
+type ExtendedReplies = HashMap<(InsteonAddress, u8), oneshot::Sender<Positioned<ExtendedMessage>>>;
+
 struct WaiterRegistry {
     direct: Mutex<HashMap<InsteonAddress, oneshot::Sender<Positioned<StandardMessage>>>>,
-    extended: Mutex<HashMap<InsteonAddress, oneshot::Sender<ExtendedMessage>>>,
+    extended: Mutex<ExtendedReplies>,
     id_broadcast: Mutex<HashMap<InsteonAddress, oneshot::Sender<StandardMessage>>>,
 }
 
@@ -96,13 +98,13 @@ impl Drop for DirectWaiterGuard {
 }
 
 struct ExtendedWaiterGuard {
-    addr: InsteonAddress,
+    key: (InsteonAddress, u8),
     registry: Arc<WaiterRegistry>,
 }
 
 impl Drop for ExtendedWaiterGuard {
     fn drop(&mut self) {
-        self.registry.extended.lock().remove(&self.addr);
+        self.registry.extended.lock().remove(&self.key);
     }
 }
 
@@ -244,9 +246,9 @@ impl InsteonPlmSession {
                             PlmFrame::ExtendedMessageReceived(msg) => {
                                 read += 1;
                                 let position = read;
-                                let waiter = router_waiters.extended.lock().remove(&msg.from);
+                                let waiter = router_waiters.extended.lock().remove(&(msg.from, msg.cmd1));
                                 if let Some(tx) = waiter {
-                                    let _ = tx.send(msg);
+                                    let _ = tx.send(Positioned { position, message: msg });
                                 } else {
                                     forward_unsolicited(
                                         &unsolicited_tx,
@@ -334,6 +336,9 @@ impl InsteonPlmSession {
                 "unexpected frame replying to 0x69 Get First ALL-Link Record".to_string(),
             ));
         };
+        // Get First ALL-Link Record deliberately returns 0x15 for an empty database.
+        // SmartLabs Modem Developer's Guide, 0x69:
+        // https://www.rototron.info/wp-content/uploads/PLM_Repair_Developer_Guide.pdf
         if !ack {
             return Ok(records);
         }
@@ -435,8 +440,28 @@ impl InsteonPlmSession {
         }
     }
 
-    /// Sends a `0x62` Insteon Extended Direct Command, retries on `0x15` NAK, and awaits
-    /// the target device's `0x50` Direct ACK/NAK.
+    fn extended_waiter(
+        &self,
+        to: InsteonAddress,
+        cmd1: u8,
+    ) -> (
+        ExtendedWaiterGuard,
+        oneshot::Receiver<Positioned<ExtendedMessage>>,
+    ) {
+        let (reply, rx) = oneshot::channel();
+        let key = (to, cmd1);
+        self.waiters.extended.lock().insert(key, reply);
+        (
+            ExtendedWaiterGuard {
+                key,
+                registry: Arc::clone(&self.waiters),
+            },
+            rx,
+        )
+    }
+
+    /// Sends a `0x62` Extended Direct Command, accepting either a standard or extended
+    /// Direct ACK/NAK. Returns the header shared by both reply formats.
     pub async fn send_direct_extended(
         &self,
         to: InsteonAddress,
@@ -452,6 +477,7 @@ impl InsteonPlmSession {
             registry: Arc::clone(&self.waiters),
         };
 
+        let (_ext_guard, ext_rx) = self.extended_waiter(to, cmd1);
         let mut plm_acked = false;
         for attempt in 0..=self.config.nak_retries {
             let reply = self
@@ -496,15 +522,23 @@ impl InsteonPlmSession {
             ));
         }
 
-        let msg = tokio::time::timeout(self.config.device_ack_timeout, rx)
+        let reply = async {
+            tokio::select! {
+                res = rx => res.map(|reply| reply.message),
+                res = ext_rx => res.map(|reply| {
+                    let ExtendedMessage { from, to, flags, cmd1, cmd2, .. } = reply.message;
+                    StandardMessage { from, to, flags, cmd1, cmd2 }
+                }),
+            }
+        };
+        let msg = tokio::time::timeout(self.config.device_ack_timeout, reply)
             .await
             .map_err(|_| {
                 SdkError::Timeout(format!(
-                    "timed out waiting for 0x50 Direct ACK from Insteon device {to} (ext cmd1=0x{cmd1:02X})"
+                    "timed out waiting for Direct ACK from Insteon device {to} (ext cmd1=0x{cmd1:02X})"
                 ))
             })?
-            .map_err(|_| SdkError::Disconnected("PLM direct-ACK waiter dropped".to_string()))?
-            .message;
+            .map_err(|_| SdkError::Disconnected("PLM direct-ACK waiter dropped".to_string()))?;
 
         match msg.flags.message_type() {
             MessageType::DirectAck => Ok(msg),
@@ -561,16 +595,18 @@ impl InsteonPlmSession {
         &self,
         to: InsteonAddress,
     ) -> SdkResult<ThermostatStatusReply> {
+        Ok(self.query_thermostat_status_positioned(to).await?.message)
+    }
+
+    pub(crate) async fn query_thermostat_status_positioned(
+        &self,
+        to: InsteonAddress,
+    ) -> SdkResult<Positioned<ThermostatStatusReply>> {
         let _guard = self.command_lock.lock().await;
         let (direct_tx, direct_rx) = oneshot::channel();
-        let (ext_tx, ext_rx) = oneshot::channel();
+        let (_ext_guard, ext_rx) = self.extended_waiter(to, CMD_THERMOSTAT_STATUS);
         self.waiters.direct.lock().insert(to, direct_tx);
-        self.waiters.extended.lock().insert(to, ext_tx);
         let _d_guard = DirectWaiterGuard {
-            addr: to,
-            registry: Arc::clone(&self.waiters),
-        };
-        let _e_guard = ExtendedWaiterGuard {
             addr: to,
             registry: Arc::clone(&self.waiters),
         };
@@ -589,12 +625,18 @@ impl InsteonPlmSession {
                 biased;
                 res = ext_rx => {
                     let msg = res.map_err(|_| SdkError::Disconnected("extended waiter dropped".to_string()))?;
-                    Ok(ThermostatStatusReply::Extended(msg))
+                    Ok(Positioned {
+                        position: msg.position,
+                        message: ThermostatStatusReply::Extended(msg.message),
+                    })
                 }
                 res = direct_rx => {
-                    let msg = res.map_err(|_| SdkError::Disconnected("direct waiter dropped".to_string()))?.message;
-                    match msg.flags.message_type() {
-                        MessageType::DirectAck => Ok(ThermostatStatusReply::Standard(msg)),
+                    let msg = res.map_err(|_| SdkError::Disconnected("direct waiter dropped".to_string()))?;
+                    match msg.message.flags.message_type() {
+                        MessageType::DirectAck => Ok(Positioned {
+                            position: msg.position,
+                            message: ThermostatStatusReply::Standard(msg.message),
+                        }),
                         MessageType::DirectNak => Err(SdkError::handler(
                             "device_nak",
                             format!("Insteon thermostat {to} returned Direct NAK for 0x6A status query"),
@@ -667,6 +709,27 @@ impl InsteonPlmSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn extended_direct_accepts_an_extended_ack_without_a_standard_ack() {
+        let (port, peer) = wrath_adapter_sdk::ByteChannel::pair(256);
+        let (_stop, shutdown) = watch::channel(false);
+        let (session, mut unsolicited) =
+            InsteonPlmSession::spawn(port, PlmSessionConfig::default(), shutdown);
+        let addr = InsteonAddress::new(1, 2, 3);
+        let device = async {
+            let mut echo = peer.read_chunk(22).await.unwrap();
+            echo.push(0x06);
+            echo.extend([0x02, 0x51, 1, 2, 3, 4, 5, 6, 0x3f, 0x2e, 7]);
+            echo.extend([0; 14]);
+            peer.write_bytes(&echo).await.unwrap();
+        };
+        let (reply, ()) =
+            tokio::join!(session.send_direct_extended(addr, 0x2e, 0, [0; 14]), device);
+        let ack = reply.unwrap();
+        assert_eq!((ack.from, ack.cmd1, ack.cmd2), (addr, 0x2e, 7));
+        assert!(unsolicited.try_recv().is_err());
+    }
 
     fn sample_record() -> AllLinkRecord {
         AllLinkRecord {

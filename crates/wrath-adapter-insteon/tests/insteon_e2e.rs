@@ -71,10 +71,10 @@ impl MockPlmState {
         let mut ext = [0u8; 14];
         ext[0] = 144; // 72.0 F -> 22.222... C
         ext[1] = 48; // 48% humidity
-        ext[2] = 0x06; // cool
+        ext[2] = 0x05; // cool
         ext[3] = 140; // cool setpoint 70.0 F -> 21.111... C
         ext[4] = 136; // heat setpoint 68.0 F -> 20.0 C
-        ext[5] = 0x02; // cooling
+        ext[5] = 0x01; // cooling
 
         Self {
             modem: ModemInfo {
@@ -590,8 +590,7 @@ async fn physical_paddle_press_emits_switch_and_brightness_facts_immediately() {
     let parsed_br: BrightnessState = serde_json::from_value(br_ev.payload).unwrap();
     assert!((parsed_br.level - (128.0 / 255.0)).abs() < 1e-6);
 
-    // 2. Follow-up 0x50 Group Cleanup (flags = 0x45, cmd2 = group 0x01) must NOT clobber
-    //    dimmer brightness to 1/255!
+    // 2. The matching Group Cleanup carries group 1 and must not repeat the press.
     harness.drain_events();
     mock.send_raw(encode_standard_rx(
         DIMMER_ADDR,
@@ -601,20 +600,8 @@ async fn physical_paddle_press_emits_switch_and_brightness_facts_immediately() {
         0x01,
     ))
     .await;
-    let cleanup_br_ev = harness
-        .next_fact_matching(
-            "/insteon/dimmer/11.22.33",
-            schemas::brightness(),
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-    assert_eq!(cleanup_br_ev.provenance().origin, Origin::Adapter);
-    let cleanup_br: BrightnessState = serde_json::from_value(cleanup_br_ev.payload).unwrap();
-    assert!((cleanup_br.level - (128.0 / 255.0)).abs() < 1e-6);
 
-    // 3. Physical dimmer paddle press OFF (0x50 Group Broadcast cmd1 = 0x13).
-    harness.drain_events();
+    // The next facts must be the OFF press, with no duplicate ON from cleanup.
     mock.send_raw(encode_standard_rx(
         DIMMER_ADDR,
         InsteonAddress::new(0x00, 0x00, 0x01),
@@ -683,10 +670,10 @@ async fn physical_paddle_press_emits_switch_and_brightness_facts_immediately() {
     let mut ext = [0u8; 14];
     ext[0] = 140; // 70.0 F -> 21.111... C
     ext[1] = 52; // 52% humidity
-    ext[2] = 0x05; // heat
+    ext[2] = 0x04; // heat
     ext[3] = 150; // cool 75 F
     ext[4] = 136; // heat 68 F -> 20.0 C
-    ext[5] = 0x01; // heating
+    ext[5] = 0x02; // heating
     mock.send_raw(encode_extended_rx(
         THERMOSTAT_ADDR,
         MODEM_ADDR,
@@ -863,7 +850,7 @@ async fn requests_send_exact_0x62_frames_handle_ack_direct_ack_and_retry_on_0x15
     let polled_br: BrightnessState = serde_json::from_value(polled_br.payload).unwrap();
     assert!((polled_br.level - (204.0 / 255.0)).abs() < 1e-6);
 
-    // 5. Thermostat cool mode (0x6B 0x06) + cool setpoint (0x6C 0x8F) with scripted 0x15 NAK retry!
+    // 5. Thermostat cool mode (0x6B 0x05) + cool setpoint (0x6C 0x8F) with scripted 0x15 NAK retry!
     mock.clear_recorded_tx();
     mock.script_nak(THERMOSTAT_ADDR, CMD_THERMOSTAT_COOL_SETPOINT);
     let cool_resp = harness
@@ -887,7 +874,7 @@ async fn requests_send_exact_0x62_frames_handle_ack_direct_ack_and_retry_on_0x15
         0x55,
         0x0F,
         CMD_THERMOSTAT_CONTROL,
-        0x06,
+        0x05,
     ];
     let expected_cool_sp = vec![
         STX,
@@ -908,7 +895,7 @@ async fn requests_send_exact_0x62_frames_handle_ack_direct_ack_and_retry_on_0x15
         ]
     );
 
-    // 6. Thermostat heat mode (0x6B 0x05) + heat setpoint (0x6D 0x88 = 68.0 F = 20.0 C).
+    // 6. Thermostat heat mode (0x6B 0x04) + heat setpoint (0x6D 0x88 = 68.0 F = 20.0 C).
     mock.clear_recorded_tx();
     let heat_resp = harness
         .request(
@@ -933,7 +920,7 @@ async fn requests_send_exact_0x62_frames_handle_ack_direct_ack_and_retry_on_0x15
                 0x55,
                 0x0F,
                 CMD_THERMOSTAT_CONTROL,
-                0x05,
+                0x04,
             ],
             vec![
                 STX,
@@ -1206,7 +1193,7 @@ async fn extended_0x62_send_nak_exhaustion_empty_aldb_and_standard_thermostat_re
             MODEM_ADDR,
             0x0F,
             CMD_THERMOSTAT_MODE_CHANGE,
-            0x07, // auto
+            0x06, // auto
         ))
         .await;
 

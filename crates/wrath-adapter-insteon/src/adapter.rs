@@ -15,28 +15,28 @@ use std::sync::Arc;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
 use wrath_adapter_sdk::schemas::{
-    BrightnessState, HumidityReading, SwitchState, TemperatureReading, ThermostatState,
-    TypedSchema,
-};
-use wrath_adapter_sdk::{
-    AdapterApp, AdapterRuntime, ByteTransport, HandlerResponse, LastWord, RequestContext,
-    SdkError, SdkResult,
+    BrightnessState, HumidityReading, SwitchState, TemperatureReading, ThermostatState, TypedSchema,
 };
 use wrath_adapter_sdk::wrath_core::Path;
+use wrath_adapter_sdk::{
+    AdapterApp, AdapterRuntime, ByteTransport, HandlerResponse, LastWord, RequestContext, SdkError,
+    SdkResult, WordStamp,
+};
 
 use crate::device::{
     hvac_action_from_wire, DeviceCategory, DiscoverySummary, ManagedDevice, ThermostatMode,
 };
 use crate::plm::{
-    InsteonPlmSession, PlmSessionConfig, ThermostatStatusReply, UnsolicitedInsteonMessage,
+    InsteonPlmSession, PlmSessionConfig, Positioned, ThermostatStatusReply,
+    UnsolicitedInsteonMessage,
 };
 use crate::protocol::{
     brightness_to_insteon, celsius_to_insteon_half_f, insteon_half_f_to_celsius,
     insteon_to_brightness, AllLinkRecord, ExtendedMessage, InsteonAddress, MessageType,
     StandardMessage, CMD_LIGHT_FAST_OFF, CMD_LIGHT_FAST_ON, CMD_LIGHT_OFF, CMD_LIGHT_ON,
-    CMD_THERMOSTAT_CONTROL, CMD_THERMOSTAT_COOL_SETPOINT, CMD_THERMOSTAT_HEAT_SETPOINT,
-    CMD_THERMOSTAT_HUMIDITY_CHANGE, CMD_THERMOSTAT_MODE_CHANGE, CMD_THERMOSTAT_STATUS,
-    CMD_THERMOSTAT_TEMP_CHANGE,
+    CMD_STATUS_REQUEST, CMD_THERMOSTAT_CONTROL, CMD_THERMOSTAT_COOL_SETPOINT,
+    CMD_THERMOSTAT_HEAT_SETPOINT, CMD_THERMOSTAT_HUMIDITY_CHANGE, CMD_THERMOSTAT_MODE_CHANGE,
+    CMD_THERMOSTAT_STATUS, CMD_THERMOSTAT_TEMP_CHANGE,
 };
 use crate::serial_port::{SerialPortConfig, SerialPortTransport};
 
@@ -92,7 +92,14 @@ struct AdapterState {
 impl AdapterState {
     /// Publishes what a device said, read at `position` by the modem router, unless something
     /// the router read later was already published for the device.
-    fn say<T: TypedSchema>(&self, device: &ManagedDevice, position: u64, local: bool, payload: &T) {
+    fn say<T: TypedSchema>(
+        &self,
+        device: &ManagedDevice,
+        position: u64,
+        local: bool,
+        payload: &T,
+        update: impl FnOnce(),
+    ) {
         let Ok(value) = serde_json::to_value(payload) else {
             return;
         };
@@ -101,7 +108,14 @@ impl AdapterState {
             T::schema_name().as_str(),
             &value,
             position,
-            || if local { device.thing.physical_control(payload) } else { device.thing.emit_typed(payload) },
+            || {
+                update();
+                if local {
+                    device.thing.physical_control(payload)
+                } else {
+                    device.thing.emit_typed(payload)
+                }
+            },
         );
     }
 }
@@ -371,39 +385,60 @@ struct Discovery {
 }
 
 enum Status {
-    Level(u8),
-    Thermostat(ThermostatReport),
+    Level(Positioned<StandardMessage>),
+    Thermostat(Positioned<ThermostatReport>),
 }
 
 impl Status {
     async fn query(session: &InsteonPlmSession, addr: InsteonAddress, category: DeviceCategory) -> SdkResult<Self> {
         match category {
-            DeviceCategory::Dimmer | DeviceCategory::Switch => {
-                Ok(Self::Level(session.query_status(addr).await?.cmd2))
-            }
+            DeviceCategory::Dimmer | DeviceCategory::Switch => session
+                .send_direct_standard_positioned(addr, CMD_STATUS_REQUEST, 0)
+                .await
+                .map(Self::Level),
             DeviceCategory::Thermostat => ThermostatReport::query(session, addr).await.map(Self::Thermostat),
         }
     }
 
     fn publish(self, state: &AdapterState, device: &ManagedDevice) {
         match self {
-            Self::Level(level) => {
-                let on = level != 0;
-                let dimmer = device.category == DeviceCategory::Dimmer;
-                if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-                    entry.last_level = Some(if !dimmer && on { 0xff } else { level });
-                }
-                let _ = device.thing.emit_typed(&SwitchState { on });
-                if dimmer {
-                    let _ = device.thing.emit_typed(&BrightnessState {
-                        level: insteon_to_brightness(level),
-                    });
-                }
+            Self::Level(reply) => {
+                let level = reply.message.cmd2;
+                apply_level(state, device, reply.position, level != 0, Some(level), None);
             }
             Self::Thermostat(reply) => {
-                apply_thermostat_reply(state, device, reply, Reported::Polled);
+                apply_thermostat_reply(state, device, reply, None);
             }
         }
+    }
+}
+
+/// A cleanup may confirm power without reporting a dimmer level. Only a
+/// broadcast carries the local button number in the destination address.
+fn apply_level(
+    state: &AdapterState,
+    device: &ManagedDevice,
+    position: u64,
+    on: bool,
+    level: Option<u8>,
+    broadcast: Option<(u8, u8)>,
+) {
+    let local = broadcast.is_some();
+    state.say(device, position, local, &SwitchState { on }, || {
+        if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+            entry.last_level = if on && device.category == DeviceCategory::Switch {
+                Some(0xff)
+            } else {
+                level
+            };
+            entry.last_broadcast = broadcast.map(|(group, cmd)| (position, group, cmd));
+        }
+    });
+    if let (DeviceCategory::Dimmer, Some(raw)) = (device.category, level) {
+        let brightness = BrightnessState {
+            level: insteon_to_brightness(raw),
+        };
+        state.say(device, position, local, &brightness, || {});
     }
 }
 
@@ -561,6 +596,7 @@ async fn discover_and_mount(
             path: path.clone(),
             thing,
             last_level: None,
+            last_broadcast: None,
             thermostat_mode: None,
             target_celsius: None,
             current_celsius: None,
@@ -743,9 +779,13 @@ async fn handle_thermostat_request(
             .await?
             .position;
         effective_mode = Some(mode);
-        if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-            entry.thermostat_mode = Some(mode);
-        }
+        state
+            .words
+            .confirm_in_order(device.path.as_str(), command, last_position, || {
+                if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                    entry.thermostat_mode = Some(mode);
+                }
+            });
         did_write = true;
     }
 
@@ -760,17 +800,21 @@ async fn handle_thermostat_request(
             .await?;
         last_position = positioned.position;
         let ack = positioned.message;
-        let confirmed_c = insteon_half_f_to_celsius(if ack.cmd2 > 0 { ack.cmd2 } else { raw_half_f });
-        if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-            entry.target_celsius = Some(confirmed_c);
-        }
+        let confirmed_c =
+            insteon_half_f_to_celsius(if ack.cmd2 > 0 { ack.cmd2 } else { raw_half_f });
+        state
+            .words
+            .confirm_in_order(device.path.as_str(), command, last_position, || {
+                if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                    entry.target_celsius = Some(confirmed_c);
+                }
+            });
         did_write = true;
     }
 
     if !did_write {
         let reply = ThermostatReport::query(&session, device.address).await?;
-        let confirmed =
-            apply_thermostat_reply(&state, &device, reply, Reported::ForRequest(&req));
+        let confirmed = apply_thermostat_reply(&state, &device, reply, Some((&req, command)));
         return HandlerResponse::typed(&confirmed);
     }
 
@@ -803,63 +847,60 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, posit
             ) {
                 return;
             }
-            match msg.cmd1 {
-                CMD_LIGHT_ON | CMD_LIGHT_FAST_ON => {
-                    let level_raw = if msg_type == MessageType::GroupCleanup {
-                        // In GroupCleanup, cmd2 carries the ALL-Link group number, not brightness.
-                        device.last_level.filter(|&lvl| lvl > 0).unwrap_or(0xFF)
-                    } else if msg.cmd2 == 0 {
-                        // GroupBroadcast ON with cmd2=0 signals local ON (full level when unknown).
-                        0xFF
-                    } else {
-                        msg.cmd2
-                    };
-                    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-                        entry.last_level = Some(level_raw);
-                    }
-                    state.say(&device, position, msg_type == MessageType::GroupBroadcast, &SwitchState { on: true });
-                    if device.category == DeviceCategory::Dimmer {
-                        state.say(
-                            &device,
-                            position, msg_type == MessageType::GroupBroadcast,
-                            &BrightnessState {
-                                level: insteon_to_brightness(level_raw),
-                            },
-                        );
-                    }
-                }
-                CMD_LIGHT_OFF | CMD_LIGHT_FAST_OFF => {
-                    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-                        entry.last_level = Some(0x00);
-                    }
-                    state.say(&device, position, msg_type == MessageType::GroupBroadcast, &SwitchState { on: false });
-                    if device.category == DeviceCategory::Dimmer {
-                        state.say(&device, position, msg_type == MessageType::GroupBroadcast, &BrightnessState { level: 0.0 });
-                    }
-                }
-                _ => {}
+            let on = match msg.cmd1 {
+                CMD_LIGHT_ON | CMD_LIGHT_FAST_ON => true,
+                CMD_LIGHT_OFF | CMD_LIGHT_FAST_OFF => false,
+                _ => return,
+            };
+            let cleanup = msg_type == MessageType::GroupCleanup;
+            if cleanup && device.last_broadcast == Some((position - 1, msg.cmd2, msg.cmd1)) {
+                return;
             }
+            let level = if !on {
+                Some(0)
+            } else if cleanup {
+                // Cleanup cmd2 is the group number. Zero from a previous OFF
+                // cannot tell us the level restored by this ON.
+                device.last_level.filter(|level| *level > 0)
+            } else {
+                Some(if msg.cmd2 == 0 { 0xff } else { msg.cmd2 })
+            };
+            let broadcast =
+                (msg_type == MessageType::GroupBroadcast).then_some((msg.to.0[2], msg.cmd1));
+            apply_level(state, &device, position, on, level, broadcast);
         }
         DeviceCategory::Thermostat => match msg.cmd1 {
             CMD_THERMOSTAT_STATUS | CMD_THERMOSTAT_TEMP_CHANGE if msg.cmd2 > 0 => {
                 apply_thermostat_reply(
                     state,
                     &device,
-                    ThermostatReport { ambient: msg.cmd2, ..Default::default() },
-                    Reported::At(position),
+                    Positioned {
+                        position,
+                        message: ThermostatReport {
+                            ambient: msg.cmd2,
+                            ..Default::default()
+                        },
+                    },
+                    None,
                 );
             }
             CMD_THERMOSTAT_HUMIDITY_CHANGE => {
                 let percent = f64::from(msg.cmd2.min(100));
-                state.say(&device, position, false, &HumidityReading { percent });
+                state.say(
+                    &device,
+                    position,
+                    false,
+                    &HumidityReading { percent },
+                    || {},
+                );
             }
             CMD_THERMOSTAT_MODE_CHANGE | CMD_THERMOSTAT_CONTROL => {
                 if let Some(mode) = ThermostatMode::from_wire_byte(msg.cmd2) {
-                    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-                        entry.thermostat_mode = Some(mode);
-                    }
-                    let snapshot = current_thermostat_state(state, device.address);
-                    state.say(&device, position, false, &snapshot);
+                    let message = ThermostatReport {
+                        mode: Some(mode),
+                        ..Default::default()
+                    };
+                    apply_thermostat_reply(state, &device, Positioned { position, message }, None);
                 }
             }
             _ => {}
@@ -875,21 +916,13 @@ fn handle_unsolicited_extended(state: &AdapterState, msg: ExtendedMessage, posit
         apply_thermostat_reply(
             state,
             &device,
-            ThermostatReport::extended(msg),
-            Reported::At(position),
+            Positioned {
+                position,
+                message: ThermostatReport::extended(msg),
+            },
+            None,
         );
     }
-}
-
-/// Who a thermostat report is published for.
-#[derive(Clone, Copy)]
-enum Reported<'a> {
-    /// A report the event loop heard, read at this place by the modem router.
-    At(u64),
-    /// The answer to a status query a request asked for.
-    ForRequest(&'a RequestContext),
-    /// The answer to a status query nobody asked for (start-up or an explicit refresh).
-    Polled,
 }
 
 /// Fields actually reported, whether in one extended message or separate zone replies.
@@ -919,9 +952,21 @@ impl ThermostatReport {
         }
     }
 
-    async fn query(session: &InsteonPlmSession, addr: InsteonAddress) -> SdkResult<Self> {
-        let ambient = match session.query_thermostat_status(addr).await? {
-            ThermostatStatusReply::Extended(msg) => return Ok(Self::extended(msg)),
+    async fn query(
+        session: &InsteonPlmSession,
+        addr: InsteonAddress,
+    ) -> SdkResult<Positioned<Self>> {
+        // The whole snapshot is only as fresh as its first reading. A mode
+        // change during the optional reads must supersede the snapshot.
+        let Positioned { position, message } =
+            session.query_thermostat_status_positioned(addr).await?;
+        let ambient = match message {
+            ThermostatStatusReply::Extended(msg) => {
+                return Ok(Positioned {
+                    position,
+                    message: Self::extended(msg),
+                })
+            }
             ThermostatStatusReply::Standard(msg) => msg.cmd2,
         };
 
@@ -937,61 +982,83 @@ impl ThermostatReport {
         let mode = read(CMD_THERMOSTAT_CONTROL, 0x02).await
             .filter(|value| *value <= 3)
             .and_then(ThermostatMode::from_wire_byte);
-        let setpoint = read(CMD_THERMOSTAT_STATUS, 0x20).await.filter(|value| *value > 0);
-        let humidity = read(CMD_THERMOSTAT_STATUS, 0x60).await.filter(|value| *value <= 100);
-        Ok(Self { ambient, humidity, mode, setpoint, action: None })
+        let setpoint = read(CMD_THERMOSTAT_STATUS, 0x20)
+            .await
+            .filter(|value| *value > 0);
+        let humidity = read(CMD_THERMOSTAT_STATUS, 0x60)
+            .await
+            .filter(|value| *value <= 100);
+        Ok(Positioned {
+            position,
+            message: Self {
+                ambient,
+                humidity,
+                mode,
+                setpoint,
+                action: None,
+            },
+        })
     }
 }
 
 fn apply_thermostat_reply(
     state: &AdapterState,
     device: &ManagedDevice,
-    reply: ThermostatReport,
-    req: Reported<'_>,
+    report: Positioned<ThermostatReport>,
+    request: Option<(&RequestContext, WordStamp)>,
 ) -> ThermostatState {
-    let current = (reply.ambient > 0).then(|| insteon_half_f_to_celsius(reply.ambient));
-    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-        entry.current_celsius = current.or(entry.current_celsius);
-        entry.thermostat_mode = reply.mode.or(entry.thermostat_mode);
-        entry.target_celsius = reply.setpoint.map(insteon_half_f_to_celsius).or(entry.target_celsius);
-        if let Some(action) = reply.action {
-            entry.hvac_action = Some(action.to_string());
-        }
-    }
-    if let Some(celsius) = current {
-        emit_fact(
-            state,
-            device,
-            req,
-            &TemperatureReading {
-                celsius,
-                raw_value: Some(f64::from(reply.ambient) / 2.0),
-                unit: Some("F".to_string()),
-            },
-        );
-    }
-    if let Some(percent) = reply.humidity {
-        emit_fact(state, device, req, &HumidityReading { percent: f64::from(percent) });
-    }
-    let snapshot = current_thermostat_state(state, device.address);
-    emit_fact(state, device, req, &snapshot);
-    snapshot
+    let command = request.map_or_else(|| state.words.stamp(), |(_, command)| command);
+    let req = request.map(|(req, _)| req);
+    let reply = report.message;
+    // Commit the cache and all facts together so a late poll cannot leak
+    // stale fields into the next partial thermostat report.
+    state
+        .words
+        .confirm_in_order(device.path.as_str(), command, report.position, || {
+            let current = (reply.ambient > 0).then(|| insteon_half_f_to_celsius(reply.ambient));
+            if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                entry.current_celsius = current.or(entry.current_celsius);
+                entry.thermostat_mode = reply.mode.or(entry.thermostat_mode);
+                entry.target_celsius = reply
+                    .setpoint
+                    .map(insteon_half_f_to_celsius)
+                    .or(entry.target_celsius);
+                if let Some(action) = reply.action {
+                    entry.hvac_action = Some(action.to_string());
+                }
+            }
+            if let Some(celsius) = current {
+                emit_fact(
+                    device,
+                    req,
+                    &TemperatureReading {
+                        celsius,
+                        raw_value: Some(f64::from(reply.ambient) / 2.0),
+                        unit: Some("F".to_string()),
+                    },
+                );
+            }
+            if let Some(percent) = reply.humidity {
+                emit_fact(
+                    device,
+                    req,
+                    &HumidityReading {
+                        percent: f64::from(percent),
+                    },
+                );
+            }
+            let snapshot = current_thermostat_state(state, device.address);
+            emit_fact(device, req, &snapshot);
+            snapshot
+        })
+        .unwrap_or_else(|| current_thermostat_state(state, device.address))
 }
 
-fn emit_fact<T: wrath_adapter_sdk::TypedSchema>(
-    state: &AdapterState,
-    device: &ManagedDevice,
-    req: Reported<'_>,
-    payload: &T,
-) {
-    match req {
-        Reported::At(position) => state.say(device, position, false, payload),
-        Reported::ForRequest(req) => {
-            let _ = req.emit_typed_fact_caused_by(payload);
-        }
-        Reported::Polled => {
-            let _ = device.thing.emit_typed(payload);
-        }
+fn emit_fact<T: TypedSchema>(device: &ManagedDevice, req: Option<&RequestContext>, payload: &T) {
+    if let Some(req) = req {
+        let _ = req.emit_typed_fact_caused_by(payload);
+    } else {
+        let _ = device.thing.emit_typed(payload);
     }
 }
 
@@ -1006,5 +1073,185 @@ fn current_thermostat_state(state: &AdapterState, address: InsteonAddress) -> Th
             ..ThermostatState::default()
         },
         None => ThermostatState::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::MessageFlags;
+
+    async fn fixture(
+        category: DeviceCategory,
+    ) -> (wrath_adapter_sdk::TestHarness, AdapterState, ManagedDevice) {
+        let harness = wrath_adapter_sdk::TestHarness::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let app = AdapterApp::builder("test", "/test")
+            .unwrap()
+            .emit_typed_schema::<SwitchState>()
+            .emit_typed_schema::<BrightnessState>()
+            .emit_typed_schema::<ThermostatState>()
+            .emit_typed_schema::<TemperatureReading>()
+            .emit_typed_schema::<HumidityReading>()
+            .on_init(move |rt| {
+                tx.try_send(rt).unwrap();
+                async { Ok(()) }
+            })
+            .build()
+            .unwrap();
+        harness.mount_app(Arc::new(app)).await.unwrap();
+        let rt = rx.recv().await.unwrap();
+        let thing = rt
+            .mount_thing(
+                "/test/device",
+                category.schemas_emitted(),
+                category.schemas_accepted(),
+            )
+            .unwrap();
+        let device = ManagedDevice {
+            address: InsteonAddress::new(1, 2, 3),
+            devcat: 1,
+            subcat: 0,
+            firmware: 0,
+            category,
+            path: thing.path().clone(),
+            thing,
+            last_level: None,
+            last_broadcast: None,
+            thermostat_mode: None,
+            target_celsius: None,
+            current_celsius: None,
+            hvac_action: None,
+        };
+        let state = AdapterState::default();
+        state
+            .by_address
+            .write()
+            .insert(device.address, device.clone());
+        (harness, state, device)
+    }
+
+    #[tokio::test]
+    async fn only_the_matching_followup_cleanup_is_suppressed() {
+        let (harness, state, device) = fixture(DeviceCategory::Dimmer).await;
+        let broadcast = StandardMessage {
+            from: device.address,
+            to: InsteonAddress::new(0, 0, 1),
+            flags: MessageFlags(0xc7),
+            cmd1: CMD_LIGHT_ON,
+            cmd2: 128,
+        };
+        let cleanup = StandardMessage {
+            to: InsteonAddress::new(4, 5, 6),
+            flags: MessageFlags(0x45),
+            cmd2: 1,
+            ..broadcast
+        };
+        let last = || {
+            harness
+                .bus()
+                .retained_event(device.thing.id(), &SwitchState::schema_name())
+                .unwrap()
+                .id
+        };
+        handle_unsolicited_standard(&state, broadcast, 1);
+        let press = last();
+        handle_unsolicited_standard(&state, cleanup, 2);
+        assert_eq!(last(), press);
+        handle_unsolicited_standard(&state, broadcast, 3);
+        let press = last();
+        handle_unsolicited_standard(&state, StandardMessage { cmd2: 2, ..cleanup }, 4);
+        assert_ne!(last(), press);
+        harness.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cleanup_without_a_known_level_only_reports_power() {
+        let (harness, state, device) = fixture(DeviceCategory::Dimmer).await;
+        handle_unsolicited_standard(
+            &state,
+            StandardMessage {
+                from: device.address,
+                to: InsteonAddress::new(4, 5, 6),
+                flags: MessageFlags(0x45),
+                cmd1: CMD_LIGHT_ON,
+                cmd2: 1,
+            },
+            1,
+        );
+        let bus = harness.bus();
+        let id = device.thing.id();
+        assert_eq!(
+            bus.retained_event(id, &SwitchState::schema_name())
+                .unwrap()
+                .payload,
+            serde_json::json!({"on": true})
+        );
+        assert!(bus
+            .retained_event(id, &BrightnessState::schema_name())
+            .is_none());
+        assert_eq!(
+            state.device_by_address(device.address).unwrap().last_level,
+            None
+        );
+        harness.shutdown();
+    }
+
+    #[tokio::test]
+    async fn delayed_poll_cannot_replace_a_newer_paddle_or_mode_change() {
+        for category in [DeviceCategory::Dimmer, DeviceCategory::Thermostat] {
+            let (harness, state, device) = fixture(category).await;
+            let (port, peer) = wrath_adapter_sdk::ByteChannel::pair(256);
+            let (_stop, shutdown) = watch::channel(false);
+            let (session, _events) =
+                InsteonPlmSession::spawn(port, PlmSessionConfig::default(), shutdown);
+            let thermostat = category == DeviceCategory::Thermostat;
+            let answer = async {
+                let mut echo = peer.read_chunk(8).await.unwrap();
+                echo.push(0x06);
+                if thermostat {
+                    echo.extend([2, 0x51, 1, 2, 3, 4, 5, 6, 0x3f, CMD_THERMOSTAT_STATUS, 0]);
+                    echo.extend([140, 50, 1, 150, 135, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+                } else {
+                    echo.extend([2, 0x50, 1, 2, 3, 4, 5, 6, 0x2f, 1, 0x80]);
+                }
+                peer.write_bytes(&echo).await.unwrap();
+            };
+            let (status, ()) =
+                tokio::join!(Status::query(&session, device.address, category), answer);
+            handle_unsolicited_standard(
+                &state,
+                StandardMessage {
+                    from: device.address,
+                    to: InsteonAddress::new(0, 0, 1),
+                    flags: MessageFlags(0xc7),
+                    cmd1: if thermostat {
+                        CMD_THERMOSTAT_MODE_CHANGE
+                    } else {
+                        CMD_LIGHT_OFF
+                    },
+                    cmd2: 2,
+                },
+                2,
+            );
+            status.unwrap().publish(&state, &device);
+            let cached = state.device_by_address(device.address).unwrap();
+            let retained = |schema| {
+                harness
+                    .bus()
+                    .retained_event(device.thing.id(), &schema)
+                    .unwrap()
+                    .payload
+            };
+            if thermostat {
+                assert_eq!(cached.thermostat_mode, Some(ThermostatMode::Cool));
+                assert_eq!(retained(ThermostatState::schema_name())["mode"], "cool");
+                assert!(cached.current_celsius.is_none());
+            } else {
+                assert_eq!(cached.last_level, Some(0));
+                assert_eq!(retained(SwitchState::schema_name())["on"], false);
+            }
+            harness.shutdown();
+        }
     }
 }
