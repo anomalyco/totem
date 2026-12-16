@@ -613,7 +613,9 @@ pub(crate) async fn change(
         secrets: secrets.into_iter().collect(),
     };
     let response = apply(runtime, books, installed, &settings, &checked.secrets).await?;
-    forget_secrets(vault.as_ref(), installed, &retired);
+    if !retired.is_empty() {
+        forget_secrets(vault.as_ref(), installed, &retired);
+    }
     Ok(response)
 }
 
