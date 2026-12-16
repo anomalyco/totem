@@ -7,7 +7,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use async_trait::async_trait;
 use ipnet::IpNet;
 use parking_lot::RwLock;
-use wrath_core::{EgressRule, SandboxCapability};
+use url::Url;
+use wrath_core::{adapter::ValidatedManifest, EgressRule, SandboxCapability};
 
 use crate::error::VaultError;
 use crate::secret::host_matches_pattern;
@@ -17,6 +18,77 @@ use crate::secret::host_matches_pattern;
 #[async_trait]
 pub trait DnsResolver: Send + Sync {
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, VaultError>;
+}
+
+/// An immutable borrow keeps the exact URL (including its port) bound to
+/// the socket for one request. A redirect must acquire a fresh target.
+pub(crate) struct VerifiedTarget<'a> {
+    url: &'a Url,
+    host: &'a str,
+    addr: SocketAddr,
+}
+
+impl<'a> VerifiedTarget<'a> {
+    pub(crate) async fn resolve(
+        url: &'a Url,
+        manifest: &ValidatedManifest,
+        resolver: &dyn DnsResolver,
+    ) -> Result<Self, VaultError> {
+        let host = http_host(url)?;
+        if !manifest_allows_host(&manifest.sandbox, host) {
+            return Err(VaultError::ManifestHostDenied { host: host.into() });
+        }
+        let port = url.port_or_known_default().ok_or_else(|| VaultError::InvalidUrl {
+            url: url.to_string(),
+            reason: "missing port for scheme".into(),
+        })?;
+        let addrs = resolver.resolve(host, port).await?;
+        let Some(&addr) = addrs.first() else {
+            return Err(VaultError::DnsResolutionFailed {
+                host: host.into(),
+                reason: "DNS returned no addresses".into(),
+            });
+        };
+        for candidate in addrs {
+            if candidate.port() != port {
+                return Err(VaultError::DnsResolutionFailed {
+                    host: host.into(),
+                    reason: "resolver returned a different port".into(),
+                });
+            }
+            validate_resolved_ip(&manifest.sandbox, host, candidate.ip())?;
+        }
+        Ok(Self { url, host, addr })
+    }
+
+    pub(crate) fn url(&self) -> &Url {
+        self.url
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        self.host
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+/// The initial URL and every redirect have the same authority restrictions.
+pub(crate) fn http_host(url: &Url) -> Result<&str, VaultError> {
+    let invalid = |reason: &str| VaultError::InvalidUrl {
+        url: url.to_string(),
+        reason: reason.into(),
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(invalid("only http/https permitted"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid("embedded URL credentials are forbidden; use secret:// headers"));
+    }
+    url.host_str()
+        .map(|host| host.trim_matches(['[', ']']))
+        .ok_or_else(|| invalid("URL is missing a host"))
 }
 
 /// Production DNS resolver backed by `tokio::net::lookup_host`.
@@ -96,9 +168,9 @@ impl DnsResolver for StaticDnsResolver {
 /// - IPv4-mapped (`::ffff:0:0/96`)
 /// - IPv4-compatible (`::/96`, excluding `::` and `::1`)
 /// - NAT64 Well-Known Prefix (`64:ff9b::/96`)
-/// - NAT64 Local-Use Prefix (`64:ff9b:1::/48`, RFC 8215 — low 32 bits)
-/// - 6to4 (`2002::/16`, RFC 3056 — bits 16..48)
-/// - Teredo (`2001::/32`, RFC 4380 — obfuscated low 32 bits XOR `0xffff_ffff`)
+/// - NAT64 Local-Use Prefix (`64:ff9b:1::/48`, RFC 8215 : low 32 bits)
+/// - 6to4 (`2002::/16`, RFC 3056 : bits 16..48)
+/// - Teredo (`2001::/32`, RFC 4380 : obfuscated low 32 bits XOR `0xffff_ffff`)
 pub fn extract_embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return Some(v4);
@@ -346,4 +418,42 @@ pub fn ip_in_cidrs(ip: IpAddr, cidrs: &[String]) -> bool {
             false
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Answers(Vec<SocketAddr>);
+
+    #[async_trait]
+    impl DnsResolver for Answers {
+        async fn resolve(&self, _: &str, _: u16) -> Result<Vec<SocketAddr>, VaultError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_complete_allowed_answer_can_pin_a_target() {
+        let manifest = serde_json::from_value::<wrath_core::AdapterManifest>(serde_json::json!({
+            "name":"adapter", "version":"1", "principal":"/adapters/example", "owned_prefix":"/example",
+            "sandbox":[SandboxCapability::Egress(EgressRule::HostPattern { hosts: vec!["example.org".into()] })]
+        })).unwrap().validate_into().unwrap();
+        let url = Url::parse("https://example.org/path").unwrap();
+        let good = "8.8.8.8:443".parse().unwrap();
+        let pin = VerifiedTarget::resolve(&url, &manifest, &Answers(vec![good])).await.unwrap();
+        assert_eq!(pin.addr(), good);
+        assert_eq!(pin.url(), &url);
+        for addrs in [
+            vec![],
+            vec![good, "127.0.0.1:443".parse().unwrap()],
+            vec!["8.8.8.8:80".parse().unwrap()],
+        ] {
+            assert!(VerifiedTarget::resolve(&url, &manifest, &Answers(addrs)).await.is_err());
+        }
+        for raw in ["ftp://example.org", "https://user@example.org", "https://other.example.org"] {
+            let next = url.join(raw).unwrap();
+            assert!(VerifiedTarget::resolve(&next, &manifest, &Answers(vec![good])).await.is_err());
+        }
+    }
 }

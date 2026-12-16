@@ -19,7 +19,6 @@
 //!   the plugin's manifest says `cleartext` ([`EgressOptions`])
 
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,13 +40,13 @@ use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use wrath_core::{AdapterManifest, SandboxCapability, SecretMode};
+use wrath_core::{adapter::ValidatedManifest, AdapterManifest, SandboxCapability, SecretMode};
 use url::Url;
 
 use crate::audit::{VaultAuditEvent, VaultAuditSink};
 use crate::error::VaultError;
 use crate::network::{
-    manifest_allows_host, validate_resolved_ip, DnsResolver, SystemDnsResolver,
+    http_host, manifest_allows_host, DnsResolver, SystemDnsResolver, VerifiedTarget,
 };
 use crate::oauth::{HttpOAuthRefresher, OAuthBroker};
 use crate::secret::{
@@ -78,12 +77,58 @@ const REDACTION_BYPASS_REQUEST_HEADERS: &[&str] = &[
 
 /// Outbound HTTP request passed from an adapter to the Capability-Gated Egress Broker.
 #[derive(Debug, Clone)]
-pub struct EgressRequest {
+pub struct EgressRequest<H = String> {
     pub method: String,
     pub url: String,
-    pub headers: Vec<(String, String)>,
+    pub headers: Vec<(String, H)>,
     pub body: Option<Vec<u8>>,
     pub timeout_ms: Option<u64>,
+}
+
+/// Parsed once at the guest boundary, before any token is resolved. A value
+/// can contain several placeholders, with literal text between them.
+#[derive(Clone)]
+enum HeaderValueSpec {
+    Plain(String),
+    SecretTemplate {
+        parts: Vec<(String, SecretHandle)>,
+        suffix: String,
+    },
+}
+
+#[derive(Clone)]
+struct SecretHandle(String);
+
+impl HeaderValueSpec {
+    fn parse(value: String) -> Result<Self, VaultError> {
+        let handles = find_secret_placeholders(&value)?;
+        if handles.is_empty() {
+            return Ok(Self::Plain(value));
+        }
+        let mut parts = Vec::with_capacity(handles.len());
+        let mut cursor = 0;
+        for (start, end, name) in handles {
+            parts.push((value[cursor..start].to_owned(), SecretHandle(name)));
+            cursor = end;
+        }
+        Ok(Self::SecretTemplate { parts, suffix: value[cursor..].to_owned() })
+    }
+}
+
+impl EgressRequest {
+    fn parse_headers(self, options: &EgressOptions) -> Result<EgressRequest<HeaderValueSpec>, VaultError> {
+        let headers = self.headers.into_iter()
+            .filter(|(name, _)| options.auth.is_none() || !name.eq_ignore_ascii_case("authorization"))
+            .map(|(name, value)| Ok((name, HeaderValueSpec::parse(value)?)))
+            .collect::<Result<_, VaultError>>()?;
+        Ok(EgressRequest {
+            headers,
+            method: self.method,
+            url: self.url,
+            body: self.body,
+            timeout_ms: self.timeout_ms,
+        })
+    }
 }
 
 /// Redacted HTTP response returned by the Capability-Gated Egress Broker.
@@ -318,13 +363,18 @@ impl EgressBroker {
         request: EgressRequest,
         options: &EgressOptions,
     ) -> Result<EgressResponse, VaultError> {
-        // Retry only a read, from its original placeholders, through all authorization,
-        // redirect and redaction checks. A second 401 still expires the rejected token.
+        let deny = |err: VaultError| {
+            self.emit_audit(manifest, "egress", "deny", None, None, Some(&err.to_string()));
+            err
+        };
+        let manifest = manifest.clone().validate_into().map_err(|err| deny(err.into()))?;
+        let request = request.parse_headers(options).map_err(deny)?;
+        // A read may retry with a fresh token. Keep the parsed templates,
+        // never the expanded headers, and redact both tokens on the retry.
         let retry = matches!(request.method.trim(), "GET" | "HEAD").then(|| request.clone());
-        let (response, rejected) = self.execute_attempt(manifest, request, options, &[]).await?;
+        let (response, rejected) = self.execute_attempt(&manifest, request, options, &[]).await?;
         if let Some(request) = retry.filter(|_| !rejected.is_empty()) {
-            // An origin may echo either token in its final answer.
-            let (response, _) = self.execute_attempt(manifest, request, options, &rejected).await?;
+            let (response, _) = self.execute_attempt(&manifest, request, options, &rejected).await?;
             return Ok(response);
         }
         Ok(response)
@@ -332,19 +382,12 @@ impl EgressBroker {
 
     async fn execute_attempt(
         &self,
-        manifest: &AdapterManifest,
-        request: EgressRequest,
+        manifest: &ValidatedManifest,
+        request: EgressRequest<HeaderValueSpec>,
         options: &EgressOptions,
         previous: &[SecretValue],
     ) -> Result<(EgressResponse, Vec<SecretValue>), VaultError> {
-        // 1. Always enforce Exfiltration Triangle invariant on the manifest first.
-        if let Err(err) = manifest.validate() {
-            let verr = VaultError::from(err);
-            self.emit_audit(manifest, "egress", "deny", None, None, Some(&verr.to_string()));
-            return Err(verr);
-        }
-
-        let mut current_url = match parse_http_url(&request.url) {
+        let (mut current_url, initial_host) = match parse_http_url(&request.url) {
             Ok(u) => u,
             Err(err) => {
                 self.emit_audit(manifest, "egress", "deny", None, None, Some(&err.to_string()));
@@ -361,7 +404,6 @@ impl EgressBroker {
         };
         let mut current_body = request.body.unwrap_or_default();
 
-        let initial_host = extract_host(&current_url)?;
         if !manifest_allows_host(&manifest.sandbox, &initial_host) {
             let err = VaultError::ManifestHostDenied {
                 host: initial_host.clone(),
@@ -456,22 +498,18 @@ impl EgressBroker {
         // 3. Resolve and inject `secret://<name>` header placeholders strictly for initial_host.
         let mut resolved_headers: Vec<(String, String)> = Vec::with_capacity(request.headers.len());
 
-        'headers: for (raw_name, raw_value) in &request.headers {
-            // The host owns auth when the plugin declares it: a guest's own is dropped.
-            if options.auth.is_some() && raw_name.eq_ignore_ascii_case("authorization") {
-                continue;
-            }
-            let placeholders = find_secret_placeholders(raw_value).map_err(|e| deny(e, None))?;
-            if placeholders.is_empty() {
-                resolved_headers.push((raw_name.clone(), raw_value.clone()));
-                continue;
-            }
-
-            let mut expanded = String::with_capacity(raw_value.len() + 64);
-            let mut last = 0usize;
+        'headers: for (raw_name, spec) in request.headers {
+            let (parts, suffix) = match spec {
+                HeaderValueSpec::Plain(value) => {
+                    resolved_headers.push((raw_name, value));
+                    continue;
+                }
+                HeaderValueSpec::SecretTemplate { parts, suffix } => (parts, suffix),
+            };
+            let mut expanded = String::new();
             let mut header_secrets = Vec::new();
-            for (start, end, secret_name) in placeholders {
-                expanded.push_str(&raw_value[last..start]);
+            for (prefix, SecretHandle(secret_name)) in parts {
+                expanded.push_str(&prefix);
                 let entry = match self
                     .resolve_injectable_secret(manifest, &secret_name, &initial_host, options)
                     .await
@@ -484,13 +522,12 @@ impl EgressBroker {
                 let secret_str = entry.value.as_str()?;
                 expanded.push_str(secret_str);
                 header_secrets.push(entry);
-                last = end;
             }
-            expanded.push_str(&raw_value[last..]);
+            expanded.push_str(&suffix);
             injected_secrets.extend(header_secrets);
             sent_as_is = true;
             injected_header_names.insert(raw_name.to_ascii_lowercase());
-            resolved_headers.push((raw_name.clone(), expanded));
+            resolved_headers.push((raw_name, expanded));
         }
 
         // 4. Host-owned auth: the secret is read here and never handed to the adapter.
@@ -577,7 +614,7 @@ impl EgressBroker {
         // The digest password was authorised for this origin only: scheme, host and port.
         let initial_origin = current_url.origin();
 
-        let result = tokio::time::timeout(timeout, async {
+        let transport = async {
             let response = self
                 .execute_redirect_loop(
                     manifest,
@@ -630,8 +667,7 @@ impl EgressBroker {
                 &answered,
             )
             .await
-        })
-        .await;
+        };
 
         let secret_slices: Vec<&[u8]> = injected_secrets
             .iter()
@@ -639,18 +675,9 @@ impl EgressBroker {
             .chain(basic_encoded.iter().chain(previous).map(SecretValue::as_bytes))
             .collect();
 
-        match result {
-            Err(_) => {
-                let err = VaultError::Timeout {
-                    timeout_ms: timeout.as_millis() as u64,
-                };
-                Err(deny(err, primary_secret_name))
-            }
-            Ok(Err(err)) => {
-                let redacted = redact_error(err, &secret_slices);
-                Err(deny(redacted, primary_secret_name))
-            }
-            Ok(Ok(mut response)) => {
+        match RedactedError::run(transport, timeout, &secret_slices).await {
+            Err(RedactedError(err)) => Err(deny(err, primary_secret_name)),
+            Ok(mut response) => {
                 let mut rejected = Vec::new();
                 if response.status == StatusCode::UNAUTHORIZED.as_u16()
                     && current_url.origin() == initial_origin
@@ -673,7 +700,7 @@ impl EgressBroker {
                 // secret-injected request (blocks compressed-body redaction bypass).
                 if has_injected_secrets {
                     if let Err(err) = validate_identity_content_encoding(&response.headers) {
-                        return Err(deny(err, primary_secret_name));
+                        return Err(deny(RedactedError::scrub(err, &secret_slices).0, primary_secret_name));
                     }
                 }
 
@@ -702,7 +729,7 @@ impl EgressBroker {
     /// it and `options` lets an unset secret be left out.
     async fn resolve_injectable_secret(
         &self,
-        manifest: &AdapterManifest,
+        manifest: &ValidatedManifest,
         secret_name: &str,
         host: &str,
         options: &EgressOptions,
@@ -737,18 +764,12 @@ impl EgressBroker {
         target_host: &str,
         payload: &[u8],
     ) -> Result<Vec<u8>, VaultError> {
-        if let Err(err) = manifest.validate() {
-            let verr = VaultError::from(err);
-            self.emit_audit(
-                manifest,
-                "hmac_sha256",
-                "deny",
-                Some(target_host),
-                None,
-                Some(&verr.to_string()),
-            );
-            return Err(verr);
-        }
+        let validated = manifest.clone().validate_into().map_err(|err| {
+            let err = VaultError::from(err);
+            self.emit_audit(manifest, "hmac_sha256", "deny", Some(target_host), None, Some(&err.to_string()));
+            err
+        })?;
+        let manifest = &validated;
 
         let secret_name = match normalize_secret_name(secret_handle) {
             Ok(n) => n,
@@ -833,7 +854,7 @@ impl EgressBroker {
 
     async fn resolve_authorized_secret(
         &self,
-        manifest: &AdapterManifest,
+        manifest: &ValidatedManifest,
         secret_name: &str,
         target_host: &str,
     ) -> Result<SecretEntry, VaultError> {
@@ -883,37 +904,16 @@ impl EgressBroker {
 
     async fn execute_redirect_loop(
         &self,
-        manifest: &AdapterManifest,
+        manifest: &ValidatedManifest,
         current_url: &mut Url,
         current_method: &mut Method,
         headers: &mut Vec<(String, String)>,
         body: &mut Vec<u8>,
         injected_header_names: &HashSet<String>,
-    ) -> Result<EgressResponse, VaultError> {
+    ) -> Result<EgressResponse, TransportError> {
         for redirect_hop in 0..=self.config.max_redirects {
-            let host = extract_host(current_url)?;
-            let port = current_url.port_or_known_default().ok_or_else(|| {
-                VaultError::InvalidUrl {
-                    url: current_url.to_string(),
-                    reason: "missing port for scheme".to_string(),
-                }
-            })?;
-
-            if !manifest_allows_host(&manifest.sandbox, &host) {
-                return Err(VaultError::ManifestHostDenied { host });
-            }
-
-            // Resolve DNS ONCE and validate EVERY returned IP before connecting (DNS-rebinding defense).
-            let addrs = self.resolver.resolve(&host, port).await?;
-            for addr in &addrs {
-                validate_resolved_ip(&manifest.sandbox, &host, addr.ip())?;
-            }
-            let pinned_addr = addrs[0];
-
-            // Send single HTTP/1.1 request directly to the pinned SocketAddr.
-            let resp = self
-                .send_single_request(current_url, pinned_addr, current_method, headers, body)
-                .await?;
+            let target = VerifiedTarget::resolve(current_url, manifest, self.resolver.as_ref()).await?;
+            let resp = self.send_single_request(target, current_method, headers, body).await?;
 
             // Handle redirects manually with cross-host credential stripping.
             let status =
@@ -923,7 +923,7 @@ impl EgressBroker {
                     if redirect_hop >= self.config.max_redirects {
                         return Err(VaultError::TooManyRedirects {
                             max_redirects: self.config.max_redirects,
-                        });
+                        }.into());
                     }
 
                     let next_url =
@@ -931,22 +931,7 @@ impl EgressBroker {
                             url: location.to_string(),
                             reason: format!("invalid redirect Location: {e}"),
                         })?;
-                    validate_http_scheme(&next_url)?;
-
-                    let prev_host = extract_host(current_url)?;
-                    let prev_port = current_url.port_or_known_default();
-                    let prev_scheme = current_url.scheme().to_ascii_lowercase();
-
-                    let next_host = extract_host(&next_url)?;
-                    let next_port = next_url.port_or_known_default();
-                    let next_scheme = next_url.scheme().to_ascii_lowercase();
-
-                    let cross_host = !prev_host.eq_ignore_ascii_case(&next_host);
-                    let scheme_downgrade = prev_scheme == "https" && next_scheme == "http";
-                    let cross_origin =
-                        cross_host || prev_port != next_port || prev_scheme != next_scheme;
-
-                    if cross_host || scheme_downgrade || cross_origin {
+                    if current_url.origin() != next_url.origin() {
                         headers.retain(|(name, _)| {
                             let lower = name.to_ascii_lowercase();
                             !injected_header_names.contains(&lower)
@@ -974,18 +959,18 @@ impl EgressBroker {
 
         Err(VaultError::TooManyRedirects {
             max_redirects: self.config.max_redirects,
-        })
+        }.into())
     }
 
     async fn send_single_request(
         &self,
-        url: &Url,
-        pinned_addr: SocketAddr,
+        target: VerifiedTarget<'_>,
         method: &Method,
         headers: &[(String, String)],
         body: &[u8],
-    ) -> Result<EgressResponse, VaultError> {
-        let host = extract_host(url)?;
+    ) -> Result<EgressResponse, TransportError> {
+        let url = target.url();
+        let host = target.host().to_owned();
         let scheme = url.scheme();
         let path_and_query = match url.query() {
             Some(q) => format!("{}?{q}", url.path()),
@@ -1036,7 +1021,7 @@ impl EgressBroker {
             .map_err(|e| VaultError::HttpTransport(format!("failed building HTTP request: {e}")))?;
 
         // Connect strictly to the pre-validated pinned SocketAddr (no second DNS lookup!).
-        let tcp = TcpStream::connect(pinned_addr)
+        let tcp = TcpStream::connect(target.addr())
             .await
             .map_err(|e| VaultError::HttpTransport(format!("TCP connect failed: {e}")))?;
 
@@ -1070,7 +1055,7 @@ impl EgressBroker {
                 if body_bytes.len().saturating_add(chunk.len()) > self.config.max_response_bytes {
                     return Err(VaultError::ResponseTooLarge {
                         max_bytes: self.config.max_response_bytes,
-                    });
+                    }.into());
                 }
                 body_bytes.extend_from_slice(chunk);
             }
@@ -1084,13 +1069,13 @@ impl EgressBroker {
     }
 }
 
-fn validate_identity_content_encoding(headers: &[(String, String)]) -> Result<(), VaultError> {
+fn validate_identity_content_encoding(headers: &[(String, String)]) -> Result<(), TransportError> {
     for (name, value) in headers {
         if name.eq_ignore_ascii_case("content-encoding") {
             for token in value.split(',') {
-                let enc = token.trim().to_ascii_lowercase();
-                if !enc.is_empty() && enc != "identity" {
-                    return Err(VaultError::UnsupportedResponseEncoding { encoding: enc });
+                let enc = token.trim();
+                if !enc.is_empty() && !enc.eq_ignore_ascii_case("identity") {
+                    return Err(VaultError::UnsupportedResponseEncoding { encoding: enc.to_owned() }.into());
                 }
             }
         }
@@ -1101,7 +1086,7 @@ fn validate_identity_content_encoding(headers: &[(String, String)]) -> Result<()
 async fn send_http1<IO>(
     io: IO,
     req: Request<Full<Bytes>>,
-) -> Result<http::Response<hyper::body::Incoming>, VaultError>
+) -> Result<http::Response<hyper::body::Incoming>, TransportError>
 where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -1116,40 +1101,16 @@ where
     sender
         .send_request(req)
         .await
-        .map_err(|e| VaultError::HttpTransport(format!("HTTP request failed: {e}")))
+        .map_err(|e| VaultError::HttpTransport(format!("HTTP request failed: {e}")).into())
 }
 
-fn parse_http_url(raw: &str) -> Result<Url, VaultError> {
+fn parse_http_url(raw: &str) -> Result<(Url, String), VaultError> {
     let url = Url::parse(raw).map_err(|e| VaultError::InvalidUrl {
         url: raw.to_string(),
         reason: e.to_string(),
     })?;
-    validate_http_scheme(&url)?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(VaultError::InvalidUrl {
-            url: raw.to_string(),
-            reason: "embedded URL credentials are forbidden; use secret:// headers".to_string(),
-        });
-    }
-    Ok(url)
-}
-
-fn validate_http_scheme(url: &Url) -> Result<(), VaultError> {
-    match url.scheme() {
-        "http" | "https" => Ok(()),
-        other => Err(VaultError::InvalidUrl {
-            url: url.to_string(),
-            reason: format!("unsupported scheme '{other}' (only http/https permitted)"),
-        }),
-    }
-}
-
-fn extract_host(url: &Url) -> Result<String, VaultError> {
-    let host = url.host_str().ok_or_else(|| VaultError::InvalidUrl {
-        url: url.to_string(),
-        reason: "URL is missing a host".to_string(),
-    })?;
-    Ok(host.trim_matches(|c| c == '[' || c == ']').to_string())
+    let host = http_host(&url)?.to_owned();
+    Ok((url, host))
 }
 
 fn manifest_declares_opaque_secret(caps: &[SandboxCapability], secret_name: &str) -> bool {
@@ -1179,22 +1140,50 @@ fn find_header_value<'a>(headers: &'a [(String, String)], target_lower: &str) ->
         .map(|(_, v)| v.as_str())
 }
 
-fn redact_error(err: VaultError, secrets: &[&[u8]]) -> VaultError {
-    if secrets.is_empty() {
-        return err;
+/// No Display, Debug or conversion back to VaultError. Propagating a
+/// transport failure directly from the broker with `?` is a type error.
+struct TransportError(VaultError);
+
+impl From<VaultError> for TransportError {
+    fn from(err: VaultError) -> Self {
+        Self(err)
     }
-    match err {
-        VaultError::HttpTransport(msg) => VaultError::HttpTransport(redact_str(&msg, secrets)),
-        VaultError::TlsError(msg) => VaultError::TlsError(redact_str(&msg, secrets)),
-        VaultError::InvalidHeader { name, reason } => VaultError::InvalidHeader {
-            name,
-            reason: redact_str(&reason, secrets),
-        },
-        VaultError::InvalidUrl { url, reason } => VaultError::InvalidUrl {
-            url: redact_str(&url, secrets),
-            reason: redact_str(&reason, secrets),
-        },
-        other => other,
+}
+
+/// The only way a failed transport operation can reach the broker's audit
+/// and return paths. Unknown error types fail closed when secrets are in use.
+struct RedactedError(VaultError);
+
+impl RedactedError {
+    async fn run(
+        transport: impl std::future::Future<Output = Result<EgressResponse, TransportError>>,
+        timeout: Duration,
+        secrets: &[&[u8]],
+    ) -> Result<EgressResponse, Self> {
+        tokio::time::timeout(timeout, transport)
+            .await
+            .map_err(|_| Self(VaultError::Timeout { timeout_ms: timeout.as_millis() as u64 }))?
+            .map_err(|err| Self::scrub(err, secrets))
+    }
+
+    fn scrub(TransportError(err): TransportError, secrets: &[&[u8]]) -> Self {
+        use VaultError::*;
+        if secrets.is_empty() {
+            return Self(err);
+        }
+        let clean = |s: String| redact_str(&s, secrets);
+        Self(match err {
+            HttpTransport(msg) => HttpTransport(clean(msg)),
+            TlsError(msg) => TlsError(clean(msg)),
+            InvalidHeader { name, reason } => InvalidHeader { name: clean(name), reason: clean(reason) },
+            InvalidUrl { url, reason } => InvalidUrl { url: clean(url), reason: clean(reason) },
+            DnsResolutionFailed { host, reason } => DnsResolutionFailed { host: clean(host), reason: clean(reason) },
+            ManifestHostDenied { host } => ManifestHostDenied { host: clean(host) },
+            SsrfBlocked { host, ip } => SsrfBlocked { host: clean(host), ip: clean(ip) },
+            UnsupportedResponseEncoding { encoding } => UnsupportedResponseEncoding { encoding: clean(encoding) },
+            TooManyRedirects { .. } | ResponseTooLarge { .. } | Timeout { .. } => err,
+            _ => HttpTransport("outbound request failed".into()),
+        })
     }
 }
 
@@ -1440,8 +1429,40 @@ fn md5(input: &[u8]) -> [u8; 16] {
 }
 
 #[cfg(test)]
-mod digest_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn headers_preserve_every_literal_and_handle() {
+        let value = HeaderValueSpec::parse("a:secret://one,b:secret://two;".into()).unwrap();
+        let HeaderValueSpec::SecretTemplate { parts, suffix } = value else {
+            panic!("expected a template");
+        };
+        assert_eq!(parts.len(), 2);
+        assert_eq!((&*parts[0].0, &*parts[0].1.0), ("a:", "one"));
+        assert_eq!((&*parts[1].0, &*parts[1].1.0), (",b:", "two"));
+        assert_eq!(suffix, ";");
+        assert!(matches!(HeaderValueSpec::parse("text".into()), Ok(HeaderValueSpec::Plain(_))));
+        assert!(HeaderValueSpec::parse("prefix secret://".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn transport_errors_redact_peer_controlled_fields_and_unknown_errors() {
+        for err in [
+            VaultError::DnsResolutionFailed { host: "token".into(), reason: "token".into() },
+            VaultError::ManifestHostDenied { host: "token".into() },
+            VaultError::UnsupportedResponseEncoding { encoding: "token".into() },
+            VaultError::InvalidHeader { name: "token".into(), reason: "token".into() },
+            VaultError::InvalidUrl { url: "token".into(), reason: "token".into() },
+            VaultError::HttpTransport("token".into()),
+            VaultError::Crypto("token".into()),
+        ] {
+            let RedactedError(clean) = RedactedError::run(
+                async { Err(err.into()) }, Duration::from_secs(1), &[b"token"],
+            ).await.unwrap_err();
+            assert!(!format!("{clean:?}").contains("token"));
+        }
+    }
 
     #[test]
     fn md5_matches_rfc_1321() {
