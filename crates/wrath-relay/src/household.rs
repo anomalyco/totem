@@ -3045,22 +3045,14 @@ impl HouseholdDirectory {
             }
         }
 
-        let rollback = guard.clone();
-        let epoch = self
-            .table
-            .revoke_all_for_principal(member, &PrincipalId::root())?;
-        let mut revoked: Vec<PrincipalId> = Vec::with_capacity(cascade.len() + 1);
-        revoked.push(member.clone());
-        revoked.extend(cascade);
-        for principal in &revoked {
-            let _ = self
-                .table
-                .revoke_all_for_principal(principal, &PrincipalId::root());
-            guard.members.remove(principal);
-            guard.revoked_principals.insert(principal.clone());
-            guard.known_principals.insert(principal.clone());
-            guard.revoke_invites_from(principal);
-            guard
+        // Stage the entire directory change before publishing any irreversible epoch bumps.
+        let mut staged = guard.clone();
+        for principal in &seen {
+            staged.members.remove(principal);
+            staged.revoked_principals.insert(principal.clone());
+            staged.known_principals.insert(principal.clone());
+            staged.revoke_invites_from(principal);
+            staged
                 .pending_enrollments
                 .retain(|_, enrollment| enrollment.issued_by != *principal);
         }
@@ -3071,19 +3063,24 @@ impl HouseholdDirectory {
         // in a household they no longer belong to, holding it through another member's
         // still-valid role. Every principal in the revoked set — the target and the whole
         // cascade — counts as an enroller here.
-        let revoked_set: BTreeSet<PrincipalId> = revoked.iter().cloned().collect();
-        for device in guard.enrolled_devices.values_mut() {
-            if revoked_set.contains(&device.principal_id)
-                || revoked_set.contains(&device.enrolled_by)
+        for device in staged.enrolled_devices.values_mut() {
+            if seen.contains(&device.principal_id)
+                || seen.contains(&device.enrolled_by)
             {
                 device.revoked = true;
                 device.remote_allowed = false;
             }
         }
 
-        if let Err(err) = self.persist_locked(&guard) {
-            *guard = rollback;
-            return Err(err);
+        self.persist_locked(&staged)?;
+        *guard = staged;
+
+        // Root can revoke any principal. Revoke the target once so the returned epoch
+        // is exactly the one observers see, then cover all downstream delegations.
+        let root = PrincipalId::root();
+        let epoch = self.table.revoke_all_for_principal(member, &root)?;
+        for principal in cascade {
+            self.table.revoke_all_for_principal(&principal, &root)?;
         }
         Ok(epoch)
     }
@@ -4520,6 +4517,59 @@ mod tests {
         ));
         assert!(directory.role_of(&admin).is_none());
         assert!(table.list_for_principal(&admin).is_empty());
+    }
+
+    #[test]
+    fn failed_revocation_preserves_members_grants_and_epochs() {
+        struct RejectRevocation(MemoryHouseholdStore);
+
+        impl HouseholdStore for RejectRevocation {
+            fn load(&self) -> Result<Option<PersistedHouseholdState>, RelayError> {
+                self.0.load()
+            }
+
+            fn save(&self, state: &PersistedHouseholdState) -> Result<(), RelayError> {
+                if !state.revoked_principals.is_empty() {
+                    return Err(household_error("revocation write failed"));
+                }
+                self.0.save(state)
+            }
+        }
+
+        let table = Arc::new(GrantTable::new());
+        let directory = HouseholdDirectory::with_store(
+            table.clone(),
+            Arc::new(PathTree::new()),
+            registry(),
+            HubKeypair::generate().unwrap().ed25519_public_key(),
+            Arc::new(RejectRevocation(MemoryHouseholdStore::new())),
+        )
+        .unwrap();
+        let admin = principal("/people/admin");
+        let member = principal("/people/member");
+        directory.bootstrap_admin(&admin).unwrap();
+        directory
+            .grant_role(&admin, &member, HouseholdRole::Member, &[])
+            .unwrap();
+        let before = [&admin, &member].map(|who| {
+            (
+                who,
+                table.current_epoch(who),
+                table.list_for_principal(who),
+                directory.role_of(who),
+            )
+        });
+
+        assert!(directory
+            .revoke_member(&PrincipalId::root(), &admin)
+            .is_err());
+        for (who, epoch, grants, role) in before {
+            assert!(!grants.is_empty());
+            assert_eq!(table.current_epoch(who), epoch);
+            assert_eq!(table.list_for_principal(who), grants);
+            assert_eq!(directory.role_of(who), role);
+            assert!(!directory.is_revoked_principal(who));
+        }
     }
 
     #[test]

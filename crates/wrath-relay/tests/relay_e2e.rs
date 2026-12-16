@@ -33,6 +33,7 @@ use wrath_protocol::{PathsResponse, RequestResponse, SubmitRequestBody};
 use wrath_relay::client_tunnel::{ClientTunnel, RunningProxy, TunnelHttpRequest};
 use wrath_relay::crypto::DeviceKeypair;
 use wrath_relay::household::HouseholdRole;
+use wrath_relay::hub_tunnel::{connect, EnrolledDeviceAuthenticator, GrantTableSessionGate};
 use wrath_relay::invite::HouseholdInvite;
 use wrath_relay::relay_server::{start_relay, RelayConfig};
 use wrath_relay::wire::FRAME_MAGIC;
@@ -813,4 +814,51 @@ async fn the_real_relay_server_carries_a_tunnelled_request_and_keeps_an_idle_tun
     hub.shutdown().await;
     relay.shutdown().await;
     home.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_sessions_recheck_device_access_even_with_a_valid_bearer() {
+    for idle in [true, false] {
+        let home = start_home().await;
+        let relay = start_hostile_relay(HostileMode::Tap).await;
+        let member = principal("/people/member");
+        let device = DeviceKeypair::generate().unwrap();
+        let key = device.public_key();
+        home.enrol_remote_ok(&member, HouseholdRole::Member, &device);
+        let token = home.mint_token(&member, GrantTarget::PathGlob(PathGlob::any()));
+        let ticket = home.ticket_for(&device).unwrap();
+        let auth = Arc::new(EnrolledDeviceAuthenticator::new(Arc::new(
+            GrantTableSessionGate::new(home.table.clone()),
+        )));
+        auth.enroll(key);
+        let mut config = home.hub_config(&relay.relay_url());
+        if !idle {
+            config.gate_check_interval = Duration::from_secs(60);
+        }
+        let hub = connect(config, home.keyring(), auth.clone()).await.unwrap();
+        let (tunnel, proxy) = start_client(&home, &relay.relay_url(), device, ticket).await;
+        let before = proxy_request(proxy.addr, "GET", "/v1/paths", Some(&token), None).await;
+        assert_eq!(before.status, 200);
+
+        if idle {
+            auth.revoke(&key);
+        } else {
+            auth.deny_remote(key);
+            let reply = tunnel
+                .request(TunnelHttpRequest {
+                    method: "GET".into(),
+                    uri: "/v1/paths".into(),
+                    headers: vec![("Authorization".into(), format!("Bearer {token}"))],
+                    body: Vec::new(),
+                })
+                .await;
+            assert!(reply.is_err());
+        }
+        assert!(wait_for_closed(&tunnel, TEST_TIMEOUT).await);
+        assert!(home.directory.verify_member_live(&member).is_ok());
+        tunnel.shutdown().await;
+        proxy.shutdown().await;
+        hub.shutdown().await;
+        home.shutdown();
+    }
 }

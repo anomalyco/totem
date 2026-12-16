@@ -1301,7 +1301,7 @@ impl TunnelCore {
 
 /// The outcome of one credential re-check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GateVerdict {
+enum DeviceAuthStatus {
     /// The Noise handshake has not completed yet, so there is nothing to judge. The session's
     /// own [`HubTunnelConfig::handshake_timeout`] owns that window.
     Pending,
@@ -1312,8 +1312,48 @@ enum GateVerdict {
     /// This is deliberately **not** a pass. The session is unauthorised; what ends it is the
     /// first-request deadline, which is never reset by a ping or a keepalive.
     NoCredential,
-    /// A credential was presented and is no longer live.
+    /// Device access or the credential was revoked.
     Dead,
+}
+
+/// A request without an Authorization header still has to pass the credential gate.
+/// Only a session awaiting its first request gets the first-request grace period.
+enum Credential<'a> {
+    AwaitingRequest,
+    Presented(Option<&'a str>),
+}
+
+impl DeviceAuthStatus {
+    fn authorize(
+        auth: &dyn DeviceAuthenticator,
+        device: &DevicePublicKey,
+        credential: Credential<'_>,
+    ) -> Self {
+        if !auth.is_device_enrolled(device) || !auth.remote_allowed(device) {
+            return Self::Dead;
+        }
+        match credential {
+            Credential::AwaitingRequest => Self::NoCredential,
+            Credential::Presented(bearer) => match auth.check_credential(device, bearer) {
+                Ok(()) => Self::Live,
+                Err(_) => Self::Dead,
+            },
+        }
+    }
+
+    fn session(auth: &dyn DeviceAuthenticator, session: &SessionAuth) -> Self {
+        let Some(device) = session.device() else {
+            return Self::Pending;
+        };
+        let seen = session.credential_seen.load(Ordering::SeqCst);
+        let bearer = session.bearer();
+        let credential = if seen {
+            Credential::Presented(bearer.as_deref())
+        } else {
+            Credential::AwaitingRequest
+        };
+        Self::authorize(auth, &device, credential)
+    }
 }
 
 /// Re-checks one session's credential on a schedule of its own.
@@ -1350,25 +1390,11 @@ async fn run_gate_watcher(
             }
             _ = ticker.tick() => {}
         }
-        let verdict = match (auth.device(), auth.bearer()) {
-            (None, _) => GateVerdict::Pending,
-            (Some(_), None) => GateVerdict::NoCredential,
-            (Some(device), Some(bearer)) => {
-                if core
-                    .authenticator
-                    .check_credential(&device, Some(bearer.as_str()))
-                    .is_ok()
-                {
-                    GateVerdict::Live
-                } else {
-                    GateVerdict::Dead
-                }
-            }
-        };
+        let verdict = DeviceAuthStatus::session(core.authenticator.as_ref(), &auth);
         let kill = match verdict {
-            GateVerdict::Pending | GateVerdict::Live => false,
-            GateVerdict::NoCredential => auth.first_request_overdue(),
-            GateVerdict::Dead => true,
+            DeviceAuthStatus::Pending | DeviceAuthStatus::Live => false,
+            DeviceAuthStatus::NoCredential => auth.first_request_overdue(),
+            DeviceAuthStatus::Dead => true,
         };
         if !kill {
             continue;
@@ -2076,10 +2102,8 @@ impl ClientSession {
                 notice = self.gate_notice.recv(), if gate_open => {
                     match notice {
                         Some(()) => {
-                            if self.recheck_gate(streams, &device) == GateVerdict::Dead {
-                                abort_streams(streams);
-                                let _ = self.send_message(transport, &goodbye(REASON_CREDENTIAL_DEAD)).await;
-                                self.evict(REASON_CREDENTIAL_DEAD).await;
+                            if self.recheck_gate(streams, &device) == DeviceAuthStatus::Dead {
+                                self.end_on_revocation(transport, streams).await;
                                 break;
                             }
                         }
@@ -2088,6 +2112,10 @@ impl ClientSession {
                 }
                 frame = inbound.recv() => {
                     let Some(frame) = frame else { break };
+                    if DeviceAuthStatus::session(self.core.authenticator.as_ref(), &self.auth) == DeviceAuthStatus::Dead {
+                        self.end_on_revocation(transport, streams).await;
+                        break;
+                    }
                     if matches!(
                         self.on_client_frame(transport, &device, &frame, streams, &stream_tx).await,
                         Flow::End
@@ -2097,6 +2125,16 @@ impl ClientSession {
                 }
                 message = stream_rx.recv() => {
                     let Some(message) = message else { break };
+                    if let Some(open) = message.stream_id().and_then(|id| streams.get(&id)) {
+                        if DeviceAuthStatus::authorize(
+                            self.core.authenticator.as_ref(),
+                            &device,
+                            Credential::Presented(open.bearer.as_deref()),
+                        ) != DeviceAuthStatus::Live {
+                            self.end_on_revocation(transport, streams).await;
+                            break;
+                        }
+                    }
                     if matches!(
                         message,
                         TunnelMessage::HttpResponseEnd { .. } | TunnelMessage::StreamReset { .. }
@@ -2114,13 +2152,11 @@ impl ClientSession {
                         // `Pending` and `NoCredential` are not passes, but the handshake
                         // deadline and the first-request deadline above are what end such a
                         // session, and neither is reset by anything.
-                        GateVerdict::Pending
-                        | GateVerdict::Live
-                        | GateVerdict::NoCredential => {}
-                        GateVerdict::Dead => {
-                            abort_streams(streams);
-                            let _ = self.send_message(transport, &goodbye(REASON_CREDENTIAL_DEAD)).await;
-                            self.evict(REASON_CREDENTIAL_DEAD).await;
+                        DeviceAuthStatus::Pending
+                        | DeviceAuthStatus::Live
+                        | DeviceAuthStatus::NoCredential => {}
+                        DeviceAuthStatus::Dead => {
+                            self.end_on_revocation(transport, streams).await;
                             break;
                         }
                     }
@@ -2128,6 +2164,18 @@ impl ClientSession {
             }
         }
         abort_streams(streams);
+    }
+
+    async fn end_on_revocation(
+        &self,
+        transport: &mut NoiseTransport,
+        streams: &mut HashMap<u32, OpenStream>,
+    ) {
+        abort_streams(streams);
+        let _ = self
+            .send_message(transport, &goodbye(REASON_CREDENTIAL_DEAD))
+            .await;
+        self.evict(REASON_CREDENTIAL_DEAD).await;
     }
 
     /// Ends the session because the client overflowed its inbound queue.
@@ -2146,39 +2194,25 @@ impl ClientSession {
 
     /// Re-checks the credential of every open stream and of the session's last request.
     ///
-    /// A session that has presented **no** credential returns [`GateVerdict::NoCredential`],
-    /// never [`GateVerdict::Live`]: there is nothing to authorise, so nothing is passed.
+    /// A session that has presented **no** credential returns [`DeviceAuthStatus::NoCredential`],
+    /// never [`DeviceAuthStatus::Live`]: there is nothing to authorise, so nothing is passed.
     fn recheck_gate(
         &self,
         streams: &HashMap<u32, OpenStream>,
         device: &DevicePublicKey,
-    ) -> GateVerdict {
+    ) -> DeviceAuthStatus {
+        let auth = self.core.authenticator.as_ref();
         for open in streams.values() {
-            if self
-                .core
-                .authenticator
-                .check_credential(device, open.bearer.as_deref())
-                .is_err()
+            if DeviceAuthStatus::authorize(
+                auth,
+                device,
+                Credential::Presented(open.bearer.as_deref()),
+            ) != DeviceAuthStatus::Live
             {
-                return GateVerdict::Dead;
+                return DeviceAuthStatus::Dead;
             }
         }
-        let last_bearer = self.auth.bearer();
-        match last_bearer {
-            Some(bearer) => {
-                if self
-                    .core
-                    .authenticator
-                    .check_credential(device, Some(bearer.as_str()))
-                    .is_ok()
-                {
-                    GateVerdict::Live
-                } else {
-                    GateVerdict::Dead
-                }
-            }
-            None => GateVerdict::NoCredential,
-        }
+        DeviceAuthStatus::session(auth, &self.auth)
     }
 
     /// Seals and queues one outbound message.
@@ -2325,17 +2359,13 @@ impl ClientSession {
                 // The credential is checked on every request, not only at handshake time, so a
                 // session that was live when it started cannot outlive a revocation.
                 let bearer = head.header("authorization").map(str::to_owned);
-                if self
-                    .core
-                    .authenticator
-                    .check_credential(device, bearer.as_deref())
-                    .is_err()
+                if DeviceAuthStatus::authorize(
+                    self.core.authenticator.as_ref(),
+                    device,
+                    Credential::Presented(bearer.as_deref()),
+                ) != DeviceAuthStatus::Live
                 {
-                    abort_streams(streams);
-                    let _ = self
-                        .send_message(transport, &goodbye(REASON_CREDENTIAL_DEAD))
-                        .await;
-                    self.evict(REASON_CREDENTIAL_DEAD).await;
+                    self.end_on_revocation(transport, streams).await;
                     return Flow::End;
                 }
                 // Published for the gate watcher as well, and this is the only thing that
