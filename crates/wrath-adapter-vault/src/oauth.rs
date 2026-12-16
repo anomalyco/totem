@@ -513,13 +513,26 @@ fn is_allowed_token_url(token_url: &str) -> bool {
 /// is kept with the store they all hold, not inside any one of them.
 #[derive(Default)]
 pub(crate) struct GrantGuards {
-    // LOCK-JUSTIFICATION: `VaultBackend` is a synchronous trait locking one record a call; a grant is two records read and written as one.
-    records: parking_lot::Mutex<()>,
+    // LOCK-JUSTIFICATION: synchronous single-record backends need ordering across the two records in a grant.
+    records: Option<parking_lot::Mutex<()>>,
     // LOCK-JUSTIFICATION: brokers meet only at the synchronous `VaultStore`; this map hands each the same turn for a grant's refresh.
     refreshing: parking_lot::Mutex<HashMap<SecretKey, Arc<Mutex<()>>>>,
 }
 
 impl GrantGuards {
+    pub(crate) fn single_record_backend() -> Self {
+        Self {
+            records: Some(Default::default()),
+            ..Self::default()
+        }
+    }
+
+    // File backends commit both records under the OS lock, including a comparison
+    // with the bundle read before the edit. No process-local guard spans disk I/O.
+    pub(crate) fn lock_records(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        self.records.as_ref().map(|records| records.lock())
+    }
+
     /// The turn every broker waits on to refresh `key`. It outlives a removal, so a refresh
     /// still in flight keeps the next sign-in under that name from offering beside it.
     fn refresh_turn(&self, key: &SecretKey) -> Arc<Mutex<()>> {
@@ -545,43 +558,45 @@ impl OAuthBroker {
         Self::new(store, Arc::new(DisabledOAuthRefresher))
     }
 
-    fn bundle_secret_name(secret_name: &str) -> String {
+    pub(crate) fn bundle_secret_name(secret_name: &str) -> String {
         format!("{INTERNAL_OAUTH_BUNDLE_PREFIX}{secret_name}")
     }
 
     /// Writes both records of a grant: the access token an adapter may name, and the bundle.
-    /// The caller holds the store's record guard.
+    /// The caller orders single-record backends and supplies the prior value for file edits.
     fn seal(
         &self,
         adapter_id: &PrincipalId,
         secret_name: &str,
         credential: &OAuthCredential,
+        previous: Option<&SecretValue>,
     ) -> Result<(), VaultError> {
         let kind = SecretKind::OAuthToken {
             token_url: credential.token_url.clone(),
             scopes: credential.scopes.clone(),
         };
-        self.store.put(SecretEntry::new(
+        let access = SecretEntry::new(
             adapter_id.clone(),
             secret_name,
             credential.allowed_hosts.clone(),
             kind.clone(),
             credential.access_token.clone(),
             credential.expires_at,
-        ))?;
+        );
         let bundle = PersistedOAuthBundle::from_credential(credential);
         let serialized =
             Zeroizing::new(serde_json::to_vec(&bundle).map_err(|e| {
                 VaultError::Crypto(format!("failed serializing oauth bundle: {e}"))
             })?);
-        self.store.put(SecretEntry::new(
+        let bundle = SecretEntry::new(
             adapter_id.clone(),
             Self::bundle_secret_name(secret_name),
             credential.allowed_hosts.clone(),
             kind,
             SecretValue::new(serialized.as_slice().to_vec()),
             credential.expires_at,
-        ))
+        );
+        self.store.put_oauth(access, bundle, previous)
     }
 
     /// The grant sealed under `(adapter_id, secret_name)` as it stands, rotations included.
@@ -599,7 +614,7 @@ impl OAuthBroker {
         &self,
         adapter_id: &PrincipalId,
         secret_name: &str,
-    ) -> Result<Option<(OAuthCredential, DateTime<Utc>)>, VaultError> {
+    ) -> Result<Option<(OAuthCredential, SecretEntry)>, VaultError> {
         let Some(entry) = self
             .store
             .get(adapter_id, &Self::bundle_secret_name(secret_name))?
@@ -608,7 +623,7 @@ impl OAuthBroker {
         };
         let bundle: PersistedOAuthBundle = serde_json::from_slice(entry.value.as_bytes())
             .map_err(|_| VaultError::Crypto("corrupt persisted oauth bundle".into()))?;
-        Ok(Some((bundle.into_credential()?, entry.metadata.updated_at)))
+        Ok(Some((bundle.into_credential()?, entry)))
     }
 
     /// Registers an OAuth credential scoped to `(adapter_id, secret_name)` and seals
@@ -619,8 +634,8 @@ impl OAuthBroker {
         secret_name: impl Into<String>,
         credential: OAuthCredential,
     ) -> Result<(), VaultError> {
-        let _records = self.store.grants.records.lock();
-        self.seal(&adapter_id, &secret_name.into(), &credential)
+        let _records = self.store.grants.lock_records();
+        self.seal(&adapter_id, &secret_name.into(), &credential, None)
     }
 
     /// Stores an OAuth credential under `(adapter_id, secret_name)`.
@@ -647,10 +662,17 @@ impl OAuthBroker {
         secret_name: &str,
         edit: impl FnOnce(Option<OAuthCredential>) -> Result<OAuthCredential, E>,
     ) -> Result<Result<(), E>, VaultError> {
-        let _records = self.store.grants.records.lock();
-        let sealed = self.load_persisted_bundle(adapter_id, secret_name)?;
+        let _records = self.store.grants.lock_records();
+        let (sealed, previous) = self.read_bundle(adapter_id, secret_name)?.unzip();
         match edit(sealed) {
-            Ok(credential) => self.seal(adapter_id, secret_name, &credential).map(Ok),
+            Ok(credential) => self
+                .seal(
+                    adapter_id,
+                    secret_name,
+                    &credential,
+                    previous.as_ref().map(|entry| &entry.value),
+                )
+                .map(Ok),
             Err(refused) => Ok(Err(refused)),
         }
     }
@@ -677,12 +699,7 @@ impl OAuthBroker {
     /// A refresh of it still in flight, on this broker or another, finds it gone when the
     /// provider answers and seals nothing.
     pub fn revoke(&self, adapter_id: &PrincipalId, secret_name: &str) -> Result<bool, VaultError> {
-        let _records = self.store.grants.records.lock();
-        let removed_bundle = self
-            .store
-            .delete(adapter_id, &Self::bundle_secret_name(secret_name))?;
-        let removed_store = self.store.delete(adapter_id, secret_name)?;
-        Ok(removed_bundle || removed_store)
+        self.store.delete(adapter_id, secret_name)
     }
 
     /// Returns a fresh access token entry for `(adapter_id, secret_name)` if registered as OAuth.
@@ -703,7 +720,7 @@ impl OAuthBroker {
             return Ok(None);
         };
 
-        if is_expiring(&sealed, issued) {
+        if is_expiring(&sealed, issued.metadata.updated_at) {
             let broker = Arc::clone(self);
             let (adapter, name) = (adapter_id.clone(), secret_name.to_string());
             let registered = tokio::spawn(async move {
@@ -753,7 +770,7 @@ impl OAuthBroker {
         let Some((offered, issued)) = self.read_bundle(adapter_id, secret_name)? else {
             return Ok(false);
         };
-        if !is_expiring(&offered, issued) {
+        if !is_expiring(&offered, issued.metadata.updated_at) {
             return Ok(true);
         }
         if offered.refresh_token.is_none() && offered.pkce_bootstrap.is_none() {
@@ -768,8 +785,8 @@ impl OAuthBroker {
             .await
             .map_err(|e| failed(e.to_string()))?;
 
-        let _records = self.store.grants.records.lock();
-        let Some(mut sealed) = self.load_persisted_bundle(adapter_id, secret_name)? else {
+        let _records = self.store.grants.lock_records();
+        let Some((mut sealed, previous)) = self.read_bundle(adapter_id, secret_name)? else {
             return Ok(false);
         };
         if sealed.offered() != offered.offered() {
@@ -782,7 +799,7 @@ impl OAuthBroker {
             sealed.refresh_token = refreshed.refresh_token;
         }
         sealed.expires_at = refreshed.expires_at;
-        self.seal(adapter_id, secret_name, &sealed)?;
+        self.seal(adapter_id, secret_name, &sealed, Some(&previous.value))?;
         // Even a zero-lifetime response may have rotated the grant. Keep the new grant,
         // but never hand out an already expired access token.
         if sealed.expires_at.is_some_and(|expiry| expiry <= Utc::now()) {
@@ -1043,6 +1060,24 @@ mod tests {
             "grant-1"
         );
         assert_eq!(sealed.access_token.as_str().unwrap(), "access-1");
+    }
+
+    #[tokio::test]
+    async fn deleting_the_public_name_during_refresh_removes_both_records() {
+        let held = slow_rotation().await;
+        let (store, principal, rotation, broker) = &held;
+        let caller = held_refresh(&held).await;
+        assert!(store.delete(principal, "access").unwrap());
+        rotation.release.notify_one();
+        assert!(caller.await.unwrap().unwrap().is_none());
+        assert!(sealed(store, principal).is_none());
+        assert!(store.get(principal, "access").unwrap().is_none());
+        assert!(broker
+            .resolve_if_oauth(principal, "access")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(offers(rotation), 1);
     }
 
     #[tokio::test]

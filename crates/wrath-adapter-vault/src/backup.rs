@@ -50,6 +50,16 @@ pub enum BackupScope {
     Adapter { adapter_id: PrincipalId },
 }
 
+impl BackupScope {
+    pub(crate) fn includes(&self, meta: &SecretMetadata) -> bool {
+        match self {
+            Self::All => true,
+            Self::Adapter { adapter_id } => adapter_id == &meta.adapter_id,
+            Self::RadioKeysOnly => meta.kind.requires_persistence(),
+        }
+    }
+}
+
 /// Argon2id parameters stored in the backup envelope header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupKdfParams {
@@ -181,23 +191,12 @@ pub fn export_backup(
     }
     kdf_params.validate()?;
 
-    let filter_adapter = match &scope {
-        BackupScope::Adapter { adapter_id } => Some(adapter_id),
-        BackupScope::All | BackupScope::RadioKeysOnly => None,
-    };
-
-    let metadatas = store.list_metadata(filter_adapter)?;
     let mut records = Vec::new();
-    for meta in metadatas {
-        if matches!(scope, BackupScope::RadioKeysOnly) && !meta.kind.requires_persistence() {
-            continue;
-        }
-        if let Some(entry) = store.get(&meta.adapter_id, &meta.secret_name)? {
-            records.push(BackupRecordPlaintext {
-                metadata: entry.metadata,
-                value_b64: BASE64.encode(entry.value.as_bytes()),
-            });
-        }
+    for entry in store.backup_entries(&scope)? {
+        records.push(BackupRecordPlaintext {
+            metadata: entry.metadata,
+            value_b64: BASE64.encode(entry.value.as_bytes()),
+        });
     }
 
     let plaintext = Zeroizing::new(

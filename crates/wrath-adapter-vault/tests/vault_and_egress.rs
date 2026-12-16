@@ -318,6 +318,48 @@ async fn oauth_broker_persists_sealed_bundle_across_restarts_and_serializes_refr
         let meta = store.list_metadata(Some(&adapter_id)).unwrap();
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].secret_name, "oauth_main");
+
+        for (scope, count) in [
+            (BackupScope::All, 2),
+            (
+                BackupScope::Adapter {
+                    adapter_id: adapter_id.clone(),
+                },
+                2,
+            ),
+            (
+                BackupScope::Adapter {
+                    adapter_id: PrincipalId::new("/adapters/other").unwrap(),
+                },
+                0,
+            ),
+            (BackupScope::RadioKeysOnly, 0),
+        ] {
+            let backup = store
+                .export_encrypted_backup_with_params(master, scope, fast_argon2_params())
+                .unwrap();
+            assert_eq!(backup.record_count, count);
+            let restored = Arc::new(VaultStore::in_memory());
+            restored.import_encrypted_backup(&backup, master).unwrap();
+            assert_eq!(restored.list_metadata(None).unwrap().len(), count / 2);
+            let restored_oauth = OAuthBroker::disabled(restored);
+            let bundle = restored_oauth
+                .load_persisted_bundle(&adapter_id, "oauth_main")
+                .unwrap();
+            if count == 0 {
+                assert!(bundle.is_none());
+            } else {
+                let bundle = bundle.unwrap();
+                assert_eq!(
+                    bundle.refresh_token.as_ref().unwrap().as_str().unwrap(),
+                    "refresh_v1"
+                );
+                assert_eq!(
+                    bundle.client_secret.as_ref().unwrap().as_str().unwrap(),
+                    "client-secret"
+                );
+            }
+        }
     }
 
     // 2. Reopen vault from disk with a brand-new OAuthBroker (simulating restart) and fire 8 concurrent resolves.
@@ -349,6 +391,24 @@ async fn oauth_broker_persists_sealed_bundle_across_restarts_and_serializes_refr
             assert_eq!(entry.value.as_str().unwrap(), "access_rotated_1");
         }
         assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+
+        let other = VaultStore::encrypted_file(&vault_path, master).unwrap();
+        // A separate writer deletes the grant between reading it for an edit
+        // and committing that edit. The stale edit must not restore it.
+        let result = reopened_oauth.edit(&adapter_id, "oauth_main", |existing| {
+            assert!(other.delete(&adapter_id, "oauth_main").unwrap());
+            Ok::<_, ()>(existing.unwrap())
+        });
+        assert!(result.is_err());
+        assert!(!other.delete(&adapter_id, "oauth_main").unwrap());
+        assert!(reopened_oauth
+            .load_persisted_bundle(&adapter_id, "oauth_main")
+            .unwrap()
+            .is_none());
+        assert!(reopened_store
+            .get(&adapter_id, "oauth_main")
+            .unwrap()
+            .is_none());
     }
 
     let _ = std::fs::remove_dir_all(&dir);

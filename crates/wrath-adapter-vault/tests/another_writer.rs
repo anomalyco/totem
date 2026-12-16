@@ -72,3 +72,35 @@ fn a_secret_saved_by_another_process_is_seen_and_kept() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn independent_writers_serialize_creation_puts_and_deletes() {
+    let dir = std::env::temp_dir().join(format!("vault-writers-{}", uuid::Uuid::now_v7()));
+    let path = dir.join("vault.bin");
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for i in 0..4 {
+            let start = &start;
+            let path = &path;
+            scope.spawn(move || {
+                start.wait();
+                let store =
+                    VaultStore::encrypted_file_with_params(path, KEY, fast_params()).unwrap();
+                let temporary = format!("temporary-{i}");
+                store.put(entry(&temporary, "old")).unwrap();
+                for j in 0..4 {
+                    store.put(entry(&format!("keep-{i}-{j}"), "new")).unwrap();
+                }
+                assert!(store
+                    .delete(&PrincipalId::new("/adapters/hue").unwrap(), &temporary)
+                    .unwrap());
+            });
+        }
+    });
+    let store = VaultStore::encrypted_file(&path, KEY).unwrap();
+    assert!(path.with_added_extension("lock").is_file());
+    let kept = names(&store);
+    assert_eq!(kept.len(), 16);
+    assert!(kept.iter().all(|name| name.starts_with("keep-")));
+    std::fs::remove_dir_all(dir).unwrap();
+}

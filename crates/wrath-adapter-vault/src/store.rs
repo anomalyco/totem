@@ -19,7 +19,7 @@ use wrath_core::PrincipalId;
 use zeroize::Zeroizing;
 
 use crate::audit::{VaultAuditEvent, VaultAuditSink};
-use crate::backup::{derive_argon2id_key, BackupKdfParams, BACKUP_KDF_ARGON2ID};
+use crate::backup::{derive_argon2id_key, BackupKdfParams, BackupScope, BACKUP_KDF_ARGON2ID};
 use crate::error::VaultError;
 use crate::secret::{
     SecretEntry, SecretKey, SecretMetadata, SecretValue, INTERNAL_OAUTH_BUNDLE_PREFIX,
@@ -33,6 +33,38 @@ pub trait VaultBackend: Send + Sync {
     /// Seals (inserts or replaces) a secret scoped to `(adapter_id, secret_name)`.
     fn put(&self, entry: SecretEntry) -> Result<(), VaultError>;
 
+    /// Commit both halves of a grant. File stores must compare the previous bundle
+    /// under the same writer lock as the commit so a concurrent deletion wins.
+    fn put_oauth(
+        &self,
+        access: SecretEntry,
+        bundle: SecretEntry,
+        _previous: Option<&SecretValue>,
+    ) -> Result<(), VaultError> {
+        self.put(access)?;
+        self.put(bundle)
+    }
+
+    /// Remove refresh authority first, including any orphan from an older vault.
+    fn delete_credential(&self, key: &SecretKey) -> Result<bool, VaultError> {
+        let bundle = bundle_key(key);
+        let removed = self.delete(&bundle)?;
+        Ok(self.delete(key)? || removed)
+    }
+
+    /// Include internal records in an encrypted backup. Snapshot backends override this
+    /// to read every included record from the same generation.
+    fn backup_entries(&self, scope: &BackupScope) -> Result<Vec<SecretEntry>, VaultError> {
+        self.list_metadata(None)?
+            .into_iter()
+            .filter(|meta| scope.includes(meta))
+            .map(|meta| {
+                self.get(&SecretKey::new(meta.adapter_id, meta.secret_name))?
+                    .ok_or_else(|| VaultError::StorageIo("vault changed during backup".into()))
+            })
+            .collect()
+    }
+
     /// Unseals a secret scoped to `(adapter_id, secret_name)`.
     fn get(&self, key: &SecretKey) -> Result<Option<SecretEntry>, VaultError>;
 
@@ -42,6 +74,13 @@ pub trait VaultBackend: Send + Sync {
     /// Lists observable metadata only (never secret material) for `adapter_id`,
     /// or all adapters when `adapter_id` is `None`.
     fn list_metadata(&self, adapter_id: Option<&PrincipalId>) -> Result<Vec<SecretMetadata>, VaultError>;
+}
+
+fn bundle_key(key: &SecretKey) -> SecretKey {
+    SecretKey::new(
+        key.adapter_id.clone(),
+        crate::oauth::OAuthBroker::bundle_secret_name(&key.secret_name),
+    )
 }
 
 /// High-level vault store wrapping any [`VaultBackend`] with optional metadata-only audit emission.
@@ -58,7 +97,7 @@ impl VaultStore {
         Self {
             backend: Box::new(InMemoryVault::new()),
             audit_sink: RwLock::new(None),
-            grants: Default::default(),
+            grants: crate::oauth::GrantGuards::single_record_backend(),
         }
     }
 
@@ -97,7 +136,7 @@ impl VaultStore {
         Self {
             backend,
             audit_sink: RwLock::new(None),
-            grants: Default::default(),
+            grants: crate::oauth::GrantGuards::single_record_backend(),
         }
     }
 
@@ -125,18 +164,31 @@ impl VaultStore {
     }
 
     pub fn put(&self, entry: SecretEntry) -> Result<(), VaultError> {
-        let is_internal = entry
-            .metadata
-            .secret_name
-            .starts_with(INTERNAL_OAUTH_BUNDLE_PREFIX);
         let meta = entry.metadata.clone();
         self.backend.put(entry)?;
+        self.audit_stored(&meta);
+        Ok(())
+    }
+
+    pub(crate) fn put_oauth(
+        &self,
+        access: SecretEntry,
+        bundle: SecretEntry,
+        previous: Option<&SecretValue>,
+    ) -> Result<(), VaultError> {
+        let meta = access.metadata.clone();
+        self.backend.put_oauth(access, bundle, previous)?;
+        self.audit_stored(&meta);
+        Ok(())
+    }
+
+    fn audit_stored(&self, meta: &SecretMetadata) {
+        let is_internal = meta.secret_name.starts_with(INTERNAL_OAUTH_BUNDLE_PREFIX);
         if !is_internal {
             if let Some(sink) = self.audit_sink.read().as_ref() {
-                sink.emit_audit(VaultAuditEvent::secret_stored(&meta));
+                sink.emit_audit(VaultAuditEvent::secret_stored(meta));
             }
         }
-        Ok(())
     }
 
     pub fn get(
@@ -150,13 +202,28 @@ impl VaultStore {
 
     pub fn delete(&self, adapter_id: &PrincipalId, secret_name: &str) -> Result<bool, VaultError> {
         let key = SecretKey::new(adapter_id.clone(), secret_name);
-        let removed = self.backend.delete(&key)?;
-        if removed && !secret_name.starts_with(INTERNAL_OAUTH_BUNDLE_PREFIX) {
+        if secret_name.starts_with(INTERNAL_OAUTH_BUNDLE_PREFIX) {
+            return self.backend.delete(&key);
+        }
+        let removed = {
+            let _records = self.grants.lock_records();
+            self.backend.delete_credential(&key)?
+        };
+        if removed {
             if let Some(sink) = self.audit_sink.read().as_ref() {
                 sink.emit_audit(VaultAuditEvent::secret_revoked(adapter_id, secret_name));
             }
         }
         Ok(removed)
+    }
+
+    /// Only encrypted backups may enumerate the internal half of OAuth grants.
+    pub(crate) fn backup_entries(
+        &self,
+        scope: &BackupScope,
+    ) -> Result<Vec<SecretEntry>, VaultError> {
+        let _records = self.grants.lock_records();
+        self.backend.backup_entries(scope)
     }
 
     pub fn list_metadata(
@@ -289,11 +356,33 @@ const KEY_CHECK_TEXT: &[u8] = b"wrath vault key check v1";
 pub struct EncryptedFileVault {
     path: PathBuf,
     derived_key: Zeroizing<[u8; 32]>,
-    state: RwLock<VaultFileDisk>,
-    /// The file's bytes as this vault last read or wrote them. Another process (`wrathd vault
-    /// seal-secret` while the hub runs) may change the file; when it no longer reads like this,
-    /// the records are read again before anything is read or written ([`Self::refresh`]).
-    on_disk: parking_lot::Mutex<Vec<u8>>,
+    salt_b64: String,
+    kdf_params: BackupKdfParams,
+}
+
+/// Lock the stable sibling, since committing a snapshot replaces the vault inode.
+/// Each transaction opens a separate handle. Closing it releases the OS lock.
+struct VaultWriter {
+    _file: fs::File,
+}
+
+impl VaultWriter {
+    fn acquire(path: &FsPath) -> Result<Self, VaultError> {
+        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| VaultError::StorageIo(format!("failed creating vault dir: {e}")))?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.with_added_extension("lock"))
+            .map_err(|e| VaultError::StorageIo(format!("failed opening vault lock: {e}")))?;
+        file.lock()
+            .map_err(|e| VaultError::StorageIo(format!("failed locking vault: {e}")))?;
+        Ok(Self { _file: file })
+    }
 }
 
 impl EncryptedFileVault {
@@ -321,14 +410,12 @@ impl EncryptedFileVault {
             ));
         }
 
-        let existed = path.exists();
-        let mut read_bytes: Vec<u8> = Vec::new();
-        let (disk, salt, effective_params) = if existed {
-            let raw = fs::read_to_string(&path)
-                .map_err(|e| VaultError::StorageIo(format!("failed reading vault file: {e}")))?;
-            read_bytes = raw.as_bytes().to_vec();
-            let disk: VaultFileDisk = serde_json::from_str(&raw)
-                .map_err(|e| VaultError::StorageIo(format!("corrupt vault file: {e}")))?;
+        let writer = VaultWriter::acquire(&path)?;
+        let (mut disk, salt, effective_params) = if path
+            .try_exists()
+            .map_err(|e| VaultError::StorageIo(format!("failed locating vault file: {e}")))?
+        {
+            let disk = Self::read_disk(&path)?;
             if disk.version != VAULT_FORMAT_VERSION {
                 return Err(VaultError::StorageIo(format!(
                     "unsupported vault version {}",
@@ -369,40 +456,25 @@ impl EncryptedFileVault {
         let vault = Self {
             path,
             derived_key,
-            state: RwLock::new(disk),
-            on_disk: parking_lot::Mutex::new(read_bytes),
+            salt_b64: disk.salt_b64.clone(),
+            kdf_params: effective_params,
         };
-        // Prove the key before anything else touches the vault: a key that does not open
-        // what is already stored must never read from it or write to it.
-        let proven_by_check = {
-            let guard = vault.state.read();
-            match &guard.key_check {
-                Some(check) => {
-                    if !vault.opens_key_check(check, &salt) {
-                        return Err(vault.wrong_key());
-                    }
-                    true
+        // Creation and key-check upgrades use the same writer as ordinary mutations.
+        match &disk.key_check {
+            Some(check) if !vault.opens_key_check(check, &salt) => return Err(vault.wrong_key()),
+            Some(_) => {}
+            None => {
+                if !disk.records.is_empty()
+                    && !disk
+                        .records
+                        .values()
+                        .any(|record| vault.decrypt_record(record).is_ok())
+                {
+                    return Err(vault.wrong_key());
                 }
-                None => {
-                    if !guard.records.is_empty()
-                        && !guard
-                            .records
-                            .values()
-                            .any(|record| vault.opens_record(record))
-                    {
-                        return Err(vault.wrong_key());
-                    }
-                    false
-                }
+                disk.key_check = Some(vault.seal_key_check(&salt)?);
+                vault.persist_locked(&writer, &disk)?;
             }
-        };
-        if !proven_by_check {
-            let check = vault.seal_key_check(&salt)?;
-            let mut guard = vault.state.write();
-            guard.key_check = Some(check);
-            vault.persist_locked(&guard)?;
-        } else if !existed {
-            vault.persist_locked(&vault.state.read())?;
         }
         Ok(vault)
     }
@@ -459,8 +531,11 @@ impl EncryptedFileVault {
             .is_ok_and(|plain| plain == KEY_CHECK_TEXT)
     }
 
-    fn opens_record(&self, record: &SealedRecordDisk) -> bool {
-        self.decrypt_record(record).is_ok()
+    fn open_record(&self, record: SealedRecordDisk) -> Result<SecretEntry, VaultError> {
+        Ok(SecretEntry {
+            value: SecretValue::new(self.decrypt_record(&record)?),
+            metadata: record.metadata,
+        })
     }
 
     fn decrypt_record(&self, record: &SealedRecordDisk) -> Result<Vec<u8>, VaultError> {
@@ -492,7 +567,7 @@ impl EncryptedFileVault {
 
     /// Returns the Argon2id parameters stored in this vault's file header.
     pub fn kdf_params(&self) -> BackupKdfParams {
-        self.state.read().kdf_params
+        self.kdf_params
     }
 
     fn record_id(key: &SecretKey) -> String {
@@ -510,14 +585,11 @@ impl EncryptedFileVault {
         .unwrap_or_default()
     }
 
-    fn persist_locked(&self, disk: &VaultFileDisk) -> Result<(), VaultError> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    VaultError::StorageIo(format!("failed creating vault dir: {e}"))
-                })?;
-            }
-        }
+    fn persist_locked(
+        &self,
+        _writer: &VaultWriter,
+        disk: &VaultFileDisk,
+    ) -> Result<(), VaultError> {
         let serialized = serde_json::to_vec_pretty(disk)
             .map_err(|e| VaultError::StorageIo(format!("failed serializing vault: {e}")))?;
 
@@ -536,53 +608,48 @@ impl EncryptedFileVault {
 
         fs::rename(&tmp_path, &self.path)
             .map_err(|e| VaultError::StorageIo(format!("failed committing vault file: {e}")))?;
-        *self.on_disk.lock() = serialized;
         Ok(())
     }
 
-    /// Reads the records again when another process changed the file since this vault last
-    /// read or wrote it, so a secret saved there is seen at once and never written over.
-    ///
-    /// A file that is gone is left to the next write to make again. A file that now holds a
-    /// different vault (another salt) is refused: its records were not sealed with this key.
-    fn refresh(&self, disk: &mut VaultFileDisk) -> Result<(), VaultError> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => {
-                return Err(VaultError::StorageIo(format!(
-                    "failed reading vault file: {e}"
-                )))
-            }
-        };
-        let mut seen = self.on_disk.lock();
-        if *seen == bytes {
-            return Ok(());
-        }
-        let now: VaultFileDisk = serde_json::from_slice(&bytes)
-            .map_err(|e| VaultError::StorageIo(format!("corrupt vault file: {e}")))?;
-        if now.version != disk.version
-            || now.kdf != disk.kdf
-            || now.salt_b64 != disk.salt_b64
-            || now.kdf_params != disk.kdf_params
+    fn read_disk(path: &FsPath) -> Result<VaultFileDisk, VaultError> {
+        let bytes = fs::read(path)
+            .map_err(|e| VaultError::StorageIo(format!("failed reading vault file: {e}")))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| VaultError::StorageIo(format!("corrupt vault file: {e}")))
+    }
+
+    // Read a complete snapshot from the atomically replaced file. Never resurrect a
+    // missing file or retain uncommitted mutations after a failed write.
+    fn refresh(&self) -> Result<VaultFileDisk, VaultError> {
+        let now = Self::read_disk(&self.path)?;
+        if now.version != VAULT_FORMAT_VERSION
+            || now.kdf != BACKUP_KDF_ARGON2ID
+            || now.salt_b64 != self.salt_b64
+            || now.kdf_params != self.kdf_params
         {
             return Err(VaultError::StorageIo(format!(
                 "the vault file {} was replaced by another vault while it was open",
                 self.path.display()
             )));
         }
-        disk.key_check = now.key_check;
-        disk.records = now.records;
-        *seen = bytes;
-        Ok(())
+        Ok(now)
     }
-}
 
-impl VaultBackend for EncryptedFileVault {
-    fn put(&self, entry: SecretEntry) -> Result<(), VaultError> {
-        let cipher = ChaCha20Poly1305::new_from_slice(self.derived_key.as_slice())
-            .map_err(|e| VaultError::Crypto(format!("cipher init failed: {e}")))?;
+    fn mutate(
+        &self,
+        change: impl FnOnce(&mut VaultFileDisk) -> Result<bool, VaultError>,
+    ) -> Result<bool, VaultError> {
+        let writer = VaultWriter::acquire(&self.path)?;
+        let mut disk = self.refresh()?;
+        let changed = change(&mut disk)?;
+        if changed {
+            self.persist_locked(&writer, &disk)?;
+        }
+        Ok(changed)
+    }
 
+    fn seal_record(&self, disk: &mut VaultFileDisk, entry: SecretEntry) -> Result<(), VaultError> {
+        let cipher = self.cipher()?;
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
@@ -608,48 +675,84 @@ impl VaultBackend for EncryptedFileVault {
             ciphertext_b64: BASE64.encode(ciphertext),
         };
 
-        let mut guard = self.state.write();
-        self.refresh(&mut guard)?;
-        guard.records.insert(Self::record_id(&key), record);
-        self.persist_locked(&guard)?;
+        disk.records.insert(Self::record_id(&key), record);
+        Ok(())
+    }
+}
+
+impl VaultBackend for EncryptedFileVault {
+    fn backup_entries(&self, scope: &BackupScope) -> Result<Vec<SecretEntry>, VaultError> {
+        self.refresh()?
+            .records
+            .into_values()
+            .filter(|record| scope.includes(&record.metadata))
+            .map(|record| self.open_record(record))
+            .collect()
+    }
+
+    fn put(&self, entry: SecretEntry) -> Result<(), VaultError> {
+        self.mutate(|disk| {
+            self.seal_record(disk, entry)?;
+            Ok(true)
+        })?;
+        Ok(())
+    }
+
+    fn put_oauth(
+        &self,
+        access: SecretEntry,
+        bundle: SecretEntry,
+        previous: Option<&SecretValue>,
+    ) -> Result<(), VaultError> {
+        self.mutate(|disk| {
+            if let Some(previous) = previous {
+                let key = SecretKey::new(
+                    bundle.metadata.adapter_id.clone(),
+                    &bundle.metadata.secret_name,
+                );
+                let current = disk
+                    .records
+                    .get(&Self::record_id(&key))
+                    .map(|record| self.decrypt_record(record).map(SecretValue::new))
+                    .transpose()?;
+                if current.as_ref().map(SecretValue::as_bytes) != Some(previous.as_bytes()) {
+                    return Err(VaultError::OAuthRefreshFailed {
+                        secret_name: access.metadata.secret_name,
+                        reason: "the sign-in was removed or replaced".into(),
+                    });
+                }
+            }
+            self.seal_record(disk, access)?;
+            self.seal_record(disk, bundle)?;
+            Ok(true)
+        })?;
         Ok(())
     }
 
     fn get(&self, key: &SecretKey) -> Result<Option<SecretEntry>, VaultError> {
-        let record = {
-            let mut guard = self.state.write();
-            self.refresh(&mut guard)?;
-            match guard.records.get(&Self::record_id(key)) {
-                Some(r) => r.clone(),
-                None => return Ok(None),
-            }
+        let Some(record) = self.refresh()?.records.remove(&Self::record_id(key)) else {
+            return Ok(None);
         };
-
-        let plaintext = self.decrypt_record(&record)?;
-
-        Ok(Some(SecretEntry {
-            metadata: record.metadata,
-            value: SecretValue::new(plaintext),
-        }))
+        self.open_record(record).map(Some)
     }
 
     fn delete(&self, key: &SecretKey) -> Result<bool, VaultError> {
-        let mut guard = self.state.write();
-        self.refresh(&mut guard)?;
-        let removed = guard.records.remove(&Self::record_id(key)).is_some();
-        if removed {
-            self.persist_locked(&guard)?;
-        }
-        Ok(removed)
+        self.mutate(|disk| Ok(disk.records.remove(&Self::record_id(key)).is_some()))
+    }
+
+    fn delete_credential(&self, key: &SecretKey) -> Result<bool, VaultError> {
+        self.mutate(|disk| {
+            let bundle = disk.records.remove(&Self::record_id(&bundle_key(key)));
+            Ok(disk.records.remove(&Self::record_id(key)).is_some() || bundle.is_some())
+        })
     }
 
     fn list_metadata(
         &self,
         adapter_id: Option<&PrincipalId>,
     ) -> Result<Vec<SecretMetadata>, VaultError> {
-        let mut guard = self.state.write();
-        self.refresh(&mut guard)?;
-        Ok(guard
+        Ok(self
+            .refresh()?
             .records
             .values()
             .filter(|r| adapter_id.is_none_or(|id| &r.metadata.adapter_id == id))
