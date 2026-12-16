@@ -686,7 +686,7 @@ mod tests {
                 errors: vec![ClipError { description: "device has communication issues".into() }],
                 data: vec![],
             };
-            let error = target.check_update(response).unwrap_err();
+            let error = target.check_update(response, crate::pure_codec::UpdateIntent::Other).unwrap_err();
             assert_eq!(error.error_code(), "hue_unreachable");
             assert_eq!(error.to_string(), format!(
                 "{subject} is not answering the Hue bridge. Check that its wall switch is on."

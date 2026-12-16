@@ -28,7 +28,7 @@ use crate::path_store::PathStore;
 use crate::payloads::{self, ColorRequest};
 use crate::pure_codec;
 use crate::pure_codec::{
-    HueEffect, HueFact, HueInput, HueReducer, HueResourceType, HueSchema, PathAllocations,
+    HueEffect, HueFact, HueInput, HueReducer, HueResourceType, HueSchema, PathAllocations, UpdateIntent,
 };
 use crate::transport::{parse_bridge_transport, BridgeTransport};
 
@@ -596,6 +596,7 @@ impl HueShell {
         resource: HueResourceType,
         id: &str,
         update: &impl serde::Serialize,
+        intent: UpdateIntent,
     ) -> SdkResult<()> {
         let url = format!(
             "{}/clip/v2/resource/{}/{id}",
@@ -603,7 +604,7 @@ impl HueShell {
             resource.as_path_segment()
         );
         let resp: ClipResponse<ClipResourceRef> = self.http.put_json(&url, update).await?;
-        resource.check_update(resp)
+        resource.check_update(resp, intent)
     }
 }
 
@@ -615,22 +616,23 @@ async fn handle_request(
     input: HueInput,
 ) -> SdkResult<HandlerResponse> {
     let inbox = shell.session.borrow().inbox.clone().ok_or_else(disconnected)?;
+    let intent = input.update_intent();
     for effect in submit(&inbox, input).await? {
         let result = match effect {
             HueEffect::PutClip {
                 resource_type,
                 resource_id,
                 update,
-            } => shell.put(resource_type, &resource_id, &update).await,
+            } => shell.put(resource_type, &resource_id, &update, intent).await,
             HueEffect::PutDeviceIdentify {
                 resource_id,
                 update,
                 fallback_light,
-            } => match shell.put(HueResourceType::Device, &resource_id, &update).await {
+            } => match shell.put(HueResourceType::Device, &resource_id, &update, intent).await {
                 Err(err) if is_identify_bridge_rejection(&err) => match fallback_light {
                     Some(fallback) => {
                         let (light_id, light_update) = *fallback;
-                        shell.put(HueResourceType::Light, &light_id, &light_update).await
+                        shell.put(HueResourceType::Light, &light_id, &light_update, intent).await
                     }
                     None => Err(err),
                 },
@@ -639,7 +641,7 @@ async fn handle_request(
             HueEffect::PutScene {
                 resource_id,
                 update,
-            } => shell.put(HueResourceType::Scene, &resource_id, &update).await,
+            } => shell.put(HueResourceType::Scene, &resource_id, &update, intent).await,
             HueEffect::Confirmed { fact } => return confirm(&req, &fact),
             HueEffect::Rejected { code, message } => {
                 return Err(SdkError::handler(code, message))

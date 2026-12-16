@@ -1142,18 +1142,23 @@ async fn zigbee_connectivity_reaches_the_light_at_discovery_and_on_ownerless_upd
 }
 
 #[tokio::test]
-async fn communication_issues_return_only_actionable_advice() {
+async fn communication_issues_allow_acknowledged_off_but_give_advice_for_on() {
     let (base_url, bridge) = start_mock_hue_bridge().await;
     let harness = TestHarness::new();
     let hue = HueAdapter::build(HueAdapterConfig::new(base_url, TEST_APP_KEY)).unwrap();
     harness.mount_app(hue.app()).await.unwrap();
     hue.wait_discovered().await.unwrap();
     bridge.reject_device_put(LIGHT_DESK_ID, StatusCode::OK, json!({
+        "data":[{"rid": LIGHT_DESK_ID, "rtype": "light"}],
         "errors":[{"description":format!(
             "device (light) {LIGHT_DESK_ID} has communication issues, command (.on.on) may not have effect"
         )}]
     }));
-    let reply = harness.request("/hue/rooms/zone-alpha/desk-lamp", schemas::switch(), json!({"on":true}))
+    let path = "/hue/rooms/zone-alpha/desk-lamp";
+    let off = harness.request(path, schemas::switch(), json!({"on":false})).await.unwrap();
+    assert_eq!(off.schema, schemas::switch());
+    assert_eq!(off.payload, json!({"on":false}));
+    let reply = harness.request(path, schemas::switch(), json!({"on":true}))
         .await.unwrap();
     assert_eq!(reply.schema, schemas::adapter_error());
     assert_eq!(reply.payload["message"],
