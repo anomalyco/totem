@@ -638,7 +638,7 @@ impl MqttAdapter {
                     ) {
                         Ok(id) => id,
                         Err(err) => {
-                            warn!(%err, "Could not refresh MQTT schemas");
+                            warn!(%err, "Could not update readings and controls for this MQTT device");
                             return;
                         }
                     },
@@ -657,7 +657,7 @@ impl MqttAdapter {
                     ) {
                         Ok(id) => (id, desired_path.clone(), Vec::new()),
                         Err(err) => {
-                            warn!(%err, "Could not refresh retired MQTT schemas");
+                            warn!(%err, "Could not update readings and controls for the returning MQTT device");
                             return;
                         }
                     }
