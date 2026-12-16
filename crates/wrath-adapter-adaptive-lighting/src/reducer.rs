@@ -179,6 +179,7 @@ enum Ack<T> {
     },
     Awaiting {
         commanded: T,
+        settled: Option<T>,
     },
 }
 
@@ -195,7 +196,13 @@ impl<T: Copy + Into<f64>> Ack<T> {
     fn last_commanded(self) -> Option<T> {
         match self {
             Self::Idle { last_commanded, .. } => last_commanded,
-            Self::Awaiting { commanded } => Some(commanded),
+            Self::Awaiting { commanded, .. } => Some(commanded),
+        }
+    }
+
+    fn settled(self) -> Option<T> {
+        match self {
+            Self::Idle { settled, .. } | Self::Awaiting { settled, .. } => settled,
         }
     }
 
@@ -226,29 +233,34 @@ impl<T: Copy + Into<f64>> Ack<T> {
         if !force && self.last_commanded().is_some_and(close) {
             return false;
         }
-        *self = Self::Awaiting { commanded: target };
+        *self = Self::Awaiting {
+            commanded: target,
+            settled: self.settled(),
+        };
         true
     }
 
-    // A ramp may start anywhere. Only a settled value can establish manual movement.
+    // While a command is pending, movement toward its target is part of the ramp.
     fn moved_manually(&mut self, report: T, tolerance: T, ack: T) -> bool {
         let Some(target) = self.last_commanded() else {
             return false;
         };
-        let settled = match *self {
-            Self::Idle { settled, .. } => settled,
-            Self::Awaiting { .. } => None,
-        };
+        let settled = self.settled();
+        let awaiting = matches!(self, Self::Awaiting { .. });
         let distance = |v: T| (v.into() - target.into()).abs();
         let error = distance(report);
-        if error <= ack.into() && settled.is_none_or(|old| error < distance(old)) {
+        if error <= ack.into() && (awaiting || settled.is_none_or(|old| error < distance(old))) {
             *self = Self::Idle {
                 last_commanded: Some(target),
                 settled: Some(report),
             };
             return false;
         }
-        settled.is_some_and(|old| (report.into() - old.into()).abs() > tolerance.into())
+        let Some(old) = settled else { return false };
+        if awaiting && error <= distance(old) {
+            return false;
+        }
+        (report.into() - old.into()).abs() > tolerance.into()
     }
 }
 
@@ -1215,6 +1227,42 @@ mod tests {
             state.lights[LAMP].override_reason(),
             Some(OverrideReason::ColorTemp)
         );
+    }
+
+    #[test]
+    fn manual_dimming_before_acknowledgement_pauses_adaptation() {
+        let mut config = config();
+        config.curve.max_brightness = 0.50;
+        config.sleep.brightness = 0.45;
+        let reducer = AdaptiveLightingReducer::new(config);
+        let brightness = |level| AdaptiveLightingInput::Brightness {
+            path: LAMP.into(),
+            level,
+        };
+        let sleep =
+            |sleep| AdaptiveLightingInput::Command(AdaptiveLightingCommand::SetSleepMode { sleep });
+        let (state, _) = reducer.step(&ready(&reducer), brightness(0.50));
+        let (state, effects) = reducer.step(&state, sleep(true));
+        assert!(requests(&effects).iter().any(|(_, schema, payload)| {
+            *schema == ActuationSchema::Brightness && payload["level"] == json!(0.45)
+        }));
+
+        let (state, _) = reducer.step(&state, brightness(0.10));
+        assert_eq!(
+            state.lights[LAMP].override_reason(),
+            Some(OverrideReason::Brightness)
+        );
+        let (_, effects) = reducer.step(&state, sleep(false));
+        assert!(requests(&effects).is_empty());
+    }
+
+    #[test]
+    fn pending_colour_command_allows_a_ramp_but_detects_movement_away() {
+        let mut colour = Ack::default();
+        assert!(!colour.plan(5_500_u32, Some(5_500), 20, false, false));
+        assert!(colour.plan(2_000, Some(5_500), 20, false, false));
+        assert!(!colour.moved_manually(3_800, 50, 350));
+        assert!(colour.moved_manually(6_100, 50, 350));
     }
 
     #[test]
