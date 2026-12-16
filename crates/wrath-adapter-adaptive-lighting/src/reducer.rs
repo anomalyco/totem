@@ -171,6 +171,93 @@ pub struct ZoneRuntime {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum Ack<T> {
+    Idle {
+        last_commanded: Option<T>,
+        settled: Option<T>,
+    },
+    Awaiting {
+        commanded: T,
+    },
+}
+
+impl<T> Default for Ack<T> {
+    fn default() -> Self {
+        Self::Idle {
+            last_commanded: None,
+            settled: None,
+        }
+    }
+}
+
+impl<T: Copy + Into<f64>> Ack<T> {
+    fn last_commanded(self) -> Option<T> {
+        match self {
+            Self::Idle { last_commanded, .. } => last_commanded,
+            Self::Awaiting { commanded } => Some(commanded),
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::Idle {
+            last_commanded: self.last_commanded(),
+            settled: None,
+        };
+    }
+
+    // A matching reading cached while off cannot acknowledge this power cycle.
+    fn plan(
+        &mut self,
+        target: T,
+        reported: Option<T>,
+        deadband: T,
+        force: bool,
+        turning_on: bool,
+    ) -> bool {
+        let close = |v: T| (v.into() - target.into()).abs() <= deadband.into();
+        if !turning_on && matches!(self, Self::Idle { .. }) && reported.is_some_and(close) {
+            *self = Self::Idle {
+                last_commanded: Some(target),
+                settled: reported,
+            };
+            return false;
+        }
+        if !force && self.last_commanded().is_some_and(close) {
+            return false;
+        }
+        *self = Self::Awaiting { commanded: target };
+        true
+    }
+
+    // A ramp may start anywhere. Only a settled value can establish manual movement.
+    fn moved_manually(&mut self, report: T, tolerance: T, ack: T) -> bool {
+        let Some(target) = self.last_commanded() else {
+            return false;
+        };
+        let settled = match *self {
+            Self::Idle { settled, .. } => settled,
+            Self::Awaiting { .. } => None,
+        };
+        let distance = |v: T| (v.into() - target.into()).abs();
+        let error = distance(report);
+        if error <= ack.into() && settled.is_none_or(|old| error < distance(old)) {
+            *self = Self::Idle {
+                last_commanded: Some(target),
+                settled: Some(report),
+            };
+            return false;
+        }
+        settled.is_some_and(|old| (report.into() - old.into()).abs() > tolerance.into())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum OverrideState {
+    None,
+    Active(OverrideReason),
+}
+
 /// Runtime state of one configured light.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LightRuntime {
@@ -184,28 +271,34 @@ pub struct LightRuntime {
     pub level: Option<f64>,
     /// Last reported colour temperature.
     pub kelvin: Option<u32>,
-    /// Last brightness this adapter planned, whether or not the light confirmed it.
-    pub last_commanded_level: Option<f64>,
-    /// Last colour temperature this adapter planned.
-    pub last_commanded_kelvin: Option<u32>,
-    /// Whether the last planned brightness is still waiting for its first acknowledgement.
-    pub awaiting_level_ack: bool,
-    /// Whether the last planned colour temperature is still waiting for its first acknowledgement.
-    pub awaiting_kelvin_ack: bool,
-    /// Closest acknowledged level for this power cycle, including rounding by the light.
-    #[serde(default)]
-    pub settled_level: Option<f64>,
-    /// Closest acknowledged colour temperature for this power cycle.
-    #[serde(default)]
-    pub settled_kelvin: Option<u32>,
-    /// Whether the light is paused because a human changed it.
-    pub manually_overridden: bool,
-    /// What last triggered the override.
-    pub override_reason: Option<OverrideReason>,
+    brightness: Ack<f64>,
+    color_temp: Ack<u32>,
+    override_state: OverrideState,
     /// Whether the light has ever reported `brightness@1`.
     pub supports_brightness: Option<bool>,
     /// Whether the light has ever reported `color_temp@1`.
     pub supports_color_temp: Option<bool>,
+}
+
+impl LightRuntime {
+    /// Whether manual movement has paused adaptation.
+    pub fn manually_overridden(&self) -> bool {
+        self.override_reason().is_some()
+    }
+
+    /// The channel that caused a pause.
+    pub fn override_reason(&self) -> Option<OverrideReason> {
+        match self.override_state {
+            OverrideState::None => None,
+            OverrideState::Active(reason) => Some(reason),
+        }
+    }
+
+    pub(crate) fn set_override(&mut self, reason: Option<OverrideReason>) {
+        self.override_state = reason.map_or(OverrideState::None, OverrideState::Active);
+        self.brightness.reset();
+        self.color_temp.reset();
+    }
 }
 
 /// What last triggered a manual override.
@@ -341,18 +434,12 @@ impl AdaptiveLightingReducer {
                 runtime.on = Some(on);
                 if on {
                     if was_on == Some(false) {
-                        runtime.manually_overridden = false;
-                        runtime.override_reason = None;
+                        runtime.set_override(None);
                         forced.insert(path);
                         reason = AdaptReason::LightOn;
                     }
                 } else {
-                    runtime.manually_overridden = false;
-                    runtime.override_reason = None;
-                    runtime.awaiting_level_ack = false;
-                    runtime.awaiting_kelvin_ack = false;
-                    runtime.settled_level = None;
-                    runtime.settled_kelvin = None;
+                    runtime.set_override(None);
                 }
             }
             AdaptiveLightingInput::Brightness { path, level } => {
@@ -365,17 +452,14 @@ impl AdaptiveLightingReducer {
                 runtime.supports_brightness = Some(true);
                 runtime.level = Some(round_to(level, 4));
                 if runtime.on == Some(true)
-                    && moved_manually(
+                    && !runtime.manually_overridden()
+                    && runtime.brightness.moved_manually(
                         level,
-                        runtime.last_commanded_level,
-                        &mut runtime.settled_level,
-                        &mut runtime.awaiting_level_ack,
                         self.config.tolerance.brightness,
                         self.config.tolerance.ack_brightness,
                     )
                 {
-                    runtime.manually_overridden = true;
-                    runtime.override_reason = Some(OverrideReason::Brightness);
+                    runtime.set_override(Some(OverrideReason::Brightness));
                 }
             }
             AdaptiveLightingInput::ColorTemp { path, kelvin } => {
@@ -388,17 +472,14 @@ impl AdaptiveLightingReducer {
                 runtime.supports_color_temp = Some(true);
                 runtime.kelvin = Some(kelvin);
                 if runtime.on == Some(true)
-                    && moved_manually(
+                    && !runtime.manually_overridden()
+                    && runtime.color_temp.moved_manually(
                         kelvin,
-                        runtime.last_commanded_kelvin,
-                        &mut runtime.settled_kelvin,
-                        &mut runtime.awaiting_kelvin_ack,
                         self.config.tolerance.kelvin,
                         self.config.tolerance.ack_kelvin,
                     )
                 {
-                    runtime.manually_overridden = true;
-                    runtime.override_reason = Some(OverrideReason::ColorTemp);
+                    runtime.set_override(Some(OverrideReason::ColorTemp));
                 }
             }
             AdaptiveLightingInput::Command(command) => match command {
@@ -432,12 +513,7 @@ impl AdaptiveLightingReducer {
                             (None, None) => false,
                         };
                         if matches {
-                            runtime.manually_overridden = false;
-                            runtime.override_reason = None;
-                            runtime.awaiting_level_ack = false;
-                            runtime.awaiting_kelvin_ack = false;
-                            runtime.settled_level = None;
-                            runtime.settled_kelvin = None;
+                            runtime.set_override(None);
                             forced.insert(light_path.clone());
                             touched = true;
                         }
@@ -478,7 +554,7 @@ impl AdaptiveLightingReducer {
                 };
                 if runtime.zone != zone.name
                     || runtime.on != Some(true)
-                    || runtime.manually_overridden
+                    || runtime.manually_overridden()
                 {
                     continue;
                 }
@@ -486,53 +562,41 @@ impl AdaptiveLightingReducer {
                 // A matching reading cached while off cannot acknowledge this power cycle.
                 let turning_on = force && reason == AdaptReason::LightOn;
 
-                if light.color_temp.should_command(runtime.supports_color_temp) {
-                    let reported_close = runtime.kelvin.is_some_and(|kelvin| {
-                        kelvin.abs_diff(target.kelvin) <= self.config.kelvin_deadband
+                if light.color_temp.should_command(runtime.supports_color_temp)
+                    && runtime.color_temp.plan(
+                        target.kelvin,
+                        runtime.kelvin,
+                        self.config.kelvin_deadband,
+                        force,
+                        turning_on,
+                    )
+                {
+                    effects.push(AdaptiveLightingEffect::Request {
+                        path: light.path.clone(),
+                        schema: ActuationSchema::ColorTemp,
+                        payload: json!({
+                            "kelvin": target.kelvin,
+                            "mireds": kelvin_to_mireds(target.kelvin),
+                        }),
+                        reason,
                     });
-                    let last_close = runtime.last_commanded_kelvin.is_some_and(|kelvin| {
-                        kelvin.abs_diff(target.kelvin) <= self.config.kelvin_deadband
-                    });
-                    if reported_close && !turning_on && !runtime.awaiting_kelvin_ack {
-                        runtime.last_commanded_kelvin = Some(target.kelvin);
-                        runtime.settled_kelvin = runtime.kelvin;
-                        runtime.awaiting_kelvin_ack = false;
-                    } else if force || !last_close {
-                        runtime.last_commanded_kelvin = Some(target.kelvin);
-                        runtime.awaiting_kelvin_ack = true;
-                        effects.push(AdaptiveLightingEffect::Request {
-                            path: light.path.clone(),
-                            schema: ActuationSchema::ColorTemp,
-                            payload: json!({
-                                "kelvin": target.kelvin,
-                                "mireds": kelvin_to_mireds(target.kelvin),
-                            }),
-                            reason,
-                        });
-                    }
                 }
 
-                if light.brightness.should_command(runtime.supports_brightness) {
-                    let reported_close = runtime.level.is_some_and(|level| {
-                        (level - target.brightness).abs() <= self.config.brightness_deadband
+                if light.brightness.should_command(runtime.supports_brightness)
+                    && runtime.brightness.plan(
+                        target.brightness,
+                        runtime.level,
+                        self.config.brightness_deadband,
+                        force,
+                        turning_on,
+                    )
+                {
+                    effects.push(AdaptiveLightingEffect::Request {
+                        path: light.path.clone(),
+                        schema: ActuationSchema::Brightness,
+                        payload: json!({ "level": target.brightness }),
+                        reason,
                     });
-                    let last_close = runtime.last_commanded_level.is_some_and(|level| {
-                        (level - target.brightness).abs() <= self.config.brightness_deadband
-                    });
-                    if reported_close && !turning_on && !runtime.awaiting_level_ack {
-                        runtime.last_commanded_level = Some(target.brightness);
-                        runtime.settled_level = runtime.level;
-                        runtime.awaiting_level_ack = false;
-                    } else if force || !last_close {
-                        runtime.last_commanded_level = Some(target.brightness);
-                        runtime.awaiting_level_ack = true;
-                        effects.push(AdaptiveLightingEffect::Request {
-                            path: light.path.clone(),
-                            schema: ActuationSchema::Brightness,
-                            payload: json!({ "level": target.brightness }),
-                            reason,
-                        });
-                    }
                 }
             }
         }
@@ -569,14 +633,9 @@ impl AdaptiveLightingReducer {
                         on: None,
                         level: None,
                         kelvin: None,
-                        last_commanded_level: None,
-                        last_commanded_kelvin: None,
-                        awaiting_level_ack: false,
-                        awaiting_kelvin_ack: false,
-                        settled_level: None,
-                        settled_kelvin: None,
-                        manually_overridden: false,
-                        override_reason: None,
+                        brightness: Ack::default(),
+                        color_temp: Ack::default(),
+                        override_state: OverrideState::None,
                         supports_brightness: capability_seed(light.brightness),
                         supports_color_temp: capability_seed(light.color_temp),
                     });
@@ -623,7 +682,7 @@ impl AdaptiveLightingReducer {
                 if light_runtime.on == Some(true) {
                     active_lights += 1;
                 }
-                if light_runtime.manually_overridden {
+                if light_runtime.manually_overridden() {
                     overridden_lights += 1;
                 }
             }
@@ -751,37 +810,6 @@ pub fn validate_command(
             )),
         },
     }
-}
-
-/// The off-state reading is not a baseline: turn-on echoes can start anywhere.
-/// A rounded acknowledgement can still be followed by the rest of the ramp.
-fn moved_manually<T: Copy + Into<f64>>(
-    report: T,
-    commanded: Option<T>,
-    settled: &mut Option<T>,
-    awaiting: &mut bool,
-    tolerance: T,
-    ack: T,
-) -> bool {
-    let Some(target) = commanded else {
-        return false;
-    };
-    let distance = |value: T| (value.into() - target.into()).abs();
-    let error = distance(report);
-    if error <= ack.into() && (*awaiting || settled.is_none_or(|old| error < distance(old))) {
-        *settled = Some(report);
-        *awaiting = false;
-        return false;
-    }
-    let Some(old) = *settled else { return false };
-    if *awaiting && error <= distance(old) {
-        return false;
-    }
-    let changed = (report.into() - old.into()).abs() > tolerance.into();
-    if changed {
-        *awaiting = false;
-    }
-    changed
 }
 
 /// Converts a configured capability into its initial observed value.
@@ -1120,7 +1148,7 @@ mod tests {
                     },
                 )
                 .0;
-            assert!(!state.lights[LAMP].manually_overridden, "{level}");
+            assert!(!state.lights[LAMP].manually_overridden(), "{level}");
         }
     }
 
@@ -1153,13 +1181,29 @@ mod tests {
                 },
             ] {
                 let (next, effects) = reducer.step(&state, input);
-                assert!(!next.lights[LAMP].manually_overridden, "{level} / {kelvin}");
+                assert!(
+                    !next.lights[LAMP].manually_overridden(),
+                    "{level} / {kelvin}"
+                );
                 assert!(requests(&effects).is_empty(), "do not restart the ramp");
                 state = next;
             }
         }
         let light = &state.lights[LAMP];
-        assert!(!light.awaiting_kelvin_ack && !light.awaiting_level_ack);
+        assert!(matches!(
+            light.color_temp,
+            Ack::Idle {
+                settled: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            light.brightness,
+            Ack::Idle {
+                settled: Some(_),
+                ..
+            }
+        ));
         let (state, _) = reducer.step(
             &state,
             AdaptiveLightingInput::ColorTemp {
@@ -1168,9 +1212,32 @@ mod tests {
             },
         );
         assert_eq!(
-            state.lights[LAMP].override_reason,
+            state.lights[LAMP].override_reason(),
             Some(OverrideReason::ColorTemp)
         );
+    }
+
+    #[test]
+    fn override_discards_both_baselines_and_ignores_late_acknowledgements() {
+        let reducer = reducer();
+        let (state, _) = reducer.step(
+            &ready(&reducer),
+            AdaptiveLightingInput::Brightness {
+                path: LAMP.into(),
+                level: 0.1,
+            },
+        );
+        let (state, _) = reducer.step(
+            &state,
+            AdaptiveLightingInput::ColorTemp {
+                path: LAMP.into(),
+                kelvin: 5_500,
+            },
+        );
+        let light = &state.lights[LAMP];
+        assert_eq!(light.override_reason(), Some(OverrideReason::Brightness));
+        assert!(matches!(light.brightness, Ack::Idle { settled: None, .. }));
+        assert!(matches!(light.color_temp, Ack::Idle { settled: None, .. }));
     }
 
     #[test]
@@ -1185,7 +1252,7 @@ mod tests {
             },
         );
         assert!(
-            state.lights[LAMP].manually_overridden,
+            state.lights[LAMP].manually_overridden(),
             "a change beyond tolerance is an override"
         );
         assert!(
@@ -1204,7 +1271,7 @@ mod tests {
                 on: false,
             },
         );
-        assert!(!state.lights[LAMP].manually_overridden);
+        assert!(!state.lights[LAMP].manually_overridden());
         let (state, effects) = reducer.step(
             &state,
             AdaptiveLightingInput::Switch {
@@ -1212,7 +1279,7 @@ mod tests {
                 on: true,
             },
         );
-        assert!(!state.lights[LAMP].manually_overridden);
+        assert!(!state.lights[LAMP].manually_overridden());
         assert!(
             !requests(&effects).is_empty(),
             "turning the light back on forces a fresh Request"
@@ -1230,7 +1297,7 @@ mod tests {
                 level: 0.55,
             },
         );
-        assert!(state.lights[LAMP].manually_overridden);
+        assert!(state.lights[LAMP].manually_overridden());
         let (_, effects) = reducer.step(
             &state,
             AdaptiveLightingInput::Command(AdaptiveLightingCommand::ResetOverride {

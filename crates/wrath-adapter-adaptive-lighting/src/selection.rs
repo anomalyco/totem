@@ -160,7 +160,7 @@ mod tests {
             .lights
             .get_mut("/lights/strip")
             .unwrap()
-            .manually_overridden = true;
+            .set_override(Some(crate::OverrideReason::Brightness));
         let renamed = "/lights/shelf";
         tree.rename(
             &Path::new("/lights/strip").unwrap(),
@@ -171,6 +171,6 @@ mod tests {
         let (selected, new) = select(&config, &layout, tree.list(), &glob);
         reconcile(&mut state, &old, &new, &selected);
         assert!(!state.lights.contains_key("/lights/strip"));
-        assert!(state.lights[renamed].manually_overridden);
+        assert!(state.lights[renamed].manually_overridden());
     }
 }

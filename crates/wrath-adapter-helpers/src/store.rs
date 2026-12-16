@@ -228,14 +228,55 @@ pub(crate) struct Turn<'a> {
 }
 
 #[derive(Default)]
+enum PersistState {
+    #[default]
+    MemoryOnly,
+    Idle {
+        writer: mpsc::Sender<Persist>,
+        dirty: bool,
+    },
+    Writing {
+        writer: mpsc::Sender<Persist>,
+        rx: oneshot::Receiver<WriteResult>,
+        dirty_pending: bool,
+        // Keep reporting the last failure until a retry actually succeeds.
+        previous_failure: Option<NotKept>,
+    },
+    Retry {
+        writer: mpsc::Sender<Persist>,
+        at: tokio::time::Instant,
+        failing: NotKept,
+        dirty: bool,
+    },
+}
+
+impl PersistState {
+    fn mark_dirty(&mut self) {
+        match self {
+            Self::MemoryOnly => {}
+            Self::Idle { dirty, .. } | Self::Retry { dirty, .. } => *dirty = true,
+            Self::Writing { dirty_pending, .. } => *dirty_pending = true,
+        }
+    }
+
+    fn failure(&self) -> Option<&NotKept> {
+        match self {
+            Self::Retry { failing, .. } => Some(failing),
+            Self::Writing { previous_failure, .. } => previous_failure.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        matches!(self, Self::Idle { dirty: true, .. } | Self::Retry { dirty: true, .. })
+    }
+}
+
+#[derive(Default)]
 struct HelpersEngine {
     instances: HashMap<u64, Instance>,
     values: Values,
-    writer: Option<mpsc::Sender<Persist>>,
-    pending: Option<oneshot::Receiver<WriteResult>>,
-    dirty: bool,
-    failing: Option<NotKept>,
-    retry_at: Option<tokio::time::Instant>,
+    persist: PersistState,
     retry: Duration,
 }
 
@@ -255,26 +296,28 @@ impl HelpersEngine {
                 }
             });
             engine.values = loaded.await.unwrap_or_default();
-            engine.writer = Some(writer);
+            engine.persist = PersistState::Idle { writer, dirty: false };
         }
         loop {
-            if engine.dirty && engine.pending.is_none() {
+            if engine.persist.ready() {
                 engine.start_write();
             }
-            let retry_at = engine.retry_at;
+            let retry_at = match &engine.persist {
+                PersistState::Retry { at, .. } if !engine.instances.is_empty() => Some(*at),
+                _ => None,
+            };
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(cmd) => cmd(&mut engine).await,
                     None => break,
                 },
-                _ = engine.finish_write(), if engine.pending.is_some() => {}
+                _ = engine.finish_write(), if matches!(engine.persist, PersistState::Writing { .. }) => {}
                 () = async {
                     if let Some(at) = retry_at {
                         tokio::time::sleep_until(at).await;
                     }
                 }, if retry_at.is_some() => {
-                    engine.dirty = true;
-                    engine.retry_at = None;
+                    engine.start_write();
                 }
             }
         }
@@ -282,25 +325,36 @@ impl HelpersEngine {
     }
 
     fn start_write(&mut self) {
-        self.dirty = false;
-        self.retry_at = None;
-        if let Some(writer) = &self.writer {
-            let (tx, rx) = oneshot::channel();
-            self.pending = Some(rx);
-            // Only one write can be outstanding. Later background saves fold into the next one.
-            let _ = writer.try_send((self.values.clone(), tx));
-        }
+        let (writer, previous_failure) = match &self.persist {
+            PersistState::Idle { writer, .. } => (writer.clone(), None),
+            PersistState::Retry { writer, failing, .. } => (writer.clone(), Some(failing.clone())),
+            PersistState::MemoryOnly | PersistState::Writing { .. } => return,
+        };
+        let (tx, rx) = oneshot::channel();
+        // Dropping the reply sender on a closed channel fails the acknowledgement.
+        let _ = writer.try_send((self.values.clone(), tx));
+        self.persist = PersistState::Writing { writer, rx, dirty_pending: false, previous_failure };
     }
 
     async fn finish_write(&mut self) -> WriteResult {
-        // Borrow in place so selecting a command cannot discard the pending acknowledgement.
-        let Some(pending) = &mut self.pending else { return Ok(()) };
-        let result = pending.await.unwrap_or_else(|_| Err(NotKept::stopping(Path::new("."))));
-        self.pending = None;
+        // Selecting a command must leave the receiver in place for the next poll.
+        let PersistState::Writing { rx, writer, dirty_pending, previous_failure } = &mut self.persist else {
+            return Ok(());
+        };
+        let result = rx.await.unwrap_or_else(|_| Err(NotKept::stopping(Path::new("."))));
         let failure = result.as_ref().err();
-        self.retry_at = failure.and_then(|_| tokio::time::Instant::now().checked_add(self.retry));
-        if failure != self.failing.as_ref() {
-            self.failing = failure.cloned();
+        let changed = failure != previous_failure.as_ref();
+        let writer = writer.clone();
+        let dirty = *dirty_pending;
+        self.persist = match failure {
+            None => PersistState::Idle { writer, dirty },
+            Some(err) => {
+                let now = tokio::time::Instant::now();
+                let at = now.checked_add(self.retry).unwrap_or(now + SAVE_RETRY_EVERY);
+                PersistState::Retry { writer, at, failing: err.clone(), dirty }
+            }
+        };
+        if changed {
             match failure {
                 Some(err) => tracing::warn!(error = %err.status(), "could not keep the helpers' values"),
                 None => tracing::info!("the helpers' values are kept again"),
@@ -314,7 +368,7 @@ impl HelpersEngine {
 
     async fn flush(&mut self) -> WriteResult {
         let result = self.finish_write().await;
-        if !self.dirty {
+        if !self.persist.ready() {
             return result;
         }
         self.start_write();
@@ -328,7 +382,7 @@ impl HelpersEngine {
     }
 
     fn replace(&mut self, path: &str, value: Option<Value>) -> Option<Value> {
-        self.dirty = true;
+        self.persist.mark_dirty();
         match value {
             Some(value) => self.values.insert(path.into(), value),
             None => self.values.remove(path),
@@ -336,13 +390,16 @@ impl HelpersEngine {
     }
 
     async fn keep(&mut self, path: &str, value: Option<Value>) -> WriteResult {
-        if self.values.get(path) == value.as_ref() && self.failing.is_none() {
+        if self.values.get(path) == value.as_ref() && self.persist.failure().is_none() {
             return self.flush().await;
         }
         let before = self.replace(path, value);
         if let Err(err) = self.flush().await {
             self.replace(path, before);
-            self.dirty = false; // Retry the old snapshot on the failure deadline.
+            // Retry the rolled-back snapshot on the failure deadline.
+            if let PersistState::Retry { dirty, .. } = &mut self.persist {
+                *dirty = false;
+            }
             return Err(err);
         }
         Ok(())
@@ -365,9 +422,6 @@ impl Drop for HelperStore {
             Box::pin(async move {
                 let _ = engine.flush().await;
                 engine.instances.remove(&id);
-                if engine.instances.is_empty() {
-                    engine.retry_at = None;
-                }
                 let _ = ack.send(());
             })
         }));
@@ -381,10 +435,10 @@ impl HelperStore {
         let inbox = connect(file, retry.max(Duration::from_millis(1)));
         let store = Self { inbox, id: NEXT.fetch_add(1, Ordering::Relaxed) };
         store.send(|e, id| {
-            e.instances.entry(id).or_default();
-            if e.failing.is_some() && e.retry_at.is_none() {
-                e.dirty = true;
+            if e.instances.is_empty() && e.persist.failure().is_some() {
+                e.persist.mark_dirty();
             }
+            e.instances.entry(id).or_default();
         });
         store.flush();
         store
@@ -430,8 +484,8 @@ impl HelperStore {
             }
         });
         self.send(move |e, id| {
-            if e.failing.is_some() {
-                let _ = tx.send(e.failing.clone());
+            if let Some(failure) = e.persist.failure() {
+                let _ = tx.send(Some(failure.clone()));
             }
             e.instances.entry(id).or_default().listener = Some(tx);
         });
@@ -473,7 +527,9 @@ impl HelperStore {
         self.send(move |e, _| {
             let before = e.values.len();
             e.values.retain(|path, _| paths.contains(path));
-            e.dirty |= before != e.values.len();
+            if before != e.values.len() {
+                e.persist.mark_dirty();
+            }
         });
     }
 
@@ -485,7 +541,7 @@ impl HelperStore {
                 if !e.values.contains_key(&to) {
                     if let Some(value) = e.values.remove(&from) {
                         e.values.insert(to, value);
-                        e.dirty = true;
+                        e.persist.mark_dirty();
                     }
                 }
             }
@@ -829,6 +885,30 @@ pub(crate) mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
+    #[tokio::test]
+    async fn only_writing_can_queue_a_follow_up_snapshot() {
+        let mut engine = HelpersEngine::default();
+        engine.replace("a", Some(json!(1)));
+        assert!(matches!(engine.persist, PersistState::MemoryOnly));
+        let (writer, mut writes) = mpsc::channel(1);
+        engine.persist = PersistState::Idle { writer, dirty: true };
+        engine.start_write();
+        let (_, reply) = writes.try_recv().unwrap();
+        engine.replace("a", Some(json!(2)));
+        engine.start_write();
+        assert!(writes.try_recv().is_err());
+        reply.send(Err(NotKept::stopping(Path::new(".")))).unwrap();
+        engine.finish_write().await.unwrap_err();
+        assert!(matches!(engine.persist, PersistState::Retry { dirty: true, .. }));
+        engine.start_write();
+        assert!(engine.persist.failure().is_some());
+        let (values, reply) = writes.try_recv().unwrap();
+        assert_eq!(values["a"], json!(2));
+        reply.send(Ok(())).unwrap();
+        engine.finish_write().await.unwrap();
+        assert!(matches!(engine.persist, PersistState::Idle { dirty: false, .. }));
+    }
+
     #[test]
     fn a_change_never_waits_for_the_disk_and_the_newest_value_lands() {
         let scratch = Scratch::new("background");
@@ -837,7 +917,12 @@ pub(crate) mod tests {
         store.flush();
         // The disk is stuck: every change still returns at once and is held in memory.
         let (resume, pending) = oneshot::channel();
-        store.send(move |e, _| e.pending = Some(pending));
+        store.send(move |e, _| {
+            let PersistState::Idle { writer, .. } = &e.persist else { panic!("expected idle writer") };
+            e.persist = PersistState::Writing {
+                writer: writer.clone(), rx: pending, dirty_pending: false, previous_failure: None,
+            };
+        });
         for i in 0..99_u32 {
             store.save("/helpers/porch-light", json!({ "on": i.is_multiple_of(2) }));
         }

@@ -193,11 +193,11 @@ impl Preferences {
             overrides: state
                 .lights
                 .iter()
-                .filter(|(_, light)| light.manually_overridden)
+                .filter(|(_, light)| light.manually_overridden())
                 .map(|(path, light)| {
                     (
                         path.clone(),
-                        (mounts.get(path).copied(), light.override_reason),
+                        (mounts.get(path).copied(), light.override_reason()),
                     )
                 })
                 .collect(),
@@ -216,8 +216,7 @@ impl Preferences {
         for (path, light) in &mut state.lights {
             if let Some((id, reason)) = self.overrides.get(path) {
                 if id.as_ref() == mounts.get(path) {
-                    light.manually_overridden = true;
-                    light.override_reason = *reason;
+                    light.set_override(*reason);
                 }
             }
         }
@@ -580,7 +579,7 @@ impl Shell {
                 continue;
             };
             if light.on != Some(true)
-                || light.manually_overridden
+                || light.manually_overridden()
                 || !self.state.zones[&light.zone].enabled
                 || self.mounts.get(&path).copied() != mount
             {
