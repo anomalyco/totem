@@ -1,12 +1,13 @@
 //! The SSE pump publishes immutable scoped snapshots. An invalidation replaces
 //! the generation token immediately; an earlier fetch cannot satisfy later reads.
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch};
 use wrath_client::{ClientError, WrathClient};
 use wrath_protocol::{
-    readings, CommandPolicy, Device, DevicePolicy, DevicesResponse, Event, GrantAskPayload,
+    readings, CommandPolicy, Device, DeviceHealth, DevicePolicy, DevicesResponse, Event, GrantAskPayload,
 };
 use uuid::Uuid;
 
@@ -103,10 +104,6 @@ impl Inventory {
     /// Rebuild that device from the same inputs as the directory, never by
     /// merging fields into yesterday's rendered attributes.
     fn report(&mut self, event: &Event) -> bool {
-        if event.schema.as_str() == "device.health@1" {
-            self.record_health(&event.payload);
-            return true;
-        }
         let Some(&slot) = self.by_path.get(event.path.as_str()) else {
             return false;
         };
@@ -170,77 +167,78 @@ impl Inventory {
         true
     }
 
-    fn record_health(&mut self, payload: &Value) {
-        let Some((path, id)) = health_subject(payload) else {
+    fn record_health(&mut self, health: &DeviceHealth) {
+        let Some(&i) = self.by_path.get(health.subject.path.as_str()) else {
             return;
         };
-        let Some(&i) = self.by_path.get(path) else {
-            return;
-        };
-        let Some(state @ ("online" | "offline" | "stale")) = payload["state"].as_str() else {
-            return;
-        };
-        if self.devices[i].id != id {
+        if self.devices[i].id != health.subject.thing_id.id {
             return;
         }
         let fields = &mut self.devices[i].state;
         for key in LIVENESS {
             fields.remove(key);
         }
-        fields.insert("liveness".into(), state.into());
-        for key in ["last_seen", "evaluated_at"] {
-            if let Some(at) = payload[key]
-                .as_str()
-                .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
-            {
+        fields.insert("liveness".into(), serde_json::json!(health.state));
+        for (key, at) in [("last_seen", health.last_seen), ("evaluated_at", health.evaluated_at)] {
+            if let Some(at) = at {
                 fields.insert(key.into(), serde_json::json!(at));
             }
         }
-        if let Some(n) = payload["missed_intervals"]
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-        {
+        if let Some(n) = health.missed_intervals {
             fields.insert("missed_intervals".into(), n.into());
         }
     }
 }
 
-/// Diagnostics emits transition-only facts from a shared path. Never attach
-/// them to a replacement occupying a former subject's path.
-pub(crate) fn health_subject(payload: &Value) -> Option<(&str, Uuid)> {
-    let path = payload["subject_path"].as_str()?;
-    let (id, generation) = payload["subject_thing_id"].as_str()?.split_once('#')?;
-    generation.parse::<u64>().ok()?;
-    Some((path, Uuid::parse_str(id).ok()?))
+/// Borrow live events and own only the ones staged during a directory fetch.
+/// Health transitions keep the decoded subject instead of the diagnostic event.
+enum Report<T> {
+    Device(T),
+    Health(DeviceHealth),
+}
+
+impl<T: std::ops::Deref<Target = Event>> Report<T> {
+    fn apply(&self, inventory: &mut Inventory) -> bool {
+        match self {
+            Self::Device(event) => inventory.report(event),
+            Self::Health(health) => {
+                inventory.record_health(health);
+                true
+            }
+        }
+    }
+}
+
+struct Staged {
+    report: Report<Box<Event>>,
+    bytes: usize,
 }
 
 /// Coalesce only the state overlay, not the event notifications. The pending
 /// facts belong to this stream and cannot cross a gap or a reconnect.
 #[derive(Default)]
 pub(crate) struct Pending {
-    latest: HashMap<(Uuid, String), (Event, usize)>,
+    latest: HashMap<(Uuid, String), Staged>,
     bytes: usize,
 }
 
 impl Pending {
-    fn stage(&mut self, event: &Event) -> bool {
-        let family = event.schema.family();
-        let id = if family == "device.health" {
-            let Some((_, id)) = health_subject(&event.payload) else {
-                return true;
-            };
-            id
-        } else {
-            event.thing_id.id
+    fn stage(&mut self, report: &Report<&Event>) -> bool {
+        let (id, family, size) = match report {
+            Report::Device(event) => (event.thing_id.id, event.schema.family(), event.payload.to_string().len()),
+            Report::Health(health) => (
+                health.subject.thing_id.id,
+                "device.health",
+                size_of::<DeviceHealth>() + health.subject.path.as_str().len(),
+            ),
         };
         // Do not let a replacement erase the evidence that the path changed.
         // Bound the overlay by a single directory's wire budget as well as
         // by key count: an individual SSE frame can be large.
         let key = (id, family.to_owned());
-        if let Some((_, old)) = self.latest.remove(&key) {
-            self.bytes -= old;
+        if let Some(old) = self.latest.remove(&key) {
+            self.bytes -= old.bytes;
         }
-        let size = event.payload.to_string().len();
         if self.latest.len() >= MAX_DEVICES
             || self.bytes + size > wrath_client::MAX_HTTP_RESPONSE_BYTES
         {
@@ -248,19 +246,23 @@ impl Pending {
             return false;
         }
         self.bytes += size;
-        self.latest.insert(key, (event.clone(), size));
+        let owned = match report {
+            Report::Device(event) => Report::Device(Box::new((*event).clone())),
+            Report::Health(health) => Report::Health(health.clone()),
+        };
+        self.latest.insert(key, Staged { report: owned, bytes: size });
         true
     }
 
     fn superseded(&mut self) {
         // Transition-only health has no retained equivalent. Carry it
         // through superseding fetches, but never across a gap.
-        self.latest.retain(|(_, family), (_, size)| {
-            if family == "device.health" {
-                return true;
+        self.latest.retain(|_, staged| match staged.report {
+            Report::Health(_) => true,
+            Report::Device(_) => {
+                self.bytes -= staged.bytes;
+                false
             }
-            self.bytes -= *size;
-            false
         });
     }
 }
@@ -283,6 +285,12 @@ impl State {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Invalidation {
+    Disconnected,
+    Revoked,
+}
+
 #[derive(Clone)]
 pub(crate) struct McpIndex {
     state: watch::Sender<Arc<State>>,
@@ -299,15 +307,14 @@ impl Default for McpIndex {
 }
 
 impl McpIndex {
-    pub fn invalidate(&self, revoked: bool) {
+    pub fn invalidate(&self, reason: Invalidation) {
         self.state.send_if_modified(|state| {
             if matches!(**state, State::Revoked) {
                 return false;
             }
-            *state = Arc::new(if revoked {
-                State::Revoked
-            } else {
-                State::Unavailable
+            *state = Arc::new(match reason {
+                Invalidation::Disconnected => State::Unavailable,
+                Invalidation::Revoked => State::Revoked,
             });
             true
         });
@@ -350,11 +357,15 @@ impl McpIndex {
 
     /// The watch normally owns the sole reference. Copy only while a reader
     /// still holds the old snapshot. A fact must never reopen a dirty index.
-    pub fn observe(&self, event: &Event, pending: &mut Pending) {
+    pub fn observe(&self, event: &Event, pending: &mut Pending) -> Option<DeviceHealth> {
+        let report = match event.schema.as_str() {
+            "device.health@1" => Report::Health(DeviceHealth::deserialize(&event.payload).ok()?),
+            _ => Report::Device(event),
+        };
         self.state.send_if_modified(|state| {
             // Do not copy a live fetch ticket: pointer identity fences the response.
             if matches!(**state, State::Refreshing(_)) {
-                if pending.stage(event) {
+                if pending.stage(&report) {
                     return false;
                 }
                 *state = Arc::new(State::Refreshing(Arc::default()));
@@ -363,11 +374,15 @@ impl McpIndex {
             let State::Connected(current) = Arc::make_mut(state) else {
                 return false;
             };
-            if !Arc::make_mut(current).report(event) {
+            if !report.apply(Arc::make_mut(current)) {
                 *state = Arc::new(State::Refreshing(current.clone()));
             }
             true
         });
+        match report {
+            Report::Health(health) => Some(health),
+            Report::Device(_) => None,
+        }
     }
 
     /// Polled concurrently with the stream, with at most one HTTP call in
@@ -410,7 +425,7 @@ impl McpIndex {
             || !pending
                 .latest
                 .values()
-                .all(|(event, _)| inventory.report(event))
+                .all(|staged| staged.report.apply(&mut inventory))
         {
             pending.superseded();
             return None;
@@ -477,10 +492,12 @@ mod tests {
         assert!(Arc::ptr_eq(&read.await.unwrap(), &current));
         index.dirty();
         let third = index.state.borrow().clone();
-        index.invalidate(true);
+        index.invalidate(Invalidation::Revoked);
         assert!(index
             .publish(&third, Inventory::default(), &mut Pending::default())
             .is_none());
+        index.invalidate(Invalidation::Disconnected);
+        index.reseed();
         assert!(matches!(index.read().await, Err(ClientError::MissingToken)));
     }
 
@@ -542,7 +559,7 @@ mod tests {
 
         // A slow command can finish after a disconnect. A stale conflict
         // cannot start an orphaned fetch without a connected pump.
-        index.invalidate(false);
+        index.invalidate(Invalidation::Disconnected);
         index.dirty();
         assert!(matches!(index.read().await, Err(ClientError::Sse(_))));
     }
@@ -575,13 +592,13 @@ mod tests {
         .unwrap();
         let mut inventory = Inventory::new(response).unwrap();
         let mut health = json!({"subject_path":path, "state":"offline"});
-        inventory.record_health(&health);
+        assert!(DeviceHealth::deserialize(&health).is_err());
         assert!(!inventory.devices[0].state.contains_key("liveness"));
         health["subject_thing_id"] = json!(old.to_string());
-        inventory.record_health(&health);
+        inventory.record_health(&DeviceHealth::deserialize(&health).unwrap());
         assert!(!inventory.devices[0].state.contains_key("liveness"));
         health["subject_thing_id"] = json!(replacement.to_string());
-        inventory.record_health(&health);
+        inventory.record_health(&DeviceHealth::deserialize(&health).unwrap());
         assert_eq!(inventory.devices[0].state["liveness"], "offline");
     }
 }

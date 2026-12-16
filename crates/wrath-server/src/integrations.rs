@@ -5,6 +5,7 @@
 //! `/system/integrations/<id>`; this module only reads them. A fact that does not parse is
 //! skipped rather than guessed at.
 
+use serde::Deserialize;
 use serde_json::Value;
 use wrath_protocol::{IntegrationCounts, IntegrationState, IntegrationStatus};
 
@@ -22,37 +23,31 @@ pub const INTEGRATIONS_GLOB: &str = "/system/integrations/**";
 /// `id` falls back to the last path segment and `name` to the id; `state` and `since_ms` are
 /// required, because a status without them says nothing true.
 pub fn integration_from_fact(path: &str, payload: &Value) -> Option<IntegrationStatus> {
-    let object = payload.as_object()?;
-    let path_id = path
-        .strip_prefix(INTEGRATIONS_PREFIX)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .filter(|rest| !rest.is_empty());
-    let id = object
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty())
-        .or(path_id)?
-        .to_owned();
-    let name = object
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.trim().is_empty())
-        .map_or_else(|| id.clone(), str::to_owned);
-    let state: IntegrationState = serde_json::from_value(object.get("state")?.clone()).ok()?;
-    let since_ms = object.get("since_ms").and_then(Value::as_i64)?;
-    let message = object
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|message| !message.trim().is_empty())
-        .map(str::to_owned);
-    let retry_at_ms = object.get("retry_at_ms").and_then(Value::as_i64);
+    #[derive(serde::Deserialize)]
+    struct Fact<'a> {
+        #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+        id: Option<&'a str>,
+        #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+        name: Option<&'a str>,
+        state: IntegrationState,
+        since_ms: i64,
+        #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+        message: Option<&'a str>,
+        #[serde(default, deserialize_with = "wrath_protocol::optional_field")]
+        retry_at_ms: Option<i64>,
+    }
+    let fact = Fact::deserialize(payload).ok()?;
+    let nonempty = |text: &&str| !text.trim().is_empty();
+    let id = fact.id.filter(nonempty).or_else(|| {
+        path.strip_prefix(INTEGRATIONS_PREFIX)?.strip_prefix('/').filter(nonempty)
+    })?;
     Some(IntegrationStatus {
-        id,
-        name,
-        state,
-        message,
-        since_ms,
-        retry_at_ms,
+        id: id.to_owned(),
+        name: fact.name.filter(nonempty).unwrap_or(id).to_owned(),
+        state: fact.state,
+        message: fact.message.filter(nonempty).map(str::to_owned),
+        since_ms: fact.since_ms,
+        retry_at_ms: fact.retry_at_ms,
     })
 }
 

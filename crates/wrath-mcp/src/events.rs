@@ -24,11 +24,11 @@ use uuid::Uuid;
 use wrath_client::{ClientError, SseMessage, WrathClient};
 use wrath_protocol::answer::kind_of_schema;
 use wrath_protocol::{
-    DeviceKind, Event, EventFrame, EventKind, EventStreamQuery, GrantApprovalPayload,
+    DeviceHealth, DeviceKind, Event, EventFrame, EventKind, EventStreamQuery, GrantApprovalPayload,
     GrantAskPayload, IntegrationStatus, Path, SchemaName, StreamControl,
 };
 
-use crate::index::{Inventory, McpIndex, Pending, MAX_DEVICES};
+use crate::index::{Invalidation, Inventory, McpIndex, Pending, MAX_DEVICES};
 use crate::jsonrpc::{
     JsonRpcNotification, ERR_EVENT_FORBIDDEN, ERR_EVENT_NOT_FOUND, ERR_INTERNAL, ERR_INVALID_PARAMS,
 };
@@ -260,7 +260,7 @@ impl EventHub {
 
     pub(crate) fn stop(&self) {
         if !self.updates.is_closed() {
-            self.index.invalidate(true);
+            self.index.invalidate(Invalidation::Revoked);
             self.stop.notify_one();
         }
     }
@@ -356,7 +356,7 @@ impl EventHub {
     /// Emits a recoverable `notifications/events/error` to all active streams and marks them
     /// so they receive a fresh `active` (`truncated: true`) when the hub reconnects.
     async fn notify_transient_disconnect(&self, message: &str) -> bool {
-        self.index.invalidate(false);
+        self.index.invalidate(Invalidation::Disconnected);
         let ids: Vec<Value> = self
             .update(|guard| {
                 guard.pump = PumpLifecycle::Connecting;
@@ -393,7 +393,7 @@ impl EventHub {
 
     /// Emits fatal `notifications/events/terminated` to all open streams and clears them.
     async fn terminate_all_streams(&self, message: &str, reason: Option<&str>) {
-        self.index.invalidate(true);
+        self.index.invalidate(Invalidation::Revoked);
         let ids: Vec<Value> = self
             .update(|guard| {
                 guard.pump = PumpLifecycle::ShutDown;
@@ -516,7 +516,7 @@ impl EventHub {
             self.index.reseed();
             let mut fetch = Box::pin(self.index.fetch(&self.client));
             let mut pending = Pending::default();
-            let mut early = VecDeque::<Box<EventFrame>>::new();
+            let mut early = VecDeque::<(Box<EventFrame>, Option<DeviceHealth>)>::new();
             let mut expiry = None;
             let mut feed = Feed::default();
 
@@ -560,8 +560,8 @@ impl EventHub {
                                     if !self.flush_pending_active(&feed.replay).await {
                                         break 'reconnect;
                                     }
-                                    while let Some(frame) = early.pop_front() {
-                                        if !self.dispatch_frame(&frame, &devices, &mut feed).await {
+                                    while let Some((frame, health)) = early.pop_front() {
+                                        if !self.dispatch_frame(&frame, health.as_ref(), &devices, &mut feed).await {
                                             break 'reconnect;
                                         }
                                     }
@@ -610,19 +610,19 @@ impl EventHub {
                     maybe_msg = stream.next_message() => {
                         match maybe_msg {
                             Some(Ok(SseMessage::Event(frame))) => {
-                                self.observe(&frame.event, &mut pending);
+                                let health = self.observe(&frame.event, &mut pending);
                                 if !seeded {
                                     if early.len() == LIVE_SSE_CAPACITY {
                                         early.pop_front();
                                         self.mark_gap().await;
                                     }
-                                    early.push_back(frame);
+                                    early.push_back((frame, health));
                                     continue;
                                 }
                                 if !self.flush_pending_active(&feed.replay).await {
                                     break 'reconnect;
                                 }
-                                if !self.dispatch_frame(&frame, &self.index.labels(), &mut feed).await {
+                                if !self.dispatch_frame(&frame, health.as_ref(), &self.index.labels(), &mut feed).await {
                                     break 'reconnect;
                                 }
                             }
@@ -707,7 +707,7 @@ impl EventHub {
         true
     }
 
-    pub(crate) fn observe(&self, event: &Event, pending: &mut Pending) {
+    pub(crate) fn observe(&self, event: &Event, pending: &mut Pending) -> Option<DeviceHealth> {
         // Forward asks immediately, even during a slow
         // refresh. Buffer only until initial naming is ready.
         if event.schema == SchemaName::grant_ask() {
@@ -719,14 +719,16 @@ impl EventHub {
             if changes_directory(event) {
                 self.index.dirty();
             } else if is_device_report(event) || event.schema.as_str() == "device.health@1" {
-                self.index.observe(event, pending);
+                return self.index.observe(event, pending);
             }
         }
+        None
     }
 
     pub(crate) async fn dispatch_frame(
         &self,
         frame: &EventFrame,
+        health: Option<&DeviceHealth>,
         devices: &Inventory,
         feed: &mut Feed,
     ) -> bool {
@@ -741,7 +743,7 @@ impl EventHub {
             {
                 let uris = {
                     let guard = self.snapshot();
-                    matching_resource_uris(&guard.resources, event, false, devices)
+                    matching_resource_uris(&guard.resources, event, None, false, devices)
                 };
                 for uri in uris {
                     if !self
@@ -786,7 +788,7 @@ impl EventHub {
                 return false;
             }
         }
-        if let Some(alert) = feed.alerts.observe(frame, devices) {
+        if let Some(alert) = feed.alerts.observe(frame, health, devices) {
             if !self.publish_event(&mut feed.replay, alert).await {
                 return false;
             }
@@ -796,6 +798,7 @@ impl EventHub {
             matching_resource_uris(
                 &guard.resources,
                 event,
+                health,
                 is_new_path || identity_changed,
                 devices,
             )

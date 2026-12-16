@@ -201,10 +201,10 @@ impl Driver {
         let mut pending = Pending::default();
         let reports = std::mem::take(&mut self.home.frames);
         for frame in &reports {
-            self.hub.observe(&frame.event, &mut pending);
+            let health = self.hub.observe(&frame.event, &mut pending);
             assert!(
                 self.hub
-                    .dispatch_frame(frame, &self.server.index.labels(), &mut self.feed)
+                    .dispatch_frame(frame, health.as_ref(), &self.server.index.labels(), &mut self.feed)
                     .await
             );
         }

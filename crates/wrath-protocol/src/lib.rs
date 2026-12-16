@@ -14,6 +14,8 @@ pub mod answer;
 pub mod color;
 pub use color::{parse_color_str, rgb_to_hs, ParsedColor};
 pub mod deadlines;
+pub mod health;
+pub use health::{DeviceHealth, HealthSubject, Liveness};
 pub mod integration_admin;
 pub use integration_admin::*;
 pub mod error_logs;
@@ -37,6 +39,26 @@ pub use wrath_core::{
     RouteRole, SafetyClass, SandboxCapability, Schema, SchemaName, SchemaPattern, SecretMode,
     StreamCapabilityToken, SubscriberClass, ThingId, ThingRecord,
 };
+
+/// Deserialize an optional observation independently of its peers. Missing or
+/// malformed telemetry cannot erase a valid reading or an explicit refusal.
+/// Only for advisory fields, never for authorization or identity.
+pub fn optional_field<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Field<T> {
+        Known(T),
+        Unknown(serde::de::IgnoredAny),
+    }
+    Ok(match Field::<T>::deserialize(de)? {
+        Field::Known(value) => Some(value),
+        Field::Unknown(_) => None,
+    })
+}
 
 /// API generation served under `/v1`.
 pub const API_VERSION: &str = "v1";

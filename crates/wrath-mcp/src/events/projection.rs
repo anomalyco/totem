@@ -550,6 +550,7 @@ pub(super) fn in_room(device: &wrath_protocol::Device, query: &str) -> bool {
 pub(super) fn matching_resource_uris(
     resources: &HashSet<ResourceUri>,
     event: &Event,
+    health: Option<&DeviceHealth>,
     is_new_path: bool,
     devices: &Inventory,
 ) -> Vec<String> {
@@ -560,12 +561,9 @@ pub(super) fn matching_resource_uris(
     let family = event.schema.family();
     let is_device_event = is_device_report(event);
     let layout = family.starts_with("room") || family.starts_with("home.layout");
-    let subject = if family == "device.health" {
-        crate::index::health_subject(&event.payload)
-            .filter(|(path, id)| devices.get(path).is_some_and(|d| d.id == *id))
-    } else {
-        None
-    };
+    let subject = health.and_then(|report| {
+        devices.get(report.subject.path.as_str()).filter(|d| d.id == report.subject.thing_id.id)
+    });
     let mut matched = Vec::new();
     for res in resources {
         let hit = match res {
@@ -574,18 +572,18 @@ pub(super) fn matching_resource_uris(
                 || family.starts_with("grant.") || family.starts_with("room")
                 || matches!(family,"adapter.health"|"integration.status"|"device.health"|"name"),
             ResourceUri::Room(room) => layout || matches!(family, "name" | "adapter.health")
-                || subject.is_some_and(|(path, _)| devices.get(path).is_some_and(|d| in_room(d, room)))
+                || subject.is_some_and(|d| in_room(d, room))
                 || is_device_event && devices.get(path_str)
                     .is_none_or(|d| d.id != event.thing_id.id || in_room(d, room)),
             ResourceUri::Directory | ResourceUri::Devices => is_device_event
                 || family.starts_with("room") || family.starts_with("home.layout")
                 || matches!(family,"name"|"device.health"|"adapter.health"),
             ResourceUri::DeviceId(id) => event.thing_id.id == *id
-                || subject.is_some_and(|(_, subject)| subject == *id)
+                || subject.is_some_and(|d| d.id == *id)
                 || layout && devices.by_id(*id).is_some(),
             ResourceUri::Device(target) => {
                 layout && devices.get(target.as_str()).is_some()
-                    || subject.is_some_and(|(path, _)| target.as_str() == path)
+                    || subject.is_some_and(|d| target.as_str() == d.path.as_str())
                     || target.as_str() == path_str && (is_device_event || family == "name")
             }
             ResourceUri::Rooms => {

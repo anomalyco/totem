@@ -40,32 +40,26 @@ struct DeviceAlertState {
 }
 
 impl DeviceAlertState {
-    fn reachability(&mut self, source: OfflineSource, down: bool) -> bool {
+    fn reachability(&mut self, source: OfflineSource, alert: Alert) -> bool {
         let online = self.offline.is_empty();
-        if down {
-            self.offline.insert(source);
-        } else {
-            self.offline.remove(&source);
+        match alert {
+            Alert::Active => self.offline.insert(source) && online,
+            Alert::Clear => {
+                self.offline.remove(&source);
+                false
+            }
         }
-        online && down
     }
 
     fn observe(&mut self, schema: &str, payload: &Value) -> Option<&'static str> {
         let edge = match schema {
-            "device.health@1" => {
-                let down = match payload["state"].as_str()? {
-                    "offline" => true,
-                    "online" | "stale" => false,
-                    _ => return None,
-                };
-                self.reachability(OfflineSource::Device, down)
-            }
             "availability@1" => self.reachability(
                 OfflineSource::Service,
-                availability_down(&payload["status"])?,
+                availability_alert(&payload["status"])?,
             ),
             "camera.status@1" => {
-                self.reachability(OfflineSource::Camera, !payload["online"].as_bool()?)
+                let alert = if payload["online"].as_bool()? { Alert::Clear } else { Alert::Active };
+                self.reachability(OfflineSource::Camera, alert)
             }
             "battery@1" => {
                 let level = payload["level"]
@@ -92,10 +86,9 @@ impl Alerts {
             let reading = |family: &str| devices.policy(d)?.readings.get(family);
             self.subjects.entry(d.id).or_insert_with(|| {
                 let mut state = DeviceAlertState::default();
-                state.reachability(
-                    OfflineSource::Device,
-                    d.state.get("liveness").is_some_and(|s| s == "offline"),
-                );
+                if d.state.get("liveness").is_some_and(|s| s == "offline") {
+                    state.reachability(OfflineSource::Device, Alert::Active);
+                }
                 for (family, schema) in [
                     ("availability", "availability@1"),
                     ("camera.status", "camera.status@1"),
@@ -125,20 +118,27 @@ impl Alerts {
     pub(super) fn observe(
         &mut self,
         frame: &EventFrame,
+        health: Option<&DeviceHealth>,
         devices: &Inventory,
     ) -> Option<ClassifiedEvent> {
         let event = &frame.event;
-        let payload = &event.payload;
-        let (path, id) = if event.schema.as_str() == "device.health@1" {
-            crate::index::health_subject(payload)?
-        } else {
-            (event.path.as_str(), event.thing_id.id)
+        let (d, issue) = match health {
+            Some(report) => {
+                let subject = &report.subject;
+                let d = devices.get(subject.path.as_str()).filter(|d| d.id == subject.thing_id.id)?;
+                let alert = match report.state {
+                    wrath_protocol::Liveness::Offline => Alert::Active,
+                    wrath_protocol::Liveness::Online | wrath_protocol::Liveness::Stale => Alert::Clear,
+                };
+                let edge = self.subjects.get_mut(&d.id)?.reachability(OfflineSource::Device, alert);
+                (d, edge.then_some("offline")?)
+            }
+            None => {
+                let d = devices.get(event.path.as_str()).filter(|d| d.id == event.thing_id.id)?;
+                let issue = self.subjects.get_mut(&d.id)?.observe(event.schema.as_str(), &event.payload)?;
+                (d, issue)
+            }
         };
-        let d = devices.get(path).filter(|d| d.id == id)?;
-        let issue = self
-            .subjects
-            .get_mut(&id)?
-            .observe(event.schema.as_str(), payload)?;
         Some(ClassifiedEvent::notice(
             d,
             "health.alert",
@@ -149,10 +149,10 @@ impl Alerts {
     }
 }
 
-fn availability_down(status: &Value) -> Option<bool> {
+fn availability_alert(status: &Value) -> Option<Alert> {
     match status.as_str()? {
-        "down" | "offline" => Some(true),
-        "up" | "online" | "stale" => Some(false),
+        "down" | "offline" => Some(Alert::Active),
+        "up" | "online" | "stale" => Some(Alert::Clear),
         _ => None,
     }
 }
@@ -206,17 +206,17 @@ mod tests {
     #[test]
     fn independent_failures_have_one_offline_edge_until_all_recover() {
         let mut state = DeviceAlertState::default();
-        assert!(state.reachability(OfflineSource::Device, true));
-        assert!(!state.reachability(OfflineSource::Camera, true));
+        assert!(state.reachability(OfflineSource::Device, Alert::Active));
+        assert!(!state.reachability(OfflineSource::Camera, Alert::Active));
         assert_eq!(
             state.observe("battery@1", &json!({"level":10})),
             Some("low_battery")
         );
-        assert!(!state.reachability(OfflineSource::Device, false));
-        assert!(!state.reachability(OfflineSource::Service, true));
-        assert!(!state.reachability(OfflineSource::Camera, false));
-        assert!(!state.reachability(OfflineSource::Service, false));
-        assert!(state.reachability(OfflineSource::Camera, true));
+        assert!(!state.reachability(OfflineSource::Device, Alert::Clear));
+        assert!(!state.reachability(OfflineSource::Service, Alert::Active));
+        assert!(!state.reachability(OfflineSource::Camera, Alert::Clear));
+        assert!(!state.reachability(OfflineSource::Service, Alert::Clear));
+        assert!(state.reachability(OfflineSource::Camera, Alert::Active));
         assert_eq!(state.observe("battery@1", &json!({"level":8})), None);
     }
 }

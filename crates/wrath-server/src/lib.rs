@@ -38,6 +38,7 @@ use base64::Engine as _;
 use chrono::Utc;
 use futures_util::Stream;
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -1291,6 +1292,19 @@ fn visible_records(session: &PrincipalSession) -> Result<Vec<wrath_protocol::Thi
     Ok(records)
 }
 
+#[derive(serde::Deserialize)]
+struct AdapterReport {
+    status: ConnectionStatus,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ConnectionStatus {
+    Disconnected,
+    #[serde(other)]
+    Other,
+}
+
 /// Devices visible to `session`, derived from its visible Things and retained state.
 fn session_devices(
     session: &PrincipalSession,
@@ -1306,7 +1320,9 @@ fn session_devices(
     for event in drain_retained(sub) {
         let family = devices::schema_family(event.schema.as_str());
         if family == "adapter.health"
-            && event.payload.get("status").and_then(serde_json::Value::as_str) == Some("disconnected")
+            && matches!(AdapterReport::deserialize(&event.payload), Ok(AdapterReport {
+                status: ConnectionStatus::Disconnected,
+            }))
         {
             let owner = records
                 .iter()
@@ -1799,14 +1815,12 @@ async fn handle_stream_events(
                     });
                     // Diagnostics publishes every subject on one path. A read
                     // grant on that path is not a read grant on each subject.
-                    let hidden_subject = delivery.event.schema.family() == "device.health" && {
-                        let payload = &delivery.event.payload;
-                        !payload.get("subject_path").and_then(serde_json::Value::as_str)
-                            .and_then(|p| Path::new(p).ok())
-                            .and_then(|p| stream_session.resolve_path(&p))
-                            .is_some_and(|id| payload.get("subject_thing_id").and_then(serde_json::Value::as_str)
-                                == Some(id.to_string().as_str()) && stream_session.thing_safety(id).is_some())
-                    };
+                    let hidden_subject = delivery.event.schema.family() == "device.health"
+                        && !wrath_protocol::HealthSubject::deserialize(&delivery.event.payload)
+                            .is_ok_and(|subject| {
+                                stream_session.resolve_path(&subject.path) == Some(subject.thing_id)
+                                    && stream_session.thing_safety(subject.thing_id).is_some()
+                            });
                     if is_hidden || hidden_subject {
                         if let Some(ack) = delivery.ack {
                             ack.ack();
