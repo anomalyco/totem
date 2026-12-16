@@ -856,7 +856,7 @@ impl ProjectionRegistry {
             safety: SafetyClass::Standard,
             characteristics: vec![CharacteristicRule {
                 hap_type: hap_uuid::COLOR_TEMPERATURE.to_string(),
-                format: HapFormat::Uint16,
+                format: HapFormat::Int,
                 perms: perms_rw_ev(),
                 unit: None,
                 min_value: Some(140.0),
@@ -2497,19 +2497,27 @@ struct LiveAccessory {
     services: Vec<LiveService>,
 }
 
+#[derive(Debug, PartialEq)]
+struct CharacteristicSignature {
+    iid: u64,
+    hap_type: String,
+    format: HapFormat,
+    min_value: Option<f64>,
+    max_value: Option<f64>,
+    min_step: Option<f64>,
+}
+
 /// Snapshot of the bridged accessory database used to detect topology changes.
 ///
-/// Includes every characteristic `(iid, type)` and not only the service list, so
-/// a Thing that gains a capability (a bulb that starts speaking `color@1`) still
-/// bumps the HAP config number `c#` and controllers re-read `GET /accessories`
-/// (HAP R2 Section 6.6.3).
+/// Changes to a characteristic's format or range also require controllers to
+/// re-read `GET /accessories` even when every IID stays the same.
 ///
 /// It also carries the `Accessory Information` values (name, maker, model, serial), so renaming a
 /// device in Wrath bumps `c#` and Apple Home reads the new name without pairing again.
 type TopologySignature = Vec<(
     u64,
     Option<ThingId>,
-    Vec<(u64, String, Vec<(u64, String)>)>,
+    Vec<(u64, String, Vec<CharacteristicSignature>)>,
     Vec<Option<Value>>,
 )>;
 
@@ -3161,7 +3169,14 @@ impl BridgeMapper {
                         let chars = s
                             .characteristics
                             .iter()
-                            .map(|c| (c.iid, c.hap_type.clone()))
+                            .map(|c| CharacteristicSignature {
+                                iid: c.iid,
+                                hap_type: c.hap_type.clone(),
+                                format: c.format,
+                                min_value: c.min_value,
+                                max_value: c.max_value,
+                                min_step: c.min_step,
+                            })
                             .collect();
                         (s.iid, s.hap_type.clone(), chars)
                     })
@@ -4295,13 +4310,45 @@ mod tests {
             .iter()
             .find(|ch| ch["type"].as_str().map(short_type).as_deref() == Some(hap_uuid::COLOR_TEMPERATURE))
             .unwrap();
+        assert_eq!(color_temp["format"], "int");
         assert_eq!(color_temp["minValue"], json!(140.0));
         assert_eq!(color_temp["maxValue"], json!(500.0));
+        assert_eq!(color_temp["minStep"], json!(1.0));
 
         // A color_temp@1 write emits BOTH mireds and kelvin.
         let payload = write_payload(&mapper, bulb_id, hap_uuid::COLOR_TEMPERATURE, json!(200));
         assert_eq!(payload["mireds"], json!(200));
         assert_eq!(payload["kelvin"], json!(5000));
+    }
+
+    #[test]
+    fn topology_signature_tracks_characteristic_format_and_range() {
+        let tree = PathTree::new();
+        let bulb = tree
+            .register(
+                Path::new("/rooms/living/bulb").unwrap(),
+                vec![schema("color_temp@1")],
+                vec![],
+            )
+            .unwrap();
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.sync_things(&tree.list());
+        let (aid, iid) = mapper.find_characteristic(bulb, hap_uuid::COLOR_TEMPERATURE).unwrap();
+        let original = mapper.topology_signature();
+        let check = |edit: fn(&mut LiveCharacteristic)| {
+            let mut changed = mapper.clone();
+            let accessory = Arc::make_mut(changed.accessories.get_mut(&aid).unwrap());
+            let ch = accessory.services.iter_mut()
+                .flat_map(|service| &mut service.characteristics)
+                .find(|ch| ch.iid == iid)
+                .unwrap();
+            edit(ch);
+            assert_ne!(original, changed.topology_signature());
+        };
+        check(|ch| ch.format = HapFormat::Float);
+        check(|ch| ch.min_value = Some(150.0));
+        check(|ch| ch.max_value = Some(450.0));
+        check(|ch| ch.min_step = Some(2.0));
     }
 
     #[test]

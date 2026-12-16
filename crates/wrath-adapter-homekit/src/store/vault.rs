@@ -51,6 +51,7 @@ fn same_pairings(a: &PersistedState, b: &PersistedState) -> bool {
     same_identity(a, b)
         && a.controllers == b.controllers
         && a.config_number == b.config_number
+        && a.topology_hash == b.topology_hash
         && a.setup_code.as_str() == b.setup_code.as_str()
         && a.aid_assignments == b.aid_assignments
         && a.failed_setup_attempts == b.failed_setup_attempts
@@ -283,6 +284,11 @@ impl PairingStore for VaultPairingStore {
             Ok(Some(state.config_number))
         })?;
         Ok(next.unwrap_or_else(|| self.bridge_identity().config_number))
+    }
+
+    fn sync_topology(&self, fingerprint: [u8; 32], mapped: bool) -> Result<bool, PairingStoreError> {
+        self.apply(|state| Ok(state.sync_topology(fingerprint, mapped)))
+            .map(Option::unwrap_or_default)
     }
 
     fn load_aid_assignments(&self) -> HashMap<ThingId, u64> {

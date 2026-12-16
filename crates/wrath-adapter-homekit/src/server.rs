@@ -74,6 +74,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
@@ -99,7 +100,7 @@ use crate::pairing::{
 use crate::session::{
     HapFrameReader, HapFrameWriter, SessionPlaintextBudget, MAX_SESSION_PLAINTEXT_BYTES,
 };
-use crate::store::PairingStore;
+use crate::store::{PairingStore, PairingStoreError};
 use crate::tlv8::{TlvErrorCode, TlvList, TlvTag};
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -609,7 +610,7 @@ pub(crate) struct BridgeOwner {
     commands: mpsc::Receiver<(Command, oneshot::Sender<Result<(), HapStatus>>)>,
     snapshots: watch::Sender<Arc<Snapshot>>,
     current: Arc<Snapshot>,
-    topology: Value,
+    topology: Option<Value>,
     last_unmapped_refresh: Option<tokio::time::Instant>,
     last_published: Option<HapServiceAdvertisement>,
     bound_port: u16,
@@ -641,7 +642,6 @@ impl BridgeOwner {
         );
         mapper.include_groups = config.include_groups;
         mapper.exclude = Arc::from(config.exclude.as_slice());
-        let topology = structural_fingerprint(mapper.accessories_json());
         let current = Arc::new(Snapshot {
             mapper,
             timed_writes: HashMap::new(),
@@ -669,7 +669,7 @@ impl BridgeOwner {
             commands,
             snapshots,
             current,
-            topology,
+            topology: None,
             last_unmapped_refresh: None,
             last_published: None,
             bound_port,
@@ -722,10 +722,21 @@ impl BridgeOwner {
         let mapper = &mut Arc::make_mut(&mut self.current).mapper;
         let mapped = mapper.sync_things(&visible);
         let topology = structural_fingerprint(mapper.accessories_json());
-        let changed = mapped || self.topology != topology;
-        self.topology = topology;
         let pending = mapper.take_pending_aid_writes();
-        self.state.flush_store_writes(pending, changed).await && changed
+        if pending.is_empty() && !mapped && self.topology.as_ref() == Some(&topology) {
+            return false;
+        }
+        let hash = Sha256::digest(topology.to_string()).into();
+        match self.state.flush_store_writes(pending, hash, mapped).await {
+            Ok(changed) => {
+                self.topology = Some(topology);
+                changed
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to persist HAP topology and configuration number");
+                false
+            }
+        }
     }
 
     /// Serialize live topology changes, including the durable c# bump, before acknowledging GET.
@@ -815,13 +826,11 @@ impl BridgeState {
     async fn flush_store_writes(
         &self,
         pending: Vec<PendingAidWrite>,
-        bump_config_number: bool,
-    ) -> bool {
-        if pending.is_empty() && !bump_config_number {
-            return true;
-        }
+        topology_hash: [u8; 32],
+        mapped: bool,
+    ) -> Result<bool, PairingStoreError> {
         let store = Arc::clone(&self.store);
-        let joined = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             for write in &pending {
                 match *write {
                     PendingAidWrite::Assign { thing_id, aid } => {
@@ -836,22 +845,10 @@ impl BridgeState {
                     }
                 }
             }
-            if bump_config_number {
-                if let Err(err) = store.try_bump_config_number() {
-                    warn!(error = %err, "failed to persist the HAP configuration number; not advertising a c# that is not in force");
-                    return false;
-                }
-            }
-            true
+            store.sync_topology(topology_hash, mapped)
         })
-        .await;
-        match joined {
-            Ok(persisted) => persisted,
-            Err(_) => {
-                warn!("pairing store flush task did not complete; AID persistence may be stale");
-                false
-            }
-        }
+        .await
+        .map_err(std::io::Error::other)?
     }
 
     /// Returns `true` when a malformed-request warning may be logged for `peer` right now.
@@ -2080,23 +2077,27 @@ fn invalid_value_response() -> HapHttpResponse {
     }))
 }
 
-/// Computes a deterministic, value-independent fingerprint of a `GET /accessories` payload.
-///
-/// Every `"value"` key is skipped so ordinary state changes never register as a topology
-/// change, while additions or removals of accessories, services, characteristics, IIDs,
-/// types, permissions, formats or ranges all do.
+/// Keep the advertised schema and Accessory Information (including names and
+/// serial numbers). Live characteristic values must never move c#.
 fn structural_fingerprint(mut value: Value) -> Value {
-    fn strip(v: &mut Value) {
+    use crate::mapper::hap_uuid;
+
+    fn strip(v: &mut Value, info: &str) {
         match v {
             Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some(info)
+                    && map.contains_key("characteristics")
+                {
+                    return;
+                }
                 map.remove("value");
-                map.values_mut().for_each(strip);
+                map.values_mut().for_each(|v| strip(v, info));
             }
-            Value::Array(items) => items.iter_mut().for_each(strip),
+            Value::Array(items) => items.iter_mut().for_each(|v| strip(v, info)),
             _ => {}
         }
     }
-    strip(&mut value);
+    strip(&mut value, &hap_uuid::full_uuid(hap_uuid::ACCESSORY_INFORMATION));
     value
 }
 
@@ -3366,6 +3367,48 @@ mod tests {
             h.advertiser.txt_transitions(),
             vec![(1, 1), (0, 1), (0, 2), (0, 3)]
         );
+    }
+
+    #[tokio::test]
+    async fn paired_bridge_upgrades_topology_once_across_restarts() {
+        let h = harness().await;
+        let lamp = h.bus.paths().register(
+            Path::new("/rooms/living/lamp").unwrap(),
+            vec![schema("color_temp@1")],
+            vec![],
+        ).unwrap();
+        // Older stores have pairings and AIDs but no saved topology.
+        h.store.put_pairing(admin_controller(b"ios-iphone", 0x11)).unwrap();
+        h.store.save_aid_assignment(lamp, 7).unwrap();
+        let before = h.store.bridge_identity().config_number;
+        // Simulate an older projection whose only wire difference is CE's format.
+        let mut old_rule = ProjectionRegistry::with_builtins()
+            .rules()
+            .iter()
+            .find(|rule| rule.name == "lightbulb_color_temp")
+            .unwrap()
+            .clone();
+        old_rule.characteristics[0].format = crate::mapper::HapFormat::Uint16;
+        let mut registry = ProjectionRegistry::empty();
+        registry.register_rule(old_rule);
+        let mut old = BridgeOwner::new(
+            h.state.ctx.clone(), h.state.config.clone(), h.store.clone(), h.advertiser.clone(),
+            registry, 51_826, None,
+        );
+        assert!(old.refresh_accessories().await);
+        assert_eq!(h.store.bridge_identity().config_number, before + 1);
+        drop(old);
+
+        let before_upgrade = h.store.bridge_identity().config_number;
+        for _ in 0..2 {
+            let state = h.start(h.state.config.clone());
+            state.submit(Command::Refresh).await.unwrap();
+            state.submit(Command::Publish).await.unwrap();
+            let ad = h.advertiser.latest().unwrap();
+            assert_eq!(ad.config_number, before_upgrade + 1);
+            assert_eq!(ad.status_flags, 0);
+            assert_eq!(h.store.load_aid_assignments().get(&lamp), Some(&7));
+        }
     }
 
     #[tokio::test]
@@ -4929,9 +4972,11 @@ mod tests {
                     thing_id: lamp_tid,
                     aid: 7,
                 }],
+                [1; 32],
                 true,
             )
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(
             h.store.load_aid_assignments().get(&lamp_tid),
@@ -4945,7 +4990,7 @@ mod tests {
         );
 
         // A no-op flush touches nothing at all.
-        h.state.flush_store_writes(Vec::new(), false).await;
+        assert!(!h.state.flush_store_writes(Vec::new(), [1; 32], false).await.unwrap());
         assert_eq!(h.store.bridge_identity().config_number, before + 1);
     }
 

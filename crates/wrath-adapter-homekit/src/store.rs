@@ -234,6 +234,19 @@ pub trait PairingStore: Send + Sync + 'static {
         Ok(self.bump_config_number())
     }
 
+    /// Commit the accessory database fingerprint together with c#. Returns whether
+    /// c# advanced. Stores without fingerprint support use the live mapper change.
+    fn sync_topology(
+        &self,
+        _fingerprint: [u8; 32],
+        mapped: bool,
+    ) -> Result<bool, PairingStoreError> {
+        if mapped {
+            self.try_bump_config_number()?;
+        }
+        Ok(mapped)
+    }
+
     /// Loads all persisted `ThingId -> AID` assignments so restarts keep stable HAP AIDs.
     fn load_aid_assignments(&self) -> HashMap<ThingId, u64>;
     /// Persists a `ThingId -> AID` assignment.
@@ -312,6 +325,8 @@ struct PersistedState {
     #[serde(with = "secret_setup_code")]
     setup_code: Zeroizing<String>,
     config_number: u32,
+    #[serde(default)]
+    topology_hash: Option<[u8; 32]>,
     controllers: BTreeMap<String, PairedController>,
     #[serde(default)]
     aid_assignments: Vec<PersistedAidEntry>,
@@ -345,6 +360,7 @@ impl PersistedState {
             secret_key_bytes: Zeroizing::new(signing_key.to_bytes()),
             setup_code: Zeroizing::new(setup_code),
             config_number: 1,
+            topology_hash: None,
             controllers: BTreeMap::new(),
             aid_assignments: Vec::new(),
             failed_setup_attempts: 0,
@@ -366,6 +382,21 @@ impl PersistedState {
             signing_key: SigningKey::from_bytes(&self.secret_key_bytes),
             config_number: normalize_config_number(self.config_number),
         }
+    }
+
+    /// A fresh mapper rediscovers every accessory at startup. Once we have a
+    /// saved hash, only a different database should advance c#. Older paired
+    /// bridges need one refresh even if discovery currently finds no devices.
+    fn sync_topology(&mut self, fingerprint: [u8; 32], mapped: bool) -> Option<bool> {
+        if self.topology_hash == Some(fingerprint) {
+            return None;
+        }
+        let bump = self.topology_hash.is_some() || mapped || !self.controllers.is_empty();
+        self.topology_hash = Some(fingerprint);
+        if bump {
+            self.config_number = next_config_number(self.config_number);
+        }
+        Some(bump)
     }
 
     fn aid_map(&self) -> HashMap<ThingId, u64> {
@@ -470,6 +501,10 @@ impl PairingStore for InMemoryPairingStore {
         let mut guard = self.state.write();
         guard.config_number = next_config_number(guard.config_number);
         guard.config_number
+    }
+
+    fn sync_topology(&self, fingerprint: [u8; 32], mapped: bool) -> Result<bool, PairingStoreError> {
+        Ok(self.state.write().sync_topology(fingerprint, mapped).unwrap_or(false))
     }
 
     fn load_aid_assignments(&self) -> HashMap<ThingId, u64> {
@@ -705,6 +740,11 @@ impl PairingStore for FilePairingStore {
         Ok(next.unwrap_or_else(|| self.bridge_identity().config_number))
     }
 
+    fn sync_topology(&self, fingerprint: [u8; 32], mapped: bool) -> Result<bool, PairingStoreError> {
+        self.apply(|state| Ok(state.sync_topology(fingerprint, mapped)))
+            .map(Option::unwrap_or_default)
+    }
+
     fn load_aid_assignments(&self) -> HashMap<ThingId, u64> {
         self.state.read().aid_map()
     }
@@ -917,6 +957,21 @@ mod tests {
             .put_pairing(controller(b"one-too-many", 0x33))
             .expect("a freed slot must accept a new identifier");
         assert!(store.put_pairing(controller(b"another-one", 0x44)).is_err());
+    }
+
+    #[test]
+    fn file_store_commits_the_topology_hash_and_config_number_together() {
+        let dir = temp_store_dir();
+        let path = dir.join("pairings.json");
+        let open = || FilePairingStore::load_or_create(&path, None, "314-15-926").unwrap();
+        let store = open();
+        assert!(!store.sync_topology([1; 32], false).unwrap());
+        assert_eq!(store.bridge_identity().config_number, 1);
+        assert!(open().sync_topology([2; 32], false).unwrap());
+        let reloaded = open();
+        assert!(!reloaded.sync_topology([2; 32], true).unwrap());
+        assert_eq!(reloaded.bridge_identity().config_number, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The file store enforces the same cap, and the cap survives a reload.

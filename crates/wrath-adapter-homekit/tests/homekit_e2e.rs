@@ -2439,7 +2439,7 @@ async fn every_new_hap_service_is_present_with_full_uuids_formats_perms_and_valu
         assert_char(
             &bulb,
             hap_uuid::COLOR_TEMPERATURE,
-            "uint16",
+            "int",
             PERMS_RW_EV,
             json!(370),
         );

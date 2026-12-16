@@ -121,6 +121,7 @@ fn pairings_round_trip_through_the_vault() {
     let identity = store.bridge_identity();
     assert_eq!(identity.pairing_id, PAIRING_ID);
     assert_eq!(identity.config_number, 1);
+    assert!(!store.sync_topology([1; 32], false).unwrap());
 
     store
         .put_pairing(controller(b"ios-iphone", 0x11))
@@ -154,6 +155,9 @@ fn pairings_round_trip_through_the_vault() {
         "the long-term key must survive a restart"
     );
     assert_eq!(again.config_number, 2);
+    assert!(!reloaded.sync_topology([1; 32], true).unwrap());
+    assert!(reloaded.sync_topology([2; 32], false).unwrap());
+    assert_eq!(reloaded.bridge_identity().config_number, 3);
     assert_eq!(
         reloaded.setup_code(),
         SETUP_CODE,
