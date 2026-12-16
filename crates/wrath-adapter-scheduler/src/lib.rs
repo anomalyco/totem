@@ -92,7 +92,7 @@
 //! .unwrap();
 //!
 //! let state = reconcile(&config, &SchedulerState::initial(&config), monday_7am).state;
-//! assert_eq!(state.current_slot.as_deref(), Some("wake"));
+//! assert_eq!(state.current_slot(), Some("wake"));
 //! let view = view_at(&config, &state, Some(monday_7am));
 //! assert_eq!(view.next_transition_kind.as_deref(), Some("end"));
 //! ```

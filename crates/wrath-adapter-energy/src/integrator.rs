@@ -160,17 +160,127 @@ pub enum SourceIntegrationMode {
     EnergyCounter,
 }
 
+// Preserve the charged interval through promotion: a delayed counter may
+// overlap power already priced, even after a checkpoint and restart.
+#[derive(Debug, Clone, Copy)]
+struct PowerSample {
+    watts: f64,
+    ts: DateTime<Utc>,
+    integrated_until: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EnergyReading {
+    Delta,
+    Cumulative(f64),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(try_from = "SourceWire", into = "SourceWire")]
+enum SourceState {
+    Unseen,
+    Power(PowerSample),
+    Counter {
+        last_energy_ts: DateTime<Utc>,
+        reading: EnergyReading,
+        last_power: Option<PowerSample>,
+    },
+}
+
+impl SourceState {
+    fn power(self) -> Option<PowerSample> {
+        match self {
+            Self::Unseen => None,
+            Self::Power(sample) => Some(sample),
+            Self::Counter { last_power, .. } => last_power,
+        }
+    }
+
+    fn mode(self) -> SourceIntegrationMode {
+        match self {
+            Self::Counter { .. } => SourceIntegrationMode::EnergyCounter,
+            _ => SourceIntegrationMode::PowerIntegrated,
+        }
+    }
+
+    fn energy_ts(self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Counter { last_energy_ts, .. } => Some(last_energy_ts),
+            _ => None,
+        }
+    }
+
+    fn cumulative(self) -> Option<f64> {
+        match self {
+            Self::Counter {
+                reading: EnergyReading::Cumulative(kwh),
+                ..
+            } => Some(kwh),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SourceWire {
+    mode: SourceIntegrationMode,
+    last_watts: Option<f64>,
+    last_ts: Option<DateTime<Utc>>,
+    integrated_until: Option<DateTime<Utc>>,
+    last_energy_ts: Option<DateTime<Utc>>,
+    last_cumulative_kwh: Option<f64>,
+}
+
+impl TryFrom<SourceWire> for SourceState {
+    type Error = &'static str;
+    fn try_from(w: SourceWire) -> Result<Self, Self::Error> {
+        let last_power = match (w.last_watts, w.last_ts, w.integrated_until) {
+            (None, None, None) => None,
+            (Some(watts), Some(ts), integrated_until) if integrated_until <= Some(ts) => {
+                Some(PowerSample {
+                    watts,
+                    ts,
+                    integrated_until,
+                })
+            }
+            _ => return Err("inconsistent power sample"),
+        };
+        match (w.mode, w.last_energy_ts, w.last_cumulative_kwh) {
+            (SourceIntegrationMode::PowerIntegrated, None, None) => {
+                Ok(last_power.map_or(Self::Unseen, Self::Power))
+            }
+            (SourceIntegrationMode::EnergyCounter, Some(last_energy_ts), baseline) => {
+                Ok(Self::Counter {
+                    last_energy_ts,
+                    last_power,
+                    reading: baseline.map_or(EnergyReading::Delta, EnergyReading::Cumulative),
+                })
+            }
+            _ => Err("inconsistent energy counter"),
+        }
+    }
+}
+
+impl From<SourceState> for SourceWire {
+    fn from(state: SourceState) -> Self {
+        let power = state.power();
+        Self {
+            mode: state.mode(),
+            last_watts: power.map(|p| p.watts),
+            last_ts: power.map(|p| p.ts),
+            integrated_until: power.and_then(|p| p.integrated_until),
+            last_energy_ts: state.energy_ts(),
+            last_cumulative_kwh: state.cumulative(),
+        }
+    }
+}
+
 /// Internal per-source accumulator.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TrackedSource {
     role: EnergyRole,
-    mode: SourceIntegrationMode,
-    last_watts: Option<f64>,
-    last_ts: Option<DateTime<Utc>>,
-    // A delayed counter can overlap power already charged before promotion.
-    integrated_until: Option<DateTime<Utc>>,
-    last_energy_ts: Option<DateTime<Utc>>,
-    last_cumulative_kwh: Option<f64>,
+    #[serde(flatten)]
+    state: SourceState,
     kwh_in: f64,
     kwh_out: f64,
     samples: u64,
@@ -180,12 +290,7 @@ impl TrackedSource {
     fn new(role: EnergyRole) -> Self {
         Self {
             role,
-            mode: SourceIntegrationMode::PowerIntegrated,
-            last_watts: None,
-            last_ts: None,
-            integrated_until: None,
-            last_energy_ts: None,
-            last_cumulative_kwh: None,
+            state: SourceState::Unseen,
             kwh_in: 0.0,
             kwh_out: 0.0,
             samples: 0,
@@ -195,7 +300,7 @@ impl TrackedSource {
     fn totals(&self) -> SourceTotals {
         SourceTotals {
             role: self.role,
-            last_watts: self.last_watts.map(finite_or_zero),
+            last_watts: self.state.power().map(|p| finite_or_zero(p.watts)),
             kwh_in: finite_or_zero(self.kwh_in),
             kwh_out: finite_or_zero(self.kwh_out),
             samples: self.samples,
@@ -367,8 +472,13 @@ impl EnergyTracker {
             .ledger
             .sources
             .get(source)
-            .and_then(|tracked| tracked.last_watts.zip(tracked.last_ts));
-        let Some((previous_watts, previous_ts)) = previous else {
+            .and_then(|tracked| tracked.state.power());
+        let Some(PowerSample {
+            watts: previous_watts,
+            ts: previous_ts,
+            ..
+        }) = previous
+        else {
             self.record_power_sample(source, ts, watts);
             return Ok(());
         };
@@ -414,8 +524,12 @@ impl EnergyTracker {
                 }
                 let effective = effective_role(role, kwh > 0.0);
                 self.accumulate(source, effective, &tier, kwh.abs())?;
-                if let Some(meter) = self.ledger.sources.get_mut(source) {
-                    meter.integrated_until = Some(piece_end);
+                if let Some(TrackedSource {
+                    state: SourceState::Power(power),
+                    ..
+                }) = self.ledger.sources.get_mut(source)
+                {
+                    power.integrated_until = Some(piece_end);
                 }
             }
         }
@@ -468,32 +582,31 @@ impl EnergyTracker {
         if role.is_signed() {
             return Err(EnergyError::SignedRoleEnergyReading { role });
         }
-        let previous_ts = self
+        let state = self
             .ledger
             .sources
             .get(source)
-            .and_then(|tracked| tracked.last_energy_ts);
+            .map_or(SourceState::Unseen, |tracked| tracked.state);
+        let previous_ts = state.energy_ts();
         if previous_ts.is_some_and(|prev| ts <= prev) {
             return self.ensure_source(source, role);
         }
 
-        let previous = self
-            .ledger
-            .sources
-            .get(source)
-            .and_then(|tracked| tracked.last_cumulative_kwh);
+        let previous = state.cumulative();
         let (delta, next_counter) = if !cumulative {
-            (kwh, None)
+            (kwh, EnergyReading::Delta)
         } else {
             match previous {
-                None => (0.0, Some(kwh)),
-                Some(previous) if kwh >= previous => (kwh - previous, Some(kwh)),
+                None => (0.0, EnergyReading::Cumulative(kwh)),
+                Some(previous) if kwh >= previous => {
+                    (kwh - previous, EnergyReading::Cumulative(kwh))
+                }
                 // Genuine reset: the counter restarted near zero, so the whole reading
                 // is new energy.
-                Some(previous) if kwh <= previous * 0.5 => (kwh, Some(kwh)),
+                Some(previous) if kwh <= previous * 0.5 => (kwh, EnergyReading::Cumulative(kwh)),
                 // Minor wobble below the high-water mark: count nothing and keep the
                 // high-water mark so the next real increment is measured from it.
-                Some(previous) => (0.0, Some(previous)),
+                Some(previous) => (0.0, EnergyReading::Cumulative(previous)),
             }
         };
 
@@ -510,7 +623,10 @@ impl EnergyTracker {
         if delta > 0.0 && ts >= today {
             if let Some(start) = previous_ts {
                 let span = (ts - start).as_seconds_f64();
-                let covered = self.ledger.sources[source].integrated_until.unwrap_or(start);
+                let covered = state
+                    .power()
+                    .and_then(|p| p.integrated_until)
+                    .unwrap_or(start);
                 for (a, b, tier) in self.priced_segments(start.max(today).max(covered), ts) {
                     self.accumulate(
                         source,
@@ -525,9 +641,11 @@ impl EnergyTracker {
         }
 
         if let Some(tracked) = self.ledger.sources.get_mut(source) {
-            tracked.mode = SourceIntegrationMode::EnergyCounter;
-            tracked.last_cumulative_kwh = next_counter;
-            tracked.last_energy_ts = Some(ts);
+            tracked.state = SourceState::Counter {
+                last_energy_ts: ts,
+                reading: next_counter,
+                last_power: state.power(),
+            };
             if self.ledger.window_start.is_none_or(|start| ts >= start) {
                 tracked.samples = tracked.samples.saturating_add(1);
             }
@@ -547,7 +665,11 @@ impl EnergyTracker {
         let import_rate = finite_or_zero(active_tier.import_rate_per_kwh);
         let export_rate = finite_or_zero(active_tier.export_rate_per_kwh);
         // Idle rollover advances updated_at to midnight without a meter reading.
-        let has_reading = self.ledger.sources.values().any(|source| source.samples > 0);
+        let has_reading = self
+            .ledger
+            .sources
+            .values()
+            .any(|source| source.samples > 0);
         let grid_import_kwh = finite_or_zero(self.ledger.grid_import_kwh);
         let grid_export_kwh = finite_or_zero(self.ledger.grid_export_kwh);
         let solar_kwh = finite_or_zero(self.ledger.solar_kwh);
@@ -617,7 +739,7 @@ impl EnergyTracker {
             .sources
             .get(source)
             .map_or(SourceIntegrationMode::PowerIntegrated, |tracked| {
-                tracked.mode
+                tracked.state.mode()
             })
     }
 
@@ -645,8 +767,15 @@ impl EnergyTracker {
 
     fn record_power_sample(&mut self, source: &str, ts: DateTime<Utc>, watts: f64) {
         if let Some(tracked) = self.ledger.sources.get_mut(source) {
-            tracked.last_watts = Some(watts);
-            tracked.last_ts = Some(ts);
+            let sample = PowerSample {
+                watts,
+                ts,
+                integrated_until: tracked.state.power().and_then(|p| p.integrated_until),
+            };
+            match &mut tracked.state {
+                SourceState::Counter { last_power, .. } => *last_power = Some(sample),
+                _ => tracked.state = SourceState::Power(sample),
+            }
             if self.ledger.window_start.is_none_or(|start| ts >= start) {
                 tracked.samples = tracked.samples.saturating_add(1);
             }
@@ -747,24 +876,25 @@ impl EnergyTracker {
         }
         for (key, s) in &state.sources {
             let path = Path::new(key).ok()?;
-            if (s.last_ts.is_none() && s.last_energy_ts.is_none())
+            let power = s.state.power();
+            if matches!(s.state, SourceState::Unseen)
                 || !config.subscribe_glob.matches(&path)
                 || config.resolve_role(&path, Some(s.role)) != Some(s.role)
                 || !valid_kwh(s.kwh_in)
                 || !valid_kwh(s.kwh_out)
-                || s.last_ts.is_some() != s.last_watts.is_some()
-                || s.integrated_until > s.last_ts
-                || s.last_watts.is_some_and(|w| {
-                    w.abs() > self.max_abs_watts || (w < 0.0 && !s.role.is_signed())
+                || power.is_some_and(|p| {
+                    p.watts.abs() > self.max_abs_watts || (p.watts < 0.0 && !s.role.is_signed())
                 })
-                || s.last_cumulative_kwh
-                    .is_some_and(|k| !valid_kwh(k) || s.last_energy_ts.is_none())
-                || s.last_energy_ts.is_some() != (s.mode == SourceIntegrationMode::EnergyCounter)
-                || (s.role.is_signed() && s.last_energy_ts.is_some())
-                || [s.last_ts, s.last_energy_ts, s.integrated_until]
-                    .into_iter()
-                    .flatten()
-                    .any(|t| check_timestamp(t).is_err() || t > end)
+                || s.state.cumulative().is_some_and(|k| !valid_kwh(k))
+                || (s.role.is_signed() && s.state.energy_ts().is_some())
+                || [
+                    power.map(|p| p.ts),
+                    s.state.energy_ts(),
+                    power.and_then(|p| p.integrated_until),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|t| check_timestamp(t).is_err() || t > end)
                 || s.samples == u64::MAX
             {
                 return None;
@@ -1128,6 +1258,23 @@ mod tests {
 
     fn flat_tariff() -> TariffSchedule {
         TariffSchedule::flat("USD", 0.10, 0.10).unwrap()
+    }
+
+    #[test]
+    fn legacy_counter_preserves_overlap_and_requires_complete_samples() {
+        let mut wire = serde_json::json!({
+            "mode":"EnergyCounter","last_watts":120.0,"last_ts":at(9,0),
+            "integrated_until":at(8,45),"last_energy_ts":at(8,30),"last_cumulative_kwh":10.0
+        });
+        let state: SourceState = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(state).unwrap(), wire);
+        wire["last_ts"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<SourceState>(wire.clone()).is_err());
+        wire["last_watts"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<SourceState>(wire.clone()).is_err());
+        wire["integrated_until"] = serde_json::Value::Null;
+        wire["last_energy_ts"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<SourceState>(wire).is_err());
     }
 
     #[test]
@@ -1505,10 +1652,14 @@ mod tests {
             wrath_adapter_sdk::wrath_core::Origin::ExternalUntrusted,
         ));
         assert!(tracker.tainted_by_external());
-        tracker.note_provenance(&Provenance::from_origin(wrath_adapter_sdk::wrath_core::Origin::Adapter));
+        tracker.note_provenance(&Provenance::from_origin(
+            wrath_adapter_sdk::wrath_core::Origin::Adapter,
+        ));
         assert!(tracker.tainted_by_external());
         assert!(!tracker.llm_derived());
-        tracker.note_provenance(&Provenance::from_origin(wrath_adapter_sdk::wrath_core::Origin::LlmDerived));
+        tracker.note_provenance(&Provenance::from_origin(
+            wrath_adapter_sdk::wrath_core::Origin::LlmDerived,
+        ));
         assert!(tracker.llm_derived());
     }
 
@@ -1812,9 +1963,11 @@ mod tests {
         let role = EnergyRole::GridImport;
         t.ingest_power("/grid", role, at(10, 0), 1000.0).unwrap();
         t.ingest_power("/grid", role, at(10, 30), 1000.0).unwrap();
-        t.ingest_energy("/grid", role, at(10, 0), 8.0, true).unwrap();
+        t.ingest_energy("/grid", role, at(10, 0), 8.0, true)
+            .unwrap();
         t.ingest_power("/grid", role, at(11, 0), 1000.0).unwrap();
-        t.ingest_energy("/grid", role, at(11, 0), 9.0, true).unwrap();
+        t.ingest_energy("/grid", role, at(11, 0), 9.0, true)
+            .unwrap();
         assert_eq!(t.summary(false).grid_import_kwh, 1.0);
     }
 

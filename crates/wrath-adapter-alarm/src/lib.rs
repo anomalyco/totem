@@ -83,8 +83,8 @@
 //!     },
 //! );
 //!
-//! assert_eq!(armed.state.mode, AlarmMode::Arming);
-//! assert_eq!(armed.state.exit_deadline_secs, Some(130));
+//! assert_eq!(armed.state.mode(), AlarmMode::Arming);
+//! assert_eq!(armed.state.exit_deadline_secs(), Some(130));
 //! ```
 //!
 //! # Prior art

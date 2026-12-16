@@ -75,11 +75,11 @@ fn a_full_arm_delay_entry_delay_trigger_and_disarm_cycle() {
     let state = AlarmState::default();
 
     let arming = apply(&reducer, &state, arm("1234", ArmMode::ArmedAway, 100));
-    assert_eq!(arming.state.mode, AlarmMode::Arming);
-    assert_eq!(arming.state.exit_deadline_secs, Some(130));
+    assert_eq!(arming.state.mode(), AlarmMode::Arming);
+    assert_eq!(arming.state.exit_deadline_secs(), Some(130));
 
     let armed = apply(&reducer, &arming.state, AlarmInput::Tick { now_secs: 130 });
-    assert_eq!(armed.state.mode, AlarmMode::ArmedAway);
+    assert_eq!(armed.state.mode(), AlarmMode::ArmedAway);
     assert!(armed.effects.iter().any(|effect| matches!(
         effect,
         AlarmEffect::Event { payload } if payload.kind == AlarmEventKind::Armed
@@ -94,11 +94,11 @@ fn a_full_arm_delay_entry_delay_trigger_and_disarm_cycle() {
             now_secs: 200,
         },
     );
-    assert_eq!(pending.state.mode, AlarmMode::Pending);
-    assert_eq!(pending.state.entry_deadline_secs, Some(220));
+    assert_eq!(pending.state.mode(), AlarmMode::Pending);
+    assert_eq!(pending.state.entry_deadline_secs(), Some(220));
 
     let triggered = apply(&reducer, &pending.state, AlarmInput::Tick { now_secs: 220 });
-    assert_eq!(triggered.state.mode, AlarmMode::Triggered);
+    assert_eq!(triggered.state.mode(), AlarmMode::Triggered);
     assert!(triggered
         .effects
         .iter()
@@ -119,7 +119,7 @@ fn a_full_arm_delay_entry_delay_trigger_and_disarm_cycle() {
             now_secs: 230,
         },
     );
-    assert_eq!(cleared.state.mode, AlarmMode::Disarmed);
+    assert_eq!(cleared.state.mode(), AlarmMode::Disarmed);
     assert!(cleared
         .effects
         .iter()
@@ -142,7 +142,7 @@ fn open_contact_and_homekit_target_strings_are_both_understood() {
 
     let refused = apply(&machine, &open.state, arm("1234", ArmMode::ArmedAway, 20));
     assert!(refused.rejection.is_some());
-    assert_eq!(refused.state.mode, AlarmMode::Disarmed);
+    assert_eq!(refused.state.mode(), AlarmMode::Disarmed);
     assert!(refused.effects.iter().any(|effect| matches!(
         effect,
         AlarmEffect::Event { payload } if payload.kind == AlarmEventKind::OpenSensorRefused
@@ -166,7 +166,7 @@ fn open_contact_and_homekit_target_strings_are_both_understood() {
         },
     );
     assert!(forced.rejection.is_none());
-    assert_eq!(forced.state.mode, AlarmMode::ArmedHome);
+    assert_eq!(forced.state.mode(), AlarmMode::ArmedHome);
 }
 
 #[test]
@@ -231,7 +231,7 @@ fn a_hazard_sensor_alarms_even_while_disarmed_and_can_be_disarmed() {
             now_secs: 10,
         },
     );
-    assert_eq!(fired.state.mode, AlarmMode::Triggered);
+    assert_eq!(fired.state.mode(), AlarmMode::Triggered);
     assert!(fired.effects.iter().any(|effect| matches!(
         effect,
         AlarmEffect::Event { payload }
@@ -251,7 +251,7 @@ fn arm_is_refused_during_the_entry_delay_and_the_delay_still_triggers() {
         arm("1234", ArmMode::ArmedAway, 100),
     );
     let armed = apply(&reducer, &arming.state, AlarmInput::Tick { now_secs: 130 });
-    assert_eq!(armed.state.mode, AlarmMode::ArmedAway);
+    assert_eq!(armed.state.mode(), AlarmMode::ArmedAway);
 
     let pending = apply(
         &reducer,
@@ -262,8 +262,8 @@ fn arm_is_refused_during_the_entry_delay_and_the_delay_still_triggers() {
             now_secs: 200,
         },
     );
-    assert_eq!(pending.state.mode, AlarmMode::Pending);
-    assert_eq!(pending.state.entry_deadline_secs, Some(220));
+    assert_eq!(pending.state.mode(), AlarmMode::Pending);
+    assert_eq!(pending.state.entry_deadline_secs(), Some(220));
 
     // An arm command must never cancel an active entry delay, even with a valid code.
     let refused = apply(
@@ -275,11 +275,11 @@ fn arm_is_refused_during_the_entry_delay_and_the_delay_still_triggers() {
         refused.rejection,
         Some(wrath_adapter_alarm::AlarmError::InvalidTransition { .. })
     ));
-    assert_eq!(refused.state.mode, AlarmMode::Pending);
-    assert_eq!(refused.state.entry_deadline_secs, Some(220));
+    assert_eq!(refused.state.mode(), AlarmMode::Pending);
+    assert_eq!(refused.state.entry_deadline_secs(), Some(220));
 
     let triggered = apply(&reducer, &refused.state, AlarmInput::Tick { now_secs: 220 });
-    assert_eq!(triggered.state.mode, AlarmMode::Triggered);
+    assert_eq!(triggered.state.mode(), AlarmMode::Triggered);
     assert!(triggered
         .effects
         .iter()
@@ -300,7 +300,7 @@ fn an_arm_only_code_cannot_downgrade_the_armed_mode() {
         arm("1234", ArmMode::ArmedAway, 100),
     );
     let armed = apply(&reducer, &arming.state, AlarmInput::Tick { now_secs: 130 });
-    assert_eq!(armed.state.mode, AlarmMode::ArmedAway);
+    assert_eq!(armed.state.mode(), AlarmMode::ArmedAway);
 
     // Slot 2 may arm but not disarm, so a mode change is a protection downgrade it must not make.
     let downgrade = apply(
@@ -321,7 +321,7 @@ fn an_arm_only_code_cannot_downgrade_the_armed_mode() {
         downgrade.rejection,
         Some(wrath_adapter_alarm::AlarmError::Forbidden)
     ));
-    assert_eq!(downgrade.state.mode, AlarmMode::ArmedAway);
+    assert_eq!(downgrade.state.mode(), AlarmMode::ArmedAway);
 
     // The same code with a slot it does not belong to is rejected too.
     let wrong_slot = apply(
@@ -339,7 +339,7 @@ fn an_arm_only_code_cannot_downgrade_the_armed_mode() {
         },
     );
     assert!(wrong_slot.rejection.is_some());
-    assert_eq!(wrong_slot.state.mode, AlarmMode::ArmedAway);
+    assert_eq!(wrong_slot.state.mode(), AlarmMode::ArmedAway);
 
     // A disarm-capable slot may perform the same transition.
     let allowed = apply(
@@ -357,8 +357,8 @@ fn an_arm_only_code_cannot_downgrade_the_armed_mode() {
         },
     );
     assert!(allowed.rejection.is_none());
-    assert_eq!(allowed.state.mode, AlarmMode::Arming);
-    assert_eq!(allowed.state.target, Some(ArmMode::ArmedHome));
+    assert_eq!(allowed.state.mode(), AlarmMode::Arming);
+    assert_eq!(allowed.state.target(), Some(ArmMode::ArmedHome));
 }
 
 #[test]
@@ -372,6 +372,6 @@ fn a_replayed_tick_never_rewinds_a_deadline() {
     );
     let first = apply(&reducer, &arming.state, AlarmInput::Tick { now_secs: 120 });
     let back = apply(&reducer, &first.state, AlarmInput::Tick { now_secs: 90 });
-    assert_eq!(back.state.mode, AlarmMode::Arming);
+    assert_eq!(back.state.mode(), AlarmMode::Arming);
     assert_eq!(back.state.last_tick_secs, Some(120));
 }

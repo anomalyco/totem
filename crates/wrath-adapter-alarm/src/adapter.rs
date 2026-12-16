@@ -257,8 +257,7 @@ impl PanelSnapshot {
             .retain(|path, _| reducer.sensor(path).is_some());
         saved
             .state
-            .bypassed
-            .retain(|path| reducer.sensor(path).is_some());
+            .retain_bypasses(|path| reducer.sensor(path).is_some());
         Ok(Some(saved.state))
     }
 
@@ -370,7 +369,7 @@ async fn run(
     let mut dirty = false;
     let mut forwards = tokio::task::JoinSet::new();
     if matches!(
-        state.mode,
+        state.mode(),
         crate::AlarmMode::Triggered | crate::AlarmMode::Panic
     ) {
         let plans = config
@@ -415,7 +414,7 @@ async fn run(
                     tracing::error!(%error, "Could not save the alarm panel");
                 }
                 dirty = true;
-                if outcome.rejection.is_none() && outcome.state.mode != crate::AlarmMode::Panic {
+                if outcome.rejection.is_none() && outcome.state.mode() != crate::AlarmMode::Panic {
                     if let Some((_, reply)) = request {
                         let _ = reply.send(Err(SdkError::handler(
                             "state_not_saved", "Could not save the alarm panel",

@@ -135,23 +135,175 @@ impl UserSlot {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PhaseWire", into = "PhaseWire")]
+enum AlarmPhase {
+    #[default]
+    Disarmed,
+    // A manual bypass is requested while disarmed, before an arm session exists.
+    BypassRequested(BTreeSet<String>),
+    Arming {
+        target: ArmMode,
+        exit_deadline_secs: i64,
+        bypassed: BTreeSet<String>,
+    },
+    Armed {
+        mode: ArmMode,
+        bypassed: BTreeSet<String>,
+    },
+    Pending {
+        target: ArmMode,
+        entry_deadline_secs: i64,
+        bypassed: BTreeSet<String>,
+    },
+    Triggered {
+        alarm_type: AlarmType,
+        target: Option<ArmMode>,
+        bypassed: BTreeSet<String>,
+    },
+    Panic,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PhaseWire {
+    mode: AlarmMode,
+    target: Option<ArmMode>,
+    exit_deadline_secs: Option<i64>,
+    entry_deadline_secs: Option<i64>,
+    alarm_type: Option<AlarmType>,
+    bypassed: BTreeSet<String>,
+}
+
+impl TryFrom<PhaseWire> for AlarmPhase {
+    type Error = &'static str;
+    fn try_from(w: PhaseWire) -> Result<Self, Self::Error> {
+        let bypassed = w.bypassed;
+        match (
+            w.mode,
+            w.target,
+            w.exit_deadline_secs,
+            w.entry_deadline_secs,
+            w.alarm_type,
+        ) {
+            (AlarmMode::Disarmed, None, None, None, None) => Ok(Self::requests(bypassed)),
+            (AlarmMode::Arming, Some(target), Some(exit_deadline_secs), None, None) => {
+                Ok(Self::Arming {
+                    target,
+                    exit_deadline_secs,
+                    bypassed,
+                })
+            }
+            (mode, Some(target), None, None, None) if mode == target.mode() => Ok(Self::Armed {
+                mode: target,
+                bypassed,
+            }),
+            (AlarmMode::Pending, Some(target), None, Some(entry_deadline_secs), None) => {
+                Ok(Self::Pending {
+                    target,
+                    entry_deadline_secs,
+                    bypassed,
+                })
+            }
+            (AlarmMode::Triggered, target, None, None, Some(alarm_type)) => Ok(Self::Triggered {
+                alarm_type,
+                target,
+                bypassed,
+            }),
+            (AlarmMode::Panic, None, None, None, Some(AlarmType::Panic)) => Ok(Self::Panic),
+            _ => Err("inconsistent alarm checkpoint phase"),
+        }
+    }
+}
+
+impl From<AlarmPhase> for PhaseWire {
+    fn from(mut phase: AlarmPhase) -> Self {
+        Self {
+            mode: phase.mode(),
+            target: phase.target(),
+            exit_deadline_secs: phase.exit_deadline_secs(),
+            entry_deadline_secs: phase.entry_deadline_secs(),
+            alarm_type: phase.alarm_type(),
+            bypassed: phase.take_bypasses(),
+        }
+    }
+}
+
+impl AlarmPhase {
+    fn mode(&self) -> AlarmMode {
+        match self {
+            Self::Disarmed | Self::BypassRequested(_) => AlarmMode::Disarmed,
+            Self::Arming { .. } => AlarmMode::Arming,
+            Self::Armed { mode, .. } => mode.mode(),
+            Self::Pending { .. } => AlarmMode::Pending,
+            Self::Triggered { .. } => AlarmMode::Triggered,
+            Self::Panic => AlarmMode::Panic,
+        }
+    }
+
+    fn target(&self) -> Option<ArmMode> {
+        match *self {
+            Self::Arming { target, .. }
+            | Self::Pending { target, .. }
+            | Self::Armed { mode: target, .. } => Some(target),
+            Self::Triggered { target, .. } => target,
+            _ => None,
+        }
+    }
+
+    fn alarm_type(&self) -> Option<AlarmType> {
+        match *self {
+            Self::Triggered { alarm_type, .. } => Some(alarm_type),
+            Self::Panic => Some(AlarmType::Panic),
+            _ => None,
+        }
+    }
+
+    fn exit_deadline_secs(&self) -> Option<i64> {
+        match *self {
+            Self::Arming {
+                exit_deadline_secs, ..
+            } => Some(exit_deadline_secs),
+            _ => None,
+        }
+    }
+
+    fn entry_deadline_secs(&self) -> Option<i64> {
+        match *self {
+            Self::Pending {
+                entry_deadline_secs,
+                ..
+            } => Some(entry_deadline_secs),
+            _ => None,
+        }
+    }
+
+    fn requests(paths: BTreeSet<String>) -> Self {
+        if paths.is_empty() {
+            Self::Disarmed
+        } else {
+            Self::BypassRequested(paths)
+        }
+    }
+
+    fn take_bypasses(&mut self) -> BTreeSet<String> {
+        match self {
+            Self::Disarmed | Self::Panic => BTreeSet::new(),
+            Self::BypassRequested(bypassed)
+            | Self::Armed { bypassed, .. }
+            | Self::Arming { bypassed, .. }
+            | Self::Pending { bypassed, .. }
+            | Self::Triggered { bypassed, .. } => std::mem::take(bypassed),
+        }
+    }
+}
+
 /// Complete alarm state. It is plain data: clone it, snapshot it, compare it, replay into it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlarmState {
-    /// Current high-level mode.
-    pub mode: AlarmMode,
-    /// Arm mode this panel is heading to, or currently holds.
-    pub target: Option<ArmMode>,
-    /// Epoch-second exit-delay deadline.
-    pub exit_deadline_secs: Option<i64>,
-    /// Epoch-second entry-delay deadline.
-    pub entry_deadline_secs: Option<i64>,
-    /// Active alarm cause.
-    pub alarm_type: Option<AlarmType>,
+    #[serde(flatten)]
+    phase: AlarmPhase,
     /// Latest reading per configured sensor path.
     pub sensors: BTreeMap<String, SensorReading>,
-    /// Sensor paths bypassed for the current arm session.
-    pub bypassed: BTreeSet<String>,
     /// Consecutive failed attempts per slot and for the global throttle.
     pub failed_attempts: BTreeMap<u8, u8>,
     /// Epoch-second lockout expiry per slot and for the global throttle.
@@ -166,27 +318,57 @@ pub struct AlarmState {
     pub sequence: u64,
 }
 
-impl Default for AlarmState {
-    fn default() -> Self {
-        Self {
-            mode: AlarmMode::Disarmed,
-            target: None,
-            exit_deadline_secs: None,
-            entry_deadline_secs: None,
-            alarm_type: None,
-            sensors: BTreeMap::new(),
-            bypassed: BTreeSet::new(),
-            failed_attempts: BTreeMap::new(),
-            lockout_until_secs: BTreeMap::new(),
-            last_changed_by: None,
-            last_changed_at_secs: None,
-            last_tick_secs: None,
-            sequence: 0,
+impl AlarmState {
+    /// Current high-level mode.
+    pub fn mode(&self) -> AlarmMode {
+        self.phase.mode()
+    }
+    /// Requested arm mode, when one exists.
+    pub fn target(&self) -> Option<ArmMode> {
+        self.phase.target()
+    }
+    /// Active alarm cause.
+    pub fn alarm_type(&self) -> Option<AlarmType> {
+        self.phase.alarm_type()
+    }
+    /// Epoch-second exit-delay deadline.
+    pub fn exit_deadline_secs(&self) -> Option<i64> {
+        self.phase.exit_deadline_secs()
+    }
+    /// Epoch-second entry-delay deadline.
+    pub fn entry_deadline_secs(&self) -> Option<i64> {
+        self.phase.entry_deadline_secs()
+    }
+
+    /// Requested or active sensor bypasses.
+    pub fn bypassed(&self) -> &BTreeSet<String> {
+        static EMPTY: BTreeSet<String> = BTreeSet::new();
+        match &self.phase {
+            AlarmPhase::Disarmed | AlarmPhase::Panic => &EMPTY,
+            AlarmPhase::BypassRequested(bypassed)
+            | AlarmPhase::Armed { bypassed, .. }
+            | AlarmPhase::Arming { bypassed, .. }
+            | AlarmPhase::Pending { bypassed, .. }
+            | AlarmPhase::Triggered { bypassed, .. } => bypassed,
         }
     }
-}
 
-impl AlarmState {
+    pub(crate) fn retain_bypasses(&mut self, keep: impl FnMut(&String) -> bool) {
+        match &mut self.phase {
+            AlarmPhase::Disarmed | AlarmPhase::Panic => {}
+            AlarmPhase::BypassRequested(paths) => {
+                paths.retain(keep);
+                if paths.is_empty() {
+                    self.phase = AlarmPhase::Disarmed;
+                }
+            }
+            AlarmPhase::Armed { bypassed, .. }
+            | AlarmPhase::Arming { bypassed, .. }
+            | AlarmPhase::Pending { bypassed, .. }
+            | AlarmPhase::Triggered { bypassed, .. } => bypassed.retain(keep),
+        }
+    }
+
     /// Every configured sensor currently reporting open/hazard, in path order.
     pub fn open_sensors(&self) -> Vec<String> {
         self.sensors
@@ -401,28 +583,22 @@ impl AlarmReducer {
         }
         reduction.next.last_tick_secs = Some(now_secs);
 
-        match reduction.next.mode {
-            AlarmMode::Arming => {
-                if reduction
-                    .next
-                    .exit_deadline_secs
-                    .is_some_and(|deadline| now_secs >= deadline)
-                {
-                    let open = self.open_contacts(&reduction.next);
-                    if open.is_empty() {
-                        let mode = reduction.next.target.unwrap_or(ArmMode::ArmedAway);
-                        reduction.arm_now(mode, now_secs, None);
-                    } else {
-                        reduction.trigger(AlarmType::ArmingFailed, now_secs, None);
-                    }
+        match reduction.next.phase {
+            AlarmPhase::Arming {
+                target,
+                exit_deadline_secs,
+                ..
+            } if now_secs >= exit_deadline_secs => {
+                if self.open_contacts(&reduction.next).is_empty() {
+                    reduction.arm_now(target, now_secs, None);
+                } else {
+                    reduction.trigger(AlarmType::ArmingFailed, now_secs, None);
                 }
             }
-            AlarmMode::Pending
-                if reduction
-                    .next
-                    .entry_deadline_secs
-                    .is_some_and(|deadline| now_secs >= deadline) =>
-            {
+            AlarmPhase::Pending {
+                entry_deadline_secs,
+                ..
+            } if now_secs >= entry_deadline_secs => {
                 reduction.trigger(AlarmType::Intrusion, now_secs, None);
             }
             _ => {}
@@ -453,7 +629,7 @@ impl AlarmReducer {
 
         if !open {
             // A contact forced past at arm time becomes live again once it closes.
-            reduction.next.bypassed.remove(path);
+            reduction.next.retain_bypasses(|p| p != path);
             return;
         }
 
@@ -462,7 +638,7 @@ impl AlarmReducer {
             return;
         }
 
-        match reduction.next.mode {
+        match reduction.next.mode() {
             AlarmMode::ArmedAway | AlarmMode::ArmedVacation => match spec.zone {
                 ZoneKind::Perimeter => self.enter_pending(reduction, now_secs),
                 ZoneKind::Interior => {
@@ -487,10 +663,16 @@ impl AlarmReducer {
             reduction.trigger(AlarmType::Intrusion, now_secs, None);
             return;
         }
-        if reduction.next.mode != AlarmMode::Pending {
-            reduction.next.mode = AlarmMode::Pending;
-            reduction.next.entry_deadline_secs =
-                Some(now_secs.saturating_add(i64::from(self.delays.entry_secs)));
+        if let AlarmPhase::Armed {
+            mode,
+            ref mut bypassed,
+        } = reduction.next.phase
+        {
+            reduction.next.phase = AlarmPhase::Pending {
+                target: mode,
+                entry_deadline_secs: now_secs.saturating_add(i64::from(self.delays.entry_secs)),
+                bypassed: std::mem::take(bypassed),
+            };
             reduction.next.last_changed_at_secs = Some(now_secs);
             reduction.panel_dirty = true;
         }
@@ -544,37 +726,26 @@ impl AlarmReducer {
         now_secs: i64,
     ) {
         if matches!(
-            reduction.next.mode,
+            reduction.next.mode(),
             AlarmMode::Triggered | AlarmMode::Panic | AlarmMode::Pending
         ) {
             // An active alarm or entry delay may only be cleared by a disarm, which requires
             // `Permission::Disarm` and honours `require_pin_to_disarm`. Arming must never be
             // usable to cancel an entry delay or silence a trigger.
             reduction.reject(AlarmError::InvalidTransition {
-                mode: reduction.next.mode.wire_name(),
+                mode: reduction.next.mode().wire_name(),
                 reason: "disarm the active alarm or entry delay before arming",
             });
             return;
         }
 
-        let active_mode = mode.mode();
         // Switching between armed modes (including changing the target during the exit delay) is
         // a protection downgrade: `armed_away -> armed_home` would otherwise be reachable with an
         // arm-only code. Treat every such transition as a disarm-grade operation.
-        let armed_now = matches!(
-            reduction.next.mode,
-            AlarmMode::ArmedHome
-                | AlarmMode::ArmedAway
-                | AlarmMode::ArmedNight
-                | AlarmMode::ArmedVacation
-                | AlarmMode::Arming
-        );
-        let effective_current = if reduction.next.mode == AlarmMode::Arming {
-            reduction.next.target.map(ArmMode::mode)
-        } else {
-            Some(reduction.next.mode)
-        };
-        let switching_armed_mode = armed_now && effective_current != Some(active_mode);
+        let switching_armed_mode = reduction
+            .next
+            .target()
+            .is_some_and(|current| current != mode);
 
         let authenticated = if switching_armed_mode {
             match self.authenticate(
@@ -607,12 +778,8 @@ impl AlarmReducer {
                 }
             }
         };
-        if reduction.next.mode == active_mode && reduction.next.alarm_type.is_none() {
-            return;
-        }
-        // Re-arming the same target while already counting down its exit delay is a no-op so
-        // callers cannot indefinitely extend the exit deadline or expand the bypassed sensor set.
-        if reduction.next.mode == AlarmMode::Arming && reduction.next.target == Some(mode) {
+        // Re-arming must never extend a running exit delay.
+        if reduction.next.target() == Some(mode) {
             return;
         }
 
@@ -624,7 +791,7 @@ impl AlarmReducer {
                 let listed = open_contacts.join(",");
                 reduction.push_event(AlarmEvent {
                     kind: AlarmEventKind::OpenSensorRefused,
-                    mode: reduction.next.mode,
+                    mode: reduction.next.mode(),
                     arm_mode: Some(mode),
                     alarm_type: None,
                     at_secs: now_secs,
@@ -638,24 +805,20 @@ impl AlarmReducer {
                 reduction.rejection = Some(AlarmError::OpenSensors { sensors: listed });
                 return;
             }
-            for path in open_contacts {
-                reduction.next.bypassed.insert(path);
-            }
         }
-
-        reduction.next.target = Some(mode);
-        reduction.next.alarm_type = None;
+        let mut bypassed = reduction.next.phase.take_bypasses();
+        bypassed.extend(open_contacts);
+        reduction.next.phase = AlarmPhase::Arming {
+            target: mode,
+            exit_deadline_secs: now_secs.saturating_add(i64::from(self.delays.exit_secs)),
+            bypassed,
+        };
         reduction.next.last_changed_by = authenticated;
         reduction.next.last_changed_at_secs = Some(now_secs);
         reduction.panel_dirty = true;
 
         if self.delays.exit_secs == 0 {
             reduction.arm_now(mode, now_secs, authenticated);
-        } else {
-            reduction.next.mode = AlarmMode::Arming;
-            reduction.next.exit_deadline_secs =
-                Some(now_secs.saturating_add(i64::from(self.delays.exit_secs)));
-            reduction.next.entry_deadline_secs = None;
         }
     }
 
@@ -681,16 +844,11 @@ impl AlarmReducer {
             }
         };
 
-        if reduction.next.mode == AlarmMode::Disarmed && reduction.next.alarm_type.is_none() {
+        if reduction.next.mode() == AlarmMode::Disarmed {
             return;
         }
 
-        reduction.next.mode = AlarmMode::Disarmed;
-        reduction.next.target = None;
-        reduction.next.exit_deadline_secs = None;
-        reduction.next.entry_deadline_secs = None;
-        reduction.next.alarm_type = None;
-        reduction.next.bypassed.clear();
+        reduction.next.phase = AlarmPhase::Disarmed;
         reduction.next.last_changed_by = authenticated;
         reduction.next.last_changed_at_secs = Some(now_secs);
         reduction.panel_dirty = true;
@@ -733,15 +891,11 @@ impl AlarmReducer {
             }
         };
 
-        if reduction.next.mode == AlarmMode::Panic {
+        if reduction.next.mode() == AlarmMode::Panic {
             return;
         }
 
-        reduction.next.mode = AlarmMode::Panic;
-        reduction.next.target = None;
-        reduction.next.exit_deadline_secs = None;
-        reduction.next.entry_deadline_secs = None;
-        reduction.next.alarm_type = Some(AlarmType::Panic);
+        reduction.next.phase = AlarmPhase::Panic;
         reduction.next.last_changed_by = authenticated;
         reduction.next.last_changed_at_secs = Some(now_secs);
         reduction.panel_dirty = true;
@@ -772,9 +926,9 @@ impl AlarmReducer {
         now_secs: i64,
         bypass: bool,
     ) {
-        if reduction.next.mode != AlarmMode::Disarmed {
+        if reduction.next.mode() != AlarmMode::Disarmed {
             reduction.reject(AlarmError::InvalidTransition {
-                mode: reduction.next.mode.wire_name(),
+                mode: reduction.next.mode().wire_name(),
                 reason: "bypass is only allowed while disarmed",
             });
             return;
@@ -798,11 +952,13 @@ impl AlarmReducer {
             }
         };
 
+        let mut requested = reduction.next.phase.take_bypasses();
         if bypass {
-            reduction.next.bypassed.insert(sensor.to_owned());
+            requested.insert(sensor.to_owned());
         } else {
-            reduction.next.bypassed.remove(sensor);
+            requested.remove(sensor);
         }
+        reduction.next.phase = AlarmPhase::requests(requested);
         reduction.next.last_changed_by = authenticated;
         reduction.next.last_changed_at_secs = Some(now_secs);
         reduction.panel_dirty = true;
@@ -826,7 +982,7 @@ impl AlarmReducer {
             || user_slot.is_some_and(|slot| self.locked_out(reduction, slot, now_secs))
         {
             reduction.push_event(failed_pin_event(
-                reduction.next.mode,
+                reduction.next.mode(),
                 AlarmError::PinLockedOut.code(),
                 user_slot,
                 now_secs,
@@ -838,7 +994,7 @@ impl AlarmReducer {
         let Some(pin) = pin else {
             if required {
                 reduction.push_event(failed_pin_event(
-                    reduction.next.mode,
+                    reduction.next.mode(),
                     AlarmError::MissingPin.code(),
                     user_slot,
                     now_secs,
@@ -894,7 +1050,7 @@ impl AlarmReducer {
         };
         if !permitted {
             reduction.push_event(failed_pin_event(
-                reduction.next.mode,
+                reduction.next.mode(),
                 AlarmError::Forbidden.code(),
                 Some(slot),
                 now_secs,
@@ -950,7 +1106,7 @@ impl AlarmReducer {
             }
         }
         reduction.push_event(failed_pin_event(
-            reduction.next.mode,
+            reduction.next.mode(),
             reason,
             slot,
             now_secs,
@@ -977,7 +1133,7 @@ impl AlarmReducer {
                     .sensors
                     .get(&spec.path)
                     .is_some_and(|reading| reading.open)
-                    && !state.bypassed.contains(&spec.path)
+                    && !state.bypassed().contains(&spec.path)
             })
             .map(|spec| spec.path.clone())
             .collect()
@@ -1026,11 +1182,10 @@ impl<'a> Reduction<'a> {
     }
 
     fn arm_now(&mut self, mode: ArmMode, now_secs: i64, user_slot: Option<u8>) {
-        self.next.mode = mode.mode();
-        self.next.target = Some(mode);
-        self.next.exit_deadline_secs = None;
-        self.next.entry_deadline_secs = None;
-        self.next.alarm_type = None;
+        self.next.phase = AlarmPhase::Armed {
+            mode,
+            bypassed: self.next.phase.take_bypasses(),
+        };
         self.next.last_changed_by = user_slot;
         self.next.last_changed_at_secs = Some(now_secs);
         self.panel_dirty = true;
@@ -1050,21 +1205,22 @@ impl<'a> Reduction<'a> {
     }
 
     fn trigger(&mut self, alarm_type: AlarmType, now_secs: i64, user_slot: Option<u8>) {
-        if matches!(self.next.mode, AlarmMode::Triggered | AlarmMode::Panic) {
+        if matches!(self.next.mode(), AlarmMode::Triggered | AlarmMode::Panic) {
             return;
         }
-        self.next.mode = AlarmMode::Triggered;
-        self.next.exit_deadline_secs = None;
-        self.next.entry_deadline_secs = None;
-        self.next.alarm_type = Some(alarm_type);
+        self.next.phase = AlarmPhase::Triggered {
+            alarm_type,
+            target: self.next.target(),
+            bypassed: self.next.phase.take_bypasses(),
+        };
         self.next.last_changed_by = user_slot;
         self.next.last_changed_at_secs = Some(now_secs);
         self.panel_dirty = true;
-        let mode = self.next.mode;
+        let mode = self.next.mode();
         self.push_event(AlarmEvent {
             kind: AlarmEventKind::Triggered,
             mode,
-            arm_mode: self.next.target,
+            arm_mode: self.next.target(),
             alarm_type: Some(alarm_type),
             at_secs: now_secs,
             user_slot,
@@ -1161,25 +1317,22 @@ fn notify_body(alarm_type: AlarmType) -> &'static str {
 
 /// Builds the retained panel payload from a state.
 pub fn panel_state(state: &AlarmState) -> SecuritySystemState {
-    let target_state = match state.mode {
-        AlarmMode::Disarmed | AlarmMode::Triggered | AlarmMode::Panic => "disarmed",
-        AlarmMode::ArmedHome => "armed_home",
-        AlarmMode::ArmedAway | AlarmMode::ArmedVacation => "armed_away",
-        AlarmMode::ArmedNight => "armed_night",
-        AlarmMode::Arming | AlarmMode::Pending => {
-            state.target.map(ArmMode::hap_state).unwrap_or("disarmed")
-        }
+    let target_state = match state.phase {
+        AlarmPhase::Arming { target, .. }
+        | AlarmPhase::Pending { target, .. }
+        | AlarmPhase::Armed { mode: target, .. } => target.hap_state(),
+        _ => "disarmed",
     };
 
     SecuritySystemState {
-        state: state.mode.hap_state().to_owned(),
+        state: state.mode().hap_state().to_owned(),
         target_state: target_state.to_owned(),
-        mode: state.mode,
-        alarm_type: state.alarm_type,
+        mode: state.mode(),
+        alarm_type: state.alarm_type(),
         open_sensors: state.open_sensors(),
-        bypassed_sensors: state.bypassed.iter().cloned().collect(),
-        exit_deadline_secs: state.exit_deadline_secs,
-        entry_deadline_secs: state.entry_deadline_secs,
+        bypassed_sensors: state.bypassed().iter().cloned().collect(),
+        exit_deadline_secs: state.exit_deadline_secs(),
+        entry_deadline_secs: state.entry_deadline_secs(),
         changed_by: state.last_changed_by,
         last_changed_at_secs: state.last_changed_at_secs,
         sequence: state.sequence,
@@ -1279,11 +1432,32 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_requires_a_target_and_only_the_matching_deadline() {
+        let mut wire = serde_json::json!({
+            "mode":"arming","target":"armed_night","exit_deadline_secs":12,
+            "entry_deadline_secs":null,"alarm_type":null,"bypassed":[],
+            "sensors":{},"failed_attempts":{"1":1},"lockout_until_secs":{},
+            "last_changed_by":null,"last_changed_at_secs":null,"last_tick_secs":null,"sequence":1
+        });
+        let state: AlarmState = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap(), wire);
+        assert_eq!(
+            tick(&reducer(), &state, 12).state.mode(),
+            AlarmMode::ArmedNight
+        );
+        wire["entry_deadline_secs"] = 22.into();
+        assert!(serde_json::from_value::<AlarmState>(wire.clone()).is_err());
+        wire["entry_deadline_secs"] = serde_json::Value::Null;
+        wire["target"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<AlarmState>(wire).is_err());
+    }
+
+    #[test]
     fn arming_runs_the_exit_delay_and_emits_armed_once() {
         let reducer = reducer();
         let state = AlarmState::default();
         let armed = command(&reducer, &state, arm(ArmMode::ArmedAway, "1234"), 100);
-        assert_eq!(armed.state.mode, AlarmMode::Arming);
+        assert_eq!(armed.state.mode(), AlarmMode::Arming);
         assert!(armed.rejection.is_none());
         assert!(armed
             .effects
@@ -1291,11 +1465,11 @@ mod tests {
             .any(|effect| matches!(effect, AlarmEffect::Panel { .. })));
 
         let still = tick(&reducer, &armed.state, 129);
-        assert_eq!(still.state.mode, AlarmMode::Arming);
+        assert_eq!(still.state.mode(), AlarmMode::Arming);
         assert!(still.effects.is_empty());
 
         let done = tick(&reducer, &armed.state, 130);
-        assert_eq!(done.state.mode, AlarmMode::ArmedAway);
+        assert_eq!(done.state.mode(), AlarmMode::ArmedAway);
         assert!(done.effects.iter().any(|effect| matches!(
             effect,
             AlarmEffect::Event { payload } if payload.kind == AlarmEventKind::Armed
@@ -1319,7 +1493,7 @@ mod tests {
             refused.rejection,
             Some(AlarmError::OpenSensors { .. })
         ));
-        assert_eq!(refused.state.mode, AlarmMode::Disarmed);
+        assert_eq!(refused.state.mode(), AlarmMode::Disarmed);
         assert!(refused.effects.iter().any(|effect| matches!(
             effect,
             AlarmEffect::Event { payload } if payload.kind == AlarmEventKind::OpenSensorRefused
@@ -1349,8 +1523,8 @@ mod tests {
             20,
         );
         assert!(forced.rejection.is_none());
-        assert_eq!(forced.state.mode, AlarmMode::ArmedAway);
-        assert!(forced.state.bypassed.contains("/sensors/front_door"));
+        assert_eq!(forced.state.mode(), AlarmMode::ArmedAway);
+        assert!(forced.state.bypassed().contains("/sensors/front_door"));
     }
 
     #[test]
@@ -1364,17 +1538,17 @@ mod tests {
             arm(ArmMode::ArmedAway, "1234"),
             100,
         );
-        assert_eq!(armed.state.mode, AlarmMode::ArmedAway);
+        assert_eq!(armed.state.mode(), AlarmMode::ArmedAway);
 
         let pending = sensor(&reducer, &armed.state, "/sensors/front_door", true, 110);
-        assert_eq!(pending.state.mode, AlarmMode::Pending);
-        assert_eq!(pending.state.entry_deadline_secs, Some(130));
+        assert_eq!(pending.state.mode(), AlarmMode::Pending);
+        assert_eq!(pending.state.entry_deadline_secs(), Some(130));
 
         let still = tick(&reducer, &pending.state, 129);
-        assert_eq!(still.state.mode, AlarmMode::Pending);
+        assert_eq!(still.state.mode(), AlarmMode::Pending);
         let fired = tick(&reducer, &pending.state, 130);
-        assert_eq!(fired.state.mode, AlarmMode::Triggered);
-        assert_eq!(fired.state.alarm_type, Some(AlarmType::Intrusion));
+        assert_eq!(fired.state.mode(), AlarmMode::Triggered);
+        assert_eq!(fired.state.alarm_type(), Some(AlarmType::Intrusion));
         assert!(fired
             .effects
             .iter()
@@ -1393,18 +1567,18 @@ mod tests {
             100,
         );
         let ignored = sensor(&reducer, &armed.state, "/sensors/hall_motion", true, 110);
-        assert_eq!(ignored.state.mode, AlarmMode::ArmedHome);
+        assert_eq!(ignored.state.mode(), AlarmMode::ArmedHome);
 
         let pending = sensor(&reducer, &ignored.state, "/sensors/front_door", true, 120);
-        assert_eq!(pending.state.mode, AlarmMode::Pending);
+        assert_eq!(pending.state.mode(), AlarmMode::Pending);
     }
 
     #[test]
     fn a_24h_smoke_sensor_triggers_even_when_disarmed() {
         let reducer = reducer();
         let fired = sensor(&reducer, &AlarmState::default(), "/sensors/smoke", true, 50);
-        assert_eq!(fired.state.mode, AlarmMode::Triggered);
-        assert_eq!(fired.state.alarm_type, Some(AlarmType::Smoke));
+        assert_eq!(fired.state.mode(), AlarmMode::Triggered);
+        assert_eq!(fired.state.alarm_type(), Some(AlarmType::Smoke));
     }
 
     #[test]
@@ -1420,7 +1594,7 @@ mod tests {
             },
             60,
         );
-        assert_eq!(cleared.state.mode, AlarmMode::Disarmed);
+        assert_eq!(cleared.state.mode(), AlarmMode::Disarmed);
         assert!(cleared
             .effects
             .iter()
@@ -1443,8 +1617,8 @@ mod tests {
             },
             10,
         );
-        assert_eq!(fired.state.mode, AlarmMode::Panic);
-        assert_eq!(fired.state.alarm_type, Some(AlarmType::Panic));
+        assert_eq!(fired.state.mode(), AlarmMode::Panic);
+        assert_eq!(fired.state.alarm_type(), Some(AlarmType::Panic));
         let cleared = command(
             &reducer,
             &fired.state,
@@ -1454,7 +1628,7 @@ mod tests {
             },
             20,
         );
-        assert_eq!(cleared.state.mode, AlarmMode::Disarmed);
+        assert_eq!(cleared.state.mode(), AlarmMode::Disarmed);
     }
 
     #[test]
@@ -1573,8 +1747,8 @@ mod tests {
         );
         let opened = sensor(&reducer, &armed.state, "/sensors/front_door", true, 110);
         let fired = tick(&reducer, &opened.state, 130);
-        assert_eq!(fired.state.mode, AlarmMode::Triggered);
-        assert_eq!(fired.state.alarm_type, Some(AlarmType::ArmingFailed));
+        assert_eq!(fired.state.mode(), AlarmMode::Triggered);
+        assert_eq!(fired.state.alarm_type(), Some(AlarmType::ArmingFailed));
     }
 
     #[test]
@@ -1615,7 +1789,7 @@ mod tests {
             10,
         );
         assert!(bypassed.rejection.is_none());
-        assert!(bypassed.state.bypassed.contains("/sensors/front_door"));
+        assert!(bypassed.state.bypassed().contains("/sensors/front_door"));
 
         let armed = command(
             &reducer,
@@ -1642,8 +1816,10 @@ mod tests {
     #[test]
     fn the_panel_payload_keeps_vacation_and_transient_modes() {
         let state = AlarmState {
-            mode: AlarmMode::ArmedVacation,
-            target: Some(ArmMode::ArmedVacation),
+            phase: AlarmPhase::Armed {
+                mode: ArmMode::ArmedVacation,
+                bypassed: BTreeSet::new(),
+            },
             ..AlarmState::default()
         };
         let panel = panel_state(&state);

@@ -312,6 +312,82 @@ pub struct SkipNext {
     pub slot_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SlotWire", into = "SlotWire")]
+enum CurrentSlot {
+    None,
+    Active {
+        slot_id: String,
+        started_at_epoch: i64,
+        skipped: bool,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct SlotWire {
+    current_slot: Option<String>,
+    current_started_at_epoch: Option<i64>,
+    current_skipped: bool,
+}
+
+impl TryFrom<SlotWire> for CurrentSlot {
+    type Error = &'static str;
+    fn try_from(w: SlotWire) -> Result<Self, Self::Error> {
+        match (
+            w.current_slot,
+            w.current_started_at_epoch,
+            w.current_skipped,
+        ) {
+            (None, None, false) => Ok(Self::None),
+            (Some(slot_id), Some(started_at_epoch), skipped) => Ok(Self::Active {
+                slot_id,
+                started_at_epoch,
+                skipped,
+            }),
+            _ => Err("inconsistent current schedule occurrence"),
+        }
+    }
+}
+
+impl From<CurrentSlot> for SlotWire {
+    fn from(slot: CurrentSlot) -> Self {
+        let (current_slot, current_started_at_epoch, current_skipped) = match slot {
+            CurrentSlot::None => (None, None, false),
+            CurrentSlot::Active {
+                slot_id,
+                started_at_epoch,
+                skipped,
+            } => (Some(slot_id), Some(started_at_epoch), skipped),
+        };
+        Self {
+            current_slot,
+            current_started_at_epoch,
+            current_skipped,
+        }
+    }
+}
+
+impl CurrentSlot {
+    fn matches(&self, id: &str, start: i64) -> bool {
+        matches!(self, Self::Active { slot_id, started_at_epoch, .. } if slot_id == id && *started_at_epoch == start)
+    }
+
+    fn adopt(&mut self, config: &ScheduleConfig, now: i64) {
+        let Some(active) = occurrence_at(config, now) else {
+            *self = Self::None;
+            return;
+        };
+        let id = &config.slots[active.slot_index].id;
+        if !self.matches(id, active.start) {
+            *self = Self::Active {
+                slot_id: id.clone(),
+                started_at_epoch: active.start,
+                skipped: false,
+            };
+        }
+    }
+}
+
 /// Mutable state of one schedule, advanced only by [`reconcile`] and [`apply_command`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulerState {
@@ -319,12 +395,8 @@ pub struct SchedulerState {
     pub enabled: bool,
     /// Monotonic revision incremented whenever the published state changes.
     pub revision: u64,
-    /// Identifier of the slot active at the last evaluated instant.
-    pub current_slot: Option<String>,
-    /// Start instant of the current occurrence, in UTC seconds.
-    pub current_started_at_epoch: Option<i64>,
-    /// Whether the current occurrence was skipped by a `skip_next` command.
-    pub current_skipped: bool,
+    #[serde(flatten)]
+    current: CurrentSlot,
     /// The next boundary, if one has been computed.
     pub next: Option<NextTransition>,
     /// A pending skip command.
@@ -336,14 +408,24 @@ pub struct SchedulerState {
 }
 
 impl SchedulerState {
+    /// Identifier of the active occurrence.
+    pub fn current_slot(&self) -> Option<&str> {
+        match &self.current {
+            CurrentSlot::None => None,
+            CurrentSlot::Active { slot_id, .. } => Some(slot_id),
+        }
+    }
+    /// Whether actions for this occurrence were skipped.
+    pub fn current_skipped(&self) -> bool {
+        matches!(self.current, CurrentSlot::Active { skipped: true, .. })
+    }
+
     /// Builds the state for a freshly mounted schedule.
     pub fn initial(config: &ScheduleConfig) -> Self {
         Self {
             enabled: config.enabled,
             revision: 0,
-            current_slot: None,
-            current_started_at_epoch: None,
-            current_skipped: false,
+            current: CurrentSlot::None,
             next: None,
             skip_next: None,
             last_evaluated_epoch: None,
@@ -485,12 +567,7 @@ pub fn reconcile(
 
     let Some(last_evaluated) = state.last_evaluated_epoch else {
         let mut next_state = state.clone();
-        let active = occurrence_at(config, now_epoch);
-        next_state.current_slot = active.map(|occurrence| slot_id(config, occurrence));
-        next_state.current_started_at_epoch = active.map(|occurrence| occurrence.start);
-        next_state.current_skipped = state.current_skipped
-            && state.current_slot == next_state.current_slot
-            && state.current_started_at_epoch == next_state.current_started_at_epoch;
+        next_state.current.adopt(config, now_epoch);
         next_state.next = next_transition(config, now_epoch);
         next_state.last_evaluated_epoch = Some(now_epoch);
         next_state.revision = state.revision.saturating_add(1);
@@ -547,26 +624,23 @@ pub fn reconcile(
                     });
                 if skip {
                     next_state.skip_next = None;
-                    next_state.current_skipped = true;
                     next_state.skipped_occurrences =
                         next_state.skipped_occurrences.saturating_add(1);
                 } else {
-                    next_state.current_skipped = false;
                     effects.extend(slot.actions.iter().cloned());
                 }
-                next_state.current_slot = Some(slot.id.clone());
-                next_state.current_started_at_epoch = Some(event.start);
+                next_state.current = CurrentSlot::Active {
+                    slot_id: slot.id.clone(),
+                    started_at_epoch: event.start,
+                    skipped: skip,
+                };
             }
             TransitionKind::End => {
-                let current_matches = next_state.current_slot.as_deref() == Some(slot.id.as_str())
-                    && next_state.current_started_at_epoch == Some(event.start);
-                if current_matches {
-                    if !next_state.current_skipped {
+                if next_state.current.matches(&slot.id, event.start) {
+                    if !next_state.current_skipped() {
                         effects.extend(slot.end_actions.iter().cloned());
                     }
-                    next_state.current_slot = None;
-                    next_state.current_started_at_epoch = None;
-                    next_state.current_skipped = false;
+                    next_state.current = CurrentSlot::None;
                 }
             }
         }
@@ -575,13 +649,7 @@ pub fn reconcile(
     // A tick that jumped further than the scan horizon (or past the transition cap) adopts the
     // slot active now without replaying anything else; the important safety property is that the
     // published slot never disagrees with the instant it was evaluated at.
-    let active = occurrence_at(config, now_epoch);
-    let active_id = active.map(|occurrence| slot_id(config, occurrence));
-    if next_state.current_slot != active_id {
-        next_state.current_slot = active_id;
-        next_state.current_started_at_epoch = active.map(|occurrence| occurrence.start);
-        next_state.current_skipped = false;
-    }
+    next_state.current.adopt(config, now_epoch);
 
     next_state.last_evaluated_epoch = Some(now_epoch);
     next_state.next = next_transition(config, now_epoch);
@@ -613,9 +681,7 @@ pub fn apply_command(
                 return Ok(next);
             }
             next.enabled = true;
-            next.current_slot = None;
-            next.current_started_at_epoch = None;
-            next.current_skipped = false;
+            next.current = CurrentSlot::None;
             next.next = None;
             next.last_evaluated_epoch = None;
         }
@@ -624,9 +690,7 @@ pub fn apply_command(
                 return Ok(next);
             }
             next.enabled = false;
-            next.current_slot = None;
-            next.current_started_at_epoch = None;
-            next.current_skipped = false;
+            next.current = CurrentSlot::None;
             next.next = None;
             next.skip_next = None;
         }
@@ -659,10 +723,8 @@ pub fn view_at(
     state: &SchedulerState,
     now_epoch: Option<i64>,
 ) -> ScheduleView {
-    let current_name = state
-        .current_slot
-        .as_deref()
-        .and_then(|id| slot_name(config, id));
+    let current_name = state.current_slot().and_then(|id| slot_name(config, id));
+    let current: SlotWire = state.current.clone().into();
     let next_name = state
         .next
         .as_ref()
@@ -682,12 +744,12 @@ pub fn view_at(
         utc_offset: config.utc_offset.format(),
         slot_count: config.slots.len() as u32,
         slot_ids: config.slots.iter().map(|slot| slot.id.clone()).collect(),
-        current_slot: state.current_slot.clone(),
+        current_slot: current.current_slot,
         current_slot_name: current_name,
-        current_slot_started_at: state
+        current_slot_started_at: current
             .current_started_at_epoch
             .and_then(|epoch| format_rfc3339(epoch, config.utc_offset)),
-        current_slot_skipped: state.current_skipped,
+        current_slot_skipped: current.current_skipped,
         next_slot: state.next.as_ref().map(|next| next.slot_id.clone()),
         next_slot_name: next_name,
         next_transition_at: state
@@ -913,9 +975,7 @@ fn next_transition(config: &ScheduleConfig, now_epoch: i64) -> Option<NextTransi
 
 fn published_fields_changed(before: &SchedulerState, after: &SchedulerState) -> bool {
     before.enabled != after.enabled
-        || before.current_slot != after.current_slot
-        || before.current_started_at_epoch != after.current_started_at_epoch
-        || before.current_skipped != after.current_skipped
+        || before.current != after.current
         || before.next != after.next
         || before.skip_next != after.skip_next
         || before.skipped_occurrences != after.skipped_occurrences
@@ -965,6 +1025,27 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_skip_belongs_to_exactly_one_occurrence() {
+        let mut wire = json!({
+            "enabled":true,"revision":2,"current_slot":"wake",
+            "current_started_at_epoch":at(7,7,0),"current_skipped":true,
+            "next":null,"skip_next":null,"last_evaluated_epoch":null,"skipped_occurrences":1
+        });
+        let restored: SchedulerState = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&restored).unwrap(), wire);
+        assert!(reconcile(&config(), &restored, at(7, 7, 30))
+            .state
+            .current_skipped());
+        assert!(!reconcile(&config(), &restored, at(8, 7, 30))
+            .state
+            .current_skipped());
+        wire["current_started_at_epoch"] = json!(null);
+        assert!(serde_json::from_value::<SchedulerState>(wire.clone()).is_err());
+        wire["current_slot"] = json!(null);
+        assert!(serde_json::from_value::<SchedulerState>(wire).is_err());
+    }
+
+    #[test]
     fn validation_rejects_zero_length_and_overlapping_slots() {
         let mut config = ScheduleConfig::new("/schedules/a", "A", utc())
             .with_slot(slot("zero", "mon", "07:00", "07:00"));
@@ -988,22 +1069,22 @@ mod tests {
 
         let adopted = reconcile(&config, &state, at(6, 20, 0));
         assert!(adopted.changed);
-        assert_eq!(adopted.state.current_slot, None);
+        assert_eq!(adopted.state.current_slot(), None);
         assert!(adopted.effects.is_empty());
         state = adopted.state;
 
         let before = reconcile(&config, &state, at(7, 6, 59));
-        assert_eq!(before.state.current_slot, None);
+        assert_eq!(before.state.current_slot(), None);
         assert!(before.effects.is_empty());
         state = before.state;
 
         let started = reconcile(&config, &state, at(7, 7, 0));
-        assert_eq!(started.state.current_slot.as_deref(), Some("wake"));
+        assert_eq!(started.state.current_slot(), Some("wake"));
         assert_eq!(started.effects, vec![action()]);
         state = started.state;
 
         let ended = reconcile(&config, &state, at(7, 9, 0));
-        assert_eq!(ended.state.current_slot, None);
+        assert_eq!(ended.state.current_slot(), None);
         assert_eq!(ended.effects.len(), 1);
         assert_eq!(ended.effects[0].payload, json!({"on": false}));
     }
@@ -1016,7 +1097,7 @@ mod tests {
         let adopted = reconcile(&config, &state, at(6, 23, 0));
         let state = adopted.state;
         let jumped = reconcile(&config, &state, at(8, 1, 0));
-        assert_eq!(jumped.state.current_slot.as_deref(), Some("night"));
+        assert_eq!(jumped.state.current_slot(), Some("night"));
         assert_eq!(jumped.effects.len(), 1);
     }
 
@@ -1026,7 +1107,7 @@ mod tests {
         let state = reconcile(&config, &SchedulerState::initial(&config), at(6, 20, 0)).state;
         let jumped = reconcile(&config, &state, at(7, 12, 0));
         assert_eq!(jumped.effects.len(), 2);
-        assert_eq!(jumped.state.current_slot, None);
+        assert_eq!(jumped.state.current_slot(), None);
     }
 
     #[test]
@@ -1035,7 +1116,7 @@ mod tests {
         let state = reconcile(&config, &SchedulerState::initial(&config), at(6, 20, 0)).state;
         let skipped_day = reconcile(&config, &state, at(7, 8, 0));
         assert!(skipped_day.effects.is_empty());
-        assert_eq!(skipped_day.state.current_slot, None);
+        assert_eq!(skipped_day.state.current_slot(), None);
     }
 
     #[test]
@@ -1058,8 +1139,8 @@ mod tests {
         .expect("valid command");
         let skipped = reconcile(&config, &state, at(7, 7, 0));
         assert!(skipped.effects.is_empty());
-        assert_eq!(skipped.state.current_slot.as_deref(), Some("wake"));
-        assert!(skipped.state.current_skipped);
+        assert_eq!(skipped.state.current_slot(), Some("wake"));
+        assert!(skipped.state.current_skipped());
         assert_eq!(skipped.state.skipped_occurrences, 1);
 
         let next_week = reconcile(&config, &skipped.state, at(14, 7, 0));
@@ -1071,7 +1152,7 @@ mod tests {
         let config = config();
         let mut state = reconcile(&config, &SchedulerState::initial(&config), at(6, 20, 0)).state;
         state = reconcile(&config, &state, at(7, 7, 30)).state;
-        assert_eq!(state.current_slot.as_deref(), Some("wake"));
+        assert_eq!(state.current_slot(), Some("wake"));
 
         state = apply_command(
             &config,
@@ -1090,7 +1171,7 @@ mod tests {
         )
         .expect("valid command");
         let adopted = reconcile(&config, &state, at(7, 9, 1));
-        assert_eq!(adopted.state.current_slot, None);
+        assert_eq!(adopted.state.current_slot(), None);
         assert!(adopted.effects.is_empty());
     }
 
