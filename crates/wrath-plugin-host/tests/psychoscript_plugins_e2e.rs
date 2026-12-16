@@ -3782,6 +3782,62 @@ async fn bundled_calendar_unfolds_text_and_keeps_nested_alarms_out() {
 }
 
 #[tokio::test]
+async fn calendar_fingerprints_unsafe_ids_and_keeps_the_first_duplicate() {
+    let source = script_source("calendar")
+        + r#"
+        const event = summary => "BEGIN:VEVENT\r\nUID:party@example.org\r\nSUMMARY:" + summary +
+            "\r\nDTSTART;TZID=\"America/New_York\":20261225T000000\r\nEND:VEVENT\r\n";
+        ctx.http.fetch = async () => ({ok:true, text:
+            "BEGIN:VCALENDAR\r\n" + event("First") + event("Second") + "END:VCALENDAR\r\n"});
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("calendar", &[]),
+        json!({"host":"127.0.0.1","feed_path":"/events.ics"}),
+    )
+    .await;
+    let event = first_fact(
+        &hub,
+        "/calendar/events/partyexample.org-89a1f6286af77561",
+        "calendar.event@1",
+    )
+    .await;
+    assert_eq!(event["summary"], "First");
+    assert_eq!(event["start_tzid"], "America/New_York");
+    assert_eq!(
+        first_fact(&hub, "/calendar/feed", "calendar.feed@1").await["events"],
+        1
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn declared_media_players_stay_mounted_when_the_first_snapshot_fails() {
+    let source = script_source("media")
+        + r#"
+        ctx.http.fetch = async () => ({ok:false,status:503});
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("media", &[]),
+        json!({"host":"127.0.0.1","initial_players":"TV.1, speakers"}),
+    )
+    .await;
+    for id in ["TV.1", "speakers"] {
+        let path = format!("/media/players/{id}");
+        assert_eq!(
+            first_fact(&hub, &path, "availability@1").await["status"],
+            "down"
+        );
+    }
+    assert_eq!(
+        first_fact(&hub, "/media/status", "media.status@1").await["lifetime_players"],
+        2
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
 async fn bundled_tv_encodes_roku_keypress_and_reports_the_new_app() {
     let source = script_source("tv")
         + r#"
@@ -3926,10 +3982,10 @@ async fn sony_tv_reports_speaker_volume_and_refuses_ambiguous_writes() {
     let hub = mount_script(
         &source,
         vault_broker("tv", &[]),
-        json!({"devices":[{"name":"Office","host":"127.0.0.1","brand":"bravia"}]}),
+        json!({"devices":[{"name":"Office","id":"Office.TV_1","host":"127.0.0.1","brand":"bravia"}]}),
     )
     .await;
-    let path = "/tv/tvs/office";
+    let path = "/tv/tvs/Office.TV_1";
     assert_eq!(first_fact(&hub, path, "tv@1").await["level"], 0.24);
     let reply = hub
         .request(

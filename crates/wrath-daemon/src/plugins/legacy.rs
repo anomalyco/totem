@@ -202,6 +202,13 @@ fn service_settings(
                 let item: config::MediaSection =
                     serde_json::from_value(old.clone()).map_err(|_| invalid("settings"))?;
                 config::validate_media_section(&item, names)?;
+                if !item.initial_players.is_empty() {
+                    let ids: Vec<_> = item.initial_players.iter().map(|s| s.trim()).collect();
+                    if !ids.iter().all(|id| super::digest::service_id(id)) {
+                        return Err(invalid("initial_players"));
+                    }
+                    section["initial_players"] = Value::from(ids.join(","));
+                }
                 section["snapshot_period_secs"] = Value::from(item.snapshot_period_secs);
                 (item.base_url, item.secret_handle)
             };
@@ -278,6 +285,14 @@ fn service_settings(
             section["channels"] = Value::Array(channels);
         }
         "tv" => {
+            if let Some(period) = old.get("poll_interval_secs") {
+                let secs = period
+                    .as_u64()
+                    .filter(|s| *s > 0)
+                    .ok_or_else(|| invalid("poll_interval_secs"))?;
+                section["poll_interval_secs"] = Value::from(secs.max(5));
+            }
+            let mut ids = std::collections::BTreeSet::new();
             let mut devices = Vec::new();
             for (index, tv) in old["televisions"]
                 .as_array()
@@ -286,7 +301,16 @@ fn service_settings(
                 .enumerate()
             {
                 let bad = |field: &str| invalid(&format!("televisions[{index}].{field}"));
-                let name = tv["id"].as_str().ok_or_else(|| bad("id"))?;
+                let id = tv["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| super::digest::service_id(id) && ids.insert(*id))
+                    .ok_or_else(|| bad("id"))?;
+                let name = tv["friendly_name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id);
                 let host = tv["host"].as_str().ok_or_else(|| bad("host"))?;
                 if enabled && !allowed(host) {
                     return Err(bad("host"));
@@ -328,7 +352,7 @@ fn service_settings(
                 }
                 // Preserve the selected protocol and its trust settings. Unsupported
                 // sets fail at driver validation without blocking unrelated integrations.
-                let mut row = json!({"name":name,"host":host,"brand":brand});
+                let mut row = json!({"name":name,"id":id,"host":host,"brand":brand});
                 if secure {
                     row["secure"] = Value::Bool(true);
                 }
@@ -851,12 +875,14 @@ mod tests {
             base_url = "http://192.168.1.22:8080/v2"
             allowed_cidrs = ["192.168.1.22/32"]
             snapshot_period_secs = 12
+            initial_players = ["room.1", "room.2"]
 
             [tv]
             enabled = true
             allowed_cidrs = ["192.168.1.0/24"]
             [[tv.televisions]]
-            id = "office"
+            id = "Office.TV_1"
+            friendly_name = "Office screen"
             dialect = "bravia"
             host = "192.168.1.11"
             secret_handle = "secret://sony"
@@ -886,8 +912,11 @@ mod tests {
         let (media, _) = load("media");
         assert_eq!(media["snapshot_period_secs"], 12);
         assert_eq!(media["path"], "/v2");
+        assert_eq!(media["initial_players"], "room.1,room.2");
         let (tv, keys) = load("tv");
         assert_eq!(tv["devices"][0]["brand"], "bravia");
+        assert_eq!(tv["devices"][0]["id"], "Office.TV_1");
+        assert_eq!(tv["devices"][0]["name"], "Office screen");
         assert_eq!(keys[0].host.as_deref(), Some("192.168.1.11"));
         assert_eq!(keys[0].name, "sony");
     }

@@ -483,6 +483,8 @@ fn check_value(
             let text = text.trim();
             let max = if derived.id == "tuya" && spec.key == "dp_map" {
                 32768
+            } else if derived.id == "media" && spec.key == "initial_players" {
+                64 * 65
             } else {
                 256
             };

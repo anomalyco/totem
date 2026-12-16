@@ -238,6 +238,22 @@ fn channel_url(device: &Value) -> Option<url::Url> {
     .then_some(url)
 }
 
+pub(super) fn service_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && !matches!(id, "." | "..")
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+}
+
+fn tv_id(device: &Value) -> Option<String> {
+    match device.get("id") {
+        Some(id) => id.as_str().map(str::to_owned),
+        None => slug(device["name"].as_str()?),
+    }
+    .filter(|id| service_id(id))
+}
+
 pub(super) fn check_service(
     d: &Derived,
     checked: &mut super::Checked,
@@ -294,6 +310,55 @@ pub(super) fn check_service(
             return problem(
                 "snapshot_period_secs",
                 "Choose an interval from 1 to 3600 seconds.",
+            );
+        }
+    }
+    if d.id == "tv" {
+        if values
+            .get("poll_interval_secs")
+            .is_some_and(|v| !v.as_u64().is_some_and(|s| (5..=3600).contains(&s)))
+        {
+            return problem(
+                "poll_interval_secs",
+                "Choose an interval from 5 to 3600 seconds.",
+            );
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for row in values["devices"].as_array().into_iter().flatten() {
+            if !tv_id(row).is_some_and(|id| ids.insert(id)) {
+                return problem("devices", "Give each TV a different ID using up to 64 letters, digits, periods, hyphens or underscores.");
+            }
+            if let Some(slot) =
+                key(row, "key").filter(|k| sealed.contains(k) && !checked.secrets.contains_key(k))
+            {
+                if saved
+                    .get("devices")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .find(|v| key(v, "key").as_ref() == Some(&slot))
+                    .is_some_and(|old| old["port"] != row["port"] || old["host"] != row["host"])
+                {
+                    return problem("devices", "Enter the key again for the new TV address.");
+                }
+            }
+        }
+    }
+    if let Some(list) = values
+        .get("initial_players")
+        .and_then(Value::as_str)
+        .filter(|_| d.id == "media")
+    {
+        let mut ids = std::collections::BTreeSet::new();
+        if list
+            .split(',')
+            .map(str::trim)
+            .any(|id| !service_id(id) || !ids.insert(id))
+            || ids.len() > 64
+        {
+            return problem(
+                "initial_players",
+                "List up to 64 different player IDs, separated by commas.",
             );
         }
     }
@@ -562,15 +627,17 @@ pub(super) async fn adapter(
         let broker = Arc::new(super::EgressBroker::new(scoped));
         let mut target = device.clone();
         if script.derived().id == "tv" {
-            target["id"] = Value::from(
-                slug(device["name"].as_str().unwrap_or_default()).ok_or("Choose a device name.")?,
-            );
+            target["id"] = Value::from(tv_id(device).ok_or("Choose a TV ID.")?);
         }
         let adapter = super::ScriptAdapter::new(
             super::bundled::instance(script, device, settings.secrets.contains(&key))?,
             broker,
             Arc::new(wrath_plugin_host::MemoryKv::new()),
-            serde_json::json!({(group): [target], "default_channel":targets[0]["name"]}),
+            serde_json::json!({
+                (group): [target],
+                "default_channel": targets[0]["name"],
+                "poll_interval_secs": settings.values.get("poll_interval_secs")
+            }),
         );
         instances.push(
             if script.derived().id == "solar" && device["transport"] == "mqtt" {

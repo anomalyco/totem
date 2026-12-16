@@ -156,6 +156,8 @@ Add a Roku TV with external control enabled, or a Sony Bravia with IP control.
 Use the TV's local IPv4 address. Enter the Sony pre-shared key in the app if
 the TV requires one. It crosses your home network unencrypted. Roku supports
 remote keys and app launches. Sony supports power, mute and volume.
+Keep the TV's `id` when renaming it to preserve paths used by routines.
+Set `poll_interval_secs` to change the default 30-second update interval.
 The bundled version does not support webOS, Tizen, Vidaa, or Wake-on-LAN.
 A TV list that includes an unsupported set cannot start. Keep the old file
 and move the supported sets to `[integrations.tv]` before upgrading.
@@ -171,8 +173,9 @@ brand = "roku"
 
 Use a local IPv4 address or an HTTPS server name. The server lists players
 at `GET /players` and returns the updated player from
-`POST /players/<id>/command`. Set `path`
-for a server mounted under a base path. Use HTTPS for an access token.
+`POST /players/<id>/command`. Set `path` for a server mounted under a base path.
+Use HTTPS for an access token. Set `initial_players` to a comma-separated
+list of IDs to show players before the first update.
 The hub checks for new players every 30 seconds by default.
 
 ```toml

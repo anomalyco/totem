@@ -125,11 +125,7 @@ pub(super) fn instance(
     let id = d.id.as_str();
     let (mut source, default) = match id {
         "tv" => {
-            let mut source = bundle!("tv").source.replacen(
-                "items: [",
-                r#"items: [{ key: "id", label: "ID", kind: "text" },"#,
-                1,
-            );
+            let mut source = bundle!("tv").source.to_owned();
             if device["brand"] == "roku" {
                 source = source.replacen("port: 80", "port: 8060", 1);
                 (source, 8060)

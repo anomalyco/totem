@@ -2087,6 +2087,14 @@
      "default": null
     },
     {
+     "key": "initial_players",
+     "label": "Player IDs",
+     "kind": "text",
+     "required": false,
+     "help": "Separate IDs with commas to list players before the first update.",
+     "default": null
+    },
+    {
      "key": "snapshot_period_secs",
      "label": "Update interval in seconds",
      "kind": "number",
@@ -3004,6 +3012,14 @@
        "default": null
       },
       {
+       "key": "id",
+       "label": "TV ID",
+       "kind": "text",
+       "required": false,
+       "help": "Leave blank to use the name. Keep the ID when renaming a TV used in a routine.",
+       "default": null
+      },
+      {
        "key": "key",
        "label": "Pre-shared key",
        "kind": "secret",
@@ -3018,6 +3034,14 @@
      ],
      "max_items": 32,
      "add_label": "Add another device"
+    },
+    {
+     "key": "poll_interval_secs",
+     "label": "Update interval in seconds",
+     "kind": "number",
+     "required": false,
+     "help": "",
+     "default": null
     }
    ],
    "steps": []

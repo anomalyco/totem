@@ -7,6 +7,7 @@ export const spec = (() => {
     { key: "port", label: "Port", kind: "number" },
     { key: "scheme", label: "Connection", kind: "select", options: ["http", "https"] },
     { key: "path", label: "Base path", kind: "text" },
+    { key: "initial_players", label: "Player IDs", kind: "text", help: "Separate IDs with commas to list players before the first update." },
     { key: "snapshot_period_secs", label: "Update interval in seconds", kind: "number" },
   ];
   if (authenticated) fields.push({ key: "token", label: "Access token", kind: "secret", help: "Requires HTTPS." });
@@ -85,12 +86,24 @@ function encode(p) {
   throw Error("Invalid player command");
 }
 
+function validId(id) {
+  return typeof id === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(id) && id !== "." && id !== "..";
+}
+
 export async function run(ctx) {
   const { host, path = "", snapshot_period_secs = 30 } = ctx.settings;
   const base = path.replace(/\/$/, "") + "/players";
   const known = new Set();
   let active = new Set(), failures = 0, next = 0;
   await ctx.bus.mount({ id: "status", profile: "status" });
+  for (const item of (ctx.settings.initial_players ?? "").split(",")) {
+    const player = item.trim();
+    if (!validId(player) || known.size >= 64) continue;
+    const id = "players/" + player;
+    known.add(id);
+    active.add(id);
+    await ctx.bus.mount({ id, profile: "player", data: { dialect: "generic" } });
+  }
   while (true) {
     if (ctx.clock.now() >= next) {
       const found = new Set();
@@ -103,7 +116,7 @@ export async function run(ctx) {
         if (!Array.isArray(rows)) throw Error("Missing players");
         total = rows.length;
         for (const r of rows.slice(0, 64)) {
-          if (typeof r?.id !== "string" || !/^[A-Za-z0-9_.-]{1,64}$/.test(r.id) || [".", ".."].includes(r.id)) continue;
+          if (!validId(r?.id)) continue;
           const id = "players/" + r.id;
           if (found.has(id) || (!known.has(id) && known.size >= 256)) continue;
           known.add(id);

@@ -7,7 +7,8 @@ export const spec = (() => {
     { key: "host", label: "Address", kind: "host", required: true },
     { key: "brand", label: "Brand", kind: "select", required: true, options: ["roku", "bravia"] },
     { key: "port", label: "Port", kind: "number" },
-  ] }];
+    { key: "id", label: "TV ID", kind: "text", help: "Leave blank to use the name. Keep the ID when renaming a TV used in a routine." },
+  ] }, { key: "poll_interval_secs", label: "Update interval in seconds", kind: "number" }];
   if (authenticated) fields.push({ key: "key", label: "Pre-shared key", kind: "secret" });
   return {
     id: "tv", name: "Smart TVs", category: "media", summary: "Control Roku and Sony TVs on your network.",
@@ -143,7 +144,7 @@ export async function run(ctx) {
   while (true) {
     if (ctx.clock.now() >= next) {
       try { await read(); } catch { await ctx.bus.emit(id, "availability", { status: "down" }); }
-      next = ctx.clock.now() + 30000;
+      next = ctx.clock.now() + (ctx.settings.poll_interval_secs ?? 30) * 1000;
     }
     try {
       const cmd = await ctx.bus.nextCommand(Math.max(0, next - ctx.clock.now()));
