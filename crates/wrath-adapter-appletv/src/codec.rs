@@ -55,6 +55,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -136,19 +137,89 @@ pub struct DeviceState {
     pub duration: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+enum PollHealth {
+    #[default]
+    NeverPolled,
+    Healthy {
+        polls: NonZeroU64,
+        last_status: Option<Value>,
+    },
+    Failing {
+        polls: NonZeroU64,
+        consecutive_failures: NonZeroUsize,
+        last_status: Option<Value>,
+    },
+}
+
+impl PollHealth {
+    fn record(&mut self, success: bool) {
+        let (polls, failures, last_status) = match std::mem::take(self) {
+            Self::NeverPolled => (NonZeroU64::MIN, NonZeroUsize::MIN, None),
+            Self::Healthy { polls, last_status } => {
+                (polls.saturating_add(1), NonZeroUsize::MIN, last_status)
+            }
+            Self::Failing {
+                polls,
+                consecutive_failures,
+                last_status,
+            } => (
+                polls.saturating_add(1),
+                consecutive_failures.saturating_add(1),
+                last_status,
+            ),
+        };
+        *self = if success {
+            Self::Healthy { polls, last_status }
+        } else {
+            Self::Failing {
+                polls,
+                consecutive_failures: failures,
+                last_status,
+            }
+        };
+    }
+}
+
 /// Everything the reducer remembers.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AppleTvState {
     /// Devices by identifier.
     pub devices: BTreeMap<String, DeviceState>,
-    /// Poll rounds that failed in a row since the last success.
-    pub consecutive_failures: usize,
-    /// Whether the most recent poll round succeeded.
-    pub last_poll_ok: Option<bool>,
-    /// Poll rounds folded so far.
-    pub polls: u64,
-    /// Last published summary. Device inputs can change it between poll outcomes.
-    pub last_status: Option<Value>,
+    health: PollHealth,
+}
+
+impl AppleTvState {
+    /// Count of completed poll rounds.
+    #[must_use]
+    pub fn polls(&self) -> u64 {
+        match self.health {
+            PollHealth::NeverPolled => 0,
+            PollHealth::Healthy { polls, .. } | PollHealth::Failing { polls, .. } => polls.get(),
+        }
+    }
+
+    /// Number of consecutive failed rounds.
+    #[must_use]
+    pub fn consecutive_failures(&self) -> usize {
+        match self.health {
+            PollHealth::Failing {
+                consecutive_failures,
+                ..
+            } => consecutive_failures.get(),
+            _ => 0,
+        }
+    }
+
+    /// Most recent outcome, absent until the first poll.
+    #[must_use]
+    pub fn last_poll_ok(&self) -> Option<bool> {
+        match self.health {
+            PollHealth::NeverPolled => None,
+            PollHealth::Healthy { .. } => Some(true),
+            PollHealth::Failing { .. } => Some(false),
+        }
+    }
 }
 
 /// One now-playing report, already decoded and sanitized.
@@ -369,15 +440,11 @@ impl PureReducer for AppleTvCodec {
                 }
             }
             AppleTvInput::PollSucceeded => {
-                next.consecutive_failures = 0;
-                next.last_poll_ok = Some(true);
-                next.polls = next.polls.saturating_add(1);
+                next.health.record(true);
                 poll_outcome = true;
             }
             AppleTvInput::PollFailed { device } => {
-                next.consecutive_failures = next.consecutive_failures.saturating_add(1);
-                next.last_poll_ok = Some(false);
-                next.polls = next.polls.saturating_add(1);
+                next.health.record(false);
                 poll_outcome = true;
                 if let Some(device) = device {
                     touched = Some(device.clone());
@@ -426,10 +493,16 @@ fn device_delta(id: &str, device: &DeviceState) -> Option<ThingDelta> {
 /// Builds the upsert for this adapter's own status.
 fn status_delta(state: &mut AppleTvState) -> Option<ThingDelta> {
     let payload = status_payload(state);
-    if state.last_status.as_ref() == Some(&payload) {
+    let last_status = match &mut state.health {
+        PollHealth::NeverPolled => return None,
+        PollHealth::Healthy { last_status, .. } | PollHealth::Failing { last_status, .. } => {
+            last_status
+        }
+    };
+    if last_status.as_ref() == Some(&payload) {
         return None;
     }
-    state.last_status = Some(payload.clone());
+    *last_status = Some(payload.clone());
     Some(ThingDelta::Upsert {
         key: status_key().ok()?,
         schemas: status_schemas().ok()?,
@@ -546,9 +619,9 @@ pub fn status_payload(state: &AppleTvState) -> Value {
         "devices": state.devices.len(),
         "paired_devices": paired,
         "reachable_devices": reachable,
-        "consecutive_failures": state.consecutive_failures,
-        "last_poll_ok": state.last_poll_ok,
-        "degraded": state.consecutive_failures > 0,
+        "consecutive_failures": state.consecutive_failures(),
+        "last_poll_ok": state.last_poll_ok(),
+        "degraded": state.consecutive_failures() > 0,
     })
 }
 
@@ -1202,13 +1275,32 @@ mod tests {
     }
 
     #[test]
+    fn first_failure_and_recovery_have_no_unpolled_status() {
+        let codec = AppleTvCodec::new();
+        let mut state = AppleTvState::default();
+        assert!(status_delta(&mut state).is_none());
+        assert_eq!(state.last_poll_ok(), None);
+        for count in 1..=2 {
+            state = codec
+                .step(&state, AppleTvInput::PollFailed { device: None })
+                .0;
+            assert_eq!(state.consecutive_failures(), count);
+            assert_eq!(state.last_poll_ok(), Some(false));
+        }
+        state = codec.step(&state, AppleTvInput::PollSucceeded).0;
+        assert_eq!(state.last_poll_ok(), Some(true));
+        assert_eq!(state.polls(), 3);
+        assert_eq!(state.consecutive_failures(), 0);
+    }
+
+    #[test]
     fn unchanged_polls_do_not_repeat_status_but_device_changes_do() {
         let codec = AppleTvCodec::new();
         let (state, startup) = codec.step(&AppleTvState::default(), AppleTvInput::PollSucceeded);
         assert_eq!(startup.len(), 1);
         let (state, repeated) = codec.step(&state, AppleTvInput::PollSucceeded);
         assert!(repeated.is_empty());
-        assert_eq!(state.polls, 2);
+        assert_eq!(state.polls(), 2);
 
         let (state, _) = codec.step(&state, AppleTvInput::Pairing {
             device: DEVICE.to_owned(),
@@ -1250,7 +1342,7 @@ mod tests {
                 device: Some(DEVICE.to_owned()),
             },
         );
-        assert_eq!(state.consecutive_failures, 1);
+        assert_eq!(state.consecutive_failures(), 1);
         assert!(!state.devices[DEVICE].reachable);
         let status = deltas
             .iter()
@@ -1265,8 +1357,8 @@ mod tests {
         assert_eq!(payload["reachable_devices"], 0);
 
         let (state, _) = codec.step(&state, AppleTvInput::PollSucceeded);
-        assert_eq!(state.consecutive_failures, 0);
-        assert_eq!(state.polls, 3);
+        assert_eq!(state.consecutive_failures(), 0);
+        assert_eq!(state.polls(), 3);
     }
 
     #[test]

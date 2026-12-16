@@ -392,8 +392,10 @@ fn folding_the_same_inputs_twice_produces_the_same_state_and_deltas() {
 #[test]
 fn the_status_payload_matches_its_own_schema() {
     let mut state = paired_state();
-    state.consecutive_failures = 2;
-    state.last_poll_ok = Some(false);
+    let codec = AppleTvCodec::new();
+    for _ in 0..2 {
+        state = codec.step(&state, AppleTvInput::PollFailed { device: None }).0;
+    }
     let payload = codec::status_payload(&state);
 
     let document = schema::status_json_schema();
