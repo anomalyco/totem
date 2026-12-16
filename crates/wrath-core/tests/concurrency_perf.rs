@@ -308,6 +308,9 @@ fn retained_replay_and_live_delivery_are_exactly_once_and_ordered_under_concurre
     let thing = bus.paths().register(thing_path.clone(), vec![], vec![]).unwrap();
 
     const TOTAL: u64 = 400;
+    // Seed the replay so even a subscriber scheduled before the emitter has a fact to read.
+    bus.emit(fact(thing, &thing_path, &retained_schema, &emitter, 1))
+        .unwrap();
     let attach_bus = Arc::clone(&bus);
     let subscriber_for_thread = subscriber.clone();
 
@@ -338,7 +341,7 @@ fn retained_replay_and_live_delivery_are_exactly_once_and_ordered_under_concurre
 
     let emit_bus = Arc::clone(&bus);
     let emitter_thread = std::thread::spawn(move || {
-        for n in 1..=TOTAL {
+        for n in 2..=TOTAL {
             emit_bus
                 .emit(fact(thing, &thing_path, &retained_schema, &emitter, n))
                 .unwrap();
@@ -348,8 +351,10 @@ fn retained_replay_and_live_delivery_are_exactly_once_and_ordered_under_concurre
     join_bounded(vec![emitter_thread], "retained emitter");
     let attached = attach.join().expect("attach thread panicked");
 
-    let mut non_empty = 0usize;
     for (idx, seen) in attached.iter().enumerate() {
+        let (Some(first), Some(last)) = (seen.first(), seen.last()) else {
+            panic!("subscriber #{idx} missed retained replay");
+        };
         let unique: HashSet<u64> = seen.iter().copied().collect();
         assert_eq!(
             unique.len(),
@@ -362,19 +367,12 @@ fn retained_replay_and_live_delivery_are_exactly_once_and_ordered_under_concurre
                 "subscriber #{idx} received events out of order: {seen:?}"
             );
         }
-        if let (Some(first), Some(last)) = (seen.first(), seen.last()) {
-            non_empty += 1;
-            assert_eq!(
-                seen.len() as u64,
-                last - first + 1,
-                "subscriber #{idx} lost events between {first} and {last}: {seen:?}"
-            );
-        }
+        assert_eq!(
+            seen.len() as u64,
+            last - first + 1,
+            "subscriber #{idx} lost events between {first} and {last}: {seen:?}"
+        );
     }
-    assert!(
-        non_empty > 0,
-        "expected at least one attach to observe deliveries"
-    );
 }
 
 // ---------------------------------------------------------------------------
