@@ -733,8 +733,7 @@ async fn full_pair_setup_pair_verify_pairings_and_encrypted_session_inner() {
     // Pin BOTH halves of the accessory pairing Pair-Setup M6 returned: Pair-Verify fails closed
     // unless the accessory identifier and its LTPK are both pinned, so this second identity
     // still authenticates the real bridge instead of trusting whoever answers.
-    second_id.accessory_ltpk = verified_client.identity().accessory_ltpk;
-    second_id.accessory_id = verified_client.identity().accessory_id.clone();
+    second_id.copy_accessory_pin(verified_client.identity());
     verified_client
         .add_pairing(
             &second_id.id,
@@ -1151,8 +1150,7 @@ async fn removed_controller_cut_off_immediately_on_open_session_inner() {
     let mut guest_id = ControllerIdentity::generate(b"guest-ipad");
     // Pin the accessory identifier as well as its LTPK: Pair-Verify authenticates the peer only
     // when both are pinned.
-    guest_id.accessory_ltpk = admin.identity().accessory_ltpk;
-    guest_id.accessory_id = admin.identity().accessory_id.clone();
+    guest_id.copy_accessory_pin(admin.identity());
     admin
         .add_pairing(
             &guest_id.id,
@@ -1206,8 +1204,7 @@ async fn removed_controller_cut_off_immediately_on_open_session_inner() {
     let mut second_id = ControllerIdentity::generate(b"guest-2");
     // Pin the accessory identifier as well as its LTPK: Pair-Verify authenticates the peer only
     // when both are pinned.
-    second_id.accessory_ltpk = admin.identity().accessory_ltpk;
-    second_id.accessory_id = admin.identity().accessory_id.clone();
+    second_id.copy_accessory_pin(admin.identity());
     admin
         .add_pairing(
             &second_id.id,
@@ -1366,8 +1363,7 @@ async fn removing_last_admin_clears_regular_pairings_and_unpairs_cleanly_inner()
     let mut guest_id = ControllerIdentity::generate(b"regular-user");
     // Pin the accessory identifier as well as its LTPK: Pair-Verify authenticates the peer only
     // when both are pinned.
-    guest_id.accessory_ltpk = admin.identity().accessory_ltpk;
-    guest_id.accessory_id = admin.identity().accessory_id.clone();
+    guest_id.copy_accessory_pin(admin.identity());
     admin
         .add_pairing(
             &guest_id.id,
@@ -3048,7 +3044,7 @@ async fn four_concurrent_paired_controllers_stay_isolated_and_a_slow_fifth_does_
             b"ctl-slow".as_slice(),
         ] {
             let mut id = ControllerIdentity::generate(seed);
-            id.accessory_ltpk = admin.identity().accessory_ltpk;
+            id.copy_accessory_pin(admin.identity());
             bounded(admin.add_pairing(&id.id, &id.ltpk(), PairingPermissions::RegularUser))
                 .await
                 .unwrap();

@@ -64,13 +64,17 @@ pub enum ClientError {
 pub struct ControllerIdentity {
     pub id: Vec<u8>,
     pub signing_key: SigningKey,
-    pub accessory_id: Option<Vec<u8>>,
-    pub accessory_ltpk: Option<[u8; 32]>,
-    /// Set only by [`ControllerIdentity::accept_unverified_accessory_for_testing`].
-    ///
-    /// Private on purpose: the opt-out must be a deliberate, explicitly named call and
-    /// can never be flipped by assigning a struct field.
-    accept_unverified_accessory_for_testing: bool,
+    trust: AccessoryTrust,
+}
+
+#[derive(Clone)]
+enum AccessoryTrust {
+    Unpinned,
+    Pinned {
+        accessory_id: Vec<u8>,
+        ltpk: [u8; 32],
+    },
+    UnverifiedForTesting,
 }
 
 impl ControllerIdentity {
@@ -78,10 +82,17 @@ impl ControllerIdentity {
         Self {
             id: id.into(),
             signing_key: SigningKey::generate(&mut rand_core::OsRng),
-            accessory_id: None,
-            accessory_ltpk: None,
-            accept_unverified_accessory_for_testing: false,
+            trust: AccessoryTrust::Unpinned,
         }
+    }
+
+    /// Share a complete pairing with another controller. A testing opt-out
+    /// never transfers to the receiving identity.
+    pub fn copy_accessory_pin(&mut self, source: &Self) {
+        self.trust = match &source.trust {
+            pinned @ AccessoryTrust::Pinned { .. } => pinned.clone(),
+            _ => AccessoryTrust::Unpinned,
+        };
     }
 
     /// **Testing only.** Disables accessory authentication during
@@ -94,14 +105,14 @@ impl ControllerIdentity {
     /// the flag can only be set through this method.
     #[must_use]
     pub fn accept_unverified_accessory_for_testing(mut self) -> Self {
-        self.accept_unverified_accessory_for_testing = true;
+        self.trust = AccessoryTrust::UnverifiedForTesting;
         self
     }
 
     /// Returns `true` when accessory authentication was explicitly disabled through
     /// [`ControllerIdentity::accept_unverified_accessory_for_testing`].
     pub fn accepts_unverified_accessory(&self) -> bool {
-        self.accept_unverified_accessory_for_testing
+        matches!(self.trust, AccessoryTrust::UnverifiedForTesting)
     }
 
     pub fn ltpk(&self) -> [u8; 32] {
@@ -247,8 +258,10 @@ impl HapControllerClient {
             .verify(&acc_info, &acc_sig)
             .map_err(|_| CryptoError::SignatureInvalid)?;
 
-        self.identity.accessory_id = Some(acc_id);
-        self.identity.accessory_ltpk = Some(acc_ltpk);
+        self.identity.trust = AccessoryTrust::Pinned {
+            accessory_id: acc_id,
+            ltpk: acc_ltpk,
+        };
         Ok(())
     }
 
@@ -595,10 +608,7 @@ fn decode_tlv_checking_error(body: &[u8]) -> Result<TlvList, ClientError> {
 /// `AccessoryLTPK` pinned by Pair-Setup is what binds the peer to the paired
 /// accessory. This function therefore **fails closed**:
 ///
-/// - no pinned `accessory_ltpk` — nothing can authenticate the peer, so Pair-Verify
-///   must not continue (otherwise any LAN man-in-the-middle is accepted silently);
-/// - no pinned `accessory_id`, or an identifier that differs from the pinned one —
-///   the answering accessory is not the one this controller paired with;
+/// - no pinned pairing, or an identifier that differs from the pinned one;
 /// - a weak (small-order) pinned key, a malformed signature, or a signature that
 ///   does not verify under [`VerifyingKey::verify_strict`].
 ///
@@ -619,16 +629,15 @@ fn verify_pair_verify_m2(
         return Ok(());
     }
 
-    let Some(expected_ltpk) = identity.accessory_ltpk else {
+    let AccessoryTrust::Pinned {
+        accessory_id: expected_id,
+        ltpk: expected_ltpk,
+    } = &identity.trust
+    else {
         return Err(ClientError::Protocol(
             "pair-verify requires a pinned accessory LTPK; run pair_setup first (an \
              unpinned controller would accept any LAN man-in-the-middle)"
                 .to_string(),
-        ));
-    };
-    let Some(expected_id) = identity.accessory_id.as_deref() else {
-        return Err(ClientError::Protocol(
-            "pair-verify requires a pinned accessory identifier; run pair_setup first".to_string(),
         ));
     };
     // Constant-time comparison of the identifiers (HAP R2 Section 6.7).
@@ -639,7 +648,7 @@ fn verify_pair_verify_m2(
     }
 
     let verifying_key =
-        VerifyingKey::from_bytes(&expected_ltpk).map_err(|_| CryptoError::SignatureInvalid)?;
+        VerifyingKey::from_bytes(expected_ltpk).map_err(|_| CryptoError::SignatureInvalid)?;
     if verifying_key.is_weak() {
         return Err(CryptoError::SignatureInvalid.into());
     }
@@ -685,8 +694,10 @@ mod tests {
 
     fn pinned_identity(signing_key: &SigningKey, accessory_id: &[u8]) -> ControllerIdentity {
         let mut identity = ControllerIdentity::generate(b"controller");
-        identity.accessory_ltpk = Some(signing_key.verifying_key().to_bytes());
-        identity.accessory_id = Some(accessory_id.to_vec());
+        identity.trust = AccessoryTrust::Pinned {
+            accessory_id: accessory_id.to_vec(),
+            ltpk: signing_key.verifying_key().to_bytes(),
+        };
         identity
     }
 
@@ -695,7 +706,7 @@ mod tests {
         // A freshly generated identity (or one restored without an LTPK) must never
         // complete Pair-Verify: whoever answers would be accepted silently.
         let identity = ControllerIdentity::generate(b"unpinned-controller");
-        assert!(identity.accessory_ltpk.is_none());
+        assert!(matches!(identity.trust, AccessoryTrust::Unpinned));
         let (_key, signature) = accessory_proof(ACCESSORY_ID);
         let error = verify_pair_verify_m2(
             &identity,
@@ -712,22 +723,12 @@ mod tests {
     }
 
     #[test]
-    fn pair_verify_fails_closed_without_a_pinned_accessory_identifier() {
-        let (accessory_key, signature) = accessory_proof(ACCESSORY_ID);
-        let mut identity = ControllerIdentity::generate(b"half-pinned-controller");
-        identity.accessory_ltpk = Some(accessory_key.verifying_key().to_bytes());
-        let error = verify_pair_verify_m2(
-            &identity,
-            &ACCESSORY_PUBLIC,
-            &CONTROLLER_PUBLIC,
-            ACCESSORY_ID,
-            &signature,
-        )
-        .expect_err("a controller without a pinned identifier must fail closed");
-        assert!(
-            matches!(&error, ClientError::Protocol(message) if message.contains("identifier")),
-            "expected a pinned-identifier protocol error, got {error}"
-        );
+    fn sharing_a_pairing_never_copies_the_testing_opt_out() {
+        let source =
+            ControllerIdentity::generate(b"source").accept_unverified_accessory_for_testing();
+        let mut identity = ControllerIdentity::generate(b"other");
+        identity.copy_accessory_pin(&source);
+        assert!(matches!(identity.trust, AccessoryTrust::Unpinned));
     }
 
     #[test]
@@ -804,8 +805,10 @@ mod tests {
         let mut weak = [0u8; 32];
         weak[0] = 1;
         let mut weak_identity = ControllerIdentity::generate(b"weak-pin");
-        weak_identity.accessory_ltpk = Some(weak);
-        weak_identity.accessory_id = Some(ACCESSORY_ID.to_vec());
+        weak_identity.trust = AccessoryTrust::Pinned {
+            accessory_id: ACCESSORY_ID.to_vec(),
+            ltpk: weak,
+        };
         let error = verify_pair_verify_m2(
             &weak_identity,
             &ACCESSORY_PUBLIC,

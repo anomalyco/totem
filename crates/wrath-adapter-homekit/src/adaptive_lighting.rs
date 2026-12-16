@@ -233,15 +233,44 @@ pub fn detect_manual_override(
     }
 }
 
+use std::num::NonZeroU8;
+
 /// What the Adaptive Lighting state machine knows at one instant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AdaptiveLightingState {
-    /// A controller asked for a transition and the lamp is following one.
-    pub enabled: bool,
-    /// The owner reported a colour temperature the curve did not ask for.
-    pub manual_override: bool,
-    /// Number of transitions currently active, mirrored onto HAP `24B`.
-    pub active_transition_count: u8,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdaptiveLightingState {
+    Disabled { manual_override: bool },
+    Active { active_transition_count: NonZeroU8 },
+}
+
+impl Default for AdaptiveLightingState {
+    fn default() -> Self {
+        Self::Disabled {
+            manual_override: false,
+        }
+    }
+}
+
+impl AdaptiveLightingState {
+    pub fn enabled(self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+    pub fn manual_override(self) -> bool {
+        matches!(
+            self,
+            Self::Disabled {
+                manual_override: true
+            }
+        )
+    }
+    /// Mirrored onto HAP characteristic 24B.
+    pub fn active_transition_count(self) -> u8 {
+        match self {
+            Self::Disabled { .. } => 0,
+            Self::Active {
+                active_transition_count,
+            } => active_transition_count.get(),
+        }
+    }
 }
 
 /// Events the Adaptive Lighting reducer understands.
@@ -271,15 +300,11 @@ pub enum AdaptiveLightingEvent {
 /// the controller clears the override.
 pub fn reduce(state: &AdaptiveLightingState, event: AdaptiveLightingEvent) -> AdaptiveLightingState {
     match event {
-        AdaptiveLightingEvent::ControllerEnabled => AdaptiveLightingState {
-            enabled: true,
-            manual_override: false,
-            active_transition_count: 1,
+        AdaptiveLightingEvent::ControllerEnabled => AdaptiveLightingState::Active {
+            active_transition_count: NonZeroU8::MIN,
         },
-        AdaptiveLightingEvent::ControllerDisabled => AdaptiveLightingState {
-            enabled: false,
-            manual_override: state.manual_override,
-            active_transition_count: 0,
+        AdaptiveLightingEvent::ControllerDisabled => AdaptiveLightingState::Disabled {
+            manual_override: state.manual_override(),
         },
         AdaptiveLightingEvent::OwnerReported {
             observed_mireds,
@@ -287,10 +312,8 @@ pub fn reduce(state: &AdaptiveLightingState, event: AdaptiveLightingEvent) -> Ad
             tolerance_mireds,
         } => match detect_manual_override(expected_mireds, observed_mireds, tolerance_mireds) {
             OverrideDecision::Following => *state,
-            OverrideDecision::ManualOverride { .. } => AdaptiveLightingState {
-                enabled: false,
+            OverrideDecision::ManualOverride { .. } => AdaptiveLightingState::Disabled {
                 manual_override: true,
-                active_transition_count: 0,
             },
         },
     }
@@ -957,8 +980,8 @@ mod tests {
     fn reducer_tracks_enable_disable_and_override() {
         let mut state = AdaptiveLightingState::default();
         state = reduce(&state, AdaptiveLightingEvent::ControllerEnabled);
-        assert!(state.enabled);
-        assert_eq!(state.active_transition_count, 1);
+        assert!(state.enabled());
+        assert_eq!(state.active_transition_count(), 1);
 
         // On-curve reports leave the state untouched.
         let same = reduce(
@@ -980,18 +1003,18 @@ mod tests {
                 tolerance_mireds: 5,
             },
         );
-        assert!(!overridden.enabled);
-        assert!(overridden.manual_override);
-        assert_eq!(overridden.active_transition_count, 0);
+        assert!(!overridden.enabled());
+        assert!(overridden.manual_override());
+        assert_eq!(overridden.active_transition_count(), 0);
 
         // Re-enabling from the controller clears the override.
         let reenabled = reduce(&overridden, AdaptiveLightingEvent::ControllerEnabled);
-        assert!(reenabled.enabled && !reenabled.manual_override);
-        assert_eq!(reenabled.active_transition_count, 1);
+        assert!(reenabled.enabled() && !reenabled.manual_override());
+        assert_eq!(reenabled.active_transition_count(), 1);
 
         let disabled = reduce(&reenabled, AdaptiveLightingEvent::ControllerDisabled);
-        assert!(!disabled.enabled);
-        assert_eq!(disabled.active_transition_count, 0);
+        assert!(!disabled.enabled());
+        assert_eq!(disabled.active_transition_count(), 0);
     }
 
     #[test]
