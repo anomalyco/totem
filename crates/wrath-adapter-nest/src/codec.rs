@@ -42,7 +42,7 @@ use std::fmt;
 
 use serde_json::{json, Map, Value};
 use wrath_adapter_sdk::pure::{AlgebraError, SchemaTag, ThingKey};
-use wrath_adapter_sdk::schemas::traits::{
+use wrath_adapter_sdk::traits::{
     thermostat_fields as thermostat, DisplayUnits, FieldSpec, SetpointError, ThermostatSetpointC,
 };
 use wrath_adapter_sdk::{name_payload, MAX_NAME_LEN, NAME_SCHEMA};
@@ -1829,7 +1829,7 @@ mod tests {
 
     #[test]
     fn shared_thermostat_commands_keep_sdm_modes_and_device_limits() {
-        use wrath_adapter_sdk::schemas::traits::{
+        use wrath_adapter_sdk::traits::{
             ThermostatCommand as Command, ThermostatMode as Mode,
         };
 

@@ -199,7 +199,7 @@ impl ThermostatMode {
     /// Parses the canonical `thermostat@1` spelling.
     #[must_use]
     pub fn from_canonical(value: &str) -> Option<Self> {
-        use wrath_adapter_sdk::schemas::traits::ThermostatMode as Mode;
+        use wrath_adapter_sdk::traits::ThermostatMode as Mode;
         Some(match Mode::parse(value)? {
             Mode::Heat => Self::Heat,
             Mode::Cool => Self::Cool,

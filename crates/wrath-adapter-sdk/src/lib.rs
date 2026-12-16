@@ -95,7 +95,7 @@ pub use fence::{FenceStamp, StateFence};
 pub use last_word::{Answer, Heard, LastWord, WordStamp};
 pub use panic::{catch_panic, panic_detail, panic_failure, panic_message, PANIC_REASON};
 pub use schemas::{
-    layout, name_payload, MAX_NAME_LEN, NAME_SCHEMA,
+    layout, name_payload, traits, MAX_NAME_LEN, NAME_SCHEMA,
     parse_color_payload, parse_color_str, rgb_to_hs, AdapterErrorPayload, BrightnessState,
     ClockTick, ColorRequest, ColorTempState, CoverState, HumidityReading, IdentifyDuration,
     IdentifyDurationError, IdentifyRequest, OccupancyState, ParsedColor, SceneState, SunPosition,
