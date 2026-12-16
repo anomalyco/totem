@@ -863,7 +863,9 @@ impl NodeRecord {
 
 #[derive(Debug)]
 enum Channel {
-    None,
+    Offline {
+        retry_at: Option<Instant>,
+    },
     Pase {
         link: Link,
         exchange: ExchangeKey,
@@ -944,18 +946,103 @@ struct Queued {
 #[derive(Debug)]
 struct Commissioning {
     request: RequestId,
-    step: CommissionStep,
-    reported: Option<ReportedIdentity>,
-    pai: Option<Vec<u8>>,
-    dac: Option<Vec<u8>>,
+    state: CommissioningState,
     attestation_nonce: [u8; 32],
     csr_nonce: [u8; 32],
-    device: Option<AttestedDevice>,
-    noc: Option<Vec<u8>>,
-    fabric_index: Option<FabricIndex>,
-    resumption: Option<ResumptionRecord>,
-    fail_safe_armed: bool,
-    failure: Option<ControllerError>,
+}
+
+#[derive(Debug)]
+enum CommissioningState {
+    EstablishingPase,
+    ReadingBasicInformation,
+    ArmingFailSafe(ReportedIdentity),
+    RequestingPai(ReportedIdentity),
+    RequestingDac {
+        reported: ReportedIdentity,
+        pai: Vec<u8>,
+    },
+    VerifyingAttestation {
+        reported: ReportedIdentity,
+        pai: Vec<u8>,
+        dac: Vec<u8>,
+    },
+    RequestingCsr(AttestedDevice),
+    AddingTrustedRoot {
+        device: ReportedIdentity,
+        noc: Vec<u8>,
+    },
+    AddingNoc(ReportedIdentity),
+    EstablishingCase {
+        device: ReportedIdentity,
+        fabric_index: FabricIndex,
+    },
+    UpdatingFabricLabel {
+        device: ReportedIdentity,
+        fabric_index: FabricIndex,
+        resumption: ResumptionRecord,
+    },
+    Completing {
+        device: ReportedIdentity,
+        fabric_index: FabricIndex,
+        resumption: ResumptionRecord,
+    },
+    RollingBack(ControllerError),
+}
+
+impl CommissioningState {
+    fn step(&self) -> CommissionStep {
+        match self {
+            Self::EstablishingPase => CommissionStep::EstablishingPase,
+            Self::ReadingBasicInformation => CommissionStep::ReadingBasicInformation,
+            Self::ArmingFailSafe(_) => CommissionStep::ArmingFailSafe,
+            Self::RequestingPai(_) | Self::RequestingDac { .. } => {
+                CommissionStep::RequestingCertificates
+            }
+            Self::VerifyingAttestation { .. } => CommissionStep::VerifyingAttestation,
+            Self::RequestingCsr(_) => CommissionStep::RequestingCsr,
+            Self::AddingTrustedRoot { .. } => CommissionStep::AddingTrustedRoot,
+            Self::AddingNoc(_) => CommissionStep::AddingNoc,
+            Self::EstablishingCase { .. } => CommissionStep::EstablishingCase,
+            Self::UpdatingFabricLabel { .. } => CommissionStep::UpdatingFabricLabel,
+            Self::Completing { .. } => CommissionStep::CompletingCommissioning,
+            Self::RollingBack(_) => CommissionStep::RollingBack,
+        }
+    }
+    fn armed(&self) -> bool {
+        !matches!(
+            self,
+            Self::EstablishingPase
+                | Self::ReadingBasicInformation
+                | Self::ArmingFailSafe(_)
+                | Self::RollingBack(_)
+        )
+    }
+}
+
+#[derive(Debug)]
+enum NodeLifecycle {
+    Commissioning(Box<Commissioning>),
+    Commissioned {
+        record: NodeRecord,
+        subscription: Option<Subscription>,
+        backoff_ms: u64,
+    },
+    Removed,
+}
+impl NodeLifecycle {
+    fn commissioned(record: NodeRecord) -> Self {
+        Self::Commissioned {
+            record,
+            subscription: None,
+            backoff_ms: 0,
+        }
+    }
+    fn record_mut(&mut self) -> Option<&mut NodeRecord> {
+        match self {
+            Self::Commissioned { record, .. } => Some(record),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -969,19 +1056,12 @@ struct Subscription {
 struct Node {
     id: NodeId,
     address: PeerAddress,
-    record: Option<NodeRecord>,
+    lifecycle: NodeLifecycle,
     channel: Channel,
     ops: Vec<Op>,
     queue: VecDeque<Queued>,
     inbound: BTreeMap<ExchangeId, ReportAssembler>,
-    commissioning: Option<Box<Commissioning>>,
-    subscription: Option<Subscription>,
-    subscribing: bool,
     cache: AttributeCache,
-    reachable: bool,
-    retry_at: Option<Instant>,
-    backoff_ms: u64,
-    removed: bool,
 }
 
 impl Node {
@@ -989,20 +1069,42 @@ impl Node {
         Node {
             id,
             address,
-            record: None,
-            channel: Channel::None,
+            lifecycle: NodeLifecycle::Removed,
+            channel: Channel::Offline { retry_at: None },
             ops: Vec::new(),
             queue: VecDeque::new(),
             inbound: BTreeMap::new(),
-            commissioning: None,
-            subscription: None,
-            subscribing: false,
             cache: AttributeCache::new(),
-            reachable: false,
-            retry_at: None,
-            backoff_ms: 0,
-            removed: false,
         }
+    }
+
+    fn record(&self) -> Option<&NodeRecord> {
+        match &self.lifecycle {
+            NodeLifecycle::Commissioned { record, .. } => Some(record),
+            _ => None,
+        }
+    }
+    fn subscription(&self) -> Option<Subscription> {
+        match &self.lifecycle {
+            NodeLifecycle::Commissioned { subscription, .. } => *subscription,
+            _ => None,
+        }
+    }
+    fn set_subscription(&mut self, value: Option<Subscription>) {
+        if let NodeLifecycle::Commissioned { subscription, .. } = &mut self.lifecycle {
+            *subscription = value;
+        }
+    }
+    fn disconnect<R: CryptoRng + ?Sized>(&mut self, cx: &mut Cx<'_, R>) {
+        if self.operational() {
+            cx.out.push(ControllerOutput::NodeStatus {
+                node: self.id,
+                reachable: false,
+            });
+        }
+        self.channel = Channel::Offline { retry_at: None };
+        self.set_subscription(None);
+        self.inbound.clear();
     }
 
     fn operational(&self) -> bool {
@@ -1018,7 +1120,7 @@ impl Node {
     fn deadline(&self) -> Option<Instant> {
         let mut times: Vec<Instant> = Vec::new();
         match &self.channel {
-            Channel::None => times.extend(self.retry_at),
+            Channel::Offline { retry_at } => times.extend(*retry_at),
             Channel::Pase { link, deadline, .. } | Channel::Case { link, deadline, .. } => {
                 times.extend(link.next_deadline());
                 times.push(*deadline);
@@ -1027,7 +1129,7 @@ impl Node {
         }
         times.extend(self.ops.iter().map(|op| op.deadline));
         times.extend(self.queue.iter().map(|q| q.deadline));
-        times.extend(self.subscription.map(|s| s.liveness));
+        times.extend(self.subscription().map(|s| s.liveness));
         times.into_iter().min()
     }
 }
@@ -1138,8 +1240,10 @@ impl MatterController {
         for record in records {
             next_node_id = next_node_id.max(record.node_id.get().saturating_add(1));
             let mut node = Node::new(record.node_id, record.address.clone());
-            node.retry_at = Some(Instant::ZERO);
-            node.record = Some(record);
+            node.channel = Channel::Offline {
+                retry_at: Some(Instant::ZERO),
+            };
+            node.lifecycle = NodeLifecycle::commissioned(record);
             nodes.insert(node.id, node);
         }
         Ok(MatterController {
@@ -1169,14 +1273,14 @@ impl MatterController {
     pub fn nodes(&self) -> Vec<NodeId> {
         self.nodes
             .values()
-            .filter(|n| n.record.is_some())
+            .filter(|n| n.record().is_some())
             .map(|n| n.id)
             .collect()
     }
 
     /// The record of a commissioned node.
     pub fn record(&self, node: NodeId) -> Option<&NodeRecord> {
-        self.nodes.get(&node).and_then(|n| n.record.as_ref())
+        self.nodes.get(&node).and_then(|n| n.record())
     }
 
     /// Current destination, which may differ from the last authenticated record.
@@ -1186,28 +1290,30 @@ impl MatterController {
 
     /// Commissioned peers without a live session, in node order.
     pub fn offline_nodes(&self) -> impl Iterator<Item = (NodeId, &PeerAddress)> + Clone {
-        self.nodes.values().filter(|n| n.record.is_some() && !n.reachable)
+        self.nodes
+            .values()
+            .filter(|n| n.record().is_some() && !n.operational())
             .map(|n| (n.id, &n.address))
     }
 
     /// Updates a commissioned node's user-assigned friendly label and returns a
     /// [`PersistUpdate`] when the node exists.
     pub fn set_node_label(&mut self, node: NodeId, label: Option<String>) -> Option<PersistUpdate> {
-        let record = self.nodes.get_mut(&node)?.record.as_mut()?;
+        let record = self.nodes.get_mut(&node)?.lifecycle.record_mut()?;
         record.label = label.filter(|s| !s.is_empty() && s.len() <= 128);
         Some(PersistUpdate::Node(record.clone()))
     }
 
     /// True when the node has a live operational session.
     pub fn is_reachable(&self, node: NodeId) -> bool {
-        self.nodes.get(&node).is_some_and(|n| n.reachable)
+        self.nodes.get(&node).is_some_and(|n| n.operational())
     }
 
     /// True when the node holds a live subscription.
     pub fn is_subscribed(&self, node: NodeId) -> bool {
         self.nodes
             .get(&node)
-            .is_some_and(|n| n.subscription.is_some())
+            .is_some_and(|n| n.subscription().is_some())
     }
 
     /// The last value the node reported at `path`.
@@ -1252,13 +1358,12 @@ impl MatterController {
             }
             ControllerInput::Rediscover { node, address } => {
                 if let Some(n) = self.nodes.get_mut(&node).filter(|n| {
-                    n.record.is_some() && !n.reachable && !n.removed
+                    n.record().is_some() && !n.operational()
                         // A probe can finish while CASE is retrying the stale peer.
-                        && matches!(n.channel, Channel::None | Channel::Case { .. })
+                        && matches!(n.channel, Channel::Offline { .. } | Channel::Case { .. })
                         && n.address != address
                 }) {
                     n.address = address;
-                    n.retry_at = None;
                     start_case(n, &mut cx);
                 }
             }
@@ -1282,7 +1387,7 @@ impl MatterController {
                 request,
                 node,
                 command,
-            } => match self.nodes.get_mut(&node).filter(|n| n.record.is_some()) {
+            } => match self.nodes.get_mut(&node).filter(|n| n.record().is_some()) {
                 None => cx.reply(request, Err(ControllerError::UnknownNode(node))),
                 Some(n) => submit(
                     n,
@@ -1295,13 +1400,13 @@ impl MatterController {
                 request,
                 node,
                 timeout,
-            } => match self.nodes.get_mut(&node).filter(|n| n.record.is_some()) {
+            } => match self.nodes.get_mut(&node).filter(|n| n.record().is_some()) {
                 None => cx.reply(request, Err(ControllerError::UnknownNode(node))),
                 Some(n) => open_window(n, request, timeout, &mut cx),
             },
             ControllerInput::RemoveNode { request, node } => {
                 let target = self.nodes.get_mut(&node).and_then(|n| {
-                    let index = n.record.as_ref().map(|r| r.fabric_index)?;
+                    let index = n.record().map(|r| r.fabric_index)?;
                     Some((n, index))
                 });
                 match target {
@@ -1323,7 +1428,8 @@ impl MatterController {
                 }
             }
         }
-        self.nodes.retain(|_, n| !n.removed);
+        self.nodes
+            .retain(|_, n| !matches!(n.lifecycle, NodeLifecycle::Removed));
         if let Some(at) = self.nodes.values().filter_map(Node::deadline).min() {
             out.push(ControllerOutput::WakeAt(at));
         }
@@ -1362,7 +1468,7 @@ fn on_datagram<R: CryptoRng + ?Sized>(
         Channel::Pase { link, .. } | Channel::Case { link, .. } | Channel::Secure { link, .. } => {
             link.receive(cx.now.monotonic, bytes)
         }
-        Channel::None => return,
+        Channel::Offline { .. } => return,
     };
     let Ok(events) = events else {
         return;
@@ -1385,7 +1491,7 @@ fn handle_events<R: CryptoRng + ?Sized>(
             LinkEvent::Deliver(frame) => match node.channel {
                 Channel::Pase { .. } | Channel::Case { .. } => on_handshake_frame(node, frame, cx),
                 Channel::Secure { .. } => on_secure_frame(node, frame, cx),
-                Channel::None => {}
+                Channel::Offline { .. } => {}
             },
             LinkEvent::Failed(_) => {
                 lose_session(node, ControllerError::Unreachable, cx);
@@ -1401,7 +1507,7 @@ fn on_tick<R: CryptoRng + ?Sized>(node: &mut Node, cx: &mut Cx<'_, R>) {
         Channel::Pase { link, .. } | Channel::Case { link, .. } | Channel::Secure { link, .. } => {
             link.tick(now)
         }
-        Channel::None => Vec::new(),
+        Channel::Offline { .. } => Vec::new(),
     };
     handle_events(node, events, cx);
 
@@ -1431,18 +1537,17 @@ fn on_tick<R: CryptoRng + ?Sized>(node: &mut Node, cx: &mut Cx<'_, R>) {
         finish(node, q.purpose, Err(ControllerError::Timeout), cx);
     }
 
-    if node.subscription.is_some_and(|s| s.liveness <= now) {
+    if node.subscription().is_some_and(|s| s.liveness <= now) {
         // The node went quiet past its max interval: re-establish and resubscribe.
         lose_session(node, ControllerError::Unreachable, cx);
-        node.retry_at = Some(now);
+        node.channel = Channel::Offline {
+            retry_at: Some(now),
+        };
     }
 
-    if matches!(node.channel, Channel::None)
-        && node.record.is_some()
-        && !node.removed
-        && node.retry_at.is_some_and(|t| t <= now)
+    if matches!(node.channel, Channel::Offline { retry_at:Some(t) } if t<=now)
+        && node.record().is_some()
     {
-        node.retry_at = None;
         start_case(node, cx);
     }
 }
@@ -1454,35 +1559,24 @@ fn lose_session<R: CryptoRng + ?Sized>(
     error: ControllerError,
     cx: &mut Cx<'_, R>,
 ) {
-    node.channel = Channel::None;
-    node.subscription = None;
-    node.subscribing = false;
-    node.inbound.clear();
+    node.disconnect(cx);
     for op in core::mem::take(&mut node.ops) {
         finish(node, op.purpose, Err(error.clone()), cx);
     }
-    if node.reachable {
-        node.reachable = false;
-        cx.out.push(ControllerOutput::NodeStatus {
-            node: node.id,
-            reachable: false,
-        });
-    }
-    if let Some(mut commissioning) = node.commissioning.take() {
-        commissioning.failure.get_or_insert(error);
-        fail_commissioning(node, commissioning, cx);
+    if matches!(node.lifecycle, NodeLifecycle::Commissioning(_)) {
+        fail_commissioning(node, error, cx);
         return;
     }
-    if node.record.is_some() && !node.removed {
-        let backoff = if node.backoff_ms == 0 {
+    if let NodeLifecycle::Commissioned { backoff_ms, .. } = &mut node.lifecycle {
+        let backoff = if *backoff_ms == 0 {
             cx.config.reconnect_initial_ms
         } else {
-            node.backoff_ms
-                .saturating_mul(2)
-                .min(cx.config.reconnect_max_ms)
+            backoff_ms.saturating_mul(2).min(cx.config.reconnect_max_ms)
         };
-        node.backoff_ms = backoff;
-        node.retry_at = Some(cx.later(backoff));
+        *backoff_ms = backoff;
+        node.channel = Channel::Offline {
+            retry_at: Some(cx.later(backoff)),
+        };
     }
 }
 
@@ -1502,22 +1596,13 @@ fn start_commissioning<R: CryptoRng + ?Sized>(
     cx.rng.fill_bytes(&mut attestation_nonce);
     let mut csr_nonce = [0u8; 32];
     cx.rng.fill_bytes(&mut csr_nonce);
-    node.commissioning = Some(Box::new(Commissioning {
+    node.lifecycle = NodeLifecycle::Commissioning(Box::new(Commissioning {
         request,
-        step: CommissionStep::EstablishingPase,
-        reported: None,
-        pai: None,
-        dac: None,
+        state: CommissioningState::EstablishingPase,
         attestation_nonce,
         csr_nonce,
-        device: None,
-        noc: None,
-        fabric_index: None,
-        resumption: None,
-        fail_safe_armed: false,
-        failure: None,
     }));
-    progress(node, CommissionStep::EstablishingPase, cx);
+    progress(node, CommissioningState::EstablishingPase, cx);
     let local = match cx.allocate_session() {
         Ok(local) => local,
         Err(e) => {
@@ -1566,14 +1651,14 @@ fn start_case<R: CryptoRng + ?Sized>(node: &mut Node, cx: &mut Cx<'_, R>) {
         }
     };
     let base = CaseInitiator::new(cx.credentials.clone(), node.id, local, None);
-    let resumption = node.record.as_ref().and_then(|r| r.resumption.clone());
+    let resumption = node.record().and_then(|r| r.resumption.clone());
     let offered = resumption.is_some();
     let initiator = match resumption {
         None => base,
         Some(record) => match base.with_resumption(record) {
             Ok(initiator) => initiator,
             Err(e) => {
-                if let Some(record) = node.record.as_mut() {
+                if let Some(record) = node.lifecycle.record_mut() {
                     record.resumption = None;
                 }
                 lose_session(node, e.into(), cx);
@@ -1648,7 +1733,7 @@ fn on_handshake_frame<R: CryptoRng + ?Sized>(node: &mut Node, frame: MrpFrame, c
     let Some(opcode) = SecureChannelOpcode::from_byte(frame.header.opcode) else {
         return;
     };
-    let channel = core::mem::replace(&mut node.channel, Channel::None);
+    let channel = core::mem::replace(&mut node.channel, Channel::Offline { retry_at: None });
     match channel {
         Channel::Pase {
             mut link,
@@ -1785,7 +1870,7 @@ fn on_handshake_frame<R: CryptoRng + ?Sized>(node: &mut Node, frame: MrpFrame, c
                 CaseHandshake::Failed(error) => {
                     if offered_resumption {
                         // Never offer a record the node refused again.
-                        if let Some(record) = node.record.as_mut() {
+                        if let Some(record) = node.lifecycle.record_mut() {
                             record.resumption = None;
                         }
                     }
@@ -1810,27 +1895,52 @@ fn on_operational<R: CryptoRng + ?Sized>(
     resumption: ResumptionRecord,
     cx: &mut Cx<'_, R>,
 ) {
-    node.backoff_ms = 0;
-    node.reachable = true;
     cx.out.push(ControllerOutput::NodeStatus {
         node: node.id,
         reachable: true,
     });
-    if let Some(c) = node.commissioning.as_mut() {
-        c.resumption = Some(resumption);
+    if let NodeLifecycle::Commissioning(c) = &node.lifecycle {
+        let CommissioningState::EstablishingCase {
+            device,
+            fabric_index,
+        } = c.state
+        else {
+            abort_commissioning(node, ControllerError::UnexpectedResponse, cx);
+            return;
+        };
         if !cx.config.fabric_label.as_str().is_empty() {
-            progress(node, CommissionStep::UpdatingFabricLabel, cx);
+            progress(
+                node,
+                CommissioningState::UpdatingFabricLabel {
+                    device,
+                    fabric_index,
+                    resumption,
+                },
+                cx,
+            );
             let request = UpdateFabricLabel {
                 label: cx.config.fabric_label.clone(),
             };
             commission_invoke(node, &request, cx);
         } else {
-            progress(node, CommissionStep::CompletingCommissioning, cx);
+            progress(
+                node,
+                CommissioningState::Completing {
+                    device,
+                    fabric_index,
+                    resumption,
+                },
+                cx,
+            );
             commission_invoke(node, &CommissioningComplete, cx);
         }
         return;
     }
-    if let Some(record) = node.record.as_mut() {
+    if let NodeLifecycle::Commissioned {
+        record, backoff_ms, ..
+    } = &mut node.lifecycle
+    {
+        *backoff_ms = 0;
         record.resumption = Some(resumption);
         record.address = node.address.clone();
         cx.out.push(ControllerOutput::Persist(PersistUpdate::Node(
@@ -1842,7 +1952,12 @@ fn on_operational<R: CryptoRng + ?Sized>(
 
 fn after_operational<R: CryptoRng + ?Sized>(node: &mut Node, cx: &mut Cx<'_, R>) {
     // Subscribe first, then run whatever waited for the session.
-    if node.subscription.is_none() && !node.subscribing {
+    if node.subscription().is_none()
+        && !node
+            .ops
+            .iter()
+            .any(|op| matches!(op.purpose, Purpose::Subscribe))
+    {
         let request = SubscribeRequest {
             keep_subscriptions: false,
             min_interval_floor_s: cx.config.subscribe_floor_s,
@@ -1852,19 +1967,14 @@ fn after_operational<R: CryptoRng + ?Sized>(node: &mut Node, cx: &mut Cx<'_, R>)
             fabric_filtered: false,
             data_version_filters: node.cache.data_version_filters(),
         };
-        node.subscribing = true;
         let deadline = cx.later(cx.config.request_timeout_ms);
-        if start_op(
+        let _ = start_op(
             node,
             Purpose::Subscribe,
             Request::Subscribe(request),
             deadline,
             cx,
-        )
-        .is_err()
-        {
-            node.subscribing = false;
-        }
+        );
     }
     while let Some(q) = node.queue.pop_front() {
         if let Err((purpose, e)) = start_op(node, q.purpose, q.request, q.deadline, cx) {
@@ -1875,9 +1985,14 @@ fn after_operational<R: CryptoRng + ?Sized>(node: &mut Node, cx: &mut Cx<'_, R>)
 
 // ---- commissioning --------------------------------------------------------------------------
 
-fn progress<R: CryptoRng + ?Sized>(node: &mut Node, step: CommissionStep, cx: &mut Cx<'_, R>) {
-    if let Some(c) = node.commissioning.as_mut() {
-        c.step = step;
+fn progress<R: CryptoRng + ?Sized>(node: &mut Node, state: CommissioningState, cx: &mut Cx<'_, R>) {
+    if let NodeLifecycle::Commissioning(c) = &mut node.lifecycle {
+        let step = state.step();
+        let previous = c.state.step();
+        c.state = state;
+        if previous == step && step == CommissionStep::RequestingCertificates {
+            return;
+        }
         cx.out.push(ControllerOutput::CommissionProgress {
             request: c.request,
             node: node.id,
@@ -1889,7 +2004,7 @@ fn progress<R: CryptoRng + ?Sized>(node: &mut Node, step: CommissionStep, cx: &m
 const ROOT_ENDPOINT: crate::im::EndpointId = crate::im::EndpointId::new(0);
 
 fn commission_after_pase<R: CryptoRng + ?Sized>(node: &mut Node, cx: &mut Cx<'_, R>) {
-    progress(node, CommissionStep::ReadingBasicInformation, cx);
+    progress(node, CommissioningState::ReadingBasicInformation, cx);
     let path = |attribute| {
         AttributePath::from(ConcreteAttributePath {
             endpoint: ROOT_ENDPOINT,
@@ -1940,20 +2055,14 @@ fn abort_commissioning<R: CryptoRng + ?Sized>(
     error: ControllerError,
     cx: &mut Cx<'_, R>,
 ) {
-    let Some(mut c) = node.commissioning.take() else {
+    let NodeLifecycle::Commissioning(c) = &node.lifecycle else {
         return;
     };
-    c.failure.get_or_insert(error);
-    let can_disarm = c.fail_safe_armed
-        && c.step != CommissionStep::RollingBack
-        && matches!(node.channel, Channel::Secure { .. });
-    if !can_disarm {
-        fail_commissioning(node, c, cx);
+    if !c.state.armed() || !matches!(node.channel, Channel::Secure { .. }) {
+        fail_commissioning(node, error, cx);
         return;
     }
-    c.fail_safe_armed = false;
-    node.commissioning = Some(c);
-    progress(node, CommissionStep::RollingBack, cx);
+    progress(node, CommissioningState::RollingBack(error), cx);
     let disarm = ArmFailSafe {
         expiry_length_s: 0,
         breadcrumb: 0,
@@ -1972,27 +2081,24 @@ fn abort_commissioning<R: CryptoRng + ?Sized>(
             return;
         }
     }
-    if let Some(c) = node.commissioning.take() {
-        fail_commissioning(node, c, cx);
-    }
+    fail_commissioning(node, ControllerError::Cancelled, cx);
 }
 
 fn fail_commissioning<R: CryptoRng + ?Sized>(
     node: &mut Node,
-    c: Box<Commissioning>,
+    error: ControllerError,
     cx: &mut Cx<'_, R>,
 ) {
-    let error = c.failure.unwrap_or(ControllerError::Cancelled);
+    let NodeLifecycle::Commissioning(c) = &node.lifecycle else {
+        return;
+    };
+    let error = match &c.state {
+        CommissioningState::RollingBack(original) => original.clone(),
+        _ => error,
+    };
     cx.reply(c.request, Err(error));
-    node.channel = Channel::None;
-    node.removed = true;
-    if node.reachable {
-        node.reachable = false;
-        cx.out.push(ControllerOutput::NodeStatus {
-            node: node.id,
-            reachable: false,
-        });
-    }
+    node.disconnect(cx);
+    node.lifecycle = NodeLifecycle::Removed;
 }
 
 fn response_command<C: ClusterCommand>(result: OpResult) -> Result<C, ControllerError> {
@@ -2060,14 +2166,14 @@ fn advance<R: CryptoRng + ?Sized>(
     cx: &mut Cx<'_, R>,
 ) -> Result<(), ControllerError> {
     let result = result?;
-    let step = node
-        .commissioning
-        .as_ref()
-        .map(|c| c.step)
-        .ok_or(ControllerError::Cancelled)?;
+    use CommissioningState as State;
+    let NodeLifecycle::Commissioning(c) = &node.lifecycle else {
+        return Err(ControllerError::Cancelled);
+    };
+    let step = c.state.step();
     let refused = |code: u8| ControllerError::CommissioningRefused { step, code };
-    match step {
-        CommissionStep::ReadingBasicInformation => {
+    match &c.state {
+        State::ReadingBasicInformation => {
             let OpResult::Report(report) = result else {
                 return Err(ControllerError::UnexpectedResponse);
             };
@@ -2090,67 +2196,62 @@ fn advance<R: CryptoRng + ?Sized>(
             let (Some(vendor), Some(product)) = (vendor, product) else {
                 return Err(ControllerError::UnexpectedResponse);
             };
-            if let Some(c) = node.commissioning.as_mut() {
-                c.reported = Some(ReportedIdentity {
-                    vendor_id: VendorId::new(vendor),
-                    product_id: ProductId::new(product),
-                });
-            }
-            progress(node, CommissionStep::ArmingFailSafe, cx);
+            let reported = ReportedIdentity {
+                vendor_id: VendorId::new(vendor),
+                product_id: ProductId::new(product),
+            };
+            progress(node, State::ArmingFailSafe(reported), cx);
             let arm = ArmFailSafe {
                 expiry_length_s: cx.config.fail_safe_s,
                 breadcrumb: 1,
             };
             commission_invoke(node, &arm, cx);
         }
-        CommissionStep::ArmingFailSafe => {
+        State::ArmingFailSafe(reported) => {
             let response: ArmFailSafeResponse = response_command(result)?;
             if !response.is_ok() {
                 return Err(refused(response.error_code.raw()));
             }
-            if let Some(c) = node.commissioning.as_mut() {
-                c.fail_safe_armed = true;
-            }
-            progress(node, CommissionStep::RequestingCertificates, cx);
+            progress(node, State::RequestingPai(*reported), cx);
             let request = CertificateChainRequest {
                 certificate_type: CertificateType::Pai,
             };
             commission_invoke(node, &request, cx);
         }
-        CommissionStep::RequestingCertificates => {
+        State::RequestingPai(reported) => {
             let response: CertificateChainResponse = response_command(result)?;
-            let c = node
-                .commissioning
-                .as_mut()
-                .ok_or(ControllerError::Cancelled)?;
-            if c.pai.is_none() {
-                c.pai = Some(response.certificate);
-                let request = CertificateChainRequest {
+            let next = State::RequestingDac {
+                reported: *reported,
+                pai: response.certificate,
+            };
+            progress(node, next, cx);
+            commission_invoke(
+                node,
+                &CertificateChainRequest {
                     certificate_type: CertificateType::Dac,
-                };
-                commission_invoke(node, &request, cx);
-            } else {
-                c.dac = Some(response.certificate);
-                let nonce = c.attestation_nonce;
-                progress(node, CommissionStep::VerifyingAttestation, cx);
-                let request = AttestationRequest {
-                    attestation_nonce: nonce,
-                };
-                commission_invoke(node, &request, cx);
-            }
+                },
+                cx,
+            );
         }
-        CommissionStep::VerifyingAttestation => {
+        State::RequestingDac { reported, pai } => {
+            let response: CertificateChainResponse = response_command(result)?;
+            let request = AttestationRequest {
+                attestation_nonce: c.attestation_nonce,
+            };
+            progress(
+                node,
+                State::VerifyingAttestation {
+                    reported: *reported,
+                    pai: pai.clone(),
+                    dac: response.certificate,
+                },
+                cx,
+            );
+            commission_invoke(node, &request, cx);
+        }
+        State::VerifyingAttestation { reported, pai, dac } => {
             let response: AttestationResponse = response_command(result)?;
             let challenge = attestation_challenge(node).ok_or(ControllerError::Unreachable)?;
-            let c = node
-                .commissioning
-                .as_mut()
-                .ok_or(ControllerError::Cancelled)?;
-            let (Some(dac), Some(pai), Some(reported)) =
-                (c.dac.as_deref(), c.pai.as_deref(), c.reported)
-            else {
-                return Err(ControllerError::UnexpectedResponse);
-            };
             // Fail closed: the chain to a trusted PAA, revocation check, ids consistent with
             // Basic Information, the signature over this session's challenge, our nonce, and
             // Certification Declaration verification when a CD trust store is configured.
@@ -2160,7 +2261,7 @@ fn advance<R: CryptoRng + ?Sized>(
                 &cx.config.trust,
                 &cx.config.revocation,
                 cx.now.unix,
-                Some(reported),
+                Some(*reported),
             )?;
             verify_attestation_signature(
                 &response.attestation_elements,
@@ -2180,27 +2281,18 @@ fn advance<R: CryptoRng + ?Sized>(
                     })?;
                 verify_certification_declaration(&cd_der, cd_trust, cx.now.unix, &device)?;
             }
-            c.device = Some(device);
             let csr_nonce = c.csr_nonce;
-            progress(node, CommissionStep::RequestingCsr, cx);
+            progress(node, State::RequestingCsr(device), cx);
             let request = CsrRequest {
                 csr_nonce,
                 is_for_update_noc: None,
             };
             commission_invoke(node, &request, cx);
         }
-        CommissionStep::RequestingCsr => {
+        State::RequestingCsr(device) => {
             let response: CsrResponse = response_command(result)?;
             let challenge = attestation_challenge(node).ok_or(ControllerError::Unreachable)?;
             let node_id = node.id;
-            let c = node
-                .commissioning
-                .as_mut()
-                .ok_or(ControllerError::Cancelled)?;
-            let device = c
-                .device
-                .as_ref()
-                .ok_or(ControllerError::UnexpectedResponse)?;
             let csr = verify_csr_response(
                 &response.nocsr_elements,
                 &response.attestation_signature,
@@ -2220,22 +2312,28 @@ fn advance<R: CryptoRng + ?Sized>(
                     validity: validity_from(cx.now.unix)?,
                 },
             )?;
-            c.noc = Some(noc.encode_tlv()?);
+            let device = ReportedIdentity {
+                vendor_id: device.vendor_id,
+                product_id: device.product_id,
+            };
             let root = cx.fabric.rcac_tlv()?;
-            progress(node, CommissionStep::AddingTrustedRoot, cx);
+            progress(
+                node,
+                State::AddingTrustedRoot {
+                    device,
+                    noc: noc.encode_tlv()?,
+                },
+                cx,
+            );
             let request = AddTrustedRootCertificate {
                 root_ca_certificate: root,
             };
             commission_invoke(node, &request, cx);
         }
-        CommissionStep::AddingTrustedRoot => {
+        State::AddingTrustedRoot { device, noc } => {
             invoke_ok(result)?;
-            let noc = node
-                .commissioning
-                .as_ref()
-                .and_then(|c| c.noc.clone())
-                .ok_or(ControllerError::Cancelled)?;
-            progress(node, CommissionStep::AddingNoc, cx);
+            let noc = noc.clone();
+            progress(node, State::AddingNoc(*device), cx);
             let request = AddNoc {
                 noc_value: noc,
                 icac_value: None,
@@ -2245,7 +2343,7 @@ fn advance<R: CryptoRng + ?Sized>(
             };
             commission_invoke(node, &request, cx);
         }
-        CommissionStep::AddingNoc => {
+        State::AddingNoc(device) => {
             let response: NocResponse = response_command(result)?;
             if response.status_code != NocStatus::Ok {
                 return Err(refused(response.status_code.raw()));
@@ -2253,59 +2351,70 @@ fn advance<R: CryptoRng + ?Sized>(
             let index = response
                 .fabric_index
                 .ok_or(ControllerError::UnexpectedResponse)?;
-            if let Some(c) = node.commissioning.as_mut() {
-                c.fabric_index = Some(index);
-            }
+            let device = *device;
             // PASE is done; the node now answers on its new operational identity. The
             // fail-safe stays armed until CommissioningComplete over CASE.
-            node.channel = Channel::None;
-            progress(node, CommissionStep::EstablishingCase, cx);
+            node.channel = Channel::Offline { retry_at: None };
+            progress(
+                node,
+                State::EstablishingCase {
+                    device,
+                    fabric_index: index,
+                },
+                cx,
+            );
             start_case(node, cx);
         }
-        CommissionStep::UpdatingFabricLabel => {
+        State::UpdatingFabricLabel {
+            device,
+            fabric_index,
+            resumption,
+        } => {
             let response: NocResponse = response_command(result)?;
             if response.status_code != NocStatus::Ok
                 && response.status_code != NocStatus::LabelConflict
             {
                 return Err(refused(response.status_code.raw()));
             }
-            progress(node, CommissionStep::CompletingCommissioning, cx);
+            progress(
+                node,
+                State::Completing {
+                    device: *device,
+                    fabric_index: *fabric_index,
+                    resumption: resumption.clone(),
+                },
+                cx,
+            );
             commission_invoke(node, &CommissioningComplete, cx);
         }
-        CommissionStep::CompletingCommissioning => {
+        State::Completing {
+            device,
+            fabric_index,
+            resumption,
+        } => {
             let response: CommissioningCompleteResponse = response_command(result)?;
             if !response.is_ok() {
                 return Err(refused(response.error_code.raw()));
             }
-            let c = node
-                .commissioning
-                .take()
-                .ok_or(ControllerError::Cancelled)?;
-            let (Some(fabric_index), Some(device)) = (c.fabric_index, c.device.as_ref()) else {
-                node.commissioning = Some(c);
-                return Err(ControllerError::UnexpectedResponse);
-            };
+            let request = c.request;
             let record = NodeRecord {
                 node_id: node.id,
                 address: node.address.clone(),
-                fabric_index,
+                fabric_index: *fabric_index,
                 vendor_id: device.vendor_id,
                 product_id: device.product_id,
-                resumption: c.resumption.clone(),
+                resumption: Some(resumption.clone()),
                 label: None,
             };
-            node.record = Some(record.clone());
+            node.lifecycle = NodeLifecycle::commissioned(record.clone());
             cx.out
                 .push(ControllerOutput::Persist(PersistUpdate::Node(record)));
             cx.out.push(ControllerOutput::CommissionProgress {
-                request: c.request,
+                request,
                 node: node.id,
                 step: CommissionStep::Complete,
             });
-            cx.reply(
-                c.request,
-                Ok(ControllerReply::Commissioned { node: node.id }),
-            );
+            cx.reply(request, Ok(ControllerReply::Commissioned { node: node.id }));
             after_operational(node, cx);
         }
         _ => return Err(ControllerError::UnexpectedResponse),
@@ -2337,8 +2446,7 @@ fn submit<R: CryptoRng + ?Sized>(
         request,
         deadline,
     });
-    if matches!(node.channel, Channel::None) && node.record.is_some() {
-        node.retry_at = None;
+    if matches!(node.channel, Channel::Offline { .. }) && node.record().is_some() {
         start_case(node, cx);
     }
 }
@@ -2675,7 +2783,7 @@ fn on_unsolicited<R: CryptoRng + ?Sized>(
         return;
     };
     let Some(mut subscription) = node
-        .subscription
+        .subscription()
         .filter(|s| Some(s.id) == chunk.subscription_id)
     else {
         respond_status(node, exchange, ImStatus::INVALID_SUBSCRIPTION, cx);
@@ -2697,7 +2805,7 @@ fn on_unsolicited<R: CryptoRng + ?Sized>(
                     .max_interval_ms
                     .saturating_add(cx.config.liveness_margin_ms),
             );
-            node.subscription = Some(subscription);
+            node.set_subscription(Some(subscription));
             apply_report(node, &report, cx);
             if needs_status {
                 respond_status(node, exchange, ImStatus::SUCCESS, cx);
@@ -2782,19 +2890,8 @@ fn finish<R: CryptoRng + ?Sized>(
                     .push(ControllerOutput::Persist(PersistUpdate::NodeRemoved(
                         node.id,
                     )));
-                node.removed = true;
-                node.record = None;
-                node.subscription = None;
-                node.subscribing = false;
-                node.inbound.clear();
-                node.channel = Channel::None;
-                if node.reachable {
-                    node.reachable = false;
-                    cx.out.push(ControllerOutput::NodeStatus {
-                        node: node.id,
-                        reachable: false,
-                    });
-                }
+                node.disconnect(cx);
+                node.lifecycle = NodeLifecycle::Removed;
                 for op in core::mem::take(&mut node.ops) {
                     finish(node, op.purpose, Err(ControllerError::Cancelled), cx);
                 }
@@ -2818,30 +2915,25 @@ fn finish<R: CryptoRng + ?Sized>(
             }
         }
         Purpose::Disarm => {
-            if let Some(c) = node.commissioning.take() {
-                fail_commissioning(node, c, cx);
-            }
+            fail_commissioning(node, ControllerError::Cancelled, cx);
         }
-        Purpose::Subscribe => {
-            node.subscribing = false;
-            match result {
-                Ok(OpResult::Subscribed(report, response)) => {
-                    let max_interval_ms = u64::from(response.max_interval_s).saturating_mul(1000);
-                    node.subscription = Some(Subscription {
-                        id: response.subscription_id,
-                        max_interval_ms,
-                        liveness: cx
-                            .later(max_interval_ms.saturating_add(cx.config.liveness_margin_ms)),
-                    });
-                    apply_report(node, &report, cx);
-                }
-                _ => {
-                    if matches!(node.channel, Channel::Secure { .. }) {
-                        lose_session(node, ControllerError::Unreachable, cx);
-                    }
+        Purpose::Subscribe => match result {
+            Ok(OpResult::Subscribed(report, response)) => {
+                let max_interval_ms = u64::from(response.max_interval_s).saturating_mul(1000);
+                node.set_subscription(Some(Subscription {
+                    id: response.subscription_id,
+                    max_interval_ms,
+                    liveness: cx
+                        .later(max_interval_ms.saturating_add(cx.config.liveness_margin_ms)),
+                }));
+                apply_report(node, &report, cx);
+            }
+            _ => {
+                if matches!(node.channel, Channel::Secure { .. }) {
+                    lose_session(node, ControllerError::Unreachable, cx);
                 }
             }
-        }
+        },
     }
 }
 

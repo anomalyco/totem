@@ -778,6 +778,17 @@ fn remove_node_cancels_sibling_inflight_ops() {
     let log = world.take_log();
     assert_eq!(reply(&log, 101).unwrap(), ControllerReply::Removed { node });
     assert_eq!(reply(&log, 100).unwrap_err(), ControllerError::Cancelled);
+    assert!(!world.controller.is_subscribed(node));
+    assert!(!world.controller.is_reachable(node));
+    assert!(world.controller.record(node).is_none());
+    assert_eq!(
+        log.iter()
+            .filter(|event| matches!(event,
+                ControllerOutput::NodeStatus { node: id, reachable: false } if *id == node
+            ))
+            .count(),
+        1
+    );
     assert!(!world.node.is_commissioned());
     assert!(world.controller.nodes().is_empty());
 }

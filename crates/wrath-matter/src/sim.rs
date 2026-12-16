@@ -168,23 +168,109 @@ struct Subscription {
     dirty: Vec<ConcreteAttributePath>,
 }
 
+// An open window may coexist with a committed fabric for multi-admin.
+// CASE handshakes also run on commissioned nodes (including resumption).
+#[derive(Debug)]
+enum SimCommissioningState {
+    Uncommissioned(FailSafeState),
+    Provisional(Box<Fabric>),
+    Commissioned {
+        fabric: Box<Fabric>,
+        fail_safe: FailSafeState,
+    },
+    Removing(Box<Fabric>),
+}
+
+#[derive(Debug)]
+enum FailSafeState {
+    Disarmed,
+    Armed {
+        csr_key: Option<PrivateKey>,
+        pending_root: Option<Box<MatterCert>>,
+    },
+}
+impl SimCommissioningState {
+    fn fabric(&self) -> Option<&Fabric> {
+        match self {
+            Self::Provisional(fabric)
+            | Self::Commissioned { fabric, .. }
+            | Self::Removing(fabric) => Some(fabric),
+            Self::Uncommissioned(_) => None,
+        }
+    }
+    fn fabric_mut(&mut self) -> Option<&mut Fabric> {
+        match self {
+            Self::Provisional(fabric)
+            | Self::Commissioned { fabric, .. }
+            | Self::Removing(fabric) => Some(fabric),
+            Self::Uncommissioned(_) => None,
+        }
+    }
+    fn fail_safe_mut(&mut self) -> Option<&mut FailSafeState> {
+        match self {
+            Self::Uncommissioned(state)
+            | Self::Commissioned {
+                fail_safe: state, ..
+            } => Some(state),
+            _ => None,
+        }
+    }
+    fn disarm(&mut self) {
+        if let Some(state) = self.fail_safe_mut() {
+            *state = FailSafeState::Disarmed;
+        } else if matches!(self, Self::Provisional(_)) {
+            *self = Self::Uncommissioned(FailSafeState::Disarmed);
+        }
+    }
+    fn commit(&mut self) -> bool {
+        match self {
+            Self::Provisional(_) => {
+                let Self::Provisional(fabric) =
+                    core::mem::replace(self, Self::Uncommissioned(FailSafeState::Disarmed))
+                else {
+                    return false;
+                };
+                *self = Self::Commissioned {
+                    fabric,
+                    fail_safe: FailSafeState::Disarmed,
+                };
+                true
+            }
+            Self::Commissioned {
+                fail_safe: FailSafeState::Armed { .. },
+                ..
+            } => {
+                self.disarm();
+                true
+            }
+            _ => false,
+        }
+    }
+    fn remove(&mut self, index: FabricIndex) -> bool {
+        if !matches!(self,Self::Commissioned {fabric,..} if fabric.index==index) {
+            return false;
+        }
+        let Self::Commissioned { fabric, .. } =
+            core::mem::replace(self, Self::Uncommissioned(FailSafeState::Disarmed))
+        else {
+            return false;
+        };
+        *self = Self::Removing(fabric);
+        true
+    }
+}
+
 /// The simulated node.
 #[derive(Debug)]
 pub struct SimulatedNode {
     vendor_id: VendorId,
     product_id: ProductId,
-    verifier: Option<(VerifierSecrets, PbkdfParameters)>,
-    window_open: bool,
+    window: Option<(VerifierSecrets, PbkdfParameters)>,
     paa: Vec<u8>,
     pai: Vec<u8>,
     dac: Vec<u8>,
     dac_key: PrivateKey,
-    csr_key: Option<PrivateKey>,
-    pending_root: Option<MatterCert>,
-    fail_safe_armed: bool,
-    fabric: Option<Fabric>,
-    committed: bool,
-    remove_after_reply: bool,
+    commissioning: SimCommissioningState,
     handshake: Option<Handshake>,
     sessions: BTreeMap<SecureSessionId, Session>,
     attributes: BTreeMap<ConcreteAttributePath, TlvValue>,
@@ -296,18 +382,12 @@ impl SimulatedNode {
         let mut node = SimulatedNode {
             vendor_id: config.vendor_id,
             product_id: config.product_id,
-            verifier: Some((verifier, pbkdf)),
-            window_open: true,
+            window: Some((verifier, pbkdf)),
             paa,
             pai,
             dac,
             dac_key,
-            csr_key: None,
-            pending_root: None,
-            fail_safe_armed: false,
-            fabric: None,
-            committed: false,
-            remove_after_reply: false,
+            commissioning: SimCommissioningState::Uncommissioned(FailSafeState::Disarmed),
             handshake: None,
             sessions: BTreeMap::new(),
             attributes: BTreeMap::new(),
@@ -504,22 +584,33 @@ impl SimulatedNode {
 
     /// True when a fabric is committed (commissioning completed and not removed).
     pub fn is_commissioned(&self) -> bool {
-        self.committed && self.fabric.is_some()
+        matches!(
+            self.commissioning,
+            SimCommissioningState::Commissioned { .. } | SimCommissioningState::Removing(_)
+        )
     }
 
     /// The label set on the active fabric via `UpdateFabricLabel`, if a fabric is installed.
     pub fn fabric_label(&self) -> Option<&str> {
-        self.fabric.as_ref().map(|f| f.label.as_str())
+        self.commissioning.fabric().map(|f| f.label.as_str())
     }
 
     /// True while a commissioning window is open.
     pub fn window_open(&self) -> bool {
-        self.window_open
+        self.window.is_some()
     }
 
     /// True while the fail-safe is armed.
     pub fn fail_safe_armed(&self) -> bool {
-        self.fail_safe_armed
+        matches!(
+            self.commissioning,
+            SimCommissioningState::Provisional(_)
+                | SimCommissioningState::Uncommissioned(FailSafeState::Armed { .. })
+                | SimCommissioningState::Commissioned {
+                    fail_safe: FailSafeState::Armed { .. },
+                    ..
+                }
+        )
     }
 
     /// Number of live secure sessions.
@@ -602,10 +693,9 @@ impl SimulatedNode {
                 }
             }
         }
-        if self.remove_after_reply {
-            self.remove_after_reply = false;
-            self.fabric = None;
-            self.committed = false;
+        if matches!(self.commissioning, SimCommissioningState::Removing(_)) {
+            self.commissioning = SimCommissioningState::Uncommissioned(FailSafeState::Disarmed);
+            self.handshake = None;
             self.sessions.clear();
             self.subscriptions.clear();
         }
@@ -764,8 +854,7 @@ impl SimulatedNode {
         let state = core::mem::replace(&mut handshake.state, HandshakeState::Done);
         match (state, opcode) {
             (HandshakeState::Done, SecureChannelOpcode::PbkdfParamRequest) => {
-                let Some((verifier, pbkdf)) = self.verifier.clone().filter(|_| self.window_open)
-                else {
+                let Some((verifier, pbkdf)) = self.window.clone() else {
                     return;
                 };
                 let Some(local) = self.allocate_session() else {
@@ -824,13 +913,13 @@ impl SimulatedNode {
                 }
             }
             (HandshakeState::Done, SecureChannelOpcode::CaseSigma1) => {
-                if self.fabric.is_none() {
+                if self.commissioning.fabric().is_none() {
                     return;
                 }
                 let Some(local) = self.allocate_session() else {
                     return;
                 };
-                let Some(fabric) = self.fabric.as_ref() else {
+                let Some(fabric) = self.commissioning.fabric() else {
                     return;
                 };
                 let mut responder = CaseResponder::new(fabric.credentials.clone(), local, None);
@@ -901,7 +990,7 @@ impl SimulatedNode {
             local_node: NonceNodeId::from(session.local_node_id),
             peer_node: NonceNodeId::from(session.peer_node_id),
         };
-        if let Some(fabric) = self.fabric.as_mut() {
+        if let Some(fabric) = self.commissioning.fabric_mut() {
             fabric
                 .resumption
                 .retain(|r| r.peer_node_id() != session.peer_node_id);
@@ -985,7 +1074,7 @@ impl SimulatedNode {
         match &s.kind {
             SessionKind::Pase => true,
             SessionKind::Case { peer, cats } => {
-                let Some(fabric) = self.fabric.as_ref() else {
+                let Some(fabric) = self.commissioning.fabric() else {
                     return false;
                 };
                 let subject = fabric.admin_subject;
@@ -1444,14 +1533,13 @@ impl SimulatedNode {
             let Ok(c) = OpenCommissioningWindow::from_command_data(command) else {
                 return status_item(path, ImStatus::UNSUPPORTED_COMMAND);
             };
-            self.verifier = Some((
+            self.window = Some((
                 c.pake_passcode_verifier,
                 PbkdfParameters {
                     iterations: c.iterations,
                     salt: c.salt,
                 },
             ));
-            self.window_open = true;
             return ok;
         }
         status_item(path, ImStatus::UNSUPPORTED_COMMAND)
@@ -1466,9 +1554,14 @@ impl SimulatedNode {
         let response_ok = |c: CommissioningError| BoundedText::new("").map(|t| (c, t));
         if let Ok(arm) = ArmFailSafe::from_command_data(command) {
             if arm.expiry_length_s == 0 {
-                self.roll_back_if_uncommitted();
-            } else {
-                self.fail_safe_armed = true;
+                self.commissioning.disarm();
+            } else if let Some(state) = self.commissioning.fail_safe_mut() {
+                if matches!(state, FailSafeState::Disarmed) {
+                    *state = FailSafeState::Armed {
+                        csr_key: None,
+                        pending_root: None,
+                    };
+                }
             }
             let Some((error_code, debug_text)) = response_ok(CommissioningError::Ok) else {
                 return status_item(path, ImStatus::FAILURE);
@@ -1486,11 +1579,9 @@ impl SimulatedNode {
                 self.sessions.get(&session).map(|s| &s.kind),
                 Some(SessionKind::Case { .. })
             );
-            let code = if over_case && self.fabric.is_some() && self.fail_safe_armed {
-                self.fail_safe_armed = false;
-                self.committed = true;
-                self.window_open = false;
-                self.pending_root = None;
+            let code = if over_case && self.commissioning.commit() {
+                self.window = None;
+                self.handshake = None;
                 CommissioningError::Ok
             } else {
                 CommissioningError::from_raw(3)
@@ -1507,15 +1598,6 @@ impl SimulatedNode {
             );
         }
         status_item(path, ImStatus::UNSUPPORTED_COMMAND)
-    }
-
-    fn roll_back_if_uncommitted(&mut self) {
-        self.fail_safe_armed = false;
-        self.pending_root = None;
-        self.csr_key = None;
-        if !self.committed {
-            self.fabric = None;
-        }
     }
 
     fn challenge(&self, session: SecureSessionId) -> Option<AttestationChallenge> {
@@ -1568,7 +1650,7 @@ impl SimulatedNode {
             );
         }
         if let Ok(request) = CsrRequest::from_command_data(command) {
-            if !self.fail_safe_armed {
+            if !self.fail_safe_armed() {
                 return status_item(path, ImStatus::FAILSAFE_REQUIRED);
             }
             let Some(challenge) = self.challenge(session) else {
@@ -1590,7 +1672,11 @@ impl SimulatedNode {
             let Ok(signature) = self.dac_key.sign(&signed) else {
                 return failure;
             };
-            self.csr_key = Some(key);
+            let Some(FailSafeState::Armed { csr_key, .. }) = self.commissioning.fail_safe_mut()
+            else {
+                return failure;
+            };
+            *csr_key = Some(key);
             return command_item(
                 ROOT,
                 &CsrResponse {
@@ -1600,12 +1686,14 @@ impl SimulatedNode {
             );
         }
         if let Ok(request) = AddTrustedRootCertificate::from_command_data(command) {
-            if !self.fail_safe_armed {
+            let Some(FailSafeState::Armed { pending_root, .. }) =
+                self.commissioning.fail_safe_mut()
+            else {
                 return status_item(path, ImStatus::FAILSAFE_REQUIRED);
-            }
+            };
             return match MatterCert::decode_tlv(&request.root_ca_certificate) {
                 Ok(root) => {
-                    self.pending_root = Some(root);
+                    *pending_root = Some(Box::new(root));
                     status_item(path, ImStatus::SUCCESS)
                 }
                 Err(_) => status_item(path, ImStatus::INVALID_COMMAND),
@@ -1613,7 +1701,7 @@ impl SimulatedNode {
         }
         if let Ok(request) = AddNoc::from_command_data(command) {
             let status = self.add_noc(&request);
-            let fabric_index = self.fabric.as_ref().map(|f| f.index);
+            let fabric_index = self.commissioning.fabric().map(|f| f.index);
             return command_item(
                 ROOT,
                 &NocResponse {
@@ -1628,7 +1716,7 @@ impl SimulatedNode {
             );
         }
         if let Ok(request) = UpdateFabricLabel::from_command_data(command) {
-            let Some(fabric) = self.fabric.as_mut() else {
+            let Some(fabric) = self.commissioning.fabric_mut() else {
                 return command_item(
                     ROOT,
                     &NocResponse {
@@ -1650,13 +1738,7 @@ impl SimulatedNode {
             );
         }
         if let Ok(request) = RemoveFabric::from_command_data(command) {
-            let matches = self
-                .fabric
-                .as_ref()
-                .is_some_and(|f| f.index == request.fabric_index);
-            if matches {
-                self.remove_after_reply = true;
-            }
+            let matches = self.commissioning.remove(request.fabric_index);
             return command_item(
                 ROOT,
                 &NocResponse {
@@ -1674,14 +1756,18 @@ impl SimulatedNode {
     }
 
     fn add_noc(&mut self, request: &AddNoc) -> NocStatus {
-        if !self.fail_safe_armed {
-            return NocStatus::MissingCsr;
-        }
-        if self.committed && self.fabric.is_some() {
-            // A single-fabric simulator: a second administrator finds the table full.
-            return NocStatus::TableFull;
-        }
-        let (Some(root), Some(key)) = (self.pending_root.clone(), self.csr_key.take()) else {
+        let SimCommissioningState::Uncommissioned(FailSafeState::Armed {
+            pending_root,
+            csr_key,
+        }) = &mut self.commissioning
+        else {
+            return if self.is_commissioned() && self.fail_safe_armed() {
+                NocStatus::TableFull
+            } else {
+                NocStatus::MissingCsr
+            };
+        };
+        let (Some(root), Some(key)) = (pending_root.as_deref().cloned(), csr_key.take()) else {
             return NocStatus::MissingCsr;
         };
         let Ok(noc) = MatterCert::decode_tlv(&request.noc_value) else {
@@ -1700,14 +1786,14 @@ impl SimulatedNode {
         let Some(index) = FabricIndex::new(1) else {
             return NocStatus::TableFull;
         };
-        self.fabric = Some(Fabric {
+        self.commissioning = SimCommissioningState::Provisional(Box::new(Fabric {
             index,
             credentials,
             key,
             admin_subject: request.case_admin_subject,
             label: BoundedText::default(),
             resumption: Vec::new(),
-        });
+        }));
         NocStatus::Ok
     }
 }
