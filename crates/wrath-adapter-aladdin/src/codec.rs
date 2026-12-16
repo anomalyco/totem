@@ -143,6 +143,9 @@ pub const GENIE_MOBILE_DEVICES_PATH: &str = "/devices";
 /// The canonical cover schema this adapter emits.
 pub const COVER_SCHEMA_TAG: &str = "cover@1";
 
+/// Upper bound on confirmation waits, matching the client response window.
+pub const MAX_CONFIRM_TIMEOUT_SECS: u64 = 60;
+
 /// How long a Genie command waits for its end state to be observed, in milliseconds.
 pub const DEFAULT_CONFIRM_TIMEOUT_MS: u64 = 45_000;
 
@@ -918,13 +921,13 @@ impl AladdinCodec {
         Self::with_mode(AladdinApiMode::GenieMobile)
     }
 
-    /// Sets how long a command may wait for its end state, in milliseconds.
+    /// Sets the confirmation wait in milliseconds, capped at [`MAX_CONFIRM_TIMEOUT_SECS`].
     ///
     /// A value of zero means "confirm immediately or fail", which is a legitimate (if strict)
     /// policy; the host never treats an expired wait as a success.
     #[must_use]
     pub fn with_confirm_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.confirm_timeout_ms = timeout_ms;
+        self.confirm_timeout_ms = timeout_ms.min(MAX_CONFIRM_TIMEOUT_SECS * 1_000);
         self
     }
 
@@ -1454,6 +1457,11 @@ impl PollAdapter for AladdinCodec {
         body: &[u8],
     ) -> Result<VerificationStep, AlgebraError> {
         let target = Self::verification_target(plan)?;
+        // The interpreter owns the deadline. A transient read tells us nothing
+        // about motion, so retry the status read without repeating the command.
+        if matches!(status, 429 | 500..=599) {
+            return Ok(VerificationStep::Pending { deltas: Vec::new() });
+        }
         let observed = self.observed_cover(key, status, body)?;
         let verdict =
             cover_verification_verdict(target, &observed, attempt, self.startup_grace_ms());
@@ -3077,9 +3085,48 @@ mod tests {
             ),
             Err(AlgebraError::UnknownThing { .. })
         ));
+    }
+
+    #[test]
+    fn verification_retries_only_transient_status_reads_without_emitting_facts() {
+        let codec = AladdinCodec::genie_oauth2();
+        let door = key("doors/dev-1-1");
+        let close = plan("close");
+        for status in [429, 500, 503, 599] {
+            assert!(
+                matches!(
+                    codec.decode_verification(&NO_STATE, &door, &close, attempt(0, 2_000), status, b"busy"),
+                    Ok(VerificationStep::Pending { deltas }) if deltas.is_empty()
+                ),
+                "HTTP {status}"
+            );
+        }
+        for status in [400, 401, 403, 404, 499] {
+            assert!(
+                matches!(
+                    codec.decode_verification(
+                        &NO_STATE,
+                        &door,
+                        &close,
+                        attempt(1, 4_000),
+                        status,
+                        b""
+                    ),
+                    Err(AlgebraError::UnexpectedStatus { .. })
+                ),
+                "HTTP {status}"
+            );
+        }
         assert!(matches!(
-            codec.decode_verification(&NO_STATE, &door, &close, attempt(0, 2_000), 503, b"{}"),
-            Err(AlgebraError::UnexpectedStatus { .. })
+            codec.decode_verification(
+                &NO_STATE,
+                &door,
+                &close,
+                attempt(2, 6_000),
+                200,
+                br#"{"device_id":"dev-1","door_number":1,"status":"closed"}"#,
+            ),
+            Ok(VerificationStep::Confirmed { .. })
         ));
     }
 

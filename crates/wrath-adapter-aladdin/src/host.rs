@@ -102,7 +102,7 @@ pub const DEFAULT_SECRET_HANDLE: &str = "secret://aladdin_oauth";
 /// The app, the `wrath` command and the assistant wait about a minute for a door's answer, so a
 /// longer confirmation would be cut off by the client and reported as a failure while the door
 /// is still moving.
-pub const MAX_CONFIRM_TIMEOUT_SECS: u64 = 60;
+pub use crate::codec::MAX_CONFIRM_TIMEOUT_SECS;
 
 /// The words a configuration's `api_mode` may use, with the mode each selects.
 pub const API_MODE_NAMES: [(&str, AladdinApiMode); 3] = [
@@ -457,13 +457,13 @@ impl AladdinConfig {
         Ok(self)
     }
 
-    /// Sets how long a command may wait for its end state to be observed.
+    /// Sets the confirmation wait, capped at [`MAX_CONFIRM_TIMEOUT_SECS`].
     ///
     /// A wait that expires is answered with an explicit `confirmation_timeout` error; it is never
     /// reported as a success.
     #[must_use]
     pub fn with_confirm_timeout(mut self, timeout: Duration) -> Self {
-        self.confirm_timeout = timeout;
+        self.confirm_timeout = timeout.min(Duration::from_secs(MAX_CONFIRM_TIMEOUT_SECS));
         self
     }
 
@@ -715,6 +715,24 @@ fn validate_secret_handle(handle: &str) -> Result<(), RuntimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmation_timeout_is_bounded_even_for_direct_config_edits() {
+        let limit = Duration::from_secs(MAX_CONFIRM_TIMEOUT_SECS);
+        let mut config = AladdinConfig::new(
+            "https://127.0.0.1:8443",
+            DEFAULT_SECRET_HANDLE,
+            EgressRule::LocalOnly {
+                cidrs: vec!["127.0.0.1/32".to_string()],
+            },
+        )
+        .unwrap()
+        .with_confirm_timeout(limit + Duration::from_millis(1));
+        assert_eq!(config.confirm_timeout, limit);
+        config.confirm_timeout = Duration::MAX;
+        let (_, codec) = config.into_codec_parts().unwrap();
+        assert_eq!(codec.confirm_timeout_ms(), MAX_CONFIRM_TIMEOUT_SECS * 1_000);
+    }
 
     #[test]
     fn door_logs_only_include_known_states() {
