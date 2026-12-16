@@ -15,6 +15,7 @@
 //! which are not retained, so the table is also kept in a file in the data folder: after a
 //! restart it shows what was found before, with its age, until each entry expires.
 
+use crate::driver::BuiltinIntegration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1226,7 +1227,7 @@ impl AdminActor {
             // A Hue pairing also sealed the bridge's streaming key and TLS certificate next to
             // the app key.
             let mut paired = Vec::new();
-            if id == "hue" {
+            if id == BuiltinIntegration::Hue.id() {
                 if let Some(stem) = handle.strip_suffix(".application_key") {
                     for suffix in [".client_key", ".bridge_cert_pem"] {
                         if let Ok(secret) =
@@ -1436,9 +1437,9 @@ impl AdminActor {
             .map_err(|problem| not_kept(&config.daemon.data_dir, problem))?;
         self.forget_secrets(id, &saved.handles, &BTreeMap::new());
         self.forget_pairing_slots(id, &config);
-        let pairing_files: Vec<std::path::PathBuf> = match id {
-            "homekit" => vec![config.homekit_pairing_store()],
-            "homekit_controller" => config
+        let pairing_files: Vec<std::path::PathBuf> = match BuiltinIntegration::parse(id) {
+            Some(BuiltinIntegration::HomeKit) => vec![config.homekit_pairing_store()],
+            Some(BuiltinIntegration::HomeKitController) => config
                 .all_homekit_controllers()
                 .iter()
                 .map(|section| section.pairing_store_path.clone())
@@ -1474,8 +1475,8 @@ impl AdminActor {
         let Some(vault) = self.vault() else {
             return;
         };
-        let slots: Vec<(PrincipalId, SlotName)> = match id {
-            "homekit" => {
+        let slots: Vec<(PrincipalId, SlotName)> = match BuiltinIntegration::parse(id) {
+            Some(BuiltinIntegration::HomeKit) => {
                 let Ok(owner) = PrincipalId::new("/adapters/homekit") else {
                     return;
                 };
@@ -1484,7 +1485,7 @@ impl AdminActor {
                 };
                 vec![(owner, slot)]
             }
-            "homekit_controller" => {
+            Some(BuiltinIntegration::HomeKitController) => {
                 let Ok(owner) = PrincipalId::new("/adapters/homekit-controller") else {
                     return;
                 };
@@ -1811,8 +1812,7 @@ impl AdminSnapshot {
         let books = &self.books;
         let watch = AdminActor::watch_only(&self.config);
         let ports = offered_serial_ports(&self.config);
-        let mut integrations = catalog::catalog_ids()
-            .filter_map(catalog::spec)
+        let mut integrations = catalog::catalog_specs()
             .map(|spec| {
                 let state = if managed::has_section(&books.base, spec.id) {
                     CatalogState::AddedInConfigFile
@@ -1904,7 +1904,7 @@ impl AdminSnapshot {
             .collect();
         // Every helper is listed, also those the form does not make (written in wrath.toml):
         // read-only here, never sent back as settings to change.
-        if id == "helpers" {
+        if id == BuiltinIntegration::Helpers.id() {
             values.extend(catalog::helpers_beyond_the_form(config));
         }
         // A secret counts as saved only while it can be used: in the vault, and allowed at the

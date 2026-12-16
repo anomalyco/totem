@@ -9,6 +9,7 @@
 //!   one starts. [`integration_definitions`] builds, with each integration's own
 //!   constructors, the definitions it registers, so `check` sees the same clash.
 
+use crate::driver::BuiltinIntegration;
 use std::collections::BTreeMap;
 
 use wrath_adapter_sdk::schemas as sdk;
@@ -38,12 +39,13 @@ fn ok<E>(result: Result<Vec<Schema>, E>) -> Vec<Schema> {
 pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Schema>> {
     // Camera detections and doorbell rings follow the hub's one rule for keeping them.
     let history = config.daemon.camera_event_history();
-    Some(match id {
-        "adaptive_lighting" => wrath_adapter_adaptive_lighting::schemas::all_schemas(),
-        "aladdin" => vec![sdk::cover_schema()],
-        "alarm" => wrath_adapter_alarm::schemas::all_schemas(),
-        "appletv" => ok(wrath_adapter_appletv::appletv_schemas()),
-        "backup" => {
+    use BuiltinIntegration::*;
+    Some(match BuiltinIntegration::parse(id)? {
+        AdaptiveLighting => wrath_adapter_adaptive_lighting::schemas::all_schemas(),
+        Aladdin => vec![sdk::cover_schema()],
+        Alarm => wrath_adapter_alarm::schemas::all_schemas(),
+        AppleTv => ok(wrath_adapter_appletv::appletv_schemas()),
+        Backup => {
             use wrath_adapter_backup::schemas as s;
             vec![
                 s::backup_create_request_schema(),
@@ -53,15 +55,15 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
                 s::backup_status_schema(),
             ]
         }
-        "ble" => wrath_adapter_ble::schemas::ble_schemas(),
-        "camera" => {
+        Ble => wrath_adapter_ble::schemas::ble_schemas(),
+        Camera => {
             let mut all = wrath_adapter_camera::schemas::camera_schemas_with_history(history);
             all.push(wrath_adapter_camera::schemas::availability_schema());
             all
         }
-        "cast" => ok(wrath_adapter_cast::cast_schemas()),
-        "config" => wrath_adapter_config::schemas::config_management_schemas(),
-        "diagnostics" => {
+        Cast => ok(wrath_adapter_cast::cast_schemas()),
+        Config => wrath_adapter_config::schemas::config_management_schemas(),
+        Diagnostics => {
             use wrath_adapter_diagnostics::schemas as s;
             vec![
                 s::device_health_schema(),
@@ -69,8 +71,8 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
                 s::diagnostics_export_request_schema(),
             ]
         }
-        "discovery" => wrath_adapter_discovery::schemas::all_discovery_schemas(),
-        "energy" => {
+        Discovery => wrath_adapter_discovery::schemas::all_discovery_schemas(),
+        Energy => {
             use wrath_adapter_energy::schemas as s;
             vec![
                 s::power_schema(),
@@ -80,15 +82,15 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
                 s::energy_summary_request_schema(),
             ]
         }
-        "esphome" => {
+        EspHome => {
             let mut all = sdk::common_schemas();
             all.extend(wrath_adapter_esphome::schemas::esphome_schemas());
             all
         }
-        "federation" => Vec::new(),
-        "ha_bridge" => wrath_adapter_ha_bridge::schemas::standard_schemas(),
-        "health" => wrath_adapter_health::schemas::all_schemas(),
-        "helpers" => {
+        Federation | HomeKit => Vec::new(),
+        HaBridge => wrath_adapter_ha_bridge::schemas::standard_schemas(),
+        Health => wrath_adapter_health::schemas::all_schemas(),
+        Helpers => {
             let mut all = wrath_adapter_helpers::schemas::all_schemas();
             all.extend([
                 sdk::switch_schema(),
@@ -108,8 +110,7 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
             }
             all
         }
-        "homekit" => Vec::new(),
-        "homekit_controller" => {
+        HomeKitController => {
             use wrath_adapter_homekit_controller::projection as p;
             vec![
                 sdk::switch_schema(),
@@ -147,18 +148,18 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
                 p::media_player_schema(),
             ]
         }
-        "http" => wrath_adapter_http::schemas::builtin_http_schemas(),
-        "hue" | "insteon" | "lutron" => sdk::common_schemas(),
-        "matter" => match config.matter.as_ref().map(|matter| matter.mode) {
+        Http => wrath_adapter_http::schemas::builtin_http_schemas(),
+        Hue | Insteon | Lutron => sdk::common_schemas(),
+        Matter => match config.matter.as_ref().map(|matter| matter.mode) {
             Some(crate::config::MatterMode::Native) => {
                 wrath_adapter_matter::native::native_matter_schemas()
             }
             _ => wrath_adapter_matter::schemas::matter_schemas(),
         },
-        "mqtt" => wrath_adapter_mqtt::schemas::all_mqtt_schemas(),
-        "nest" => wrath_adapter_nest::adapter::nest_schemas_with_history(history),
-        "powercalc" => wrath_adapter_powercalc::schemas::all_schemas(),
-        "presence" => {
+        Mqtt => wrath_adapter_mqtt::schemas::all_mqtt_schemas(),
+        Nest => wrath_adapter_nest::adapter::nest_schemas_with_history(history),
+        PowerCalc => wrath_adapter_powercalc::schemas::all_schemas(),
+        Presence => {
             use wrath_adapter_presence::schemas as s;
             vec![
                 s::presence_schema(),
@@ -167,23 +168,17 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
                 sdk::occupancy_schema(),
             ]
         }
-        "room_presence" => wrath_adapter_room_presence::schemas::room_presence_schemas(),
-        "scheduler" => wrath_adapter_scheduler::schemas::all_schemas(),
-        "setup" => wrath_adapter_setup::schemas::all_setup_schemas(),
-        "sun" => vec![
+        RoomPresence => wrath_adapter_room_presence::schemas::room_presence_schemas(),
+        Scheduler => wrath_adapter_scheduler::schemas::all_schemas(),
+        Setup => wrath_adapter_setup::schemas::all_setup_schemas(),
+        Sun => vec![
             sdk::sun_schema(),
             wrath_adapter_sun::host::sun_transition_schema(),
         ],
-        "voice" => wrath_adapter_voice::schemas::voice_schemas(),
-        "weather" => vec![wrath_adapter_weather::host::weather_schema()],
-        "zigbee" => match config.zigbee.as_ref().map(|zigbee| zigbee.mode) {
-            Some(crate::config::ZigbeeMode::Native) => {
-                wrath_adapter_zigbee::schemas::zigbee_schemas()
-            }
-            _ => wrath_adapter_zigbee::schemas::zigbee_schemas(),
-        },
-        "zwave" => wrath_adapter_zwave::schemas::zwave_schemas(),
-        _ => return None,
+        Voice => wrath_adapter_voice::schemas::voice_schemas(),
+        Weather => vec![wrath_adapter_weather::host::weather_schema()],
+        Zigbee => wrath_adapter_zigbee::schemas::zigbee_schemas(),
+        ZWave => wrath_adapter_zwave::schemas::zwave_schemas(),
     })
 }
 

@@ -225,13 +225,13 @@ pub(super) const PRESENCE: &[FieldSpec] = &[
 
 // Cross-field checks run before the admin actor touches the vault or disk.
 pub(super) fn check(
-    id: &str,
+    driver: BuiltinIntegration,
     values: &mut Validated,
     saved: &BTreeSet<String>,
     ctx: &FormContext<'_>,
 ) -> Result<(), FieldError> {
-    match id {
-        "energy" => {
+    match driver {
+        BuiltinIntegration::Energy => {
             let currency = values.str("currency").unwrap_or_default();
             if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_alphabetic()) {
                 return Err(FieldError::invalid(
@@ -263,7 +263,7 @@ pub(super) fn check(
                 )?;
             }
         }
-        "alarm" => {
+        BuiltinIntegration::Alarm => {
             let users = values.items("users");
             let sensors = values.items("sensors");
             if sensors.is_empty() && users.is_empty() {
@@ -310,7 +310,7 @@ pub(super) fn check(
                 }
             }
         }
-        "presence" => {
+        BuiltinIntegration::Presence => {
             let mut macs = BTreeSet::new();
             let mut signed = false;
             for (i, person) in values.items("people").iter().enumerate() {
@@ -378,15 +378,15 @@ pub(super) fn check(
 // A narrower range is safe only when its containing home range also covers its prefix.
 // Only checked, public fields enter this table. Credentials come exclusively from handles.
 pub(super) fn section(
-    id: &str,
+    driver: BuiltinIntegration,
     values: &Validated,
     handles: &BTreeMap<String, String>,
     enabled: bool,
 ) -> Option<toml::Table> {
     let mut table = toml::Table::try_from(&values.values).ok()?;
     table.insert("enabled".into(), enabled.into());
-    match id {
-        "energy" => {
+    match driver {
+        BuiltinIntegration::Energy => {
             for (key, setting) in [
                 ("import_rate_per_kwh", "default_import_rate"),
                 ("export_rate_per_kwh", "default_export_rate"),
@@ -395,7 +395,7 @@ pub(super) fn section(
                 table.insert(setting.into(), values.f64(key)?.into());
             }
         }
-        "alarm" => {
+        BuiltinIntegration::Alarm => {
             for (index, user) in table
                 .get_mut("users")?
                 .as_array_mut()?
@@ -421,7 +421,7 @@ pub(super) fn section(
                 table.insert(group.into(), settings.into());
             }
         }
-        "presence" => {
+        BuiltinIntegration::Presence => {
             let mut secrets = toml::Table::new();
             let mut wifi = toml::Table::new();
             for person in table.get_mut("people")?.as_array_mut()? {
@@ -456,21 +456,18 @@ pub(super) fn section(
 // Project only the fields that can be edited. In particular an environment value or
 // inline verifier from an owner-managed file must never be returned as a form value.
 pub(super) fn settings(
-    id: &str,
+    driver: BuiltinIntegration,
     config: &DaemonConfig,
     values: &mut BTreeMap<String, Value>,
     secrets: &mut Vec<(String, Option<String>)>,
-) -> Option<bool> {
-    let (enabled, fields) = match id {
-        "energy" => {
+) -> Option<()> {
+    let fields = match driver {
+        BuiltinIntegration::Energy => {
             let s = config.energy.as_ref()?;
-            (
-                s.enabled,
-                json!({"currency":s.currency,"import_rate_per_kwh":number_value(s.default_import_rate),
-                "export_rate_per_kwh":number_value(s.default_export_rate),"price_source":s.price_source,"bindings":s.bindings}),
-            )
+            json!({"currency":s.currency,"import_rate_per_kwh":number_value(s.default_import_rate),
+                "export_rate_per_kwh":number_value(s.default_export_rate),"price_source":s.price_source,"bindings":s.bindings})
         }
-        "alarm" => {
+        BuiltinIntegration::Alarm => {
             let s = config.alarm.as_ref()?;
             let users: Vec<_> = s
                 .users
@@ -484,14 +481,11 @@ pub(super) fn settings(
                     })
                 })
                 .collect();
-            (
-                s.enabled,
-                json!({"users":users,"sensors":s.sensors,"entry_secs":s.delays.entry_secs,"exit_secs":s.delays.exit_secs,
+            json!({"users":users,"sensors":s.sensors,"entry_secs":s.delays.entry_secs,"exit_secs":s.delays.exit_secs,
                 "max_failures":s.lockout.max_failures,"lockout_secs":s.lockout.lockout_secs,
-                "require_pin_to_arm":s.require_pin_to_arm,"require_pin_to_disarm":s.require_pin_to_disarm,"require_pin_to_panic":s.require_pin_to_panic}),
-            )
+                "require_pin_to_arm":s.require_pin_to_arm,"require_pin_to_disarm":s.require_pin_to_disarm,"require_pin_to_panic":s.require_pin_to_panic})
         }
-        "presence" => {
+        BuiltinIntegration::Presence => {
             let s = config.presence.as_ref()?;
             let people: Vec<_> = s
                 .people
@@ -518,10 +512,7 @@ pub(super) fn settings(
                     })
                 })
                 .collect();
-            (
-                s.enabled,
-                json!({"people":people,"zones":zones,"webhook_bind":s.webhook_bind}),
-            )
+            json!({"people":people,"zones":zones,"webhook_bind":s.webhook_bind})
         }
         _ => return None,
     };
@@ -532,5 +523,5 @@ pub(super) fn settings(
             .filter(|(_, v)| !v.is_null())
             .map(|(k, v)| (k.clone(), v.clone())),
     );
-    Some(enabled)
+    Some(())
 }

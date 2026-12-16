@@ -16,6 +16,7 @@
 //! - [`Backoff`] is the retry schedule (5s doubling to 5min).
 //! - [`plain_failure`] turns an internal error chain into one readable sentence.
 
+use crate::driver::BuiltinIntegration;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -188,20 +189,21 @@ pub fn named_failure(id: &str, raw: &str, names: &wrath_adapter_sdk::names::Type
 
 /// What integration `id` reaches, when that is not a device: a broker, a server or a service.
 fn what_it_reaches(id: &str) -> Option<&'static str> {
-    Some(match id {
-        "mqtt" => "the MQTT broker",
-        "ha_bridge" => "Home Assistant",
-        "federation" => "the linked hub",
-        "weather" => "the weather service",
-        "calendar" => "the calendar server",
-        _ => return None,
-    })
+    use BuiltinIntegration::*;
+    match BuiltinIntegration::parse(id) {
+        Some(Mqtt) => Some("the MQTT broker"),
+        Some(HaBridge) => Some("Home Assistant"),
+        Some(Federation) => Some("the linked hub"),
+        Some(Weather) => Some("the weather service"),
+        None if id == "calendar" => Some("the calendar server"),
+        _ => None,
+    }
 }
 
 /// `sentence` (from [`plain_failure`]) in the words of integration `id`: a broker or a server
 /// it reaches is called what it is, never "the device".
 pub fn in_words_of(id: &str, sentence: &str) -> String {
-    if id == "aladdin" && sentence == AUTH_UNAVAILABLE_FAILURE {
+    if id == BuiltinIntegration::Aladdin.id() && sentence == AUTH_UNAVAILABLE_FAILURE {
         return GENIE_SIGN_IN_FAILURE.to_string();
     }
     let Some(noun) = what_it_reaches(id) else {
@@ -287,7 +289,7 @@ fn running_health_named(
 /// Integrations that start one part per device in their list, where every part says on its
 /// first attempt whether its device answered.
 pub const DEVICE_LIST_INTEGRATIONS: &[&str] = &[
-    "camera", "frigate", "ev", "bambu",
+    BuiltinIntegration::Camera.id(), "frigate", "ev", "bambu",
 ];
 
 /// How long an integration that reaches a device or a service is given to answer for the first
@@ -299,17 +301,18 @@ pub const DEVICE_LIST_INTEGRATIONS: &[&str] = &[
 /// answering, while it keeps trying on its own. Each time is the integration's own: how long
 /// one attempt of it takes to give up (a request, a connection, a round of polls).
 pub fn first_answer_within(id: &str) -> Option<Duration> {
-    let seconds = match id {
-        // Time for a Bluetooth scan.
-        "ble" => 15,
-        // Local devices asked over HTTP or a short TCP connection.
-        "camera" | "tv" | "appletv"
-        | "cast" | "sonos" | "media" | "esphome" | "ev"
-        | "bambu" | "frigate" | "hue" | "lutron" | "homekit_controller" | "insteon" => 20,
-        // Brokers, bridges and services that take a connection and a first sync.
-        "mqtt" | "zigbee" | "zwave" | "matter" | "unifi" | "ha_bridge" | "weather" | "calendar"
-        | "aladdin" | "nest" => 30,
-        _ => return None,
+    use BuiltinIntegration::*;
+    let seconds = match BuiltinIntegration::parse(id) {
+        Some(Ble) => 15,
+        Some(Camera | AppleTv | Cast | EspHome | Hue | Lutron | HomeKitController | Insteon) => 20,
+        Some(Mqtt | Zigbee | ZWave | Matter | HaBridge | Weather | Aladdin | Nest) => 30,
+        Some(Sun | Discovery | Setup | HomeKit | Http | Presence | Energy | Config | Backup
+            | Diagnostics | Helpers | Voice | Alarm | AdaptiveLighting | PowerCalc | Health
+            | Scheduler | RoomPresence | Federation) => return None,
+        // Keep the response windows of the integrations now supplied by plugins.
+        None if matches!(id, "tv" | "sonos" | "media" | "ev" | "bambu" | "frigate") => 20,
+        None if matches!(id, "unifi" | "calendar") => 30,
+        None => return None,
     };
     Some(Duration::from_secs(seconds))
 }
@@ -438,110 +441,28 @@ impl Backoff {
     }
 }
 
-/// Every integration id the hub knows, in startup order.
-///
-/// The hub's own parts (`state`, `vault`, `recorder`, `clock`, `flows`, `http`) are not
-/// listed: they are never retried.
-pub const INTEGRATION_IDS: &[&str] = &[
-    "sun",
-    "discovery",
-    "setup",
-    "ha_bridge",
-    "hue",
-    "lutron",
-    "insteon",
-    "homekit",
-    "homekit_controller",
-    "http",
-    "mqtt",
-    "esphome",
-    "zwave",
-    "matter",
-    "aladdin",
-    "presence",
-    "energy",
-    "weather",
-    "config",
-    "backup",
-    "diagnostics",
-    "helpers",
-    "camera",
-    "voice",
-    "zigbee",
-    "appletv",
-    "cast",
-    "ble",
-    "alarm",
-    "adaptive_lighting",
-    "powercalc",
-    "health",
-    "scheduler",
-    "room_presence",
-    "nest",
-    "federation",
-];
+/// Every built-in integration id in startup order.
+pub const INTEGRATION_IDS: &[&str] = BuiltinIntegration::IDS;
 
-/// The built-in id equal to `id`, with a `'static` lifetime, or `None` for unknown ids.
 pub fn static_id(id: &str) -> Option<&'static str> {
-    INTEGRATION_IDS.iter().copied().find(|known| *known == id)
+    BuiltinIntegration::parse(id).map(BuiltinIntegration::id)
 }
 
-/// The name people see for a built-in integration id.
-///
-/// Unknown ids fall back to the id itself so a new section is never shown blank.
+/// The name people see, with the id itself as a fallback for unknown integrations.
 pub fn display_name(id: &str) -> &str {
-    match id {
-        "sun" => "Sunrise and sunset",
-        "discovery" => "Device discovery",
-        "setup" => "Guided setup",
-        "ha_bridge" => "Home Assistant",
-        "hue" => "Philips Hue",
-        "lutron" => "Lutron Caseta",
-        "insteon" => "Insteon",
-        "homekit" => "Apple Home",
-        "homekit_controller" => "HomeKit accessories",
-        "http" => "Webhooks and web polling",
-        "mqtt" => "MQTT",
-        "esphome" => "ESPHome",
-        "zwave" => "Z-Wave",
-        "matter" => "Matter",
-        "aladdin" => "Genie Aladdin Connect",
-        "presence" => "Presence",
-        "energy" => "Energy",
-        "weather" => "Weather",
-        "config" => "Home layout",
-        "backup" => "Backups",
-        "diagnostics" => "Diagnostics",
-        "helpers" => "Helpers",
-        "camera" => "Cameras",
-        "voice" => "Voice control",
-        "zigbee" => "Zigbee",
-        "appletv" => "Apple TV",
-        "cast" => "Google Cast",
-        "ble" => "Bluetooth sensors",
-        "alarm" => "Alarm panel",
-        "adaptive_lighting" => "Adaptive lighting",
-        "powercalc" => "Power estimates",
-        "health" => "Home health",
-        "scheduler" => "Schedules",
-        "room_presence" => "Room presence",
-        "nest" => "Google Nest",
-        "federation" => "Linked hubs",
-        "recorder" => "Activity history",
-        "flows" => "Routines",
-        "clock" => "Clock",
-        "vault" => "Vault",
-        other => other,
+    if let Some(driver) = BuiltinIntegration::parse(id) {
+        return driver.display_name();
     }
+    SOFT_HUB_PARTS.iter().find(|part| part.0 == id).map_or(id, |part| part.1)
 }
 
-/// The hub's own parts that may fail without stopping the hub, as `(id, what stops
+/// The hub's own parts that may fail without stopping the hub, as `(id, name, what stops
 /// working, the setting to check)`. They are listed on the status board only when they fail.
-pub const SOFT_HUB_PARTS: &[(&str, &str, &str)] = &[
-    ("recorder", "Activity is not being recorded", "[recorder] db_path"),
-    ("flows", "Routines are not running", "the [flows] section"),
-    ("clock", "Timed routines are not running", "the [clock] schedules"),
-    ("vault", "The vault will not open at the next start", "the hub's vault.key file"),
+pub const SOFT_HUB_PARTS: &[(&str, &str, &str, &str)] = &[
+    ("recorder", "Activity history", "Activity is not being recorded", "[recorder] db_path"),
+    ("flows", "Routines", "Routines are not running", "the [flows] section"),
+    ("clock", "Clock", "Timed routines are not running", "the [clock] schedules"),
+    ("vault", "Vault", "The vault will not open at the next start", "the hub's vault.key file"),
 ];
 
 /// One sentence for a soft hub part that could not start or stopped: what no longer
@@ -549,8 +470,8 @@ pub const SOFT_HUB_PARTS: &[(&str, &str, &str)] = &[
 pub fn hub_part_problem(id: &str, raw: &str) -> String {
     let (effect, setting) = SOFT_HUB_PARTS
         .iter()
-        .find(|(part, _, _)| *part == id)
-        .map_or(("It stopped working", "wrath.toml"), |(_, effect, setting)| (*effect, *setting));
+        .find(|(part, _, _, _)| *part == id)
+        .map_or(("It stopped working", "wrath.toml"), |(_, _, effect, setting)| (*effect, *setting));
     format!(
         "{effect}: {}. Check {setting}, then restart the hub",
         lowercase_first(&plain_failure(raw))
@@ -975,7 +896,7 @@ mod tests {
             "Activity is not being recorded: permission denied while opening a file or device. Check [recorder] db_path, then restart the hub"
         );
         assert!(hub_part_problem("flows", "x").starts_with("Routines are not running: "));
-        for (id, _, _) in SOFT_HUB_PARTS {
+        for (id, _, _, _) in SOFT_HUB_PARTS {
             assert!(!INTEGRATION_IDS.contains(id), "{id} is a hub part, not an integration");
             assert_ne!(display_name(id), *id);
         }

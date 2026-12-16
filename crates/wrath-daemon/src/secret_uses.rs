@@ -15,6 +15,7 @@
 //! saved, or is saved for another owner, and `wrathd vault seal-secret` uses it to save a
 //! secret where the hub reads it.
 
+use crate::driver::{BuiltinIntegration, IntegrationDriver};
 use crate::config::DaemonConfig;
 
 /// One `secret://` value in an enabled part of the configuration.
@@ -154,11 +155,10 @@ pub fn secret_uses(config: &DaemonConfig) -> Vec<SecretUse> {
 }
 
 /// A single scan gives check both the validated vault uses and invalid driver sections.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn inspect(config: &DaemonConfig) -> (Vec<SecretUse>, Vec<(String, String)>) {
     let registry = crate::driver::IntegrationRegistry::configured(config);
     let mut errors = Vec::new();
-    let mut c = Collector(Vec::new());
+    let mut uses = Vec::new();
     for (id, section) in &config.integrations {
         if !section.enabled {
             continue;
@@ -168,106 +168,134 @@ pub(crate) fn inspect(config: &DaemonConfig) -> (Vec<SecretUse>, Vec<(String, St
             continue;
         };
         match driver.validate(section) {
-            Ok(settings) => c.0.extend(driver.secret_uses(&settings)),
+            Ok(settings) => uses.extend(driver.secret_uses(&settings)),
             Err(problem) => errors.push((id.clone(), problem)),
         }
     }
-    macro_rules! on {
+    for driver in BuiltinIntegration::ALL {
+        uses.extend(driver.secret_uses(config));
+    }
+    (uses, errors)
+}
+
+pub(crate) fn builtin_uses(driver: BuiltinIntegration, config: &DaemonConfig) -> Vec<SecretUse> {
+    use BuiltinIntegration::*;
+    let id = driver.id();
+    let mut c = Collector(Vec::new());
+    macro_rules! section {
         ($field:ident) => {
-            config.$field.as_ref().filter(|section| section.enabled)
+            match config.$field.as_ref().filter(|s| s.enabled) {
+                Some(section) => section,
+                None => return Vec::new(),
+            }
         };
     }
     let quoted = |label: &str, name: &str| format!("{label} \"{}\"", name.trim());
-
-    if let Some(s) = on!(ha_bridge) {
-        c.hub("ha_bridge", "token", Some(&s.token), "/adapters/ha-bridge");
-    }
-    if let Some(s) = on!(hue) {
-        c.hub("hue", "application_key", Some(&s.application_key), "/adapters/hue");
-        c.hub("hue", "pinned_ca_secret", s.pinned_ca_secret.as_deref(), "/adapters/hue");
-    }
-    if let Some(s) = on!(lutron) {
-        c.hub("lutron", "ca_cert_secret", s.ca_cert_secret.as_deref(), "/adapters/lutron");
-        c.hub("lutron", "client_cert_secret", s.client_cert_secret.as_deref(), "/adapters/lutron");
-        c.hub("lutron", "client_key_secret", s.client_key_secret.as_deref(), "/adapters/lutron");
-    }
-    if let Some(s) = on!(homekit) {
-        c.hub("homekit", "setup_code", Some(&s.setup_code), "/adapters/homekit");
-    }
-    for controller in config.all_homekit_controllers().into_iter().filter(|s| s.enabled) {
-        c.hub(
-            "homekit_controller",
-            "setup_code",
-            controller.setup_code.as_deref(),
-            "/adapters/homekit-controller",
-        );
-    }
-    if let Some(s) = on!(mqtt) {
-        c.hub("mqtt", "password", s.password.as_deref(), "/adapters/mqtt");
-    }
-    if let Some(s) = on!(esphome) {
-        c.hub("esphome", "encryption_key", s.encryption_key.as_deref(), "/adapters/esphome");
-    }
-    if let Some(s) = on!(zigbee) {
-        if s.mode == crate::config::ZigbeeMode::Z2m {
-            c.hub("zigbee", "password", s.password.as_deref(), "/adapters/zigbee");
+    match driver {
+        HaBridge => {
+            let s = section!(ha_bridge);
+            c.hub(id, "token", Some(&s.token), "/adapters/ha-bridge");
         }
-    }
-    if let Some(s) = on!(aladdin) {
-        use wrath_adapter_aladdin::host::{api_mode_from_config, ADAPTER_NAME};
-        use wrath_adapter_aladdin::AladdinApiMode;
-        // The adapter runs as /adapters/aladdin and reads each handle under its bare name; the
-        // Genie modes read the sign-in `wrathd vault seal-oauth` saves, the placeholder REST
-        // surface a plain token.
-        let host = url::Url::parse(s.api_base_url.trim())
-            .ok()
-            .and_then(|url| url.host_str().map(|host| host.trim_matches(['[', ']']).to_string()));
-        let sign_in = match api_mode_from_config(&s.api_mode) {
-            Some(AladdinApiMode::GenieOAuth2 | AladdinApiMode::GenieMobile) => SavedAs::OAuth,
-            _ => SavedAs::BearerToken,
-        };
-        c.flat_as("aladdin", "secret_handle".into(), Some(&s.secret_handle), ADAPTER_NAME, host.as_deref(), sign_in);
-        c.flat("aladdin", "api_key_secret_handle".into(), s.api_key_secret_handle.as_deref(), ADAPTER_NAME, host.as_deref());
-    }
-    if let Some(s) = on!(presence) {
-        for (person, key) in &s.webhook_secrets {
-            c.hub("presence", &format!("webhook_secrets.{person}"), Some(key), "/adapters/presence");
+        Hue => {
+            let s = section!(hue);
+            c.hub(id, "application_key", Some(&s.application_key), "/adapters/hue");
+            c.hub(id, "pinned_ca_secret", s.pinned_ca_secret.as_deref(), "/adapters/hue");
         }
-    }
-    if let Some(s) = on!(camera) {
-        for camera in &s.cameras {
-            let adapter = camera.adapter_name();
-            let label = quoted("cameras", adapter);
-            c.hub("camera", &format!("{label} password"), camera.password.as_deref(), &format!("/adapters/{adapter}"));
-            c.flat("camera", format!("{label} secret_handle"), camera.secret_handle.as_deref(), adapter, None);
+        Lutron => {
+            let s = section!(lutron);
+            c.hub(id, "ca_cert_secret", s.ca_cert_secret.as_deref(), "/adapters/lutron");
+            c.hub(id, "client_cert_secret", s.client_cert_secret.as_deref(), "/adapters/lutron");
+            c.hub(id, "client_key_secret", s.client_key_secret.as_deref(), "/adapters/lutron");
         }
-    }
-    if let Some(s) = on!(nest) {
-        c.flat_as("nest", "secret_handle".into(), Some(&s.secret_handle), &s.name, None, SavedAs::OAuth);
-    }
-    if let Some(s) = on!(appletv) {
-        for device in &s.devices {
-            c.flat("appletv", format!("{} secret_handle", quoted("devices", &device.host)), device.secret_handle.as_deref(), &s.name, Some(device.host.trim()));
+        HomeKit => {
+            let s = section!(homekit);
+            c.hub(id, "setup_code", Some(&s.setup_code), "/adapters/homekit");
         }
-    }
-    if let Some(s) = on!(alarm) {
-        for (index, user) in s.users.iter().enumerate() {
-            let label = match user.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-                Some(name) => quoted("users", name),
-                None => format!("users[{index}]"),
+        HomeKitController => {
+            for controller in config.all_homekit_controllers().into_iter().filter(|s| s.enabled) {
+                c.hub(id, "setup_code", controller.setup_code.as_deref(), "/adapters/homekit-controller");
+            }
+        }
+        Mqtt => {
+            let s = section!(mqtt);
+            c.hub(id, "password", s.password.as_deref(), "/adapters/mqtt");
+        }
+        EspHome => {
+            let s = section!(esphome);
+            c.hub(id, "encryption_key", s.encryption_key.as_deref(), "/adapters/esphome");
+        }
+        Zigbee => {
+            let s = section!(zigbee);
+            if s.mode == crate::config::ZigbeeMode::Z2m {
+                c.hub(id, "password", s.password.as_deref(), "/adapters/zigbee");
+            }
+        }
+        Aladdin => {
+            let s = section!(aladdin);
+            use wrath_adapter_aladdin::host::{api_mode_from_config, ADAPTER_NAME};
+            use wrath_adapter_aladdin::AladdinApiMode;
+            // The adapter runs as /adapters/aladdin and reads each handle under its bare name; the
+            // Genie modes read the sign-in `wrathd vault seal-oauth` saves, the placeholder REST
+            // surface a plain token.
+            let host = url::Url::parse(s.api_base_url.trim())
+                .ok()
+                .and_then(|url| url.host_str().map(|host| host.trim_matches(['[', ']']).to_string()));
+            let sign_in = match api_mode_from_config(&s.api_mode) {
+                Some(AladdinApiMode::GenieOAuth2 | AladdinApiMode::GenieMobile) => SavedAs::OAuth,
+                _ => SavedAs::BearerToken,
             };
-            c.flat("alarm", format!("{label} pin_secret_handle"), user.pin_secret_handle.as_deref(), &s.name, Some("127.0.0.1"));
+            c.flat_as(id, "secret_handle".into(), Some(&s.secret_handle), ADAPTER_NAME, host.as_deref(), sign_in);
+            c.flat(id, "api_key_secret_handle".into(), s.api_key_secret_handle.as_deref(), ADAPTER_NAME, host.as_deref());
         }
+        Presence => {
+            let s = section!(presence);
+            for (person, key) in &s.webhook_secrets {
+                c.hub(id, &format!("webhook_secrets.{person}"), Some(key), "/adapters/presence");
+            }
+        }
+        Camera => {
+            let s = section!(camera);
+            for camera in &s.cameras {
+                let adapter = camera.adapter_name();
+                let label = quoted("cameras", adapter);
+                c.hub(id, &format!("{label} password"), camera.password.as_deref(), &format!("/adapters/{adapter}"));
+                c.flat(id, format!("{label} secret_handle"), camera.secret_handle.as_deref(), adapter, None);
+            }
+        }
+        Nest => {
+            let s = section!(nest);
+            c.flat_as(id, "secret_handle".into(), Some(&s.secret_handle), &s.name, None, SavedAs::OAuth);
+        }
+        AppleTv => {
+            let s = section!(appletv);
+            for device in &s.devices {
+                c.flat(id, format!("{} secret_handle", quoted("devices", &device.host)), device.secret_handle.as_deref(), &s.name, Some(device.host.trim()));
+            }
+        }
+        Alarm => {
+            let s = section!(alarm);
+            for (index, user) in s.users.iter().enumerate() {
+                let label = match user.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(name) => quoted("users", name),
+                    None => format!("users[{index}]"),
+                };
+                c.flat(id, format!("{label} pin_secret_handle"), user.pin_secret_handle.as_deref(), &s.name, Some("127.0.0.1"));
+            }
+        }
+        Http => {
+            let s = section!(http);
+            for (index, webhook) in s.webhooks.iter().enumerate() {
+                c.flat(id, format!("webhooks[{index}] secret_handle"), webhook.secret_handle.as_deref(), &s.name, None);
+            }
+            for target in &s.poll_targets {
+                c.flat(id, format!("{} secret_handle", quoted("poll_targets", &target.name)), target.secret_handle.as_deref(), &s.name, None);
+            }
+        }
+        Sun | Discovery | Setup | Insteon | ZWave | Matter
+        | Energy | Weather | Config | Backup | Diagnostics | Helpers | Voice | Cast | Ble | AdaptiveLighting
+        | PowerCalc | Health | Scheduler | RoomPresence | Federation => {}
     }
-    if let Some(s) = on!(http) {
-        for (index, webhook) in s.webhooks.iter().enumerate() {
-            c.flat("http", format!("webhooks[{index}] secret_handle"), webhook.secret_handle.as_deref(), &s.name, None);
-        }
-        for target in &s.poll_targets {
-            c.flat("http", format!("{} secret_handle", quoted("poll_targets", &target.name)), target.secret_handle.as_deref(), &s.name, None);
-        }
-    }
-    (c.0, errors)
+    c.0
 }
 
 /// Why a secret the configuration uses will not be found when its integration starts.

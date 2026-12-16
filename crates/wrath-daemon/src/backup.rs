@@ -28,6 +28,7 @@
 //! On restore those hashes are recomputed before any file is written, so a
 //! corrupted or spliced bundle is rejected as a whole.
 
+use crate::driver::{BuiltinIntegration, IntegrationDriver};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -329,6 +330,37 @@ struct BackupFileBinding {
     required: bool,
 }
 
+/// Include persisted state even for a driver that is currently switched off.
+/// Configuration tree files and the hub databases are bound separately below.
+pub(crate) fn builtin_files(
+    driver: BuiltinIntegration,
+    config: &crate::config::DaemonConfig,
+) -> Vec<(String, PathBuf)> {
+    use BuiltinIntegration::*;
+    let data = &config.daemon.data_dir;
+    let local = |name: &str| (name.to_owned(), data.join(name));
+    match driver {
+        Energy => vec![local(crate::runtime::ENERGY_STATE_FILE)],
+        Helpers => vec![local(crate::runtime::HELPERS_STATE_FILE)],
+        HomeKit => vec![(HOMEKIT_ENTRY.into(), config.homekit_pairing_store())],
+        HomeKitController => {
+            let mut files = vec![local(HOMEKIT_CONTROLLER_PAIRINGS_FILE)];
+            let mut stores = BTreeSet::from([data.join(HOMEKIT_CONTROLLER_PAIRINGS_FILE)]);
+            for (i, controller) in config.all_homekit_controllers().into_iter().enumerate() {
+                let path = &controller.pairing_store_path;
+                if stores.insert(path.clone()) {
+                    files.push((format!("homekit-controller-pairings-{}.json", i + 1), path.clone()));
+                }
+            }
+            files
+        }
+        Sun | Discovery | Setup | HaBridge | Hue | Lutron | Insteon | Http | Mqtt | EspHome
+        | ZWave | Matter | Aladdin | Presence | Weather | Config | Backup | Diagnostics
+        | Camera | Voice | Zigbee | AppleTv | Cast | Ble | Alarm | AdaptiveLighting
+        | PowerCalc | Health | Scheduler | RoomPresence | Nest | Federation => Vec::new(),
+    }
+}
+
 /// Discovery supplies the variable names from disk on backup and from the
 /// authenticated archive on restore. Neither needs the other filesystem.
 fn collect_backup_bindings<'a>(
@@ -368,11 +400,6 @@ fn collect_backup_bindings<'a>(
         configured(config.daemon.state_db.clone(), config::STATE_DB_FILE),
         true,
     );
-    bind(
-        HOMEKIT_ENTRY,
-        configured(config.homekit_pairing_store(), config::HOMEKIT_PAIRINGS_FILE),
-        false,
-    );
     let vault = config.vault.as_ref().filter(|v| v.enabled);
     if let Some(vault) = vault {
         bind(
@@ -395,23 +422,16 @@ fn collect_backup_bindings<'a>(
         configured(token, access::ACCESS_TOKEN_FILE),
         false,
     );
-    for name in [
-        crate::runtime::HELPERS_STATE_FILE,
-        crate::runtime::ENERGY_STATE_FILE,
-        HOMEKIT_CONTROLLER_PAIRINGS_FILE,
-    ] {
-        bind(name, root.join(name), false);
-    }
     bind("config-home.toml", tree.join("home.toml"), false);
 
-    let mut stores = BTreeSet::from([data.join(HOMEKIT_CONTROLLER_PAIRINGS_FILE)]);
     let mut numbered = BTreeSet::new();
-    for (i, controller) in config.all_homekit_controllers().into_iter().enumerate() {
-        let path = &controller.pairing_store_path;
-        if stores.insert(path.clone()) {
-            let key = format!("homekit-controller-pairings-{}.json", i + 1);
-            bind(&key, configured(path.clone(), &key), false);
-            numbered.insert(key);
+    for driver in BuiltinIntegration::ALL {
+        for (key, path) in driver.backup_files(config) {
+            let fallback = if key == HOMEKIT_ENTRY { config::HOMEKIT_PAIRINGS_FILE } else { &key };
+            bind(&key, configured(path, fallback), false);
+            if *driver == BuiltinIntegration::HomeKitController {
+                numbered.insert(key);
+            }
         }
     }
     for key in names {
@@ -472,7 +492,7 @@ pub fn hub_backup_sources(config: &crate::config::DaemonConfig) -> HubBackupSour
     }
 
     // Retain both packages awaiting setup and settings awaiting migration.
-    let mut discovered: BTreeMap<_, _> = registry.backup_files(data).collect();
+    let mut discovered: BTreeMap<_, _> = registry.backup_files(config).collect();
     for (id, _) in crate::managed::read_files(data) {
         discovered.insert(
             format!("integration-{id}.toml"),

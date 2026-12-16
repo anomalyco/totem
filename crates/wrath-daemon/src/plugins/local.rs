@@ -715,7 +715,6 @@ pub(crate) async fn snapshot(
     vault: Option<&Arc<VaultStore>>,
     fact: &wrath_core::Event,
 ) -> Option<Vec<u8>> {
-    use crate::driver::IntegrationDriver;
     let plugin = plugins.get("frigate")?;
     if !matches!(plugin.program, super::Program::Script(_)) {
         return None;

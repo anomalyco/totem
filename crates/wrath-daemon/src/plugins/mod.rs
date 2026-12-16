@@ -768,22 +768,8 @@ pub(crate) fn state_file(data_dir: &Path, id: &str) -> PathBuf {
     data_dir.join(STATE_DIR).join(format!("{id}.json"))
 }
 
-#[async_trait]
-impl IntegrationDriver for Installed {
-    fn id(&self) -> &str {
-        &self.derived.id
-    }
-
-    fn spec(&self) -> IntegrationSpec {
-        IntegrationSpec {
-            entry: manifest_entry(&self.derived),
-            controls_devices: self.derived.controls_devices,
-            mdns: self.derived.discovery.mdns.clone(),
-            ssdp_st: self.derived.discovery.ssdp_st.clone(),
-        }
-    }
-
-    fn validate(&self, settings: &DriverSettings) -> Result<PluginSettings, String> {
+impl Installed {
+    pub fn validate(&self, settings: &DriverSettings) -> Result<PluginSettings, String> {
         if legacy::unsupported_service(self.id(), &settings.fields) {
             return Err(format!("{} includes a service that the bundled integration cannot connect to. Review its settings.", self.derived.name));
         }
@@ -847,6 +833,28 @@ impl IntegrationDriver for Installed {
             legacy_names,
         })
     }
+}
+
+#[async_trait]
+impl IntegrationDriver for Installed {
+    type Spec = IntegrationSpec;
+    type Settings = PluginSettings;
+    type StartSettings<'a> = PluginSettings;
+    type Context<'a> = DriverContext<'a>;
+    type StartResult = Result<Vec<Arc<dyn Adapter>>, String>;
+
+    fn id(&self) -> &str {
+        &self.derived.id
+    }
+
+    fn spec(&self) -> IntegrationSpec {
+        IntegrationSpec {
+            entry: manifest_entry(&self.derived),
+            controls_devices: self.derived.controls_devices,
+            mdns: self.derived.discovery.mdns.clone(),
+            ssdp_st: self.derived.discovery.ssdp_st.clone(),
+        }
+    }
 
     fn secret_uses(&self, settings: &PluginSettings) -> Vec<SecretUse> {
         let hosts = secret_hosts(&self.derived, &settings.values);
@@ -892,7 +900,8 @@ impl IntegrationDriver for Installed {
             .collect()
     }
 
-    fn backup_files(&self, data_dir: &Path) -> Vec<(String, PathBuf)> {
+    fn backup_files(&self, config: &crate::config::DaemonConfig) -> Vec<(String, PathBuf)> {
+        let data_dir = &config.daemon.data_dir;
         let id = self.id();
         let mut files = Vec::new();
         let state = state_file(data_dir, id);
@@ -911,7 +920,7 @@ impl IntegrationDriver for Installed {
     async fn start(
         &self,
         ctx: DriverContext<'_>,
-        settings: PluginSettings,
+        settings: Self::StartSettings<'_>,
     ) -> Result<Vec<Arc<dyn Adapter>>, String> {
         let derived = &self.derived;
         let vault = ctx.vault;

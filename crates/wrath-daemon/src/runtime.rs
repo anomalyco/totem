@@ -4,6 +4,7 @@
 //! actually listening. Every other Adapter is started through the public
 //! [`wrath_core::Supervisor`] API, exactly like a third-party Adapter would be.
 
+use crate::driver::{BuiltinIntegration, IntegrationDriver};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path as FsPath;
@@ -520,7 +521,7 @@ tokio::task_local! {
 ///
 /// The configuration is swappable: integrations added or changed from the app replace it,
 /// and every start attempt reads the latest one.
-struct IntegrationContext {
+pub struct IntegrationContext {
     supervisor: Arc<Supervisor>,
     /// The bus whose path tree remembers each device's identity.
     bus: Arc<EventBus>,
@@ -707,7 +708,7 @@ impl IntegrationRuntime {
 
     /// Stops supervising `id`: its Adapters are stopped and its status becomes `stopped`.
     pub(crate) async fn stop(&self, id: &str) {
-        if id == "homekit" {
+        if id == BuiltinIntegration::HomeKit.id() {
             self.context.pins.clear_bridge();
         }
         let task = self.tasks.lock().ok().and_then(|mut tasks| tasks.remove(id));
@@ -913,64 +914,12 @@ pub fn hub_is_running(data_dir: &FsPath) -> bool {
 
 /// Ids of every integration `config` enables, in startup order.
 pub fn configured_integrations(config: &DaemonConfig) -> Vec<&'static str> {
-    crate::integrations::INTEGRATION_IDS
+    BuiltinIntegration::ALL
         .iter()
         .copied()
-        .filter(|id| integration_enabled(config, id))
+        .filter(|driver| driver.is_enabled(config))
+        .map(BuiltinIntegration::id)
         .collect()
-}
-
-fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
-    macro_rules! on {
-        ($field:ident) => {
-            config.$field.as_ref().is_some_and(|section| section.enabled)
-        };
-    }
-    match id {
-        "sun" => on!(sun),
-        "discovery" => on!(discovery),
-        "setup" => on!(setup),
-        "ha_bridge" => on!(ha_bridge),
-        "hue" => on!(hue),
-        "lutron" => on!(lutron),
-        "insteon" => on!(insteon),
-        "homekit" => on!(homekit),
-        "homekit_controller" => config
-            .all_homekit_controllers()
-            .iter()
-            .any(|section| section.enabled),
-        "http" => on!(http),
-        "mqtt" => on!(mqtt),
-        "esphome" => on!(esphome),
-        "zwave" => on!(zwave),
-        "matter" => on!(matter),
-        "aladdin" => on!(aladdin),
-        "presence" => on!(presence),
-        "energy" => on!(energy),
-        "weather" => on!(weather),
-        "config" => on!(config),
-        "backup" => on!(backup),
-        "diagnostics" => on!(diagnostics),
-        "helpers" => on!(helpers),
-        "camera" => on!(camera),
-        "voice" => on!(voice),
-        "zigbee" => on!(zigbee),
-        "appletv" => on!(appletv),
-        "cast" => on!(cast),
-        "ble" => on!(ble),
-        "alarm" => on!(alarm),
-        "adaptive_lighting" => on!(adaptive_lighting),
-        "powercalc" => on!(powercalc),
-        "health" => on!(health),
-        "scheduler" => on!(scheduler),
-        "room_presence" => on!(room_presence),
-        "nest" => on!(nest),
-        "federation" => config.federation.as_ref().is_some_and(|federation| {
-            federation.hub.as_ref().is_some_and(|hub| hub.enabled)
-                || federation.edge.as_ref().is_some_and(|edge| edge.enabled)
-        }),
-        _ => false,
-    }
 }
 
 /// Why the saved secret for the setting `field` (`mqtt.password`) could not be read, in plain
@@ -1046,15 +995,6 @@ async fn start_integration(
     let grants = ctx.grants.as_ref();
     let vault = ctx.vault_store.as_ref();
     let not_enabled = || DaemonError::Startup(format!("integration '{id}' is not enabled"));
-    macro_rules! section {
-        ($field:ident) => {
-            config
-                .$field
-                .as_ref()
-                .filter(|section| section.enabled)
-                .ok_or_else(not_enabled)?
-        };
-    }
 
     // A plugin may carry the id of a built-in device integration only while that one is not set
     // up, so it is looked up first.
@@ -1100,8 +1040,31 @@ async fn start_integration(
         return Ok(());
     }
 
-    match id {
-        "sun" => {
+    BuiltinIntegration::parse(id).ok_or_else(not_enabled)?.start(ctx, config).await
+}
+
+pub(crate) async fn start_builtin(
+    driver: BuiltinIntegration,
+    ctx: &IntegrationContext,
+    config: &DaemonConfig,
+) -> Result<(), DaemonError> {
+    use BuiltinIntegration::*;
+    let supervisor = &ctx.supervisor;
+    let grants = ctx.grants.as_ref();
+    let vault = ctx.vault_store.as_ref();
+    let not_enabled = || DaemonError::Startup(format!("integration '{}' is not enabled", driver.id()));
+    macro_rules! section {
+        ($field:ident) => {
+            config
+                .$field
+                .as_ref()
+                .filter(|section| section.enabled)
+                .ok_or_else(not_enabled)?
+        };
+    }
+
+    match driver {
+        Sun => {
             let schedules = config.clock.as_ref().filter(|clock| clock.enabled).map_or(&[][..], |clock| &clock.schedules[..]);
             // "Today" for the sun is the home's day, in the home's time zone.
             let zone = match config.daemon.home_zone() {
@@ -1110,9 +1073,9 @@ async fn start_integration(
             };
             start_sun_adapter(supervisor, grants, section!(sun), zone, ctx.clock_driver.as_ref(), schedules).await
         }
-        "discovery" => start_discovery_adapter(supervisor, grants, section!(discovery)),
-        "setup" => start_setup_adapter(supervisor, grants, section!(setup), vault).await,
-        "ha_bridge" => {
+        Discovery => start_discovery_adapter(supervisor, grants, section!(discovery)),
+        Setup => start_setup_adapter(supervisor, grants, section!(setup), vault).await,
+        HaBridge => {
             let mut bridge = section!(ha_bridge).clone();
             bridge.token =
                 resolve_config_secret(vault, "ha_bridge.token", "/adapters/ha-bridge", &bridge.token)?;
@@ -1121,7 +1084,7 @@ async fn start_integration(
             ctx.ha_bridge.send_replace(Some(Arc::new(startup)));
             Ok(())
         }
-        "hue" => {
+        Hue => {
             let mut hue = section!(hue).clone();
             hue.application_key = resolve_config_secret(
                 vault,
@@ -1131,9 +1094,9 @@ async fn start_integration(
             )?;
             start_hue_adapter(supervisor, grants, &hue, &config.daemon.data_dir, vault).await
         }
-        "lutron" => start_lutron_adapter(supervisor, grants, section!(lutron), vault).await,
-        "insteon" => start_insteon_adapter(supervisor, grants, section!(insteon)).await,
-        "homekit" => {
+        Lutron => start_lutron_adapter(supervisor, grants, section!(lutron), vault).await,
+        Insteon => start_insteon_adapter(supervisor, grants, section!(insteon)).await,
+        HomeKit => {
             let mut homekit = section!(homekit).clone();
             homekit.pairing_store_path = config.homekit_pairing_store();
             homekit.setup_code = resolve_config_secret(
@@ -1144,7 +1107,7 @@ async fn start_integration(
             )?;
             start_homekit_adapter(ctx, &homekit)
         }
-        "homekit_controller" => {
+        HomeKitController => {
             for controller in config.all_homekit_controllers() {
                 if !controller.enabled {
                     continue;
@@ -1169,15 +1132,15 @@ async fn start_integration(
             }
             Ok(())
         }
-        "http" => start_http_adapter(supervisor, grants, section!(http)).await,
-        "mqtt" => {
+        Http => start_http_adapter(supervisor, grants, section!(http)).await,
+        Mqtt => {
             let zigbee_enabled = config
                 .zigbee
                 .as_ref()
                 .is_some_and(|zigbee| zigbee.enabled && zigbee.mode == crate::config::ZigbeeMode::Z2m);
             start_mqtt_adapter(supervisor, grants, section!(mqtt), vault, zigbee_enabled).await
         }
-        "esphome" => {
+        EspHome => {
             let mut esphome = section!(esphome).clone();
             if let Some(key) = esphome.encryption_key.as_deref() {
                 esphome.encryption_key = Some(resolve_config_secret(
@@ -1189,9 +1152,9 @@ async fn start_integration(
             }
             start_esphome_adapter(supervisor, grants, &esphome)
         }
-        "zwave" => start_zwave_adapter(supervisor, grants, section!(zwave)),
-        "matter" => start_matter_adapter(supervisor, grants, section!(matter), vault).await,
-        "aladdin" => {
+        ZWave => start_zwave_adapter(supervisor, grants, section!(zwave)),
+        Matter => start_matter_adapter(supervisor, grants, section!(matter), vault).await,
+        Aladdin => {
             start_aladdin_adapter(
                 supervisor,
                 grants,
@@ -1200,13 +1163,13 @@ async fn start_integration(
             )
             .await
         }
-        "presence" => start_presence_adapter(supervisor, grants, section!(presence), vault),
-        "energy" => {
+        Presence => start_presence_adapter(supervisor, grants, section!(presence), vault),
+        Energy => {
             let home = config.daemon.home_zone().unwrap_or_default();
             start_energy_adapter(supervisor, grants, section!(energy), &home, &config.daemon.data_dir)
         }
-        "weather" => start_weather_adapter(supervisor, grants, section!(weather), vault),
-        "config" => {
+        Weather => start_weather_adapter(supervisor, grants, section!(weather), vault),
+        Config => {
             start_config_adapter(
                 supervisor,
                 grants,
@@ -1216,27 +1179,27 @@ async fn start_integration(
             )
             .await
         }
-        "backup" => {
+        Backup => {
             start_backup_adapter(supervisor, grants, section!(backup), &config.daemon.data_dir)
                 .await
         }
-        "diagnostics" => start_diagnostics_adapter(supervisor, grants, section!(diagnostics)).await,
-        "helpers" => {
+        Diagnostics => start_diagnostics_adapter(supervisor, grants, section!(diagnostics)).await,
+        Helpers => {
             start_helpers_adapter(supervisor, grants, section!(helpers), &config.daemon.data_dir)
                 .await
         }
-        "camera" => {
+        Camera => {
             let section = section!(camera);
             let keep: Vec<PrincipalId> = section
                 .cameras
                 .iter()
                 .filter_map(|camera| PrincipalId::new(format!("/adapters/{}", camera.adapter_name())).ok())
                 .collect();
-            ctx.retire_dropped_devices("camera", &keep);
+            ctx.retire_dropped_devices(driver.id(), &keep);
             start_camera_adapters(supervisor, grants, section, vault, config.daemon.camera_event_history())
         }
-        "voice" => start_voice_adapters(supervisor, grants, section!(voice)).await,
-        "zigbee" => {
+        Voice => start_voice_adapters(supervisor, grants, section!(voice)).await,
+        Zigbee => {
             let mut zigbee = section!(zigbee).clone();
             if zigbee.mode == crate::config::ZigbeeMode::Z2m {
                 if let Some(password) = zigbee.password.as_deref() {
@@ -1250,28 +1213,27 @@ async fn start_integration(
             }
             start_zigbee_adapter(supervisor, grants, &zigbee, vault).await
         }
-        "appletv" => start_appletv_adapter(supervisor, grants, section!(appletv)).await,
-        "cast" => start_cast_adapter(supervisor, grants, section!(cast)).await,
-        "ble" => start_ble_adapter(supervisor, grants, section!(ble)).await,
-        "alarm" => start_alarm_adapter(supervisor, grants, section!(alarm), vault).await,
-        "adaptive_lighting" => {
+        AppleTv => start_appletv_adapter(supervisor, grants, section!(appletv)).await,
+        Cast => start_cast_adapter(supervisor, grants, section!(cast)).await,
+        Ble => start_ble_adapter(supervisor, grants, section!(ble)).await,
+        Alarm => start_alarm_adapter(supervisor, grants, section!(alarm), vault).await,
+        AdaptiveLighting => {
             start_adaptive_lighting_adapter(supervisor, grants, section!(adaptive_lighting)).await
         }
-        "powercalc" => start_powercalc_adapter(supervisor, grants, section!(powercalc)).await,
-        "health" => start_health_adapter(supervisor, grants, section!(health)).await,
-        "scheduler" => start_scheduler_adapter(supervisor, grants, section!(scheduler)).await,
-        "room_presence" => {
+        PowerCalc => start_powercalc_adapter(supervisor, grants, section!(powercalc)).await,
+        Health => start_health_adapter(supervisor, grants, section!(health)).await,
+        Scheduler => start_scheduler_adapter(supervisor, grants, section!(scheduler)).await,
+        RoomPresence => {
             start_room_presence_adapter(supervisor, grants, section!(room_presence)).await
         }
-        "nest" => {
+        Nest => {
             let history = config.daemon.camera_event_history();
             start_nest_adapter(supervisor, grants, section!(nest), vault, history).await
         }
-        "federation" => {
+        Federation => {
             let federation = config.federation.as_ref().ok_or_else(not_enabled)?;
             start_federation_adapters(supervisor, grants, federation).map(|_| ())
         }
-        _ => Err(not_enabled()),
     }
 }
 

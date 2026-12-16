@@ -19,6 +19,7 @@
 //! or wrote, or that it could not read, it keeps the person's version beside it as
 //! `<id>.toml.kept-<date>` ([`wrath_adapter_config::kept`]) and says so.
 
+use crate::driver::{BuiltinIntegration, IntegrationDriver};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -42,96 +43,42 @@ pub fn managed_file(data_dir: &Path, id: &str) -> PathBuf {
     managed_dir(data_dir).join(format!("{id}.toml"))
 }
 
-macro_rules! single_sections {
-    ($($id:literal => $field:ident),* $(,)?) => {
-        /// Whether `config` has a section for `id`, turned on or not.
-        pub fn has_section(config: &DaemonConfig, id: &str) -> bool {
-            config.integrations.contains_key(id) || has_native_section(config, id)
-        }
-
-        pub(crate) fn has_native_section(config: &DaemonConfig, id: &str) -> bool {
-            match id {
-                $($id => config.$field.is_some(),)*
-                "homekit_controller" => {
-                    config.homekit_controller.is_some() || !config.homekit_controllers.is_empty()
-                }
-                _ => false,
-            }
-        }
-
-        /// Whether `id`'s section in `config` is turned on.
-        pub fn section_enabled(config: &DaemonConfig, id: &str) -> bool {
-            if let Some(section) = config.integrations.get(id) {
-                return section.enabled;
-            }
-            match id {
-                $($id => config.$field.as_ref().is_some_and(|section| section.enabled),)*
-                "homekit_controller" => config
-                    .all_homekit_controllers()
-                    .iter()
-                    .any(|section| section.enabled),
-                _ => false,
-            }
-        }
-
-        /// Replaces `id`'s section in `to` with the one in `from`.
-        fn copy_section(to: &mut DaemonConfig, from: DaemonConfig, id: &str) {
-            match from.typed_names.get(id) {
-                Some(names) => to.typed_names.insert(id.to_string(), names.clone()),
-                None => to.typed_names.remove(id),
-            };
-            if let Some(section) = from.integrations.get(id) {
-                to.integrations.insert(id.to_owned(), section.clone());
-                return;
-            }
-            match id {
-                $($id => to.$field = from.$field,)*
-                "homekit_controller" => {
-                    to.homekit_controller = from.homekit_controller;
-                    to.homekit_controllers = from.homekit_controllers;
-                }
-                _ => {}
-            }
-        }
-
-        /// Removes `id`'s section from `config`.
-        pub fn clear_section(config: &mut DaemonConfig, id: &str) {
-            config.integrations.remove(id);
-            config.typed_names.remove(id);
-            match id {
-                $($id => config.$field = None,)*
-                "homekit_controller" => {
-                    config.homekit_controller = None;
-                    config.homekit_controllers.clear();
-                }
-                _ => {}
-            }
-        }
-    };
+/// Whether `config` has a section for `id`, turned on or not.
+pub fn has_section(config: &DaemonConfig, id: &str) -> bool {
+    config.integrations.contains_key(id) || has_native_section(config, id)
 }
 
-single_sections! {
-    "alarm" => alarm,
-    "energy" => energy,
-    "presence" => presence,
-    "weather" => weather,
-    "sun" => sun,
-    "adaptive_lighting" => adaptive_lighting,
-    "zwave" => zwave,
-    "zigbee" => zigbee,
-    "ble" => ble,
-    "insteon" => insteon,
-    "ha_bridge" => ha_bridge,
-    "esphome" => esphome,
-    "mqtt" => mqtt,
-    "matter" => matter,
-    "hue" => hue,
-    "lutron" => lutron,
-    "homekit" => homekit,
-    "camera" => camera,
-    "appletv" => appletv,
-    "cast" => cast,
-    "helpers" => helpers,
+pub(crate) fn has_native_section(config: &DaemonConfig, id: &str) -> bool {
+    BuiltinIntegration::parse(id).and_then(|driver| driver.section(config)).is_some()
+}
+
+/// Whether `id`'s section in `config` is turned on.
+pub fn section_enabled(config: &DaemonConfig, id: &str) -> bool {
+    config.integrations.get(id).map_or_else(
+        || BuiltinIntegration::parse(id).is_some_and(|driver| driver.is_enabled(config)),
+        |section| section.enabled,
+    )
+}
+
+fn copy_section(to: &mut DaemonConfig, mut from: DaemonConfig, id: &str) {
+    match from.typed_names.remove(id) {
+        Some(names) => to.typed_names.insert(id.to_string(), names),
+        None => to.typed_names.remove(id),
+    };
+    if let Some(section) = from.integrations.remove(id) {
+        to.integrations.insert(id.to_owned(), section);
+    } else if let Some(driver) = BuiltinIntegration::parse(id) {
+        driver.replace(to, Some(from));
+    }
+}
+
+/// Removes `id`'s section from `config`.
+pub fn clear_section(config: &mut DaemonConfig, id: &str) {
+    config.integrations.remove(id);
+    config.typed_names.remove(id);
+    if let Some(driver) = BuiltinIntegration::parse(id) {
+        driver.replace(config, None);
+    }
 }
 
 /// What the hub knows about one saved file.
@@ -272,7 +219,7 @@ where
     for (id, raw) in files {
         report.known.0.insert(managed_file(&base.daemon.data_dir, &id), raw.as_bytes().into());
         if has_section(base, &id) {
-            match (id == "helpers").then(|| join_helper_switches(&report.config, &raw, lookup)).flatten() {
+            match (id == BuiltinIntegration::Helpers.id()).then(|| join_helper_switches(&report.config, &raw, lookup)).flatten() {
                 Some((config, added)) if added > 0 => {
                     report.config = config;
                     report.joined.push((id, added));
@@ -550,7 +497,9 @@ pub fn read_saved(data_dir: &Path) -> SavedFiles {
         let Some(id) = name.strip_suffix(".toml") else {
             continue;
         };
-        if !valid_id(id) || (crate::integrations::static_id(id).is_some() && !crate::catalog::addable_ids().any(|known| known == id)) {
+        if !valid_id(id)
+            || BuiltinIntegration::parse(id).is_some_and(|driver| !driver.spec().is_ok_and(|s| s.addable()))
+        {
             continue;
         }
         let read = if path.is_dir() {

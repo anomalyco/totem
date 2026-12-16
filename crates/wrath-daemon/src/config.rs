@@ -3,12 +3,7 @@
 //! Configuration is TOML. Secrets are **never** stored as plaintext literals in
 //! the file. Two reference styles are enforced, per field:
 //!
-//! - Every field in [`SECRET_FIELDS`] — `daemon.root_token`, `vault.passphrase`,
-//!   `ha_bridge.token`, `hue.application_key`, `mqtt.password`,
-//!   `zigbee.password`,
-//!   `federation.edge.bearer_token`, `homekit.setup_code`,
-//!   `homekit_controller.setup_code`, `esphome.encryption_key` and
-//!   `backup.passphrase` — must be an `${ENV_VAR}` placeholder expanded from the
+//! - Fields in [`SECRET_FIELDS`] must use an `${ENV_VAR}` placeholder expanded from the
 //!   process environment. The fields in [`VAULT_HANDLE_SECRET_FIELDS`] may instead
 //!   hold a `secret://` vault handle, which the hub resolves when it starts that
 //!   integration. A literal value is rejected before deserialization.
@@ -43,6 +38,7 @@
 //! Every section that carries a secret implements a redacting [`fmt::Debug`]
 //! so a log line can never reveal a token.
 
+use crate::driver::BuiltinIntegration;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
@@ -76,19 +72,12 @@ const ENV_DEFAULT_SEPARATOR: &str = ":-";
 /// the sealed Vault, not in the configuration file.
 const SECRET_REFERENCE_PREFIX: &str = "secret://";
 
-/// Typed paths of every secret-bearing configuration field.
+/// Secret fields that only accept an environment placeholder.
 const SECRET_FIELDS: &[&[&str]] = &[
     &["daemon", "root_token"],
     &["vault", "passphrase"],
-    &["ha_bridge", "token"],
-    &["hue", "application_key"],
-    &["mqtt", "password"],
-    &["zigbee", "password"],
-    &["federation", "edge", "bearer_token"],
-    &["homekit", "setup_code"],
-    &["homekit_controller", "setup_code"],
-    &["esphome", "encryption_key"],
-    &["backup", "passphrase"],
+    &[BuiltinIntegration::Federation.id(), "edge", "bearer_token"],
+    &[BuiltinIntegration::Backup.id(), "passphrase"],
 ];
 
 /// Secret fields that also accept a `secret://` vault handle instead of `${ENV_VAR}`.
@@ -96,13 +85,13 @@ const SECRET_FIELDS: &[&[&str]] = &[
 /// `secret://<name>` is looked up in the integration's own vault scope (where guided
 /// setup seals it); `secret://adapters/<adapter>/<name>` names the scope explicitly.
 const VAULT_HANDLE_SECRET_FIELDS: &[&[&str]] = &[
-    &["ha_bridge", "token"],
-    &["hue", "application_key"],
-    &["mqtt", "password"],
-    &["zigbee", "password"],
-    &["homekit", "setup_code"],
-    &["homekit_controller", "setup_code"],
-    &["esphome", "encryption_key"],
+    &[BuiltinIntegration::HaBridge.id(), "token"],
+    &[BuiltinIntegration::Hue.id(), "application_key"],
+    &[BuiltinIntegration::Mqtt.id(), "password"],
+    &[BuiltinIntegration::Zigbee.id(), "password"],
+    &[BuiltinIntegration::HomeKit.id(), "setup_code"],
+    &[BuiltinIntegration::HomeKitController.id(), "setup_code"],
+    &[BuiltinIntegration::EspHome.id(), "encryption_key"],
 ];
 
 const REDACTED: &str = "[REDACTED]";
@@ -551,7 +540,7 @@ fn refuse_newer_file(value: &toml::Value, raw: &str) -> Result<(), ConfigError> 
 }
 
 fn reject_plaintext_secrets(root: &toml::Value) -> Result<(), ConfigError> {
-    for path in SECRET_FIELDS {
+    for path in SECRET_FIELDS.iter().chain(VAULT_HANDLE_SECRET_FIELDS) {
         let Some(value) = lookup_path(root, path) else {
             continue;
         };
@@ -1989,9 +1978,6 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
     )))
 }
 
-/// Sections that are the hub's own, not integrations: never walked for integration rules.
-const HUB_SECTIONS: &[&str] = &["daemon", "vault", "recorder", "clock", "flows", "backup", "error_logs"];
-
 /// Calls `visit(field, value)` for every value inside the enabled integration sections of
 /// `config`, skipping any table with `enabled = false`.
 fn walk_enabled(config: &DaemonConfig, visit: &mut dyn FnMut(&str, &toml::Value) -> bool) -> bool {
@@ -2016,15 +2002,14 @@ fn walk_enabled(config: &DaemonConfig, visit: &mut dyn FnMut(&str, &toml::Value)
         return true;
     };
     root.iter()
-        .filter(|(section, _)| !HUB_SECTIONS.contains(&section.as_str()))
-        // A section is off unless it says enabled = true (lists of sections are walked entry
-        // by entry by the same rule).
-        .filter(|(_, value)| match value {
-            toml::Value::Table(table) => {
-                matches!(table.get("enabled"), Some(toml::Value::Boolean(true)))
-                    || !table.contains_key("enabled")
-            }
-            _ => true,
+        .filter(|(section, _)| {
+            // The controller accepts both the legacy single section and an array.
+            // Backup validates its passphrase and paths separately.
+            section.as_str() == "integrations"
+                || section.as_str() == BuiltinIntegration::HomeKitController.section_key()
+                || BuiltinIntegration::parse(section).is_some_and(|driver| {
+                    driver != BuiltinIntegration::Backup && driver.is_enabled(config)
+                })
         })
         .all(|(section, value)| walk(section, value, visit))
 }
@@ -4041,25 +4026,9 @@ fn validate_homekit_controller_section(
 
 /// Name of the first enabled section that can write to, or actuate, the house.
 ///
-/// [`DaemonConfig::validate`] refuses any of these under
-/// [`SafetyProfile::SideBySideReadonly`]. Passive / read-only / onboarding
-/// sections (`vault`, `recorder`, `clock`, `sun`, `weather`, `discovery`,
-/// `setup`, `presence`, `energy`, `notify`, `diagnostics`, `calendar`, `http`,
-/// `unifi`, `ble`, `frigate`, `solar`, `ups`, `powercalc`, `health`,
-/// `room_presence`, and `ha_bridge` with `read_only = true`) are deliberately absent from
-/// this list.
+/// [`DaemonConfig::validate`] refuses these under [`SafetyProfile::SideBySideReadonly`].
+/// The Home Assistant bridge separately requires its read-only mode.
 pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'static str> {
-    let hub_enabled = config
-        .federation
-        .as_ref()
-        .and_then(|federation| federation.hub.as_ref())
-        .is_some_and(|hub| hub.enabled);
-    let edge_enabled = config
-        .federation
-        .as_ref()
-        .and_then(|federation| federation.edge.as_ref())
-        .is_some_and(|edge| edge.enabled);
-
     // Keep early configuration diagnostics for the migrated write-capable sections.
     // The registry checks every driver's declared capabilities again at startup.
     for id in [
@@ -4081,72 +4050,16 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
             return Some(id);
         }
     }
-    let candidates = [
-        ("flows", config.flows.enabled),
-        ("hue", config.hue.as_ref().is_some_and(|s| s.enabled)),
-        ("lutron", config.lutron.as_ref().is_some_and(|s| s.enabled)),
-        (
-            "insteon",
-            config.insteon.as_ref().is_some_and(|s| s.enabled),
-        ),
-        (
-            "homekit",
-            config.homekit.as_ref().is_some_and(|s| s.enabled),
-        ),
-        (
-            "homekit_controller",
-            config
-                .homekit_controller
-                .as_ref()
-                .is_some_and(|s| s.enabled)
-                || config
-                    .homekit_controllers
-                    .iter()
-                    .any(|section| section.enabled),
-        ),
-        ("mqtt", config.mqtt.as_ref().is_some_and(|s| s.enabled)),
-        (
-            "esphome",
-            config.esphome.as_ref().is_some_and(|s| s.enabled),
-        ),
-        ("zwave", config.zwave.as_ref().is_some_and(|s| s.enabled)),
-        ("matter", config.matter.as_ref().is_some_and(|s| s.enabled)),
-        (
-            "aladdin",
-            config.aladdin.as_ref().is_some_and(|s| s.enabled),
-        ),
-        ("federation.hub", hub_enabled),
-        ("federation.edge", edge_enabled),
-        ("config", config.config.as_ref().is_some_and(|s| s.enabled)),
-        ("backup", config.backup.as_ref().is_some_and(|s| s.enabled)),
-        (
-            "helpers",
-            config.helpers.as_ref().is_some_and(|s| s.enabled),
-        ),
-        ("camera", config.camera.as_ref().is_some_and(|s| s.enabled)),
-        ("voice", config.voice.as_ref().is_some_and(|s| s.enabled)),
-        ("zigbee", config.zigbee.as_ref().is_some_and(|s| s.enabled)),
-        (
-            "appletv",
-            config.appletv.as_ref().is_some_and(|s| s.enabled),
-        ),
-        ("cast", config.cast.as_ref().is_some_and(|s| s.enabled)),
-        ("alarm", config.alarm.as_ref().is_some_and(|s| s.enabled)),
-        (
-            "adaptive_lighting",
-            config.adaptive_lighting.as_ref().is_some_and(|s| s.enabled),
-        ),
-        (
-            "scheduler",
-            config.scheduler.as_ref().is_some_and(|s| s.enabled),
-        ),
-        ("nest", config.nest.as_ref().is_some_and(|s| s.enabled)),
-    ];
-
-    candidates
-        .iter()
-        .find(|(_, enabled)| *enabled)
-        .map(|(section, _)| *section)
+    if config.flows.enabled {
+        return Some("flows");
+    }
+    let driver = BuiltinIntegration::ALL.iter().copied()
+        .find(|driver| driver.controls_devices() && driver.is_enabled(config))?;
+    if driver == BuiltinIntegration::Federation {
+        let hub = config.federation.as_ref()?.hub.as_ref();
+        return Some(if hub.is_some_and(|h| h.enabled) { "federation.hub" } else { "federation.edge" });
+    }
+    Some(driver.id())
 }
 
 /// Binding roles the energy Adapter understands.

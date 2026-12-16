@@ -11,13 +11,13 @@ use tokio::sync::watch;
 use wrath_adapter_homekit::HomeKitBridgeConfig;
 use wrath_adapter_vault::VaultStore;
 use wrath_core::{
-    Adapter, BusAction, EventBus, Grant, GrantEffect, GrantTarget, MountHook, PrincipalId,
+    BusAction, EventBus, Grant, GrantEffect, GrantTarget, MountHook, PrincipalId,
     SafetyClass, SchemaPattern, ThingRecord,
 };
 use wrath_protocol::{CatalogEntry, CatalogState};
 
 use crate::config::DaemonConfig;
-use crate::plugins::{PluginNetwork, Plugins};
+use crate::plugins::{Installed, PluginNetwork, Plugins};
 use crate::secret_uses::SecretUse;
 
 /// One [integrations.<id>] table. Secret fields must be vault references.
@@ -116,25 +116,179 @@ pub struct DriverContext<'a> {
     pub network: Option<&'a PluginNetwork>,
 }
 
+// One row per Rust integration, in startup order. The field is also the public id.
+// Manifest ids (including translated sections) stay open-ended.
+macro_rules! builtins {
+    ($($variant:ident => $field:ident, $name:literal;)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum BuiltinIntegration { $($variant,)* }
+
+        impl BuiltinIntegration {
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+            pub const IDS: &'static [&'static str] = &[$(stringify!($field),)*];
+
+            pub fn parse(raw: &str) -> Option<Self> {
+                match raw {
+                    $(stringify!($field) => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+
+            pub const fn id(self) -> &'static str {
+                match self { $(Self::$variant => stringify!($field),)* }
+            }
+
+            pub const fn display_name(self) -> &'static str {
+                match self { $(Self::$variant => $name,)* }
+            }
+
+            /// Absent, present but disabled, or enabled.
+            pub(crate) fn section(self, config: &DaemonConfig) -> Option<bool> {
+                match self {
+                    $(Self::$variant => builtins!(@section config, $field),)*
+                }
+            }
+
+            pub(crate) fn replace(self, to: &mut DaemonConfig, from: Option<DaemonConfig>) {
+                match self {
+                    $(Self::$variant => builtins!(@replace to, from, $field),)*
+                }
+            }
+        }
+    };
+    (@replace $to:ident, $from:ident, homekit_controller) => {{
+        let (single, multiple) = $from.map(|c| (c.homekit_controller, c.homekit_controllers))
+            .unwrap_or_default();
+        $to.homekit_controller = single;
+        $to.homekit_controllers = multiple;
+    }};
+    (@replace $to:ident, $from:ident, $field:ident) => {
+        $to.$field = $from.and_then(|c| c.$field)
+    };
+    (@section $c:ident, federation) => {
+        $c.federation.as_ref().map(|f| f.hub.as_ref().is_some_and(|h| h.enabled)
+            || f.edge.as_ref().is_some_and(|e| e.enabled))
+    };
+    (@section $c:ident, homekit_controller) => {
+        $c.homekit_controller.iter().chain(&$c.homekit_controllers)
+            .map(|s| s.enabled).reduce(|a, b| a || b)
+    };
+    (@section $c:ident, $field:ident) => { $c.$field.as_ref().map(|s| s.enabled) };
+}
+
+builtins! {
+    Sun => sun, "Sunrise and sunset";
+    Discovery => discovery, "Device discovery";
+    Setup => setup, "Guided setup";
+    HaBridge => ha_bridge, "Home Assistant";
+    Hue => hue, "Philips Hue";
+    Lutron => lutron, "Lutron Caseta";
+    Insteon => insteon, "Insteon";
+    HomeKit => homekit, "Apple Home";
+    HomeKitController => homekit_controller, "HomeKit accessories";
+    Http => http, "Webhooks and web polling";
+    Mqtt => mqtt, "MQTT";
+    EspHome => esphome, "ESPHome";
+    ZWave => zwave, "Z-Wave";
+    Matter => matter, "Matter";
+    Aladdin => aladdin, "Genie Aladdin Connect";
+    Presence => presence, "Presence";
+    Energy => energy, "Energy";
+    Weather => weather, "Weather";
+    Config => config, "Home layout";
+    Backup => backup, "Backups";
+    Diagnostics => diagnostics, "Diagnostics";
+    Helpers => helpers, "Helpers";
+    Camera => camera, "Cameras";
+    Voice => voice, "Voice control";
+    Zigbee => zigbee, "Zigbee";
+    AppleTv => appletv, "Apple TV";
+    Cast => cast, "Google Cast";
+    Ble => ble, "Bluetooth sensors";
+    Alarm => alarm, "Alarm panel";
+    AdaptiveLighting => adaptive_lighting, "Adaptive lighting";
+    PowerCalc => powercalc, "Power estimates";
+    Health => health, "Home health";
+    Scheduler => scheduler, "Schedules";
+    RoomPresence => room_presence, "Room presence";
+    Nest => nest, "Google Nest";
+    Federation => federation, "Linked hubs";
+}
+
+impl BuiltinIntegration {
+    /// Section written by the app. The legacy single controller still uses the id.
+    pub(crate) fn section_key(self) -> &'static str {
+        if self == Self::HomeKitController { "homekit_controllers" } else { self.id() }
+    }
+
+    pub fn is_enabled(self, config: &DaemonConfig) -> bool {
+        self.section(config) == Some(true)
+    }
+
+    pub(crate) fn controls_devices(self) -> bool {
+        use BuiltinIntegration::*;
+        match self {
+            Sun | Discovery | Setup | HaBridge | Http | Presence | Energy | Weather
+            | Diagnostics | Ble | PowerCalc | Health | RoomPresence => false,
+            Hue | Lutron | Insteon | HomeKit | HomeKitController | Mqtt | EspHome | ZWave
+            | Matter | Aladdin | Config | Backup | Helpers | Camera | Voice | Zigbee
+            | AppleTv | Cast | Alarm | AdaptiveLighting | Scheduler | Nest | Federation => true,
+        }
+    }
+}
+
+// Native settings have already passed DaemonConfig validation. Plugins validate their
+// manifest fields separately. Neither driver needs to serialize into the other's format.
 #[async_trait]
 pub trait IntegrationDriver: Send + Sync {
+    type Spec;
+    type Settings;
+    /// Plugins transfer their settings into an adapter; native drivers borrow the hub snapshot.
+    type StartSettings<'a>: std::borrow::Borrow<Self::Settings> + Send;
+    type Context<'a>;
+    type StartResult;
+
     fn id(&self) -> &str;
-    fn spec(&self) -> IntegrationSpec;
-    fn validate(&self, settings: &DriverSettings) -> Result<ValidatedSettings, String>;
-    fn secret_uses(&self, settings: &ValidatedSettings) -> Vec<SecretUse>;
-    fn backup_files(&self, data_dir: &Path) -> Vec<(String, PathBuf)>;
-    async fn start(
-        &self,
-        ctx: DriverContext<'_>,
-        settings: ValidatedSettings,
-    ) -> Result<Vec<Arc<dyn Adapter>>, String>;
+    fn spec(&self) -> Self::Spec;
+    fn secret_uses(&self, settings: &Self::Settings) -> Vec<SecretUse>;
+    fn backup_files(&self, config: &DaemonConfig) -> Vec<(String, PathBuf)>;
+    async fn start(&self, ctx: Self::Context<'_>, settings: Self::StartSettings<'_>) -> Self::StartResult;
+}
+
+#[async_trait]
+impl IntegrationDriver for BuiltinIntegration {
+    type Spec = Result<crate::catalog::Spec, &'static str>;
+    type Settings = DaemonConfig;
+    type StartSettings<'a> = &'a DaemonConfig;
+    type Context<'a> = &'a crate::runtime::IntegrationContext;
+    type StartResult = Result<(), crate::DaemonError>;
+
+    fn id(&self) -> &str {
+        (*self).id()
+    }
+
+    fn spec(&self) -> Self::Spec {
+        crate::catalog::builtin_spec(*self)
+    }
+
+    fn secret_uses(&self, config: &DaemonConfig) -> Vec<SecretUse> {
+        crate::secret_uses::builtin_uses(*self, config)
+    }
+
+    fn backup_files(&self, config: &DaemonConfig) -> Vec<(String, PathBuf)> {
+        crate::backup::builtin_files(*self, config)
+    }
+
+    async fn start(&self, ctx: Self::Context<'_>, config: &DaemonConfig) -> Self::StartResult {
+        crate::runtime::start_builtin(*self, ctx, config).await
+    }
 }
 
 /// An immutable view of the drivers available at one scan. A local package replaces
 /// its embedded counterpart before any consumer sees the driver.
 #[derive(Default)]
 pub struct IntegrationRegistry {
-    drivers: BTreeMap<String, Arc<dyn IntegrationDriver>>,
+    drivers: BTreeMap<String, Arc<Installed>>,
 }
 
 impl IntegrationRegistry {
@@ -142,7 +296,7 @@ impl IntegrationRegistry {
         let drivers = plugins
             .all()
             .into_iter()
-            .map(|driver| (driver.id().to_owned(), driver as Arc<dyn IntegrationDriver>))
+            .map(|driver| (driver.id().to_owned(), driver))
             .collect();
         Self { drivers }
     }
@@ -163,17 +317,17 @@ impl IntegrationRegistry {
         Self::new(&plugins)
     }
 
-    pub fn get(&self, id: &str) -> Option<&dyn IntegrationDriver> {
+    pub fn get(&self, id: &str) -> Option<&Installed> {
         self.drivers.get(id).map(Arc::as_ref)
     }
 
     pub(crate) fn backup_files<'a>(
         &'a self,
-        data_dir: &'a Path,
+        config: &'a DaemonConfig,
     ) -> impl Iterator<Item = (String, PathBuf)> + 'a {
         self.drivers
             .values()
-            .flat_map(move |driver| driver.backup_files(data_dir))
+            .flat_map(move |driver| driver.backup_files(config))
     }
 
     pub(crate) fn catalog(
@@ -350,6 +504,37 @@ impl CriticalPins {
 mod tests {
     use super::*;
     use wrath_core::{Path as ThingPath, PathGlob};
+
+    #[test]
+    fn builtin_catalog_and_startup_order_cover_the_same_drivers() {
+        // JSON retains the names of absent optional sections as null.
+        let sections = serde_json::to_value(DaemonConfig::default()).unwrap();
+        let mut listed = crate::catalog::catalog_ids();
+        let mut seen = std::collections::BTreeSet::new();
+        for &driver in BuiltinIntegration::ALL {
+            let id = driver.id();
+            assert!(seen.insert(id), "duplicate built-in {id}");
+            assert!(sections.get(id).is_some(), "missing [{id}]");
+            assert!(sections.get(driver.section_key()).is_some(), "missing managed key for {id}");
+            assert_eq!(BuiltinIntegration::parse(id), Some(driver));
+            match driver.spec() {
+                Ok(spec) => {
+                    assert_eq!(spec.id, id);
+                    assert_eq!(listed.next(), Some(id));
+                    assert_eq!(crate::catalog::hub_part_reason(id), None);
+                }
+                Err(reason) => {
+                    assert!(!reason.is_empty());
+                    assert!(crate::catalog::spec(id).is_none());
+                }
+            }
+        }
+        assert_eq!(listed.next(), None);
+        assert!(BuiltinIntegration::ALL
+            .iter()
+            .map(|d| d.id())
+            .eq(crate::integrations::INTEGRATION_IDS.iter().copied()));
+    }
 
     #[test]
     fn changing_bridge_policy_replaces_pins_for_every_critical_plugin_trait() {

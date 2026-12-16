@@ -22,6 +22,7 @@
 
 mod household;
 
+use crate::driver::{BuiltinIntegration, IntegrationDriver};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
@@ -683,148 +684,105 @@ pub(crate) fn picker_name<'a>(id: &str, name: &'a str) -> &'a str {
 /// The hub's own parts ([`hub_part_reason`]) are not integrations a person adds, so they are
 /// not listed.
 pub fn catalog_ids() -> impl Iterator<Item = &'static str> {
-    crate::integrations::INTEGRATION_IDS
-        .iter()
-        .copied()
-        .filter(|id| spec(id).is_some())
+    catalog_specs().map(|spec| spec.id)
+}
+
+pub(crate) fn catalog_specs() -> impl Iterator<Item = Spec> {
+    BuiltinIntegration::ALL.iter().filter_map(|driver| driver.spec().ok())
 }
 
 /// Ids the app can add, change and remove.
 pub fn addable_ids() -> impl Iterator<Item = &'static str> {
-    catalog_ids().filter(|id| spec(id).is_some_and(|spec| spec.addable()))
+    catalog_specs().filter(Spec::addable).map(|spec| spec.id)
 }
 
 /// Why a hub part the hub starts like an integration is not in the catalog.
 pub fn hub_part_reason(id: &str) -> Option<&'static str> {
-    Some(match id {
-        "discovery" => "Device discovery is part of the hub: it finds devices for the other integrations.",
-        "setup" => "Guided setup is part of the hub: the app's own add screens do the same job.",
-        "config" => "The home layout is part of the hub, changed from the app's rooms.",
-        "backup" => "Backups are part of the hub, made with wrathd backup.",
-        "diagnostics" => "Diagnostics are part of the hub and always watch the other integrations.",
-        "health" => "Home health is part of the hub and checks batteries and devices that went quiet.",
-        _ => return None,
-    })
+    BuiltinIntegration::parse(id)?.spec().err()
 }
 
 /// The catalog entry for `id`, or `None` for hub parts and unknown ids.
 pub fn spec(id: &str) -> Option<Spec> {
-    let (static_id, category, summary) = describe(id)?;
-    let mut spec = Spec {
-        id: static_id,
+    BuiltinIntegration::parse(id)?.spec().ok()
+}
+
+/// Each driver has exactly one add path or a reason for being internal.
+pub(crate) fn builtin_spec(driver: BuiltinIntegration) -> Result<Spec, &'static str> {
+    use BuiltinIntegration::*;
+    let entry = |category, summary, engine, fields, steps| Spec {
+        id: driver.id(),
         category,
         summary,
-        connection: if matches!(id, "nest" | "aladdin") {
+        connection: if matches!(driver, Nest | Aladdin) {
             IntegrationConnection::Cloud
         } else {
             IntegrationConnection::Local
         },
-        engine: Engine::ConfigFile,
-        fields: &[],
-        steps: &[],
-        controls_devices: !matches!(
-            id,
-            "sun"
-                | "weather"
-                | "http"
-                | "presence"
-                | "energy"
-                | "ble"
-                | "powercalc"
-                | "room_presence"
-                | "ha_bridge"
-        ),
-        reason: config_file_reason(id),
+        engine,
+        fields,
+        steps,
+        controls_devices: driver.controls_devices(),
+        reason: "",
     };
-    let (engine, fields, steps): (Engine, &'static [FieldSpec], &'static [StepSpec]) = match id {
-        "alarm" => (Engine::Generic, household::ALARM, &[]),
-        "energy" => (Engine::Generic, household::ENERGY, &[]),
-        "presence" => (Engine::Generic, household::PRESENCE, &[]),
-        "weather" | "sun" => (Engine::Generic, LOCATION_FIELDS, &[]),
-        "zwave" => (Engine::Generic, ZWAVE_FIELDS, &[]),
-        "zigbee" => (Engine::Generic, ZIGBEE_FIELDS, &[]),
-        "ble" => (Engine::Generic, &[], &[]),
-        "insteon" => (Engine::Generic, INSTEON_FIELDS, &[]),
-        "camera" => (Engine::Generic, CAMERA_FIELDS, &[]),
-        "appletv" => (Engine::Generic, APPLETV_FIELDS, &[]),
-        "cast" => (Engine::Generic, CAST_FIELDS, &[]),
-        "adaptive_lighting" => (Engine::Generic, ADAPTIVE_LIGHTING_FIELDS, &[]),
-        "helpers" => (Engine::Generic, HELPERS_FIELDS, &[]),
-        "ha_bridge" => (Engine::Flow(SetupFlowKind::HomeAssistantMirror), HA_FIELDS, &[]),
-        "esphome" => (Engine::Flow(SetupFlowKind::EsphomeNode), ESPHOME_FIELDS, &[]),
-        "mqtt" => (Engine::Flow(SetupFlowKind::MqttBroker), MQTT_FIELDS, &[]),
-        "matter" => (Engine::Flow(SetupFlowKind::MatterSidecar), MATTER_FIELDS, &[]),
-        "homekit_controller" => (
-            Engine::Flow(SetupFlowKind::HomeKitController),
-            HOMEKIT_CONTROLLER_FIELDS,
-            &[],
-        ),
-        "hue" => (Engine::HueLink, HUE_FIELDS, HUE_STEPS),
-        "lutron" => (Engine::LutronLink, LUTRON_FIELDS, LUTRON_STEPS),
-        "homekit" => (Engine::AppleHome, APPLE_HOME_FIELDS, APPLE_HOME_STEPS),
-        _ => (Engine::ConfigFile, &[], &[]),
+    let form = |category, summary, fields| entry(category, summary, Engine::Generic, fields, &[]);
+    let file = |category, summary, reason| Spec {
+        reason,
+        ..entry(category, summary, Engine::ConfigFile, &[], &[])
     };
-    spec.engine = engine;
-    spec.fields = fields;
-    spec.steps = steps;
-    Some(spec)
-}
-
-/// Why an integration is set up in wrath.toml; empty for the ones the app adds.
-fn config_file_reason(id: &str) -> &'static str {
-    match id {
-        "nest" => NEEDS_CLOUD_SIGN_IN_MESSAGE,
-        "aladdin" => ALADDIN_SIGN_IN_MESSAGE,
-        "http" => "Webhooks and web polling are built from your own rules for each address, so they are set up in the hub's wrath.toml file. Its guide shows how.",
-        "voice" => "Voice control needs speech services and a list of what it may control, so it is set up in the hub's wrath.toml file. Its guide shows how.",
-        "powercalc" => "Power estimates need a model for each device, so they are set up in the hub's wrath.toml file. Its guide shows how.",
-        "scheduler" => "Schedules are made of your own times and days, so they are set up in the hub's wrath.toml file. Its guide shows how.",
-        "room_presence" => "Room presence needs each Bluetooth scanner placed and measured in its room, so it is set up in the hub's wrath.toml file. Its guide shows how.",
-        "federation" => "Linking hubs needs an access token from the other hub, so it is set up in the hub's wrath.toml file. Its guide shows how.",
-        _ => "",
-    }
-}
-
-/// `(static id, category, summary)` for every listed id.
-fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
-    let entry: (&'static str, &'static str, &'static str) = match id {
-        "sun" => ("sun", "other", "Sunrise and sunset times for your home, for routines."),
-        "weather" => ("weather", "sensors", "The forecast and current weather for your home."),
-        "ha_bridge" => ("ha_bridge", "hubs", "Devices from a Home Assistant server on your network."),
-        "hue" => ("hue", "lights", "Lights and sensors on a Hue bridge."),
-        "lutron" => ("lutron", "lights", "Dimmers, switches and shades on a Lutron Caseta bridge."),
-        "insteon" => ("insteon", "lights", "Insteon devices through a modem plugged into the hub."),
-        "homekit" => ("homekit", "hubs", "Show this hub's devices in the Apple Home app."),
-        "homekit_controller" => ("homekit_controller", "hubs", "A HomeKit accessory on your network, added to this hub."),
-        "http" => ("http", "other", "Read data from web addresses and accept webhooks."),
-        "mqtt" => ("mqtt", "hubs", "Devices that report through an MQTT broker."),
-        "esphome" => ("esphome", "sensors", "A device running ESPHome."),
-        "zwave" => ("zwave", "hubs", "Z-Wave devices through a Z-Wave JS server."),
-        "matter" => ("matter", "hubs", "Matter devices through a Matter server."),
-        "aladdin" => ("aladdin", "security", "Garage doors with Genie Aladdin Connect."),
-        "presence" => ("presence", "sensors", "Who is home, from phones and webhooks."),
-        "energy" => ("energy", "energy", "Energy use and prices."),
-        "camera" => ("camera", "security", "A camera that supports ONVIF."),
-        "voice" => ("voice", "other", "Talk to the hub through a voice satellite."),
-        "zigbee" => ("zigbee", "hubs", "Zigbee devices through Zigbee2MQTT."),
-        "appletv" => ("appletv", "media", "Apple TV."),
-        "cast" => ("cast", "media", "Google Cast speakers and screens."),
-        "ble" => (
-            "ble",
-            "sensors",
-            "Bluetooth temperature and humidity sensors, heard through ESPHome Bluetooth proxies.",
-        ),
-        "alarm" => ("alarm", "security", "A home alarm with codes and sirens."),
-        "adaptive_lighting" => ("adaptive_lighting", "lights", "Lights that follow the sun through the day."),
-        "powercalc" => ("powercalc", "energy", "Estimates of what your devices use."),
-        "scheduler" => ("scheduler", "other", "Weekly schedules and bin days."),
-        "room_presence" => ("room_presence", "sensors", "Which room people are in, from Bluetooth."),
-        "nest" => ("nest", "climate", "Google Nest thermostats and cameras."),
-        "federation" => ("federation", "hubs", "Other Wrath hubs linked to this one."),
-        "helpers" => ("helpers", "other", "On and off switches that live in the hub, for routines and scenes."),
-        _ => return None,
-    };
-    Some(entry)
+    Ok(match driver {
+        Sun => form("other", "Sunrise and sunset times for your home, for routines.", LOCATION_FIELDS),
+        Discovery => return Err("Device discovery is part of the hub: it finds devices for the other integrations."),
+        Setup => return Err("Guided setup is part of the hub: the app's own add screens do the same job."),
+        HaBridge => entry("hubs", "Devices from a Home Assistant server on your network.",
+            Engine::Flow(SetupFlowKind::HomeAssistantMirror), HA_FIELDS, &[]),
+        Hue => entry("lights", "Lights and sensors on a Hue bridge.",
+            Engine::HueLink, HUE_FIELDS, HUE_STEPS),
+        Lutron => entry("lights", "Dimmers, switches and shades on a Lutron Caseta bridge.",
+            Engine::LutronLink, LUTRON_FIELDS, LUTRON_STEPS),
+        Insteon => form("lights", "Insteon devices through a modem plugged into the hub.", INSTEON_FIELDS),
+        HomeKit => entry("hubs", "Show this hub's devices in the Apple Home app.",
+            Engine::AppleHome, APPLE_HOME_FIELDS, APPLE_HOME_STEPS),
+        HomeKitController => entry("hubs", "A HomeKit accessory on your network, added to this hub.",
+            Engine::Flow(SetupFlowKind::HomeKitController), HOMEKIT_CONTROLLER_FIELDS, &[]),
+        Http => file("other", "Read data from web addresses and accept webhooks.",
+            "Webhooks and web polling are built from your own rules for each address, so they are set up in the hub's wrath.toml file. Its guide shows how."),
+        Mqtt => entry("hubs", "Devices that report through an MQTT broker.",
+            Engine::Flow(SetupFlowKind::MqttBroker), MQTT_FIELDS, &[]),
+        EspHome => entry("sensors", "A device running ESPHome.",
+            Engine::Flow(SetupFlowKind::EsphomeNode), ESPHOME_FIELDS, &[]),
+        ZWave => form("hubs", "Z-Wave devices through a Z-Wave JS server.", ZWAVE_FIELDS),
+        Matter => entry("hubs", "Matter devices through a Matter server.",
+            Engine::Flow(SetupFlowKind::MatterSidecar), MATTER_FIELDS, &[]),
+        Aladdin => file("security", "Garage doors with Genie Aladdin Connect.",
+            ALADDIN_SIGN_IN_MESSAGE),
+        Presence => form("sensors", "Who is home, from phones and webhooks.", household::PRESENCE),
+        Energy => form("energy", "Energy use and prices.", household::ENERGY),
+        Weather => form("sensors", "The forecast and current weather for your home.", LOCATION_FIELDS),
+        Config => return Err("The home layout is part of the hub, changed from the app's rooms."),
+        Backup => return Err("Backups are part of the hub, made with wrathd backup."),
+        Diagnostics => return Err("Diagnostics are part of the hub and always watch the other integrations."),
+        Helpers => form("other", "On and off switches that live in the hub, for routines and scenes.", HELPERS_FIELDS),
+        Camera => form("security", "A camera that supports ONVIF.", CAMERA_FIELDS),
+        Voice => file("other", "Talk to the hub through a voice satellite.",
+            "Voice control needs speech services and a list of what it may control, so it is set up in the hub's wrath.toml file. Its guide shows how."),
+        Zigbee => form("hubs", "Zigbee devices through Zigbee2MQTT.", ZIGBEE_FIELDS),
+        AppleTv => form("media", "Apple TV.", APPLETV_FIELDS),
+        Cast => form("media", "Google Cast speakers and screens.", CAST_FIELDS),
+        Ble => form("sensors", "Bluetooth temperature and humidity sensors, heard through ESPHome Bluetooth proxies.", &[]),
+        Alarm => form("security", "A home alarm with codes and sirens.", household::ALARM),
+        AdaptiveLighting => form("lights", "Lights that follow the sun through the day.", ADAPTIVE_LIGHTING_FIELDS),
+        PowerCalc => file("energy", "Estimates of what your devices use.",
+            "Power estimates need a model for each device, so they are set up in the hub's wrath.toml file. Its guide shows how."),
+        Health => return Err("Home health is part of the hub and checks batteries and devices that went quiet."),
+        Scheduler => file("other", "Weekly schedules and bin days.",
+            "Schedules are made of your own times and days, so they are set up in the hub's wrath.toml file. Its guide shows how."),
+        RoomPresence => file("sensors", "Which room people are in, from Bluetooth.",
+            "Room presence needs each Bluetooth scanner placed and measured in its room, so it is set up in the hub's wrath.toml file. Its guide shows how."),
+        Nest => file("climate", "Google Nest thermostats and cameras.",
+            NEEDS_CLOUD_SIGN_IN_MESSAGE),
+        Federation => file("hubs", "Other Wrath hubs linked to this one.",
+            "Linking hubs needs an access token from the other hub, so it is set up in the hub's wrath.toml file. Its guide shows how."),
+    })
 }
 
 /// A problem with one field, answered as `422`.
@@ -979,7 +937,9 @@ pub fn validate_values(
         check_field(field, sent, current.get(field.key), saved_secrets, ctx, field.key, &mut out)?;
     }
     check_needs(spec.fields, |key| key.to_string(), saved_secrets, &out).map_err(|field| FieldError::invalid(field, PASSWORD_NEEDS_USER_MESSAGE))?;
-    household::check(spec.id, &mut out, saved_secrets, ctx)?;
+    if let Some(driver) = BuiltinIntegration::parse(spec.id) {
+        household::check(driver, &mut out, saved_secrets, ctx)?;
+    }
     Ok(out)
 }
 
@@ -1631,9 +1591,9 @@ pub struct SectionContext<'a> {
 
 /// The TOML key the section lives under in wrath.toml.
 pub fn section_key(id: &str) -> &str {
-    match id {
-        "homekit_controller" => "homekit_controllers",
-        other => other,
+    match BuiltinIntegration::parse(id) {
+        Some(driver) => driver.section_key(),
+        None => id,
     }
 }
 
@@ -1642,28 +1602,9 @@ pub fn device_adapter_name(id: &str, slug: &str) -> String {
     format!("{}-{slug}", id.replace('_', "-"))
 }
 
-/// Section-level adapter name of an integration whose devices share one adapter.
-fn shared_adapter_name(id: &str) -> Option<&'static str> {
-    Some(match id {
-        "alarm" => "alarm",
-        "presence" => "presence",
-        "appletv" => "appletv",
-        "cast" => "cast",
-        "ble" => "ble",
-        _ => return None,
-    })
-}
-
-/// Integrations with one adapter per device.
-/// Integrations that run one Adapter per device, named by [`device_adapter_name`].
+/// Integrations that run one adapter per device, named by [`device_adapter_name`].
 pub fn runs_one_adapter_per_device(id: &str) -> bool {
-    id == "camera"
-}
-
-/// Secret fields the hub resolves itself (`secret://adapters/<scope>/<name>` handles):
-/// everything else is a flat handle the adapter's egress broker resolves.
-fn hub_resolved_secret(id: &str, field: &str) -> bool {
-    matches!((id, field), ("zigbee", "password") | ("camera", "password"))
+    BuiltinIntegration::parse(id) == Some(BuiltinIntegration::Camera)
 }
 
 /// Where a typed secret is sealed: the vault owner, the secret's name and the handle the
@@ -1686,13 +1627,15 @@ pub fn secret_target(id: &str, key: &str) -> Option<SecretTarget> {
     let first = parts.next()?;
     let item = parts.next();
     let field = parts.next().unwrap_or(first);
-    if hub_resolved_secret(id, field) {
+    use BuiltinIntegration::*;
+    let driver = BuiltinIntegration::parse(id)?;
+    if field == "password" && matches!(driver, Zigbee | Camera) {
         // Each camera runs as its own adapter and keeps its sign-in in its own place, so one
         // camera's password can never be read for another camera's address.
-        let scope = match (id, item) {
-            ("camera", Some(item)) => device_adapter_name(id, item),
-            ("camera", None) => wrath_adapter_camera::adapter::ADAPTER_NAME.to_string(),
-            (other, _) => other.replace('_', "-"),
+        let scope = match (driver, item) {
+            (Camera, Some(item)) => device_adapter_name(id, item),
+            (Camera, None) => wrath_adapter_camera::adapter::ADAPTER_NAME.to_string(),
+            _ => id.replace('_', "-"),
         };
         let name = format!("{id}.app.{field}");
         return Some(SecretTarget {
@@ -1703,18 +1646,15 @@ pub fn secret_target(id: &str, key: &str) -> Option<SecretTarget> {
     }
     // Names are unique across the hub, so a removed device's secret is never shared with
     // one that stays.
-    let (adapter, name) = match item {
-        Some(item) => (
-            shared_adapter_name(id)?.to_string(),
-            format!("{id}-{item}-{field}"),
-        ),
-        None => (
-            shared_adapter_name(id)?.to_string(),
-            format!("{id}-{field}"),
-        ),
+    if !matches!(driver, Alarm | Presence | AppleTv | Cast | Ble) {
+        return None;
+    }
+    let name = match item {
+        Some(item) => format!("{id}-{item}-{field}"),
+        None => format!("{id}-{field}"),
     };
     wrath_adapter_vault::is_valid_secret_name(&name).then(|| SecretTarget {
-        owner: format!("/adapters/{adapter}"),
+        owner: format!("/adapters/{id}"),
         handle: format!("secret://{name}"),
         name,
     })
@@ -1790,28 +1730,30 @@ pub fn build_section(
         table.insert(key.into(), toml::Value::String(value));
     };
     let handle = |key: &str| handles.get(key).cloned();
-    match id {
-        "alarm" | "energy" | "presence" => return household::section(id, values, handles, enabled),
-        "weather" | "sun" => {
-            if id == "weather" {
+    use BuiltinIntegration::*;
+    let driver = BuiltinIntegration::parse(id)?;
+    match driver {
+        Alarm | Energy | Presence => return household::section(driver, values, handles, enabled),
+        Weather | Sun => {
+            if driver == Weather {
                 put_str(&mut table, "provider", "metno".into());
             }
             table.insert("latitude".into(), toml::Value::Float(values.f64("latitude")?));
             table.insert("longitude".into(), toml::Value::Float(values.f64("longitude")?));
         }
-        "ble" => {}
-        "insteon" => {
+        Ble => {}
+        Insteon => {
             put_str(&mut table, "serial_port", values.str("serial_port")?.to_string());
         }
-        "zwave" => {
+        ZWave => {
             put_str(&mut table, "server_url", format!("ws://{}:{}", url_host(&host), port?));
             pin(&mut table);
         }
-        "matter" => {
+        Matter => {
             put_str(&mut table, "ws_url", format!("ws://{}:{}/ws", url_host(&host), port?));
             pin(&mut table);
         }
-        "zigbee" | "mqtt" => {
+        Zigbee | Mqtt => {
             put_str(&mut table, "host", host.clone());
             table.insert("port".into(), toml::Value::Integer(i64::from(port?)));
             if let Some(username) = values.str("username").filter(|u| !u.is_empty()) {
@@ -1822,7 +1764,7 @@ pub fn build_section(
             }
             pin(&mut table);
         }
-        "esphome" => {
+        EspHome => {
             put_str(&mut table, "host", host.clone());
             table.insert("port".into(), toml::Value::Integer(i64::from(port?)));
             if let Some(key) = handle("encryption_key") {
@@ -1830,7 +1772,7 @@ pub fn build_section(
             }
             pin(&mut table);
         }
-        "ha_bridge" => {
+        HaBridge => {
             put_str(
                 &mut table,
                 "ws_url",
@@ -1841,7 +1783,7 @@ pub fn build_section(
             table.insert("read_only".into(), toml::Value::Boolean(read_only));
             pin(&mut table);
         }
-        "hue" => {
+        Hue => {
             put_str(&mut table, "base_url", format!("https://{}", url_host(&host)));
             put_str(&mut table, "application_key", handle("application_key")?);
             if let Some(handle) = handle("pinned_ca") {
@@ -1849,7 +1791,7 @@ pub fn build_section(
             }
             pin(&mut table);
         }
-        "lutron" => {
+        Lutron => {
             put_str(&mut table, "host", host.clone());
             put_str(&mut table, "ca_cert_secret", handle("ca_cert")?);
             put_str(&mut table, "client_cert_secret", handle("client_cert")?);
@@ -1857,7 +1799,7 @@ pub fn build_section(
             table.insert("friendly_paths".into(), toml::Value::Boolean(true));
             pin(&mut table);
         }
-        "homekit_controller" => {
+        HomeKitController => {
             put_str(&mut table, "target", format!("{}:{}", url_host(&host), port?));
             put_str(&mut table, "setup_code", handle("setup_code")?);
             put_str(
@@ -1869,7 +1811,7 @@ pub fn build_section(
                     .into_owned(),
             );
         }
-        "homekit" => {
+        HomeKit => {
             let ip = match values.str("listen_address").filter(|address| !address.is_empty()) {
                 Some(address) => address.parse::<IpAddr>().ok()?,
                 None => ctx.current_homekit_ip
@@ -1887,7 +1829,7 @@ pub fn build_section(
                 table.insert(key.into(), toml::Value::Boolean(values.toggle(key)?));
             }
         }
-        "adaptive_lighting" => {
+        AdaptiveLighting => {
             put_str(&mut table, "name", id.replace('_', "-"));
             let mut zones = Vec::new();
             for room in values.items("rooms") {
@@ -1900,7 +1842,7 @@ pub fn build_section(
             }
             table.insert("zones".into(), toml::Value::Array(zones));
         }
-        "helpers" => {
+        Helpers => {
             let switches: Vec<toml::Value> = values
                 .items("switches")
                 .iter()
@@ -1923,7 +1865,7 @@ pub fn build_section(
             }
             table.insert("input_booleans".into(), toml::Value::Array(switches));
         }
-        "appletv" | "cast" => {
+        AppleTv | Cast => {
             let devices = values.items("devices");
             if devices.is_empty() {
                 return None;
@@ -1938,17 +1880,14 @@ pub fn build_section(
                 entry.insert("host".into(), toml::Value::String(device_host));
                 entries.push(toml::Value::Table(entry));
             }
-            let list_key = match id {
-                "cast" => "receivers",
-                _ => "devices",
-            };
+            let list_key = if driver == Cast { "receivers" } else { "devices" };
             table.insert(list_key.into(), toml::Value::Array(entries));
             table.insert(
                 "allowed_cidrs".into(),
                 strings(pinned_all(item_hosts(&devices), ctx.local_cidrs)),
             );
         }
-        "camera" => {
+        Camera => {
             let devices = values.items("devices");
             if devices.is_empty() {
                 return None;
@@ -1959,7 +1898,8 @@ pub fn build_section(
             }
             table.insert("cameras".into(), toml::Value::Array(entries));
         }
-        _ => return None,
+        Discovery | Setup | Config | Backup | Diagnostics | Health | Nest
+        | Aladdin | Http | Voice | PowerCalc | Scheduler | RoomPresence | Federation => return None,
     }
     Some(table)
 }
@@ -2049,7 +1989,7 @@ fn item_port(item: &serde_json::Map<String, Value>) -> Option<u64> {
 pub fn render_managed_file(id: &str, section: toml::Table, names: &BTreeMap<String, String>) -> String {
     let mut doc = toml::Table::new();
     let key = section_key(id).to_string();
-    if id == "homekit_controller" {
+    if key != id {
         doc.insert(key, toml::Value::Array(vec![toml::Value::Table(section)]));
     } else {
         doc.insert(key, toml::Value::Table(section));
@@ -2206,44 +2146,41 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
     }
     let mut secrets: Vec<(String, Option<String>)> = Vec::new();
     let mut items: Vec<Value> = Vec::new();
-    let enabled = match id {
-        "alarm" | "energy" | "presence" => household::settings(id, config, values, &mut secrets)?,
-        "weather" => {
+    use BuiltinIntegration::*;
+    let driver = BuiltinIntegration::parse(id)?;
+    saved.enabled = driver.section(config)?;
+    match driver {
+        Alarm | Energy | Presence => household::settings(driver, config, values, &mut secrets)?,
+        Weather => {
             let section = config.weather.as_ref()?;
             put(values, "latitude", number_value(section.latitude));
             put(values, "longitude", number_value(section.longitude));
-            section.enabled
         }
-        "sun" => {
+        Sun => {
             let section = config.sun.as_ref()?;
             put(values, "latitude", number_value(section.latitude));
             put(values, "longitude", number_value(section.longitude));
-            section.enabled
         }
-        "ble" => config.ble.as_ref()?.enabled,
-        "insteon" => {
+        Ble => {}
+        Insteon => {
             let section = config.insteon.as_ref()?;
             put(values, "serial_port", Value::from(section.serial_port.clone()));
-            section.enabled
         }
-        "zwave" => {
+        ZWave => {
             let section = config.zwave.as_ref()?;
             host_port(values, &section.server_url, true);
-            section.enabled
         }
-        "matter" => {
+        Matter => {
             let section = config.matter.as_ref()?;
             host_port(values, &section.ws_url, true);
-            section.enabled
         }
-        "ha_bridge" => {
+        HaBridge => {
             let section = config.ha_bridge.as_ref()?;
             host_port(values, &section.ws_url, true);
             put(values, "watch_only", Value::Bool(section.read_only));
             secrets.push(("token".into(), Some(section.token.clone()).filter(|t| !t.is_empty())));
-            section.enabled
         }
-        "hue" => {
+        Hue => {
             let section = config.hue.as_ref()?;
             host_port(values, &section.base_url, false);
             secrets.push((
@@ -2251,17 +2188,15 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
                 Some(section.application_key.clone()).filter(|t| !t.is_empty()),
             ));
             secrets.push(("pinned_ca".into(), section.pinned_ca_secret.clone()));
-            section.enabled
         }
-        "lutron" => {
+        Lutron => {
             let section = config.lutron.as_ref()?;
             put(values, "host", Value::from(section.host.clone()));
             secrets.push(("ca_cert".into(), section.ca_cert_secret.clone()));
             secrets.push(("client_cert".into(), section.client_cert_secret.clone()));
             secrets.push(("client_key".into(), section.client_key_secret.clone()));
-            section.enabled
         }
-        "mqtt" => {
+        Mqtt => {
             let section = config.mqtt.as_ref()?;
             put(values, "host", Value::from(section.host.clone()));
             put(values, "port", Value::from(section.port));
@@ -2269,9 +2204,8 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
                 put(values, "username", Value::from(username.clone()));
             }
             secrets.push(("password".into(), section.password.clone()));
-            section.enabled
         }
-        "zigbee" => {
+        Zigbee => {
             let section = config.zigbee.as_ref()?;
             put(values, "host", Value::from(section.host.clone()));
             put(values, "port", Value::from(section.port));
@@ -2279,16 +2213,14 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
                 put(values, "username", Value::from(username.clone()));
             }
             secrets.push(("password".into(), section.password.clone()));
-            section.enabled
         }
-        "esphome" => {
+        EspHome => {
             let section = config.esphome.as_ref()?;
             put(values, "host", Value::from(section.host.clone()));
             put(values, "port", Value::from(section.port));
             secrets.push(("encryption_key".into(), section.encryption_key.clone()));
-            section.enabled
         }
-        "homekit_controller" => {
+        HomeKitController => {
             let all = config.all_homekit_controllers();
             let section = all.first()?;
             if let Some(target) = section.target {
@@ -2296,9 +2228,8 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
                 put(values, "port", Value::from(target.port()));
             }
             secrets.push(("setup_code".into(), section.setup_code.clone()));
-            all.iter().any(|section| section.enabled)
         }
-        "homekit" => {
+        HomeKit => {
             let section = config.homekit.as_ref()?;
             let paths = section.exclude.iter().map(|path| serde_json::json!({"path": path.trim()})).collect();
             put(values, "exclude", Value::Array(paths));
@@ -2308,9 +2239,8 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             if !section.bind_addr.ip().is_unspecified() {
                 put(values, "listen_address", Value::from(section.bind_addr.ip().to_string()));
             }
-            section.enabled
         }
-        "adaptive_lighting" => {
+        AdaptiveLighting => {
             let section = config.adaptive_lighting.as_ref()?;
             for zone in &section.zones {
                 for room in &zone.rooms {
@@ -2318,9 +2248,8 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
                 }
             }
             put(values, "rooms", Value::Array(std::mem::take(&mut items)));
-            section.enabled
         }
-        "helpers" => {
+        Helpers => {
             let section = config.helpers.as_ref()?;
             let under = format!("{}/", section.owned_prefix.trim_end_matches('/'));
             for switch in &section.input_booleans {
@@ -2331,25 +2260,22 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
                 items.push(serde_json::json!({"name": name, ITEM_ID_KEY: id}));
             }
             put(values, "switches", Value::Array(std::mem::take(&mut items)));
-            section.enabled
         }
-        "appletv" => {
+        AppleTv => {
             let section = config.appletv.as_ref()?;
             for device in &section.devices {
                 items.push(serde_json::json!({"name": device.id, "host": device.host}));
             }
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
-            section.enabled
         }
-        "cast" => {
+        Cast => {
             let section = config.cast.as_ref()?;
             for receiver in &section.receivers {
                 items.push(serde_json::json!({"name": receiver.id, "host": receiver.host}));
             }
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
-            section.enabled
         }
-        "camera" => {
+        Camera => {
             let section = config.camera.as_ref()?;
             for camera in &section.cameras {
                 // A camera added from the app is named `camera-<name>`; one without a name (as
@@ -2372,11 +2298,10 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
                 secrets.push((format!("devices.{name}.password"), camera.password.clone()));
             }
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
-            section.enabled
         }
-        _ => return None,
-    };
-    saved.enabled = enabled;
+        Discovery | Setup | Config | Backup | Diagnostics | Health | Nest
+        | Aladdin | Http | Voice | PowerCalc | Scheduler | RoomPresence | Federation => return None,
+    }
     for (key, value) in secrets {
         let value = value.filter(|value| !value.trim().is_empty());
         // What the hub keeps for itself is no setting a person saved: it is never listed.
@@ -2509,56 +2434,57 @@ mod tests {
 
     /// A filled-in form for every integration the app adds.
     fn sample(id: &str) -> Value {
-        match id {
-            "energy" => json!({"import_rate_per_kwh":0.21, "export_rate_per_kwh":0.07,
+        use BuiltinIntegration::*;
+        match BuiltinIntegration::parse(id).unwrap() {
+            Energy => json!({"import_rate_per_kwh":0.21, "export_rate_per_kwh":0.07,
                 "price_source":"/prices/day", "bindings":[{"glob":"/meter/**","role":"grid_import"}]}),
-            "alarm" => json!({"users":[{"name":"Guest","pin":"402917","can_panic":false}],
+            Alarm => json!({"users":[{"name":"Guest","pin":"402917","can_panic":false}],
                 "sensors":[{"name":"Door","path":"/home/door","kind":"contact","zone":"perimeter","invert":true}],
                 "require_pin_to_disarm":true,"entry_secs":12,"exit_secs":45,"max_failures":4,"lockout_secs":120}),
-            "presence" => json!({"people":[{"name":"Guest","wifi_macs":"00:11:22:33:44:55",
+            Presence => json!({"people":[{"name":"Guest","wifi_macs":"00:11:22:33:44:55",
                 "webhook_secret":"example-location-signing-key-12345"}],
                 "zones":[{"name":"Home","latitude":51.5,"longitude":0,"radius_m":150}]}),
-            "weather" | "sun" => json!({"latitude": 52.37, "longitude": 4.9}),
-            "zwave" => json!({"host": "192.168.1.30"}),
-            "zigbee" => json!({"host": "192.168.1.31", "username": "wrath", "password": "pw"}),
-            "ble" => json!({}),
-            "insteon" => json!({"serial_port": "/dev/ttyUSB0"}),
-            "ha_bridge" => json!({"host": "192.168.1.40", "token": "t"}),
-            "esphome" => json!({"host": "192.168.1.50"}),
-            "mqtt" => json!({"host": "192.168.1.20"}),
-            "matter" => json!({"host": "192.168.1.32"}),
-            "hue" | "lutron" => json!({"host": "192.168.1.10"}),
-            "homekit_controller" => json!({"host": "192.168.1.60", "port": 5001, "setup_code": "482-91-375"}),
-            "homekit" => json!({}),
-            "camera" => json!({"devices": [
+            Weather | Sun => json!({"latitude": 52.37, "longitude": 4.9}),
+            ZWave => json!({"host": "192.168.1.30"}),
+            Zigbee => json!({"host": "192.168.1.31", "username": "wrath", "password": "pw"}),
+            Ble => json!({}),
+            Insteon => json!({"serial_port": "/dev/ttyUSB0"}),
+            HaBridge => json!({"host": "192.168.1.40", "token": "t"}),
+            EspHome => json!({"host": "192.168.1.50"}),
+            Mqtt => json!({"host": "192.168.1.20"}),
+            Matter => json!({"host": "192.168.1.32"}),
+            Hue | Lutron => json!({"host": "192.168.1.10"}),
+            HomeKitController => json!({"host": "192.168.1.60", "port": 5001, "setup_code": "482-91-375"}),
+            HomeKit => json!({}),
+            Camera => json!({"devices": [
                 {"name": "Porch", "host": "192.168.1.80", "username": "viewer", "password": "pw"},
                 {"name": "Garden", "host": "192.168.1.81", "port": 2020}]}),
-            "appletv" => json!({"devices": [{"name": "Living room", "host": "192.168.1.92"}]}),
-            "cast" => json!({"devices": [{"name": "Kitchen speaker", "host": "192.168.1.93"}]}),
-            "adaptive_lighting" => json!({"rooms": [{"name": "Gästrum"}, {"name": "Kitchen"}]}),
-            "helpers" => json!({"switches": [{"name": "Guest mode"}, {"name": "Porch light"}]}),
-            other => panic!("no sample for {other}"),
+            AppleTv => json!({"devices": [{"name": "Living room", "host": "192.168.1.92"}]}),
+            Cast => json!({"devices": [{"name": "Kitchen speaker", "host": "192.168.1.93"}]}),
+            AdaptiveLighting => json!({"rooms": [{"name": "Gästrum"}, {"name": "Kitchen"}]}),
+            Helpers => json!({"switches": [{"name": "Guest mode"}, {"name": "Porch light"}]}),
+            _ => panic!("no sample for {id}"),
         }
     }
 
     /// The handles a form's secrets get: where the hub seals them, or (paired and guided
     /// integrations) what their setup seals.
     fn handles_for(id: &str, checked: &Validated) -> BTreeMap<String, String> {
-        let mut handles: BTreeMap<String, String> = match id {
-            "ha_bridge" => [("token", "secret://adapters/ha-bridge/ha.x.access_token")].into(),
-            "hue" => [
+        use BuiltinIntegration::*;
+        let mut handles: BTreeMap<String, String> = match BuiltinIntegration::parse(id).unwrap() {
+            HaBridge => [("token", "secret://adapters/ha-bridge/ha.x.access_token")].into(),
+            Hue => [
                 ("application_key", "secret://adapters/hue/hue.x.application_key"),
                 ("pinned_ca", "secret://adapters/hue/hue.x.bridge_cert_pem"),
             ]
             .into(),
-            "lutron" => [
+            Lutron => [
                 ("ca_cert", "secret://adapters/lutron/lutron.lutron.leap_ca_pem"),
                 ("client_cert", "secret://adapters/lutron/lutron.lutron.leap_client_cert_pem"),
                 ("client_key", "secret://adapters/lutron/lutron.lutron.leap_client_key_pem"),
             ]
             .into(),
-            "homekit_controller" => [("setup_code", "secret://adapters/homekit-controller/homekit.x.setup_code")].into(),
-            "mqtt" | "esphome" => BTreeMap::new(),
+            HomeKitController => [("setup_code", "secret://adapters/homekit-controller/homekit.x.setup_code")].into(),
             _ => BTreeMap::new(),
         }
         .into_iter()
