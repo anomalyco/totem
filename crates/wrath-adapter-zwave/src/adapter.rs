@@ -63,11 +63,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use wrath_adapter_sdk::http::EgressPolicy;
@@ -354,30 +353,29 @@ where
     let cfg = Arc::new(config.clone());
 
     let topology = Arc::new(RwLock::new(Topology::default()));
-    let client_slot: ClientSlot = Arc::new(Mutex::new(None));
+    let (run_slot, client_slot) = watch::channel(LinkState::Starting);
 
     let switch_topology = Arc::clone(&topology);
-    let switch_slot = Arc::clone(&client_slot);
+    let switch_slot = client_slot.clone();
     let switch_cfg = Arc::clone(&cfg);
 
     let brightness_topology = Arc::clone(&topology);
-    let brightness_slot = Arc::clone(&client_slot);
+    let brightness_slot = client_slot.clone();
     let brightness_cfg = Arc::clone(&cfg);
 
     let thermostat_topology = Arc::clone(&topology);
-    let thermostat_slot = Arc::clone(&client_slot);
+    let thermostat_slot = client_slot.clone();
     let thermostat_cfg = Arc::clone(&cfg);
 
     let lock_topology = Arc::clone(&topology);
-    let lock_slot = Arc::clone(&client_slot);
+    let lock_slot = client_slot.clone();
     let lock_cfg = Arc::clone(&cfg);
 
-    let controller_slot = Arc::clone(&client_slot);
+    let controller_slot = client_slot.clone();
     let controller_cfg = Arc::clone(&cfg);
     let controller_path = config.controller_path();
 
     let run_topology = Arc::clone(&topology);
-    let run_slot = Arc::clone(&client_slot);
     let run_cfg = Arc::clone(&cfg);
 
     let app = AdapterApp::builder(&config.adapter_name, &config.owned_prefix)?
@@ -402,7 +400,7 @@ where
         .emit_schema(zwave_controller_status())
         .on_request_typed::<SwitchState, _, _>(&node_glob, move |req, desired| {
             let topology = Arc::clone(&switch_topology);
-            let slot = Arc::clone(&switch_slot);
+            let slot = switch_slot.clone();
             let cfg = Arc::clone(&switch_cfg);
             async move {
                 let mounted = lookup_mounted(&topology, req.path().as_str(), &schemas::switch())?;
@@ -449,7 +447,7 @@ where
         })?
         .on_request_typed::<BrightnessState, _, _>(&node_glob, move |req, desired| {
             let topology = Arc::clone(&brightness_topology);
-            let slot = Arc::clone(&brightness_slot);
+            let slot = brightness_slot.clone();
             let cfg = Arc::clone(&brightness_cfg);
             async move {
                 if !desired.level.is_finite() || !(0.0..=1.0).contains(&desired.level) {
@@ -499,7 +497,7 @@ where
         })?
         .on_request_typed::<ThermostatState, _, _>(&node_glob, move |req, desired| {
             let topology = Arc::clone(&thermostat_topology);
-            let slot = Arc::clone(&thermostat_slot);
+            let slot = thermostat_slot.clone();
             let cfg = Arc::clone(&thermostat_cfg);
             async move {
                 // Validate *every* field before the first `node.set_value` frame leaves the
@@ -625,7 +623,7 @@ where
         })?
         .on_request_typed::<LockState, _, _>(&node_glob, move |req, desired| {
             let topology = Arc::clone(&lock_topology);
-            let slot = Arc::clone(&lock_slot);
+            let slot = lock_slot.clone();
             let cfg = Arc::clone(&lock_cfg);
             async move {
                 // Reject self-contradictory payloads before anything is looked up or written:
@@ -677,7 +675,7 @@ where
             &controller_path,
             zwave_controller(),
             move |_req, action| {
-                let slot = Arc::clone(&controller_slot);
+                let slot = controller_slot.clone();
                 let cfg = Arc::clone(&controller_cfg);
                 async move {
                     // The action is already parsed (a PIN is five digits, a class is one of
@@ -695,7 +693,7 @@ where
         .on_run(move |rt| {
             let transport = transport.clone();
             let topology = Arc::clone(&run_topology);
-            let slot = Arc::clone(&run_slot);
+            let slot = run_slot.clone();
             let cfg = Arc::clone(&run_cfg);
             async move {
                 let controller = match rt.mount_thing(
@@ -724,8 +722,15 @@ where
 /// Locator for a mounted Thing, keyed by `(node_id, endpoint)`.
 type ThingKey = (u16, u16);
 
-/// Shared handle to the live connection loop's command queue.
-type ClientSlot = Arc<Mutex<Option<ZwaveClient>>>;
+/// Each synchronized session publishes its own bounded queue. A sender
+/// retained across a disconnect can never reach the replacement session.
+enum LinkState {
+    Starting,
+    Connecting,
+    Synced(LiveSession),
+    Disconnected,
+    Stopped,
+}
 
 /// The Adapter's projection of the current server state.
 ///
@@ -996,12 +1001,10 @@ struct Resend {
 
 /// Cloneable handle used by Request handlers to reach the live connection.
 #[derive(Clone)]
-struct ZwaveClient {
+struct LiveSession {
     tx: mpsc::Sender<CommandRequest>,
-    connected: Arc<AtomicBool>,
 }
-
-impl ZwaveClient {
+impl LiveSession {
     async fn set_value(
         &self,
         node_id: u16,
@@ -1027,12 +1030,6 @@ impl ZwaveClient {
     }
 
     async fn submit(&self, outbound: Outbound, timeout: Duration) -> SdkResult<Value> {
-        if !self.connected.load(Ordering::SeqCst) {
-            return Err(SdkError::Disconnected(
-                "z-wave js server is not connected".to_string(),
-            ));
-        }
-
         let (respond, response_rx) = oneshot::channel();
         let command = CommandRequest {
             outbound,
@@ -1100,43 +1097,34 @@ fn lookup_mounted(
 }
 
 /// Returns the live client, or a `Disconnected` error when the socket is down.
-fn active_client(slot: &ClientSlot) -> SdkResult<ZwaveClient> {
-    let client = slot.lock().clone().ok_or_else(|| {
-        SdkError::Disconnected("z-wave connection loop has not started".to_string())
-    })?;
-    if !client.connected.load(Ordering::SeqCst) {
-        return Err(SdkError::Disconnected(
+fn active_client(slot: &watch::Receiver<LinkState>) -> SdkResult<LiveSession> {
+    match &*slot.borrow() {
+        LinkState::Synced(client) if !client.tx.is_closed() => Ok(client.clone()),
+        LinkState::Starting => Err(SdkError::Disconnected(
+            "z-wave connection loop has not started".to_string(),
+        )),
+        _ => Err(SdkError::Disconnected(
             "z-wave js server is currently disconnected".to_string(),
-        ));
+        )),
     }
-    Ok(client)
 }
 
-/// Result of one WebSocket session.
-struct SessionOutcome {
-    synced: bool,
-    shutdown: bool,
-    reason: String,
+enum SessionEnd {
+    Shutdown,
+    Unsynced { reason: String },
+    SyncedDrop { reason: String },
 }
 
 async fn run_connection_loop<T>(
     transport: T,
     rt: AdapterRuntime,
     topology: Arc<RwLock<Topology>>,
-    slot: ClientSlot,
+    slot: watch::Sender<LinkState>,
     cfg: Arc<ZwaveConfig>,
     controller: Option<ThingHandle>,
 ) where
     T: WsTransport + Clone,
 {
-    let (command_tx, mut command_rx) =
-        mpsc::channel::<CommandRequest>(cfg.max_pending_requests.max(1));
-    let connected = Arc::new(AtomicBool::new(false));
-    *slot.lock() = Some(ZwaveClient {
-        tx: command_tx,
-        connected: Arc::clone(&connected),
-    });
-
     let deps = Deps {
         rt: &rt,
         topology: &topology,
@@ -1151,7 +1139,7 @@ async fn run_connection_loop<T>(
         if *shutdown.borrow() {
             break;
         }
-
+        slot.send_replace(LinkState::Connecting);
         let attempt = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -1163,12 +1151,10 @@ async fn run_connection_loop<T>(
         };
 
         let connection = match attempt {
-            Ok(connection) => {
-                rt.connected();
-                connection
-            }
+            Ok(connection) => connection,
             Err(err) => {
                 tracing::warn!(error = %err, "z-wave js connection attempt failed");
+                slot.send_replace(LinkState::Disconnected);
                 rt.not_connected(&err);
                 if wait_or_shutdown(backoff, &mut shutdown).await {
                     break;
@@ -1178,41 +1164,21 @@ async fn run_connection_loop<T>(
             }
         };
 
-        // `connected` is deliberately still `false` here: until the handshake has projected a
-        // fresh snapshot, a Request must fail fast rather than queue a write for a device we
-        // have not identified yet.
-        let outcome = run_session(
-            connection,
-            &deps,
-            &mut command_rx,
-            &mut shutdown,
-            &connected,
-        )
-        .await;
-        connected.store(false, Ordering::SeqCst);
-
-        if outcome.shutdown {
-            break;
-        }
-
-        tracing::warn!(
-            reason = %outcome.reason,
-            synced = outcome.synced,
-            "z-wave session ended; reconnecting"
-        );
-        rt.not_connected(&outcome.reason);
-        backoff = if outcome.synced {
-            cfg.initial_backoff
-        } else {
-            next_backoff(backoff, cfg.max_backoff)
+        let outcome = run_session(connection, &deps, &mut shutdown, &slot).await;
+        let (reason, delay) = match outcome {
+            SessionEnd::Shutdown => break,
+            SessionEnd::Unsynced { reason } => (reason, next_backoff(backoff, cfg.max_backoff)),
+            SessionEnd::SyncedDrop { reason } => (reason, cfg.initial_backoff),
         };
+        tracing::warn!(reason = %reason, "z-wave session ended; reconnecting");
+        rt.not_connected(&reason);
+        backoff = delay;
         if wait_or_shutdown(backoff, &mut shutdown).await {
             break;
         }
     }
 
-    connected.store(false, Ordering::SeqCst);
-    drain_commands(&mut command_rx, "z-wave adapter stopped");
+    slot.send_replace(LinkState::Stopped);
     tracing::info!("Stopped connecting to the Z-Wave server");
 }
 
@@ -1236,30 +1202,17 @@ struct Live {
 async fn run_session(
     mut conn: Box<dyn WsConnection>,
     deps: &Deps<'_>,
-    command_rx: &mut mpsc::Receiver<CommandRequest>,
     shutdown: &mut watch::Receiver<bool>,
-    connected: &AtomicBool,
-) -> SessionOutcome {
-    // Whatever was queued while the previous session was winding down is stale: answer it
-    // now, before this session can put anything on the wire.
-    drain_commands(
-        command_rx,
-        "z-wave session ended before the command was sent",
-    );
-
+    slot: &watch::Sender<LinkState>,
+) -> SessionEnd {
     let (mut next_id, schema_version, controller_snapshot) =
         match perform_handshake(&mut *conn, deps.rt, deps.topology, deps.cfg).await {
             Ok(handshake) => handshake,
             Err(err) => {
                 let reason = err.to_string();
-                connected.store(false, Ordering::SeqCst);
-                drain_commands(command_rx, &reason);
+                slot.send_replace(LinkState::Disconnected);
                 let _ = conn.close().await;
-                return SessionOutcome {
-                    synced: false,
-                    shutdown: false,
-                    reason,
-                };
+                return SessionEnd::Unsynced { reason };
             }
         };
 
@@ -1275,7 +1228,9 @@ async fn run_session(
 
     // Only now may Requests see a live client: the device identities in `topology` are the
     // ones the server has just confirmed.
-    connected.store(true, Ordering::SeqCst);
+    let (tx, mut command_rx) = mpsc::channel(deps.cfg.max_pending_requests.max(1));
+    slot.send_replace(LinkState::Synced(LiveSession { tx }));
+    deps.rt.connected();
 
     let reason = loop {
         let next_deadline = live.pending.values().map(|entry| entry.deadline).min();
@@ -1283,15 +1238,12 @@ async fn run_session(
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    connected.store(false, Ordering::SeqCst);
+                    command_rx.close();
+                    slot.send_replace(LinkState::Stopped);
                     fail_pending(&mut live.pending, "z-wave adapter shutting down");
-                    drain_commands(command_rx, "z-wave adapter shutting down");
+                    drain_commands(&mut command_rx, "z-wave adapter shutting down");
                     let _ = conn.close().await;
-                    return SessionOutcome {
-                        synced: true,
-                        shutdown: true,
-                        reason: "adapter shutting down".to_string(),
-                    };
+                    return SessionEnd::Shutdown;
                 }
             }
             () = sleep_until_deadline(next_deadline) => {
@@ -1299,14 +1251,10 @@ async fn run_session(
             }
             maybe_command = command_rx.recv() => {
                 let Some(command) = maybe_command else {
-                    connected.store(false, Ordering::SeqCst);
+                    slot.send_replace(LinkState::Stopped);
                     fail_pending(&mut live.pending, "z-wave command queue closed");
                     let _ = conn.close().await;
-                    return SessionOutcome {
-                        synced: true,
-                        shutdown: true,
-                        reason: "command queue closed".to_string(),
-                    };
+                    return SessionEnd::Shutdown;
                 };
 
                 // A caller that timed out (or went away) must never cause a late write, and
@@ -1440,20 +1388,16 @@ async fn run_session(
         }
     };
 
-    // Clear the flag *before* draining and closing, so no Request can enqueue against a
-    // half-dead connection.
-    connected.store(false, Ordering::SeqCst);
+    // Invalidate even previously cloned senders before draining the queue.
+    command_rx.close();
+    slot.send_replace(LinkState::Disconnected);
     fail_pending(&mut live.pending, &reason);
-    drain_commands(command_rx, &reason);
+    drain_commands(&mut command_rx, &reason);
     let _ = conn.close().await;
     // Whatever was in progress belonged to the connection that just ended.
     live.session.reset();
     publish_status(deps.controller, &live.session);
-    SessionOutcome {
-        synced: true,
-        shutdown: false,
-        reason,
-    }
+    SessionEnd::SyncedDrop { reason }
 }
 /// Runs `version -> initialize -> start_listening` and projects the snapshot.
 ///
@@ -2642,6 +2586,21 @@ fn drain_commands(command_rx: &mut mpsc::Receiver<CommandRequest>, reason: &str)
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_stale_client_cannot_submit_to_a_replacement_session() {
+        let (slot, snapshot) = watch::channel(LinkState::Starting);
+        assert!(active_client(&snapshot).is_err());
+        let (tx, mut old) = mpsc::channel(1);
+        slot.send_replace(LinkState::Synced(LiveSession { tx }));
+        let stale = active_client(&snapshot).unwrap();
+        old.close();
+        assert!(active_client(&snapshot).is_err());
+        let (tx, _current) = mpsc::channel(1);
+        slot.send_replace(LinkState::Synced(LiveSession { tx }));
+        assert!(stale.tx.is_closed());
+        assert!(!active_client(&snapshot).unwrap().tx.is_closed());
+    }
 
     fn node_context(
         device_class: Option<&ZwaveDeviceClass>,
