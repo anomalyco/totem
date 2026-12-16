@@ -3932,6 +3932,10 @@ mod tests {
         let mut d = a.clone();
         d["accessories"][0]["services"][0]["characteristics"][0]["perms"] = json!(["pr", "ev"]);
         assert_ne!(structural_fingerprint(a.clone()), structural_fingerprint(d));
+
+        let mut bulb = a.clone();
+        bulb["accessories"][0]["services"][0]["type"] = json!("43");
+        assert_ne!(structural_fingerprint(a), structural_fingerprint(bulb));
     }
 
     #[tokio::test]

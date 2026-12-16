@@ -873,7 +873,7 @@ impl ProjectionRegistry {
             }],
         });
 
-        // 5. switch@1 without any light feature -> Switch (49)
+        // 5. switch@1 without any light feature -> Switch (49) unless the label identifies a light.
         reg.register_rule(SchemaProjectionRule {
             name: "switch".to_string(),
             service_type: hap_uuid::SWITCH.to_string(),
@@ -1706,6 +1706,36 @@ fn is_lighting_schema(schema: &SchemaName) -> bool {
         family.strip_suffix(".request").unwrap_or(family),
         "switch" | "brightness" | "color_temp" | "color"
     ) || family.starts_with("light.")
+}
+
+/// Non-dimming fixtures have the same On binding as switches. Explicit equipment
+/// names in either source take precedence over a lighting name in the other.
+fn switch_controls_light(rec: &ThingRecord, name: &str) -> bool {
+    // The switch rule already excludes brightness, color and color_temp.
+    if rec.schemas_emitted.iter().chain(&rec.schemas_accepted).any(|s| {
+        matches!(s.as_str(), "color_hs@1" | "cover@1" | "lock@1" | "thermostat@1" | "fan@1" | "outlet@1")
+    }) {
+        return false;
+    }
+    let mut fixture = false;
+    for text in [name, rec.primary_path.as_str()] {
+        let text = text.to_ascii_lowercase();
+        let mut previous = "";
+        for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+            match word {
+                "outlet" | "plug" | "fan" | "pump" | "heater" | "coffee" | "kettle" | "charger"
+                | "tv" | "speaker" => return false,
+                "only" if previous == "switch" => return false,
+                "light" | "lights" | "lighting" | "lamp" | "lamps" | "chandelier" | "sconce"
+                | "overheads" | "overhead" | "pendant" | "lantern" | "floodlight" | "spotlight"
+                | "downlight" | "uplight" | "backlight" => fixture = true,
+                "cabinet" if previous == "under" => fixture = true,
+                _ => {}
+            }
+            previous = word;
+        }
+    }
+    fixture
 }
 
 /// Information and battery services only describe an accessory.
@@ -2558,6 +2588,16 @@ impl PendingAidWrite {
 
 type CachedValues = HashMap<(String, String), Value>;
 
+// A name change can move the same switch fact between Switch and Lightbulb.
+// Keep its last known On value through either transition.
+fn cache_key(service: &str, characteristic: &str, schema: &SchemaName) -> (String, String) {
+    let service = match (service, characteristic, schema.as_str()) {
+        (hap_uuid::LIGHTBULB, hap_uuid::ON, "switch@1") => hap_uuid::SWITCH,
+        _ => service,
+    };
+    (service.to_owned(), characteristic.to_owned())
+}
+
 /// Dynamic stateful mapper synchronizing Wrath `ThingRecord`s and live `Event`s
 /// with HAP Bridge accessories (`AID = 1` + `AID = 2..=149`).
 #[derive(Clone)]
@@ -3051,7 +3091,14 @@ impl BridgeMapper {
         // service, so a colour bulb must not get several `Lightbulb` services.
         let mut grouped: Vec<(String, Vec<&CharacteristicRule>)> = Vec::new();
         for rule in rules {
-            let service_type = norm_hap_type(&rule.service_type);
+            let service_type = if rule.service_type == hap_uuid::SWITCH
+                && rule.name == "switch"
+                && switch_controls_light(rec, &label.name)
+            {
+                hap_uuid::LIGHTBULB.to_owned()
+            } else {
+                norm_hap_type(&rule.service_type)
+            };
             let index = match grouped.iter().position(|(t, _)| *t == service_type) {
                 Some(existing) => existing,
                 None => {
@@ -3104,7 +3151,7 @@ impl BridgeMapper {
                 let current_val = self
                     .cached_values
                     .get(&rec.thing_id)
-                    .and_then(|values| values.get(&(service_type.clone(), char_type.clone())))
+                    .and_then(|values| values.get(&cache_key(&service_type, &char_type, &ch.state_schema)))
                     .cloned()
                     .or_else(|| dynamic_characteristic_value(&char_type, &service_char_iids))
                     .unwrap_or_else(|| ch.default_value.clone());
@@ -3498,7 +3545,7 @@ impl BridgeMapper {
                     let changed = event_only || ch.value.as_ref() != Some(&new_val);
                     ch.value = Some(new_val.clone());
                     Arc::make_mut(self.cached_values.entry(thing_id).or_default()).insert(
-                        (service_type.clone(), norm_hap_type(&ch.hap_type)),
+                        cache_key(&service_type, &ch.hap_type, &binding.state_schema),
                         new_val.clone(),
                     );
                     if changed {
@@ -4363,6 +4410,57 @@ mod tests {
         check(|ch| ch.min_value = Some(150.0));
         check(|ch| ch.max_value = Some(450.0));
         check(|ch| ch.min_step = Some(2.0));
+    }
+
+    #[test]
+    fn switch_only_fixtures_expose_lightbulb_on() {
+        for (path, name, expected) in [
+            ("/devices/one", "Kitchen Sink Light", hap_uuid::LIGHTBULB),
+            ("/devices/two", "Garage Overheads", hap_uuid::LIGHTBULB),
+            ("/devices/three", "Landscape Lighting", hap_uuid::LIGHTBULB),
+            ("/devices/under_cabinet/switch", "Kitchen", hap_uuid::LIGHTBULB),
+            ("/devices/desk", "Desk Outlet", hap_uuid::SWITCH),
+            ("/devices/counter", "Coffee Maker", hap_uuid::SWITCH),
+            ("/devices/ceiling", "Ceiling Fan Switch", hap_uuid::SWITCH),
+            ("/devices/smart", "Smart Plug", hap_uuid::SWITCH),
+            ("/lighting/desk", "Desk Outlet", hap_uuid::SWITCH),
+            ("/devices/switch_only", "Porch Light", hap_uuid::SWITCH),
+            ("/devices/relay", "Daylight", hap_uuid::SWITCH),
+        ] {
+            let tree = PathTree::new();
+            let id = tree.register(
+                Path::new(path).unwrap(),
+                vec![schema("switch@1"), schema("name@1")],
+                vec![schema("switch.request@1")],
+            ).unwrap();
+            let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+            mapper.apply_label_fact(id, &schema("name@1"), &json!({ "name": name }));
+            mapper.sync_things(&tree.list());
+            let services = accessory_services(&mapper, mapper.aid_for_thing(id).unwrap());
+            assert_eq!(service_types(&services), [hap_uuid::ACCESSORY_INFORMATION, expected], "{name}");
+            assert_eq!(characteristic_types(&services[1]), [hap_uuid::ON]);
+            assert_eq!(write_payload(&mapper, id, hap_uuid::ON, json!(true)), json!({"on": true}));
+        }
+    }
+
+    #[test]
+    fn naming_a_switch_as_a_light_keeps_its_identity_and_on_value() {
+        let tree = PathTree::new();
+        let id = tree.register(
+            Path::new("/devices/relay").unwrap(),
+            vec![schema("switch@1")],
+            vec![schema("switch.request@1")],
+        ).unwrap();
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.sync_things(&tree.list());
+        let (aid, iid) = mapper.find_characteristic(id, hap_uuid::ON).unwrap();
+        mapper.apply_wrath_event(id, &schema("switch@1"), &json!({"on": true}));
+        let layout = json!({"device_names": {"/devices/relay": "Hall Lamp"}});
+        mapper.apply_label_fact(id, &schema("home.layout@1"), &layout);
+        assert!(mapper.sync_things(&tree.list()));
+        assert_eq!(service_types(&accessory_services(&mapper, aid))[1], hap_uuid::LIGHTBULB);
+        assert_eq!(mapper.read_characteristic(aid, iid).unwrap(), json!(true));
+        assert!(!mapper.sync_things(&tree.list()));
     }
 
     #[test]
