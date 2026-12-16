@@ -130,10 +130,9 @@ impl Driver {
         let mut home = SimWorld::new(seed, fixture);
         let mut server = McpServer::new("http://simulation.invalid", "isolated");
         let mut requests = server.client.isolate();
-        let identity = drive(&mut home, &mut requests, server.verify_agent())
+        drive(&mut home, &mut requests, server.authenticate(false))
             .await
             .unwrap();
-        server.authenticated.set(identity.clone()).unwrap();
         server.index.reseed();
         let (ticket, directory) =
             drive(&mut home, &mut requests, server.index.fetch(&server.client)).await;
@@ -142,11 +141,8 @@ impl Driver {
             .publish(&ticket, directory.unwrap(), &mut Pending::default())
             .unwrap();
         let (out_tx, out) = mpsc::channel(2049);
-        let events = Arc::new(SessionEvents {
-            out_tx,
-            pump: tokio::sync::OnceCell::new(),
-        });
-        let hub = server.start_pump(Some(&events), identity).await.clone();
+        let events = Arc::new(SessionEvents::new(out_tx));
+        let hub = server.activate(Some(&events), false, false).unwrap();
         Self {
             home,
             server: Arc::new(server),

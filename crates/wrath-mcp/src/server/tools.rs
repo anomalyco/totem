@@ -123,11 +123,11 @@ impl McpServer {
     }
 
     fn tool_enabled(&self, name: &str) -> bool {
-        self.raw_bus || !matches!(name, "hub_status" | "list_rooms" | "list_approvals" | "list_technical_paths" | "list_message_types" | "show_my_access" | "send_device_request")
+        self.access == ToolAccess::RawBus || !matches!(name, "hub_status" | "list_rooms" | "list_approvals" | "list_technical_paths" | "list_message_types" | "show_my_access" | "send_device_request")
     }
 
     pub(super) fn resource_enabled(&self, uri: &ResourceUri) -> bool {
-        self.raw_bus || !matches!(uri, ResourceUri::Paths | ResourceUri::Schemas | ResourceUri::Grants)
+        self.access == ToolAccess::RawBus || !matches!(uri, ResourceUri::Paths | ResourceUri::Schemas | ResourceUri::Grants)
     }
 
     pub(super) async fn handle_tools_call(&self, id: Value, params: Option<Value>) -> JsonRpcResponse {

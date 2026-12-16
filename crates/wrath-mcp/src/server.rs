@@ -21,7 +21,7 @@
 //! - Concurrent JSON-RPC handling with bounded stdin line length and safe invalid-UTF-8 handling.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::watch;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -199,56 +199,84 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 /// Model Context Protocol server connecting as an authenticated `Agent` principal
 /// to `wrath-server` via `wrath-protocol`.
 pub struct McpServer {
-    raw_bus: bool,
+    access: ToolAccess,
     privileged_dev: bool,
-    authenticated: tokio::sync::OnceCell<Arc<wrath_protocol::GrantsResponse>>,
+    auth: watch::Sender<Arc<McpAuth>>,
     client: WrathClient,
     index: McpIndex,
-    raw_pump: tokio::sync::OnceCell<Arc<EventHub>>,
     claimed_asks: Arc<Mutex<ClaimedAsks>>,
     /// The requests in flight that a client may cancel, by their id.
     cancels: Cancels,
     /// Heartbeat interval in milliseconds advertised in `notifications/events/active`.
     heartbeat_ms: u64,
-    /// True once this session negotiated the modern 2026-07-28 protocol revision.
-    modern_session: AtomicBool,
 }
 
-/// Keep the output channel scoped to one stdio session. The stream and
-/// directory only start once the hub has verified the agent.
-struct SessionEvents {
-    out_tx: mpsc::Sender<String>,
-    pump: tokio::sync::OnceCell<Arc<EventHub>>,
-}
+#[derive(PartialEq, Eq)]
+enum ToolAccess { Standard, RawBus }
 
-/// Keep the established stream on the normal path. Only a session that
-/// started offline needs to wait for its first authenticated request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProtocolMode { Legacy, Modern }
+
 #[derive(Clone)]
-enum EventSource {
-    Pending(Arc<SessionEvents>),
-    Verified(Arc<EventHub>),
+enum McpAuth {
+    Unverified,
+    Verified {
+        grants: Arc<wrath_protocol::GrantsResponse>,
+        protocol: ProtocolMode,
+        raw: SessionConnection,
+    },
+    Revoked,
 }
 
-impl From<&Arc<SessionEvents>> for EventSource {
-    fn from(events: &Arc<SessionEvents>) -> Self {
-        match events.pump.get() {
-            Some(hub) => Self::Verified(hub.clone()),
-            None => Self::Pending(events.clone()),
+impl McpAuth {
+    fn grants(&self) -> Option<&wrath_protocol::GrantsResponse> {
+        match self {
+            Self::Verified { grants, .. } => Some(grants),
+            _ => None,
+        }
+    }
+
+    fn stop_raw(&self) {
+        if let Self::Verified { raw: SessionConnection::Active { hub }, .. } = self {
+            hub.stop();
         }
     }
 }
 
-impl From<&Arc<EventHub>> for EventSource {
-    fn from(hub: &Arc<EventHub>) -> Self {
-        Self::Verified(hub.clone())
+#[derive(Clone)]
+enum SessionConnection {
+    Pending,
+    Active { hub: Arc<EventHub> },
+}
+
+impl SessionConnection {
+    fn activate(&mut self, start: impl FnOnce() -> Arc<EventHub>) -> Arc<EventHub> {
+        match self {
+            Self::Active { hub } => hub.clone(),
+            Self::Pending => {
+                let hub = start();
+                *self = Self::Active { hub: hub.clone() };
+                hub
+            }
+        }
     }
 }
 
-impl EventSource {
-    fn active(&self) -> Option<&Arc<EventHub>> {
-        match self {
-            Self::Pending(events) => events.pump.get(),
-            Self::Verified(hub) => Some(hub),
+/// The output and its pump live only as long as this stdio session.
+struct SessionEvents {
+    out_tx: mpsc::Sender<String>,
+    connection: watch::Sender<Arc<SessionConnection>>,
+}
+
+impl SessionEvents {
+    fn new(out_tx: mpsc::Sender<String>) -> Self {
+        Self { out_tx, connection: watch::Sender::new(Arc::new(SessionConnection::Pending)) }
+    }
+
+    fn active(&self) -> Option<Arc<EventHub>> {
+        match self.connection.borrow().as_ref() {
+            SessionConnection::Pending => None,
+            SessionConnection::Active { hub } => Some(hub.clone()),
         }
     }
 }
@@ -354,7 +382,7 @@ fn echo(text: &str) -> String {
 
 impl Drop for SessionEvents {
     fn drop(&mut self) {
-        if let Some(hub) = self.pump.get() {
+        if let Some(hub) = self.active() {
             hub.stop();
         }
     }
@@ -362,7 +390,7 @@ impl Drop for SessionEvents {
 
 impl Drop for McpServer {
     fn drop(&mut self) {
-        if let Some(hub) = self.raw_pump.get() { hub.stop(); }
+        self.auth.borrow().stop_raw();
     }
 }
 
@@ -395,15 +423,13 @@ impl McpServer {
         }
         Ok(Self {
             client: WrathClient::agent_session(&base_url, token, privileged_dev, raw_bus)?,
-            raw_bus,
+            access: if raw_bus { ToolAccess::RawBus } else { ToolAccess::Standard },
             privileged_dev,
-            authenticated: tokio::sync::OnceCell::new(),
+            auth: watch::Sender::new(Arc::new(McpAuth::Unverified)),
             index: McpIndex::default(),
-            raw_pump: tokio::sync::OnceCell::new(),
             claimed_asks: Arc::new(Mutex::new(ClaimedAsks::default())),
             cancels: Cancels::default(),
             heartbeat_ms: DEFAULT_HEARTBEAT_MS,
-            modern_session: AtomicBool::new(false),
         })
     }
 
@@ -429,7 +455,6 @@ impl McpServer {
         if access.role != Some(agent) || access.kind != Some(agent.principal_kind())
             || access.subscriber_class != Some(agent.subscriber_class())
             || access.critical_rule != Some(agent.critical_rule()) || access.principal.is_root()
-            || self.authenticated.get().is_some_and(|old| old.principal != access.principal || old.grant_epoch != access.grant_epoch)
         {
             return Err(AuthRefused::AgentRequired);
         }
@@ -452,10 +477,9 @@ impl McpServer {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        // A definite refusal is fatal. A failed connection leaves the cell
-        // empty, so the next hub-backed call can verify without a restart.
-        match self.authenticated.get_or_try_init(|| self.verify_agent()).await {
-            Ok(_) | Err(AuthRefused::HubUnavailable(_)) => {}
+        // Static discovery is available offline. A hub-backed call retries verification.
+        match self.authenticate(false).await {
+            Ok(()) | Err(AuthRefused::HubUnavailable(_)) => {}
             Err(err) => return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, err)),
         }
         let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
@@ -474,13 +498,8 @@ impl McpServer {
             Ok::<(), std::io::Error>(())
         });
 
-        let events = Arc::new(SessionEvents {
-            out_tx: out_tx.clone(),
-            pump: tokio::sync::OnceCell::new(),
-        });
-        if let Some(identity) = self.authenticated.get() {
-            self.start_pump(Some(&events), identity.clone()).await;
-        }
+        let events = Arc::new(SessionEvents::new(out_tx.clone()));
+        self.activate(Some(&events), false, false);
         let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
         let mut tasks = JoinSet::new();
 
@@ -559,7 +578,7 @@ impl McpServer {
 
         // Stop the shared SSE pump and wait for all in-flight JSON-RPC requests before closing stdout.
         while tasks.join_next().await.is_some() {}
-        if let Some(hub) = events.pump.get() {
+        if let Some(hub) = events.active() {
             hub.shutdown().await;
         }
         drop(events);
@@ -570,8 +589,7 @@ impl McpServer {
 
     /// Reads one line's message: a request, a notification or a batch of them. Requests are
     /// tracked so a client can cancel them, and a cancellation is acted on at once.
-    async fn prepare(&self, message: Value, events: Option<impl Into<EventSource>>) -> Prepared {
-        let events = events.map(Into::into);
+    async fn prepare(&self, message: Value, events: Option<&Arc<SessionEvents>>) -> Prepared {
         let one = async |message: Value| {
             let incoming = Incoming::read(message);
             let cancel = match &incoming {
@@ -581,7 +599,7 @@ impl McpServer {
                 Incoming::Call { id: None, method, params } if method == "notifications/cancelled" => {
                     if let Some(id) = params.as_ref().and_then(|p| p.get("requestId")) {
                         self.cancels.cancel(id);
-                        if let Some(hub) = events.as_ref().and_then(EventSource::active) {
+                        if let Some(hub) = events.and_then(|session| session.active()) {
                             hub.cancel_stream(id).await;
                         }
                     }
@@ -612,9 +630,8 @@ impl McpServer {
     async fn answer(
         self: Arc<Self>,
         prepared: Prepared,
-        events: Option<impl Into<EventSource>>,
+        events: Option<&Arc<SessionEvents>>,
     ) -> Option<Value> {
-        let events = events.map(Into::into);
         let encode = |response: JsonRpcResponse| serde_json::to_value(response).ok();
         match prepared {
             Prepared::EmptyBatch => encode(JsonRpcResponse::err(
@@ -624,7 +641,7 @@ impl McpServer {
                 None,
             )),
             Prepared::One(incoming, cancel) => self
-                .handle_incoming(incoming, cancel, events.as_ref())
+                .handle_incoming(incoming, cancel, events.map(Arc::as_ref))
                 .await
                 .and_then(encode),
             Prepared::Batch(members) => {
@@ -633,12 +650,12 @@ impl McpServer {
                 for (index, (incoming, cancel)) in members.into_iter().enumerate() {
                     let server = Arc::clone(&self);
                     let limit = Arc::clone(&limit);
-                    let hub = events.clone();
+                    let hub = events.cloned();
                     set.spawn(async move {
                         let _permit = limit.acquire_owned().await.ok();
                         (
                             index,
-                            server.handle_incoming(incoming, cancel, hub.as_ref()).await,
+                            server.handle_incoming(incoming, cancel, hub.as_deref()).await,
                         )
                     });
                 }
@@ -663,7 +680,7 @@ impl McpServer {
         let Ok(message) = serde_json::from_str::<Value>(raw) else {
             return Some(JsonRpcResponse::err(Value::Null, ERR_PARSE, "The message is not valid JSON.", None));
         };
-        match self.prepare(message, None::<EventSource>).await {
+        match self.prepare(message, None).await {
             Prepared::One(incoming, cancel) => self.handle_incoming(incoming, cancel, None).await,
             Prepared::EmptyBatch | Prepared::Batch(_) => Some(JsonRpcResponse::err(
                 Value::Null,
@@ -679,7 +696,7 @@ impl McpServer {
         &self,
         incoming: Incoming,
         cancel: Option<oneshot::Receiver<()>>,
-        events: Option<&EventSource>,
+        events: Option<&SessionEvents>,
     ) -> Option<JsonRpcResponse> {
         let (id, method, params) = match incoming {
             Incoming::Answer => return None,
@@ -700,7 +717,7 @@ impl McpServer {
                     // A cancelled request is never answered (the change it asked for may still
                     // happen on the hub).
                     Ok(()) = cancelled => {
-                        if let Some(hub) = events.and_then(EventSource::active) {
+                        if let Some(hub) = events.and_then(SessionEvents::active) {
                             hub.cancel_stream(&id).await;
                         }
                         None
@@ -717,16 +734,73 @@ impl McpServer {
         }
     }
 
-    async fn start_pump<'a>(
-        &'a self,
-        events: Option<&'a Arc<SessionEvents>>,
-        identity: Arc<wrath_protocol::GrantsResponse>,
-    ) -> &'a Arc<EventHub> {
-        let pump = events.map_or(&self.raw_pump, |e| &e.pump);
-        pump.get_or_init(|| async {
-            let output = events.map_or_else(|| mpsc::channel(1).0, |e| e.out_tx.clone());
-            EventHub::new(self.client.clone(), output, self.heartbeat_ms, self.index.clone(), identity)
-        }).await
+    async fn authenticate(&self, refresh: bool) -> Result<(), AuthRefused> {
+        match self.auth.borrow().as_ref() {
+            McpAuth::Verified { .. } if !refresh => return Ok(()),
+            McpAuth::Revoked => return Err(AuthRefused::AgentRequired),
+            _ => {}
+        }
+        // Check the identity against the current snapshot at publication time:
+        // concurrent probes may finish out of order.
+        let result = self.verify_agent().await;
+        let mut outcome = Ok(());
+        self.auth.send_modify(|current| {
+            let grants = match result {
+                Ok(grants) => grants,
+                Err(err) => {
+                    if current.grants().is_some() && !matches!(err, AuthRefused::HubUnavailable(_)) {
+                        current.stop_raw();
+                        *current = Arc::new(McpAuth::Revoked);
+                    }
+                    outcome = Err(err);
+                    return;
+                }
+            };
+            match current.as_ref() {
+                McpAuth::Unverified => {
+                    *current = Arc::new(McpAuth::Verified {
+                        grants,
+                        protocol: ProtocolMode::Legacy,
+                        raw: SessionConnection::Pending,
+                    });
+                }
+                McpAuth::Verified { grants: old, .. }
+                    if old.principal == grants.principal && old.grant_epoch == grants.grant_epoch => {}
+                _ => {
+                    current.stop_raw();
+                    *current = Arc::new(McpAuth::Revoked);
+                    outcome = Err(AuthRefused::AgentRequired);
+                }
+            }
+        });
+        outcome
+    }
+
+    fn modern(&self) -> bool {
+        matches!(self.auth.borrow().as_ref(), McpAuth::Verified { protocol: ProtocolMode::Modern, .. })
+    }
+
+    /// Only the verified branch can negotiate a persistent mode or start a pump.
+    fn activate(&self, events: Option<&SessionEvents>, modern: bool, start_raw: bool) -> Option<Arc<EventHub>> {
+        let mut active = None;
+        self.auth.send_modify(|current| {
+            let McpAuth::Verified { grants, protocol, raw } = Arc::make_mut(current) else { return };
+            if modern {
+                *protocol = ProtocolMode::Modern;
+            }
+            let start = || {
+                let output = events.map_or_else(|| mpsc::channel(1).0, |e| e.out_tx.clone());
+                EventHub::new(self.client.clone(), output, self.heartbeat_ms, self.index.clone(), grants.clone())
+            };
+            if let Some(session) = events {
+                session.connection.send_modify(|connection| {
+                    active = Some(Arc::make_mut(connection).activate(start));
+                });
+            } else if start_raw {
+                raw.activate(start);
+            }
+        });
+        active
     }
 
     async fn dispatch(
@@ -734,49 +808,39 @@ impl McpServer {
         id: Value,
         method: &str,
         params: Option<Value>,
-        events: Option<&EventSource>,
+        events: Option<&SessionEvents>,
     ) -> DispatchOutcome {
         let static_method = matches!(method,
             "initialize" | "server/discover" | "ping" | "tools/list" |
             "resources/list" | "resources/templates/list" | "events/list"
         );
         if self.index.revoked() {
+            self.auth.send_replace(Arc::new(McpAuth::Revoked)).stop_raw();
             return DispatchOutcome::Reply(JsonRpcResponse::err(id, -32001, "This assistant's access has ended.", None));
         }
-        let modern_request = method == "server/discover" || params_has_modern_envelope(&params);
-        if modern_request {
-            self.modern_session.store(true, Ordering::Relaxed);
-        }
+        let modern_request = method == "server/discover" || params_has_modern_envelope(&params)
+            || (method == "initialize" && params.as_ref().and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str) == Some(MODERN_PROTOCOL_VERSION));
 
-        // Stdio already probed at startup. Static discovery needs no further
-        // round trip, including when that probe could not reach the hub.
+        // Stdio already probed at startup. Static discovery may answer offline,
+        // but its protocol choice then applies only to this response.
         let event_hub = if events.is_some() && static_method {
-            None
+            self.activate(events, modern_request, false)
         } else {
             let auth = if self.privileged_dev && events.is_none() {
                 Err(AuthRefused::PrivilegedTokenRejected)
-            } else if matches!(method, "initialize" | "server/discover") && self.authenticated.initialized() {
-                self.verify_agent().await
             } else {
-                self.authenticated.get_or_try_init(|| self.verify_agent()).await.cloned()
+                self.authenticate(matches!(method, "initialize" | "server/discover")).await
             };
             match auth {
-                Ok(identity) => match events {
-                    Some(EventSource::Pending(session)) => Some(self.start_pump(Some(session), identity).await),
-                    Some(EventSource::Verified(hub)) => Some(hub),
-                    None => {
-                        if matches!(method, "initialize" | "server/discover" | "tools/call" | "resources/read") {
-                            self.start_pump(None, identity).await;
-                        }
-                        None
-                    }
-                },
+                Ok(()) => self.activate(events, modern_request,
+                    matches!(method, "initialize" | "server/discover" | "tools/call" | "resources/read")),
                 Err(AuthRefused::HubUnavailable(_)) if static_method => None,
                 Err(AuthRefused::HubUnavailable(cause)) => {
                     let url = self.client.base_url();
                     let reply = if method == "tools/call" {
                         let reply = JsonRpcResponse::ok(id, unreachable_tool(cause, url));
-                        if self.modern_session.load(Ordering::Relaxed) {
+                        if modern_request || self.modern() {
                             stamp_modern_response(method, reply)
                         } else {
                             reply
@@ -817,13 +881,13 @@ impl McpServer {
                 Err(message) => JsonRpcResponse::err(id,ERR_INVALID_PARAMS,message,None),
             },
             "resources/read" => self.handle_resources_read(id, params).await,
-            "resources/subscribe" => self.handle_resources_subscribe(id, params, event_hub).await,
-            "resources/unsubscribe" => self.handle_resources_unsubscribe(id, params, event_hub).await,
+            "resources/subscribe" => self.handle_resources_subscribe(id, params, event_hub.as_ref()).await,
+            "resources/unsubscribe" => self.handle_resources_unsubscribe(id, params, event_hub.as_ref()).await,
             "events/list" => match one_page(&params) {
                 Ok(()) => JsonRpcResponse::ok(id, event_types_list()),
                 Err(message) => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None),
             },
-            "events/stream" => return self.handle_events_stream(id, params, event_hub).await,
+            "events/stream" => return self.handle_events_stream(id, params, event_hub.as_ref()).await,
             other => JsonRpcResponse::err(
                 id,
                 ERR_METHOD_NOT_FOUND,
@@ -832,7 +896,7 @@ impl McpServer {
             ),
         };
 
-        let is_modern = modern_request || self.modern_session.load(Ordering::Relaxed);
+        let is_modern = modern_request || self.modern();
         let response = if is_modern {
             stamp_modern_response(method, response)
         } else {
@@ -872,10 +936,6 @@ impl McpServer {
         let protocol_version = requested_version
             .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
             .unwrap_or(LATEST_PROTOCOL_VERSION);
-
-        if protocol_version == MODERN_PROTOCOL_VERSION {
-            self.modern_session.store(true, Ordering::Relaxed);
-        }
 
         JsonRpcResponse::ok(
             id,

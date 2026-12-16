@@ -310,3 +310,19 @@ fn routines_are_listed_by_their_stored_name_or_the_name_their_id_carries() {
     assert_eq!(display_name(&json!({"id": "flow-garage-motion"})), "Garage motion");
     assert_eq!(display_name(&json!({"id": "flow-porch-light-at-10-30-pm"})), "Porch light at 10:30 PM");
 }
+
+#[tokio::test]
+async fn offline_discovery_cannot_negotiate_or_activate_a_session() {
+    let server = McpServer::new("http://127.0.0.1:0", "test");
+    let reply = server.handle_raw_message(r#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#).await;
+    assert!(reply.is_some());
+    assert!(!server.modern());
+    let session = SessionEvents::new(mpsc::channel(1).0);
+    assert!(server.activate(Some(&session), true, true).is_none());
+    assert!(session.active().is_none());
+    assert!(matches!(server.auth.borrow().as_ref(), McpAuth::Unverified));
+    server.auth.send_replace(Arc::new(McpAuth::Revoked));
+    assert_eq!(server.authenticate(false).await, Err(AuthRefused::AgentRequired));
+    assert!(server.activate(Some(&session), true, true).is_none());
+    assert!(!server.modern());
+}
