@@ -355,6 +355,16 @@ async fn lan_hvac_converts_venstar_setpoints_and_preserves_schedule() {
         .await
         .unwrap();
     assert_eq!(answer.payload["heat_setpoint_celsius"], 21.94);
+    for request in [
+        json!({"heat_celsius":22}),
+        json!({"heat_setpoint_celsius":22,"cool_celsius":25}),
+    ] {
+        let reply = hub
+            .request(path, hub::schema("thermostat@1"), request)
+            .await
+            .unwrap();
+        assert_eq!(reply.payload["heat_setpoint_celsius"], 21.94);
+    }
     hub.shutdown();
 }
 
@@ -579,7 +589,15 @@ async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() 
     let key = "0123456789abcdef";
     let server = tokio::spawn(async move {
         let aes = aes::Aes128::new_from_slice(key.as_bytes()).unwrap();
-        for (cmd, on) in [(10u32, false), (7, true), (10, true)] {
+        for (cmd, on, rgb) in [
+            (10u32, false, "ffffff"),
+            (7, true, "ffffff"),
+            (10, true, "ffffff"),
+            (7, true, "002aff"),
+            (10, true, "002aff"),
+            (7, true, "eb0010"),
+            (10, true, "eb0010"),
+        ] {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut header = [0; 16];
             stream.read_exact(&mut header).await.unwrap();
@@ -602,9 +620,14 @@ async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() 
             let request: Value = serde_json::from_slice(&clear).unwrap();
             assert_eq!(request["devId"], "test");
             if cmd == 7 {
-                assert_eq!(request["dps"], json!({"5":true}));
+                let expected = if rgb == "ffffff" {
+                    json!({"5":true})
+                } else {
+                    json!({"7":rgb})
+                };
+                assert_eq!(request["dps"], expected);
             }
-            let payload = json!({"data":{"dps":{"5":on}}}).to_string();
+            let payload = json!({"data":{"dps":{"5":on,"6":101,"7":rgb}}}).to_string();
             let encrypted = aes
                 .clone()
                 .encrypt_padded_vec_mut::<Pkcs7>(payload.as_bytes());
@@ -617,7 +640,7 @@ async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() 
     });
     let source = script_source("tuya").replace("port: 6668", &format!("port: {port}"));
     let hub = mount_script(&source, vault_broker("tuya",&[("local_key",key)]),
-        json!({"devices":[{"name":"Plug","host":"127.0.0.1","device_id":"test","dp_map":r#"{"bindings":[{"dp":5,"surface":"switch"}]}"#}]})).await;
+        json!({"devices":[{"name":"Plug","host":"127.0.0.1","device_id":"test","dp_map":r#"{"bindings":[{"dp":6,"surface":"brightness"},{"dp":5,"surface":"switch"},{"dp":7,"surface":"color"}]}"#}]})).await;
     let path = "/tuya/plug-channel0";
     assert_eq!(first_fact(&hub, path, "switch@1").await["on"], false);
     let answer = hub
@@ -625,6 +648,16 @@ async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() 
         .await
         .unwrap();
     assert_eq!(answer.payload["on"], true);
+    for (payload, red) in [
+        (json!({"r":0,"g":42,"b":255}), 0),
+        (json!({"hex":"#EB0010"}), 235),
+    ] {
+        let answer = hub
+            .request(path, hub::schema("color@1"), payload)
+            .await
+            .unwrap();
+        assert_eq!(answer.payload["r"], red, "{answer:?}");
+    }
     server.await.unwrap();
     hub.shutdown();
 }

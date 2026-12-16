@@ -56,6 +56,7 @@ use crate::push::PushFrame;
 use crate::traits::{is_retained_trait, standard_trait, StandardProfile};
 use crate::transport::{Reply, Transport, TransportError, Wire};
 use wrath_adapter_sdk::health::{HealthReport, HealthStatus, HealthTracker};
+use wrath_adapter_sdk::schemas::{parse_color_str, traits::thermostat_fields as thermostat};
 
 /// The stable codes a refused request carries.
 pub mod codes {
@@ -1841,6 +1842,16 @@ fn has_internal_jargon(text: &str) -> bool {
             .any(|word| WORDS.contains(&word))
 }
 
+fn canonicalise_thermostat(object: &mut serde_json::Map<String, Value>) {
+    for field in thermostat::FIELDS.iter().filter(|f| f.writable) {
+        for &alias in field.aliases {
+            if let Some(value) = object.remove(alias) {
+                object.entry(field.canonical).or_insert(value);
+            }
+        }
+    }
+}
+
 /// A request as the codec sees it: kelvin from mireds and clamped to `[ranges] kelvin`, levels
 /// and positions clamped to 0..1. The engine and `tests/replies.toml` both use it.
 pub fn normalise_command(derived: &Derived, trait_name: &str, payload: &Value) -> Command {
@@ -1862,10 +1873,37 @@ pub fn normalise_command(derived: &Derived, trait_name: &str, payload: &Value) -
                     object.remove("mireds");
                 }
             }
-            "brightness" | "cover" | "blind" => {
-                for key in ["level", "position", "tilt"] {
-                    if let Some(v) = object.get(key).and_then(Value::as_f64) {
-                        object.insert(key.to_string(), json!(v.clamp(0.0, 1.0)));
+            "color" => {
+                // Keep the actual channels, including intensity, for RGB read-back.
+                if let Some(rgb) = object
+                    .get("hex")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| parse_color_str(raw).ok())
+                {
+                    object.remove("hex");
+                    object.insert("r".into(), rgb.r.into());
+                    object.insert("g".into(), rgb.g.into());
+                    object.insert("b".into(), rgb.b.into());
+                }
+            }
+            "thermostat" => canonicalise_thermostat(object),
+            "brightness" | "cover" | "blind" | "fan" => {
+                if let Some(spec) = standard_trait(trait_name) {
+                    for field in spec.fields.iter().filter(|f| f.writable) {
+                        let Some(bounds) = field.bounds() else {
+                            continue;
+                        };
+                        let Some(value) = object.get_mut(field.canonical) else {
+                            continue;
+                        };
+                        if let Some(n) = value.as_f64() {
+                            let mut level = bounds.clamp(n);
+                            // WiZ reserves zero for off and dims in whole percentages.
+                            if derived.id == "wiz" && field.canonical == "level" && level > 0.0 {
+                                level = (level * 100.0).round().max(10.0) / 100.0;
+                            }
+                            *value = json!(level);
+                        }
                     }
                 }
             }
@@ -1884,7 +1922,8 @@ fn tolerance(key: &str) -> f64 {
         "kelvin" => 50.0,
         "mireds" => 5.0,
         "hue" => 2.0,
-        "target_celsius" | "heat_celsius" | "cool_celsius" => 0.11,
+        // A thermostat may round to the nearest half degree.
+        thermostat::TARGET_C | thermostat::HEAT_SETPOINT_C | thermostat::COOL_SETPOINT_C => 0.25,
         "celsius" | "target" => 2.0,
         _ => 0.02,
     }
@@ -1957,12 +1996,20 @@ pub fn progress(
                 Progress::NotMoving
             }
         }
-        "thermostat"
-            if ["mode", "target_celsius", "heat_celsius", "cool_celsius"]
+        "thermostat" => {
+            let mut state = reported.clone();
+            if let Some(fields) = state.as_object_mut() {
+                canonicalise_thermostat(fields);
+            }
+            let missing = thermostat::FIELDS
                 .iter()
-                .any(|key| requested.get(key).is_some() && reported.get(key).is_none()) =>
-        {
-            Progress::NotMoving
+                .filter(|f| f.writable)
+                .any(|f| requested.get(f.canonical).is_some() && state.get(f.canonical).is_none());
+            if !missing && matches_request(requested, &state) {
+                Progress::AtTarget
+            } else {
+                Progress::NotMoving
+            }
         }
         "cover" | "blind" => {
             let target = number(requested, "position").or_else(|| {

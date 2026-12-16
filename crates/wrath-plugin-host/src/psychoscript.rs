@@ -893,10 +893,21 @@ impl CodecRunner for PsychoScriptCodec {
         }
         let mut args = Map::new();
         args.insert("dev".to_string(), Self::device(dev));
-        args.insert(
-            "cmd".to_string(),
-            json!({ "trait": cmd.trait_name, "payload": cmd.payload, "current": cmd.current }),
-        );
+        let mut command =
+            json!({ "trait": cmd.trait_name, "payload": cmd.payload, "current": cmd.current });
+        // Legacy manifest codecs can still read the original heat/cool keys.
+        if cmd.trait_name == "thermostat" {
+            use wrath_adapter_sdk::schemas::traits::thermostat_fields::{RangeKeys, COOL, HEAT};
+            let (heat, cool) = RangeKeys::reported(&command["current"])
+                .unwrap_or_default()
+                .keys();
+            for (field, key) in [(HEAT, heat), (COOL, cool)] {
+                if let Some(value) = cmd.payload.get(field.canonical) {
+                    command["payload"][key] = value.clone();
+                }
+            }
+        }
+        args.insert("cmd".to_string(), command);
         let value = self.call("encodeCommand", args, ctx)?;
         self.request(value)?.ok_or(CodecError::Unsupported)
     }

@@ -621,6 +621,55 @@ async fn a_lock_that_does_not_move_is_not_confirmed() {
     );
 }
 
+#[test]
+fn writable_levels_use_the_bounds_for_each_trait() {
+    use wrath_plugin_host::engine::normalise_command;
+    let derived = derive_local("shelly", &[]);
+    let command = |name, value| normalise_command(&derived, name, &value).payload;
+    assert_eq!(command("fan", json!({"speed":101})), json!({"speed":100.0}));
+    assert_eq!(
+        command(
+            "blind",
+            json!({"target_position":2, "target_tilt":-1, "vertical_tilt":3,"target_vertical_tilt":-2})
+        ),
+        json!({"target_position":1.0, "target_tilt":0.0,"vertical_tilt":1.0,"target_vertical_tilt":0.0})
+    );
+}
+
+#[test]
+fn thermostat_dispatch_and_confirmation_share_the_same_setpoints() {
+    use wrath_plugin_host::engine::{normalise_command, progress, Progress};
+    let derived = derive_local("wiz", &[]);
+    let command = normalise_command(
+        &derived,
+        "thermostat",
+        &json!({
+            "mode":"auto", "heat_celsius":20.24, "cool_celsius":26, "cool_setpoint_celsius":24.06
+        }),
+    );
+    assert_eq!(
+        command.payload,
+        json!({"mode":"auto","heat_setpoint_celsius":20.24,"cool_setpoint_celsius":24.06})
+    );
+    let check = |reported| progress("thermostat", &command.payload, &reported, None);
+    assert_eq!(
+        check(json!({"mode":"auto","heat_setpoint_celsius":20,"cool_setpoint_celsius":24})),
+        Progress::AtTarget
+    );
+    assert_eq!(
+        check(json!({"mode":"auto","heat_celsius":20,"cool_celsius":24})),
+        Progress::AtTarget
+    );
+    assert_eq!(
+        check(json!({"mode":"auto","heat_setpoint_celsius":20})),
+        Progress::NotMoving
+    );
+    assert_eq!(
+        check(json!({"mode":"auto","heat_setpoint_celsius":19,"cool_setpoint_celsius":24})),
+        Progress::NotMoving
+    );
+}
+
 #[tokio::test]
 async fn confirm_answers_with_the_devices_own_read_back() {
     let (lab, script) = wiz_lab();

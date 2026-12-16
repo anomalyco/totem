@@ -167,28 +167,38 @@ function convert(b, value, writing) {
   }
   if (b.field === "color") {
     if (writing) {
-      if (!Number.isFinite(value.hue) || !Number.isFinite(value.saturation) || value.hue < 0 || value.hue > 360
-          || value.saturation < 0 || value.saturation > 1) throw Error("Invalid color");
-      const { r, g, b } = wrath.hsToRgb(value);
-      return [r, g, b].map(n => n.toString(16).padStart(2, "0")).join("");
+      // The host resolves hex commands to exact RGB channels before dispatch.
+      let rgb = [value.r, value.g, value.b];
+      if (rgb.every(n => n === undefined)) {
+        if (!Number.isFinite(value.hue) || !Number.isFinite(value.saturation) || value.hue < 0 || value.hue > 360
+            || value.saturation < 0 || value.saturation > 1) throw Error("Invalid color");
+        const { r, g, b } = wrath.hsToRgb(value);
+        rgb = [r, g, b];
+      }
+      if (!rgb.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) throw Error("Invalid color");
+      return rgb.map(n => n.toString(16).padStart(2, "0")).join("");
     }
-    if (!/^[0-9a-fA-F]{6}$/.test(value)) throw Error("Invalid color");
-    return wrath.rgbToHs(...[0, 2, 4].map(i => parseInt(value.slice(i, i + 2), 16)));
+    if (typeof value !== "string" || !/^[0-9a-fA-F]{6}$/.test(value)) throw Error("Invalid color");
+    const [r, g, blue] = [0, 2, 4].map(i => parseInt(value.slice(i, i + 2), 16));
+    return { r, g, b: blue, ...wrath.rgbToHs(r, g, blue) };
   }
   if (!Number.isFinite(value)) throw Error("Expected a number");
   if (b.surface === "power") {
     const divisor = s.divisor ?? 1;
     if (!(divisor > 0)) throw Error("Bad scale");
-    return value / divisor;
+    const scaled = value / divisor;
+    if (!Number.isFinite(scaled) || (b.field !== "watts" && scaled < 0)) throw Error("Bad reading");
+    return scaled;
   }
   const kelvin = b.field === "kelvin";
   const min = kelvin ? s.min_kelvin ?? 1000 : 0;
   const max = kelvin ? s.max_kelvin ?? 20000 : b.field === "speed" ? 100 : 1;
   const low = kelvin ? s.dp_min ?? min : s.min ?? 0;
   const high = kelvin ? s.dp_max ?? max : s.max ?? 100;
-  if (!(high > low && max > min)) throw Error("Bad range");
+  if (![low, high, min, max].every(Number.isFinite) || !(high > low && max > min)
+      || (kelvin && (min < 1000 || max > 20000))) throw Error("Bad range");
   const f = writing ? (value - min) / (max - min) : (value - low) / (high - low);
-  if (f < 0 || f > 1) throw Error("Out of range");
+  if (!Number.isFinite(f) || f < 0 || f > 1) throw Error("Out of range");
   const fraction = b.invert ? 1 - f : f;
   if (writing) return Math.round(low + fraction * (high - low));
   return max === 1 ? fraction : Math.round(min + fraction * (max - min));
@@ -199,7 +209,13 @@ function decode(device, state) {
   const facts = {};
   for (const b of maps.get(device.id)) {
     if (state[b.dp] === undefined) continue;
-    const field = convert(b, state[b.dp], false);
+    let field;
+    try {
+      field = convert(b, state[b.dp], false);
+    } catch {
+      // One malformed data point must not hide the other bindings.
+      continue;
+    }
     if (!facts[b.surface]) facts[b.surface] = {};
     if (b.field === "color") facts.color = field;
     else facts[b.surface][b.field] = field;
