@@ -1260,28 +1260,63 @@ fn register_window_covering_extras(reg: &mut ProjectionRegistry) {
 
 /// Extra `Fan v2` (`B7`) characteristics.
 fn register_fan_extras(reg: &mut ProjectionRegistry) {
+    use hap_uuid::*;
     let state = schema("fan@1");
-    reg.register_rule(SchemaProjectionRule {
-        name: "fan_v2_extras".into(),
-        service_type: hap_uuid::FAN.into(),
-        required_schemas: vec![state.clone()],
-        any_of_schemas: Vec::new(),
-        excluded_if_present: Vec::new(),
-        safety: SafetyClass::Standard,
-        characteristics: vec![
-            ro_enum_uint8(
-                hap_uuid::CURRENT_FAN_STATE,
-                &state,
-                &["state", "current_state"],
-                &["inactive", "idle", "blowing"],
-                2.,
-                0,
-            ),
-            setting(hap_uuid::TARGET_FAN_STATE, &state, Setting::ManualAuto),
-            setting(hap_uuid::ROTATION_DIRECTION, &state, Setting::Direction),
-            setting(hap_uuid::SWING_MODE, &state, Setting::Swing),
-        ],
-    });
+    let request = schema("fan.request@1");
+    // Owners advertising the separate request schema use numeric settings.
+    for (name, required, excluded, legacy) in [
+        (
+            "fan_v2_extras",
+            vec![state.clone()],
+            vec![request.clone()],
+            false,
+        ),
+        (
+            "fan_request_extras",
+            vec![state.clone(), request.clone()],
+            vec![],
+            true,
+        ),
+    ] {
+        let mut characteristics = vec![ro_enum_uint8(
+            CURRENT_FAN_STATE,
+            &state,
+            &["state", "current_state"],
+            &["inactive", "idle", "blowing"],
+            2.,
+            0,
+        )];
+        for (kind, field, key) in [
+            (TARGET_FAN_STATE, Setting::ManualAuto, "target_state"),
+            (ROTATION_DIRECTION, Setting::Direction, "rotation_direction"),
+            (SWING_MODE, Setting::Swing, "swing_mode"),
+        ] {
+            let mut ch = setting(kind, &state, field);
+            if legacy {
+                ch.request_schema = Some(request.clone());
+                ch.extract_state = Arc::new(move |payload| {
+                    field.extract(payload).or_else(|| {
+                        let code = payload.get(key)?.as_u64()?;
+                        (code <= 1).then(|| json!(code))
+                    })
+                });
+                ch.encode_write = Some(Arc::new(move |value| {
+                    let code = value.as_u64()?;
+                    (code <= 1).then(|| json!({key: code}))
+                }));
+            }
+            characteristics.push(ch);
+        }
+        reg.register_rule(SchemaProjectionRule {
+            name: name.into(),
+            service_type: FAN.into(),
+            required_schemas: required,
+            any_of_schemas: Vec::new(),
+            excluded_if_present: excluded,
+            safety: SafetyClass::Standard,
+            characteristics,
+        });
+    }
 }
 
 /// Extra `Security System` (`7E`) characteristics: alarm type and the two fault flags.
@@ -1570,6 +1605,28 @@ mod tests {
         let encode_hold = hold.encode_write.as_ref().expect("writable");
         assert_eq!(encode_hold(&json!(true)), Some(json!({ "hold_position": true })));
         assert_eq!(encode_hold(&json!("nope")), None);
+    }
+
+    #[test]
+    fn numeric_fan_settings_require_the_separate_request_schema() {
+        let reg = registry();
+        let legacy = rule(&reg, "fan_request_extras");
+        let native = rule(&reg, "fan_v2_extras");
+        let separate = schemas(&["fan@1", "fan.request@1"]);
+        assert!(legacy.matches(&separate));
+        assert!(!native.matches(&separate));
+        assert!(!legacy.matches(&schemas(&["fan@1"])));
+        for (kind, key) in [
+            (hap_uuid::TARGET_FAN_STATE, "target_state"),
+            (hap_uuid::ROTATION_DIRECTION, "rotation_direction"),
+            (hap_uuid::SWING_MODE, "swing_mode"),
+        ] {
+            let ch = characteristic(legacy, kind);
+            let write = ch.encode_write.as_ref().unwrap();
+            assert_eq!(write(&json!(1)), Some(json!({key:1})));
+            assert_eq!((ch.extract_state)(&json!({key:1})), Some(json!(1)));
+            assert_eq!(write(&json!(2)), None);
+        }
     }
 
     #[test]

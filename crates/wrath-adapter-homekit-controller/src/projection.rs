@@ -1855,11 +1855,15 @@ impl Projection {
                 {
                     object.extend(part);
                 }
+                // Existing subscribers also read the original threshold names.
+                let (heat_alias, cool_alias) = thermostat::RangeKeys::Thresholds.keys();
                 if let Some(value) = get(FieldRole::ThermoCoolingThreshold).and_then(as_number) {
                     object.insert(thermostat::COOL_SETPOINT_C.into(), json!(value));
+                    object.insert(cool_alias.into(), json!(value));
                 }
                 if let Some(value) = get(FieldRole::ThermoHeatingThreshold).and_then(as_number) {
                     object.insert(thermostat::HEAT_SETPOINT_C.into(), json!(value));
+                    object.insert(heat_alias.into(), json!(value));
                 }
                 if let Some(value) = get(FieldRole::ThermoHumidity).and_then(as_number) {
                     object.insert(
@@ -6511,6 +6515,14 @@ pub(crate) mod tests {
         assert_eq!(payload["display_units"], json!("fahrenheit"));
         assert_eq!(payload["cool_setpoint_celsius"], json!(27.0));
         assert_eq!(payload["heat_setpoint_celsius"], json!(17.0));
+        assert_eq!(
+            payload["cooling_threshold_celsius"],
+            payload["cool_setpoint_celsius"]
+        );
+        assert_eq!(
+            payload["heating_threshold_celsius"],
+            payload["heat_setpoint_celsius"]
+        );
         assert_eq!(payload["humidity_percent"], json!(44.0));
         assert_eq!(payload["target_humidity_percent"], json!(50.0));
 
