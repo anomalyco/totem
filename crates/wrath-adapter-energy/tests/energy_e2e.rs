@@ -1083,6 +1083,28 @@ async fn dated_prices_use_only_the_selected_path_and_currency_and_fill_gaps_from
     assert_eq!(s.active_tariff_tier, "peak");
 }
 
+#[test]
+fn shutdown_before_the_first_periodic_save_preserves_the_last_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = replay_config(flat_tariff()).with_binding("/grid", EnergyRole::GridImport).unwrap();
+    config.snapshot = Some(dir.path().join("energy.json"));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let h = TestHarness::new();
+        let (app, _) = build_energy_app(config.clone()).unwrap();
+        h.mount_app(app).await.unwrap();
+        h.register_thing("/grid", vec![energy()], vec![]).unwrap();
+        for (hour, kwh) in [(10, 50), (11, 52)] {
+            h.emit("/grid", energy(), json!({"timestamp":at(hour, 0),"kwh":kwh})).unwrap();
+        }
+        await_summary_where(&h, |s| s.grid_import_kwh == 2.0).await;
+        h.shutdown();
+    });
+    drop(runtime);
+    let (_, engine) = build_energy_app(config).unwrap();
+    assert_eq!(engine.summary(false).grid_import_kwh, 2.0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn restart_restores_the_checkpoint_and_counts_the_gap_once() {
     let dir = tempfile::tempdir().unwrap();

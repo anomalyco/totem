@@ -611,6 +611,40 @@ fn write_checkpoint(
     Ok(())
 }
 
+/// The SDK may cancel a runner as soon as shutdown is signalled. Keep the
+/// dirty receiver with the runner so cancellation also commits the last sample.
+struct Checkpoint<'a> {
+    config: &'a EnergyConfig,
+    changes: watch::Receiver<Arc<EnergyTracker>>,
+}
+
+impl Checkpoint<'_> {
+    fn pending(&mut self) -> Option<(Arc<EnergyTracker>, std::path::PathBuf)> {
+        let path = self.config.snapshot.as_ref()?;
+        self.changes.has_changed().ok()?.then(|| (self.changes.borrow_and_update().clone(), path.clone()))
+    }
+
+    async fn save(&mut self) {
+        if let Some((snapshot, path)) = self.pending() {
+            let config = self.config.clone();
+            if !matches!(tokio::task::spawn_blocking(move || write_checkpoint(&snapshot, &config, &path)).await, Ok(Ok(()))) {
+                tracing::warn!("Could not save the energy checkpoint");
+                self.changes.mark_changed();
+            }
+        }
+    }
+}
+
+impl Drop for Checkpoint<'_> {
+    fn drop(&mut self) {
+        if let Some((snapshot, path)) = self.pending() {
+            if let Err(error) = write_checkpoint(&snapshot, self.config, &path) {
+                tracing::warn!(%error, "Could not save the final energy checkpoint");
+            }
+        }
+    }
+}
+
 /// Observer loop: integrate every `power@1` and `energy@1` Fact from a bound meter.
 async fn run_ingest_loop(
     rt: AdapterRuntime,
@@ -658,7 +692,7 @@ async fn run_ingest_loop(
             },
         )
     });
-    let mut changes = engine.tracker.subscribe();
+    let mut checkpoint = Checkpoint { config: &engine.config, changes: engine.tracker.subscribe() };
     // Align the checks to the minute so the idle rollover falls on midnight.
     let period = std::time::Duration::from_secs(30);
     let elapsed = engine
@@ -686,15 +720,7 @@ async fn run_ingest_loop(
                         emit_summary_fact(&ctx, &engine, &target, None);
                     }
                 }
-                if let Some(path) = engine.config.snapshot.as_ref().filter(|_| changes.has_changed().unwrap_or(false)) {
-                    let path = path.clone();
-                    let snapshot = changes.borrow_and_update().clone();
-                    let config = engine.config.clone();
-                    if !matches!(tokio::task::spawn_blocking(move || write_checkpoint(&snapshot, &config, &path)).await, Ok(Ok(()))) {
-                        tracing::warn!("Could not save the energy checkpoint");
-                        changes.mark_changed();
-                    }
-                }
+                checkpoint.save().await;
                 continue;
             }
             price = async { price_sub.as_ref()?.recv().await }, if price_sub.is_some() => price,
@@ -720,5 +746,6 @@ async fn run_ingest_loop(
             ack.ack();
         }
     }
+    checkpoint.save().await;
     Ok(())
 }
