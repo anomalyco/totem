@@ -275,12 +275,114 @@ async fn every_file_the_hub_writes_where_its_configuration_puts_it_is_backed_up_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn round_trip(dir: &tempfile::TempDir, config: &DaemonConfig) {
+    use wrath_daemon::backup::{
+        create_encrypted_backup, restore_encrypted_backup_into_folder, BackupCreateRequest, BackupKdfParams,
+    };
+    let data = &config.daemon.data_dir;
+    let sources = hub_backup_sources(config);
+    sources.require_complete().unwrap();
+    let request = BackupCreateRequest {
+        config_path: Some(dir.path().join("config/wrath.toml")),
+        rooms_path: sources.rooms_path,
+        state_db_path: sources.state_db_path,
+        active_flows: Vec::new(),
+        vault_path: sources.vault_path,
+        homekit_pairing_path: sources.homekit_pairing_path,
+        extra_key_files: sources.extra_files,
+        kdf_params: BackupKdfParams::new(1024, 1, 1).unwrap(),
+    };
+    let archive = dir.path().join("home.wrathbak");
+    let passphrase = b"fixture archive phrase";
+    create_encrypted_backup(&request, passphrase, &archive).unwrap();
+    std::fs::rename(data, dir.path().join("original")).unwrap();
+    restore_encrypted_backup_into_folder(&archive, passphrase, data, None).unwrap();
+}
+
+#[test]
+fn encrypted_restore_puts_hub_files_back_at_their_live_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let data = &config.daemon.data_dir;
+    std::fs::create_dir_all(data.join("config/flows")).unwrap();
+    rusqlite::Connection::open(&config.daemon.state_db)
+        .unwrap()
+        .execute_batch("CREATE TABLE fixture (id INTEGER)")
+        .unwrap();
+    std::fs::write(&config.vault.as_ref().unwrap().path, "vault").unwrap();
+    std::fs::write(data.join("vault.key"), "key").unwrap();
+    let files = [
+        ("helpers.json", "helpers.json"),
+        ("energy.json", "energy.json"),
+        (
+            "homekit-controller-pairings.json",
+            "homekit-controller-pairings.json",
+        ),
+        ("config-home.toml", "config/home.toml"),
+        ("config-flow-demo.json", "config/flows/demo.json"),
+        ("access-token", "access-token"),
+    ];
+    for (entry, path) in files {
+        std::fs::write(data.join(path), entry).unwrap();
+    }
+
+    round_trip(&dir, &config);
+
+    for (entry, path) in files {
+        assert_eq!(
+            std::fs::read_to_string(data.join(path)).ok().as_deref(),
+            Some(entry),
+            "{path}"
+        );
+        assert!(!data.join("keys").join(entry).exists(), "{entry}");
+    }
+}
+
+#[test]
+fn folder_restore_rebases_custom_paths_under_the_data_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let file = dir.path().join("config/wrath.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        format!(
+            "[daemon]\ndata_dir = \"{data}\"\nstate_db = \"{data}/stores/hub.db\"\n\
+         [vault]\nenabled = true\npath = \"{data}/stores/secure.bin\"\n\
+         [config]\nroot = \"{data}/tree\"\n\
+         [[homekit_controllers]]\npairing_store_path = \"{data}/stores/controller.json\"\n",
+            data = data.display()
+        ),
+    )
+    .unwrap();
+    let config = DaemonConfig::load_with_env(&file, |_| None).unwrap();
+    std::fs::create_dir_all(data.join("stores")).unwrap();
+    std::fs::create_dir_all(data.join("tree/flows")).unwrap();
+    rusqlite::Connection::open(&config.daemon.state_db)
+        .unwrap()
+        .execute_batch("CREATE TABLE fixture (id INTEGER)")
+        .unwrap();
+    let files = [
+        "stores/secure.bin",
+        "stores/controller.json",
+        "vault.key",
+        "tree/rooms.toml",
+        "tree/home.toml",
+        "tree/flows/demo.json",
+    ];
+    for file in files {
+        std::fs::write(data.join(file), file).unwrap();
+    }
+    round_trip(&dir, &config);
+    assert!(data.join("stores/hub.db").is_file());
+    for file in files {
+        assert_eq!(std::fs::read_to_string(data.join(file)).unwrap(), file);
+    }
+    assert!(!data.join("keys/homekit-controller-pairings-1.json").exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bundled_settings_and_vault_survive_an_encrypted_restore() {
-    use wrath_daemon::backup::{
-        create_encrypted_backup, restore_encrypted_backup_into_folder, BackupCreateRequest,
-        BackupKdfParams,
-    };
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path());
     let data = &config.daemon.data_dir;
@@ -314,23 +416,7 @@ async fn bundled_settings_and_vault_survive_an_encrypted_restore() {
     for file in ["plugin.toml", "codec.js"] {
         std::fs::copy(source.with_file_name("kasa").join(file), waiting.join(file)).unwrap();
     }
-    let sources = hub_backup_sources(&config);
-    sources.require_complete().unwrap();
-    let request = BackupCreateRequest {
-        config_path: Some(dir.path().join("config/wrath.toml")),
-        rooms_path: sources.rooms_path,
-        state_db_path: sources.state_db_path,
-        active_flows: Vec::new(),
-        vault_path: sources.vault_path,
-        homekit_pairing_path: sources.homekit_pairing_path,
-        extra_key_files: sources.extra_files,
-        kdf_params: BackupKdfParams::new(1024, 1, 1).unwrap(),
-    };
-    let archive = dir.path().join("home.wrathbak");
-    let passphrase = b"fixture archive phrase";
-    create_encrypted_backup(&request, passphrase, &archive).unwrap();
-    std::fs::rename(data, dir.path().join("original")).unwrap();
-    restore_encrypted_backup_into_folder(&archive, passphrase, data, None).unwrap();
+    round_trip(&dir, &config);
     let settings = std::fs::read_to_string(data.join("integrations/rachio.toml")).unwrap();
     assert!(settings.contains("secret://api_key"));
     assert!(!settings.contains("fixture"));

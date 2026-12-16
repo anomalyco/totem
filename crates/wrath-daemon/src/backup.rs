@@ -243,7 +243,7 @@ pub struct HubBackupSources {
     pub vault_path: Option<PathBuf>,
     /// The Apple Home pairing store.
     pub homekit_pairing_path: Option<PathBuf>,
-    /// Other files, each with the name it is restored under in `keys/`.
+    /// Other files paired with their stable archive names.
     pub extra_files: Vec<(String, PathBuf)>,
     /// What the hub needs to come back that is not where the configuration puts it, in words,
     /// with where it should be. A backup without it could not bring the hub back, so
@@ -319,122 +319,216 @@ pub const LEFT_OUT_OF_BACKUPS: &[(&str, &str)] = &[
 ];
 
 /// Where an integration added from the app keeps its pairings with Apple Home accessories.
-pub const HOMEKIT_CONTROLLER_PAIRINGS_FILE: &str = "homekit-controller-pairings.json";
+pub const HOMEKIT_CONTROLLER_PAIRINGS_FILE: &str = crate::config::CONTROLLER_PAIRINGS_FILE;
 
-/// The files a backup of the hub described by `config` takes, beyond its configuration file.
-///
-/// Only files that exist are listed.
-pub fn hub_backup_sources(config: &crate::config::DaemonConfig) -> HubBackupSources {
-    let data_dir = &config.daemon.data_dir;
-    let mut extra_files: Vec<(String, PathBuf)> = Vec::new();
-    // The hub's own key files travel with the backup, so a restore can open the vault.
-    for (name, file) in [
-        ("vault.key", crate::access::vault_key_file(config)),
-        ("access-token", data_dir.join(crate::access::ACCESS_TOKEN_FILE)),
-    ] {
-        if file.exists() {
-            extra_files.push((name.to_string(), file));
+/// The shared inventory. Primary entries have dedicated fields in the archive;
+/// all other names are single, validated components in its keys namespace.
+struct BackupFileBinding {
+    archive_key: String,
+    live_path: PathBuf,
+    required: bool,
+}
+
+/// Discovery supplies the variable names from disk on backup and from the
+/// authenticated archive on restore. Neither needs the other filesystem.
+fn collect_backup_bindings<'a>(
+    config: &crate::config::DaemonConfig,
+    names: impl IntoIterator<Item = &'a str>,
+    restore_root: Option<&Path>,
+) -> Vec<BackupFileBinding> {
+    use crate::{access, config, managed, plugins};
+
+    let data = &config.daemon.data_dir;
+    let root = restore_root.unwrap_or(data);
+    // A folder restore can relocate paths within the original data folder,
+    // but must never follow an archived path outside the staging directory.
+    let configured = |path: PathBuf, default: &str| {
+        if restore_root.is_none() {
+            return path;
         }
+        let relative = path.strip_prefix(data).ok().filter(|p| {
+            !p.as_os_str().is_empty()
+                && p.components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+        });
+        root.join(relative.unwrap_or_else(|| Path::new(default)))
+    };
+    let tree = configured(crate::runtime::configuration_root(config), "config");
+    let mut files = Vec::new();
+    let mut bind = |key: &str, live_path, required| {
+        files.push(BackupFileBinding {
+            archive_key: key.into(),
+            live_path,
+            required,
+        });
+    };
+    bind(ROOMS_ENTRY, tree.join("rooms.toml"), false);
+    bind(
+        STATE_DB_ENTRY,
+        configured(config.daemon.state_db.clone(), config::STATE_DB_FILE),
+        true,
+    );
+    bind(
+        HOMEKIT_ENTRY,
+        configured(config.homekit_pairing_store(), config::HOMEKIT_PAIRINGS_FILE),
+        false,
+    );
+    let vault = config.vault.as_ref().filter(|v| v.enabled);
+    if let Some(vault) = vault {
+        bind(
+            VAULT_ENTRY,
+            configured(vault.path.clone(), config::VAULT_FILE),
+            true,
+        );
+    } else if restore_root.is_some() {
+        bind(VAULT_ENTRY, root.join(config::VAULT_FILE), false);
     }
-    // The CLI can run before the first start after an upgrade. Keep the original
-    // JSON too if the hub has not yet moved it to managed TOML.
-    let mut missing = Vec::new();
-    let merged = crate::managed::merge_managed(config);
-    for (id, _) in crate::managed::read_files(data_dir) {
-        extra_files.push((format!("integration-{id}.toml"), crate::managed::managed_file(data_dir, &id)));
-    }
-    for (id, path) in crate::managed::legacy_files(data_dir) {
-        extra_files.push((format!("plugin-settings-{id}.json"), path));
-    }
-    let registry = crate::driver::IntegrationRegistry::configured(&merged.config);
-    // Include local packages even between installation and setup.
-    extra_files.extend(registry.backup_files(data_dir));
-    for id in merged.config.integrations.keys() {
-        if registry.get(id).is_none() && crate::managed::valid_id(id) {
-            missing.push((format!("the integration {id}"), data_dir.join(crate::plugins::PLUGINS_DIR).join(id)));
-        }
-    }
-    // Saved state of the hub's own helpers (switches, numbers, counters, timers).
-    // Pairings with Apple Home accessories this hub controls.
+    let needs_key = vault.is_some_and(|v| v.passphrase.as_deref().is_none_or(|s| s.trim().is_empty()));
+    bind(
+        access::VAULT_KEY_FILE,
+        configured(access::vault_key_file(config), access::VAULT_KEY_FILE),
+        needs_key,
+    );
+    let token = access::access_token_file(config).unwrap_or_else(|| data.join(access::ACCESS_TOKEN_FILE));
+    bind(
+        access::ACCESS_TOKEN_FILE,
+        configured(token, access::ACCESS_TOKEN_FILE),
+        false,
+    );
     for name in [
         crate::runtime::HELPERS_STATE_FILE,
         crate::runtime::ENERGY_STATE_FILE,
         HOMEKIT_CONTROLLER_PAIRINGS_FILE,
     ] {
-        let file = data_dir.join(name);
-        if file.exists() {
-            extra_files.push((name.to_string(), file));
+        bind(name, root.join(name), false);
+    }
+    bind("config-home.toml", tree.join("home.toml"), false);
+
+    let mut stores = BTreeSet::from([data.join(HOMEKIT_CONTROLLER_PAIRINGS_FILE)]);
+    let mut numbered = BTreeSet::new();
+    for (i, controller) in config.all_homekit_controllers().into_iter().enumerate() {
+        let path = &controller.pairing_store_path;
+        if stores.insert(path.clone()) {
+            let key = format!("homekit-controller-pairings-{}.json", i + 1);
+            bind(&key, configured(path.clone(), &key), false);
+            numbered.insert(key);
         }
     }
-    // The rest of the home's configuration tree: rooms.toml has its own place, and the
-    // history of earlier versions is left out (see LEFT_OUT_OF_BACKUPS).
-    let config_root = crate::runtime::configuration_root(config);
-    let home_file = config_root.join("home.toml");
-    if home_file.exists() {
-        extra_files.push(("config-home.toml".to_string(), home_file));
-    }
-    if let Ok(entries) = std::fs::read_dir(config_root.join("flows")) {
-        let mut flows: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_file())
-            .filter_map(|path| {
-                let file_name = path.file_name()?.to_str()?.to_string();
-                let name = format!("config-flow-{file_name}");
-                validate_entry_name(&name).ok()?;
-                Some((name, path))
-            })
-            .collect();
-        flows.sort();
-        extra_files.extend(flows);
-    }
-    // Pairings with Apple Home accessories kept where the configuration puts them.
-    let controller_stores = config
-        .homekit_controller
-        .iter()
-        .chain(config.homekit_controllers.iter())
-        .map(|section| section.pairing_store_path.clone());
-    for (index, file) in controller_stores.enumerate() {
-        let already = extra_files.iter().any(|(_, taken)| *taken == file);
-        if !already && file.exists() {
-            extra_files.push((format!("homekit-controller-pairings-{}.json", index + 1), file));
+    for key in names {
+        let id = |prefix: &str, suffix: &str| {
+            key.strip_prefix(prefix)?
+                .strip_suffix(suffix)
+                .filter(|id| managed::valid_id(id))
+        };
+        if key.strip_prefix("homekit-controller-pairings-")
+            .and_then(|tail| tail.strip_suffix(".json"))
+            .is_some_and(|n| n.parse::<usize>().is_ok())
+            && !numbered.contains(key)
+        {
+            // Some older archives have no daemon document to name the controller store.
+            bind(key, root.join(key), false);
+        } else if let Some(file) = key
+            .strip_prefix("config-flow-")
+            .filter(|s| validate_entry_name(s).is_ok())
+        {
+            bind(key, tree.join("flows").join(file), false);
+        } else if let Some(id) = id("integration-", ".toml") {
+            bind(key, managed::managed_file(root, id), true);
+        } else if let Some(id) = id("plugin-state-", ".json") {
+            bind(key, plugins::state_file(root, id), true);
+        } else if let Some(id) = id("plugin-settings-", ".json") {
+            bind(
+                key,
+                root.join(plugins::SETTINGS_DIR).join(format!("{id}.json")),
+                true,
+            );
+        } else {
+            for file in [
+                wrath_plugin_host::package::MANIFEST_FILE,
+                wrath_plugin_host::package::CODEC_FILE,
+            ] {
+                if let Some(id) = id("plugin-", &format!("-{file}")) {
+                    bind(key, root.join(plugins::PLUGINS_DIR).join(id).join(file), true);
+                }
+            }
         }
     }
-    // What the hub cannot come back without, wherever the configuration puts it.
-    if !config.daemon.state_db.exists() {
-        missing.push((
-            "the state database (devices, routines, scenes and access tokens)".to_string(),
-            config.daemon.state_db.clone(),
-        ));
-    }
-    if let Some(vault) = config.vault.as_ref().filter(|section| section.enabled) {
-        if !vault.path.exists() {
-            missing.push(("the vault".to_string(), vault.path.clone()));
+    files
+}
+
+/// The files a backup of the hub described by `config` takes, beyond its configuration file.
+pub fn hub_backup_sources(config: &crate::config::DaemonConfig) -> HubBackupSources {
+    let data = &config.daemon.data_dir;
+    let mut sources = HubBackupSources::default();
+    let merged = crate::managed::merge_managed(config);
+    let registry = crate::driver::IntegrationRegistry::configured(&merged.config);
+    for id in merged.config.integrations.keys() {
+        if registry.get(id).is_none() && crate::managed::valid_id(id) {
+            sources.missing.push((
+                format!("the integration {id}"),
+                data.join(crate::plugins::PLUGINS_DIR).join(id),
+            ));
         }
-        let key = crate::access::vault_key_file(config);
-        let keyed_by_file = vault.passphrase.as_deref().is_none_or(|passphrase| passphrase.trim().is_empty());
-        if keyed_by_file && vault.path.exists() && !key.exists() {
-            missing.push(("the vault key".to_string(), key));
+    }
+
+    // Retain both packages awaiting setup and settings awaiting migration.
+    let mut discovered: BTreeMap<_, _> = registry.backup_files(data).collect();
+    for (id, _) in crate::managed::read_files(data) {
+        discovered.insert(
+            format!("integration-{id}.toml"),
+            crate::managed::managed_file(data, &id),
+        );
+    }
+    for (id, path) in crate::managed::legacy_files(data) {
+        discovered.insert(format!("plugin-settings-{id}.json"), path);
+    }
+    if let Ok(entries) = std::fs::read_dir(crate::runtime::configuration_root(config).join("flows")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(file) = path.file_name().and_then(|name| name.to_str()) {
+                let key = format!("config-flow-{file}");
+                if path.is_file() && validate_entry_name(&key).is_ok() {
+                    discovered.insert(key, path);
+                }
+            }
         }
     }
-    let pairing_store = config.homekit_pairing_store();
-    let rooms_file = config_root.join("rooms.toml");
-    HubBackupSources {
-        rooms_path: rooms_file.exists().then_some(rooms_file),
-        state_db_path: config
-            .daemon
-            .state_db
-            .exists()
-            .then(|| config.daemon.state_db.clone()),
-        vault_path: config
-            .vault
-            .as_ref()
-            .filter(|section| section.enabled && section.path.exists())
-            .map(|section| section.path.clone()),
-        homekit_pairing_path: pairing_store.exists().then_some(pairing_store),
-        extra_files,
-        missing,
+    let bindings = collect_backup_bindings(config, discovered.keys().map(String::as_str), None);
+    for BackupFileBinding {
+        archive_key,
+        live_path,
+        required,
+    } in bindings
+    {
+        if discovered
+            .get(&archive_key)
+            .is_some_and(|path| path == &live_path)
+        {
+            discovered.remove(&archive_key);
+        }
+        if !live_path.exists() {
+            if required {
+                let what = match archive_key.as_str() {
+                    STATE_DB_ENTRY => "the state database (devices, routines, scenes and access tokens)",
+                    VAULT_ENTRY => "the vault",
+                    crate::access::VAULT_KEY_FILE => "the vault key",
+                    other => other,
+                };
+                sources.missing.push((what.into(), live_path));
+            }
+            continue;
+        }
+        match archive_key.as_str() {
+            ROOMS_ENTRY => sources.rooms_path = Some(live_path),
+            STATE_DB_ENTRY => sources.state_db_path = Some(live_path),
+            VAULT_ENTRY => sources.vault_path = Some(live_path),
+            HOMEKIT_ENTRY => sources.homekit_pairing_path = Some(live_path),
+            _ => sources.extra_files.push((archive_key, live_path)),
+        }
     }
+    // Refuse a new driver file unless its key resolves back to the same path.
+    sources.missing.extend(discovered);
+    sources
 }
 
 /// Files the hub described by `config` writes that a backup leaves out on purpose, each with
@@ -1087,39 +1181,13 @@ pub fn restore_encrypted_backup(
     write_restored(opened, targets, None).map(|(report, _)| report)
 }
 
-/// The explicit-target API unpacks extra keys verbatim. A whole-home restore
-/// also puts daemon-owned files where a restarted hub reads them.
-fn data_path(root: &Path, name: &str) -> Option<PathBuf> {
-    use crate::{managed, plugins};
-    if name == crate::access::VAULT_KEY_FILE {
-        return Some(root.join(name));
-    }
-    let id = |prefix: &str, suffix: &str| {
-        name.strip_prefix(prefix)?.strip_suffix(suffix).filter(|id| managed::valid_id(id))
-    };
-    if let Some(id) = id("integration-", ".toml") {
-        return Some(managed::managed_file(root, id));
-    }
-    if let Some(id) = id("plugin-state-", ".json") {
-        return Some(plugins::state_file(root, id));
-    }
-    if let Some(id) = id("plugin-settings-", ".json") {
-        return Some(root.join(plugins::SETTINGS_DIR).join(format!("{id}.json")));
-    }
-    for file in [wrath_plugin_host::package::MANIFEST_FILE, wrath_plugin_host::package::CODEC_FILE] {
-        if let Some(id) = id("plugin-", &format!("-{file}")) {
-            return Some(root.join(plugins::PLUGINS_DIR).join(id).join(file));
-        }
-    }
-    None
-}
-
-/// Writes an opened archive's files to `targets`, returning the report and each written file
-/// with the SHA-256 of what was written to it.
+/// Resolve and preflight the complete write plan before replacing any files.
+/// The explicit-target API unpacks extra keys verbatim; only a folder restore
+/// has a staging root in which to recreate the hub's directory layout.
 fn write_restored(
     opened: OpenedArchive,
     targets: &BackupRestoreTargets,
-    data_dir: Option<&Path>,
+    staging: Option<&Path>,
 ) -> Result<(BackupRestoreReport, Vec<(PathBuf, String)>), BackupError> {
     let OpenedArchive {
         bundle,
@@ -1129,149 +1197,141 @@ fn write_restored(
         extra_key_files,
     } = opened;
 
-    // Preflight: resolve and validate EVERY target path (existence + non-symlink)
-    // BEFORE modifying a single file on disk so restore fails cleanly without partial writes.
-    let config_target = if bundle.config_toml.is_some() {
-        let path = targets
-            .config_path
-            .as_ref()
-            .ok_or_else(|| BackupError::MissingTarget(CONFIG_ENTRY.to_string()))?;
-        ensure_safe_target(path)?;
-        Some(path)
-    } else {
-        None
-    };
-    let rooms_target = if bundle.rooms_toml.is_some() {
-        let path = targets
-            .rooms_path
-            .as_ref()
-            .ok_or_else(|| BackupError::MissingTarget(ROOMS_ENTRY.to_string()))?;
-        ensure_safe_target(path)?;
-        Some(path)
-    } else {
-        None
-    };
-    let state_db_target = if state_db_bytes.is_some() {
-        let path = targets
-            .state_db_path
-            .as_ref()
-            .ok_or_else(|| BackupError::MissingTarget(STATE_DB_ENTRY.to_string()))?;
-        ensure_safe_target(path)?;
-        Some(path)
-    } else {
-        None
-    };
-    let vault_target = if vault_bytes.is_some() {
-        let path = targets
-            .vault_path
-            .as_ref()
-            .ok_or_else(|| BackupError::MissingTarget(VAULT_ENTRY.to_string()))?;
-        ensure_safe_target(path)?;
-        Some(path)
-    } else {
-        None
-    };
-    let homekit_target = if homekit_bytes.is_some() {
-        let path = targets
-            .homekit_pairing_path
-            .as_ref()
-            .ok_or_else(|| BackupError::MissingTarget(HOMEKIT_ENTRY.to_string()))?;
-        ensure_safe_target(path)?;
-        Some(path)
-    } else {
-        None
-    };
-    let extra_keys_dir = if !extra_key_files.is_empty() {
+    let mut live = BTreeMap::new();
+    if let Some(root) = staging {
+        // Read only the layout. Never expand secrets from the restoring machine.
+        // An archive without a usable daemon document still has the default layout.
+        let config = bundle
+            .config_toml
+            .as_deref()
+            .and_then(|text| {
+                crate::config::DaemonConfig::parse_unvalidated(text, |name| Some(format!("${{{name}}}"))).ok()
+            })
+            .unwrap_or_default();
+        let names = extra_key_files.iter().map(|(name, _)| name.as_str());
+        for binding in collect_backup_bindings(&config, names, Some(root)) {
+            live.insert(binding.archive_key, binding.live_path);
+        }
+    }
+
+    let mut plan = Vec::new();
+    for (key, target, contents) in [
+        (
+            CONFIG_ENTRY,
+            &targets.config_path,
+            bundle.config_toml.as_ref().map(|s| s.as_bytes()),
+        ),
+        (
+            ROOMS_ENTRY,
+            &targets.rooms_path,
+            bundle.rooms_toml.as_ref().map(|s| s.as_bytes()),
+        ),
+        (
+            STATE_DB_ENTRY,
+            &targets.state_db_path,
+            state_db_bytes.as_ref().map(|b| b.as_slice()),
+        ),
+        (
+            VAULT_ENTRY,
+            &targets.vault_path,
+            vault_bytes.as_ref().map(|b| b.as_slice()),
+        ),
+        (
+            HOMEKIT_ENTRY,
+            &targets.homekit_pairing_path,
+            homekit_bytes.as_ref().map(|b| b.as_slice()),
+        ),
+    ] {
+        if let Some(bytes) = contents {
+            let path = live
+                .remove(key)
+                .or_else(|| target.clone())
+                .ok_or_else(|| BackupError::MissingTarget(key.into()))?;
+            if staging.is_none() {
+                ensure_safe_target(&path)?;
+            }
+            plan.push((key, path, bytes));
+        }
+    }
+    for (key, bytes) in &extra_key_files {
         let dir = targets
             .extra_keys_dir
             .as_ref()
-            .ok_or_else(|| BackupError::MissingTarget(EXTRA_KEY_PREFIX.to_string()))?;
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(BackupError::InvalidArchive(format!(
-                        "refusing to restore into symlinked directory '{}'",
-                        dir.display()
-                    )));
-                }
-                if !meta.is_dir() {
-                    return Err(BackupError::InvalidArchive(format!(
-                        "restore directory '{}' is not a directory",
-                        dir.display()
-                    )));
-                }
-                for (name, _) in &extra_key_files {
-                    ensure_safe_target(&dir.join(name))?;
-                }
+            .ok_or_else(|| BackupError::MissingTarget(EXTRA_KEY_PREFIX.into()))?;
+        if let Some(path) = live.remove(key) {
+            plan.push((key.as_str(), path, bytes.as_slice()));
+            // Older restore instructions take the vault key from keys/vault.key.
+            if key != crate::access::VAULT_KEY_FILE {
+                continue;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    if let Ok(meta) = std::fs::symlink_metadata(parent) {
-                        if meta.file_type().is_symlink() {
-                            return Err(BackupError::InvalidArchive(format!(
-                                "refusing to restore into symlinked directory '{}'",
-                                parent.display()
-                            )));
-                        }
-                    }
-                }
-            }
-            Err(e) => return Err(io_error(dir, e)),
         }
-        Some(dir)
-    } else {
-        None
-    };
-
-    let mut restored_files = Vec::new();
-    let mut written = Vec::new();
-    let mut put = |path: &Path, bytes: &[u8]| -> Result<(), BackupError> {
-        write_atomic_private(path, bytes)?;
-        restored_files.push(path.to_path_buf());
-        written.push((path.to_path_buf(), sha256_hex(bytes)));
-        Ok(())
-    };
-
-    if let (Some(text), Some(path)) = (&bundle.config_toml, config_target) {
-        put(path, text.as_bytes())?;
+        plan.push((key.as_str(), dir.join(key), bytes.as_slice()));
     }
 
-    if let (Some(text), Some(path)) = (&bundle.rooms_toml, rooms_target) {
-        put(path, text.as_bytes())?;
-    }
-
-    if let (Some(bytes), Some(path)) = (&state_db_bytes, state_db_target) {
-        // Remove stale WAL/SHM/journal sidecars BEFORE swapping in the restored DB.
-        remove_sqlite_sidecars(path)?;
-        put(path, bytes.as_slice())?;
-        remove_sqlite_sidecars(path)?;
-    }
-
-    if let (Some(bytes), Some(path)) = (&vault_bytes, vault_target) {
-        put(path, bytes.as_slice())?;
-    }
-
-    if let (Some(bytes), Some(path)) = (&homekit_bytes, homekit_target) {
-        put(path, bytes.as_slice())?;
-    }
-
-    if let Some(dir) = extra_keys_dir {
-        prepare_directory(dir)?;
-        for (name, bytes) in &extra_key_files {
-            put(&dir.join(name), bytes.as_slice())?;
-            if let Some(path) = data_dir.and_then(|root| data_path(root, name)) {
-                if let Some(parent) = path.parent() {
+    let mut destinations = BTreeSet::new();
+    for (key, path, _) in &plan {
+        if !destinations.insert(path) {
+            return Err(BackupError::InvalidArchive(format!(
+                "duplicate restore target for {key}"
+            )));
+        }
+        if let Some(root) = staging {
+            if let Ok(relative) = path.strip_prefix(root) {
+                // Check every component: an old home may contain symlinks even
+                // several levels above a flow, plugin or pairing store.
+                let mut dir = root.to_path_buf();
+                for part in relative.parent().into_iter().flat_map(Path::components) {
+                    let std::path::Component::Normal(name) = part else {
+                        return Err(BackupError::InvalidArchive(format!(
+                            "invalid restore path for {key}"
+                        )));
+                    };
+                    dir.push(name);
+                    prepare_directory(&dir)?;
+                }
+            }
+        } else if let Some(dir) = &targets.extra_keys_dir {
+            if path.parent() == Some(dir) {
+                if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
                     prepare_directory(parent)?;
                 }
-                put(&path, bytes.as_slice())?;
+                prepare_directory(dir)?;
             }
+        }
+        ensure_safe_target(path)?;
+    }
+
+    // A previous restore may have left a second, now stale access token.
+    // Remove it only inside staging, after checking the keys directory itself.
+    if let (Some(root), Some(dir)) = (staging, &targets.extra_keys_dir) {
+        let old = dir.join(crate::access::ACCESS_TOKEN_FILE);
+        if dir.starts_with(root)
+            && !destinations.contains(&old)
+            && bundle
+                .extra_key_files
+                .contains_key(crate::access::ACCESS_TOKEN_FILE)
+            && std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+            && std::fs::symlink_metadata(&old).is_ok_and(|meta| meta.is_file())
+        {
+            std::fs::remove_file(&old).map_err(|e| io_error(&old, e))?;
         }
     }
 
+    let mut written = Vec::new();
+    for (key, path, bytes) in plan {
+        if key == STATE_DB_ENTRY {
+            remove_sqlite_sidecars(&path)?;
+        }
+        write_atomic_private(&path, bytes)?;
+        if key == STATE_DB_ENTRY {
+            remove_sqlite_sidecars(&path)?;
+        }
+        written.push((path, sha256_hex(bytes)));
+    }
     Ok((
         BackupRestoreReport {
             manifest: bundle.manifest,
-            restored_files,
+            restored_files: written.iter().map(|(path, _)| path.clone()).collect(),
             restored_flows: bundle.active_flows,
             removed_leftovers: Vec::new(),
         },
@@ -1346,11 +1406,8 @@ pub fn restore_encrypted_backup_into_folder(
             (Some(path), None) => staged(path),
             (None, None) => staging.path().join("wrath.toml"),
         }),
-        rooms_path: Some(staging.path().join("rooms.toml")),
-        state_db_path: Some(staging.path().join("state.db")),
-        vault_path: Some(staging.path().join("vault.bin")),
-        homekit_pairing_path: Some(staging.path().join("homekit-pairings.json")),
         extra_keys_dir: Some(staging.path().join("keys")),
+        ..BackupRestoreTargets::default()
     };
     if let Some(temp) = &config_temp {
         ensure_safe_target(outside_config.unwrap_or(temp.path()))?;
@@ -2268,6 +2325,27 @@ mod tests {
         };
         let archive = dir.join("backup.wrathbk");
         (request, archive)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_restore_refuses_a_symlink_above_the_flows_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut request, archive) = create_fixture(dir.path());
+        let file = dir.path().join("flow.json");
+        std::fs::write(&file, "{}").unwrap();
+        request.extra_key_files.push(("config-flow-demo.json".into(), file));
+        create_encrypted_backup(&request, PASSPHRASE, &archive).unwrap();
+        let home = dir.path().join("home");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("config")).unwrap();
+
+        let error = restore_encrypted_backup_into_folder(&archive, PASSPHRASE, &home, None).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert!(!outside.join("flows").exists());
+        assert!(!home.join("wrath.toml").exists());
     }
 
     /// A folder of its own for a restore test, named without reading the clock.
