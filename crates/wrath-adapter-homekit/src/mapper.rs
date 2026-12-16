@@ -862,7 +862,7 @@ impl ProjectionRegistry {
                 min_value: Some(140.0),
                 max_value: Some(500.0),
                 min_step: Some(1.0),
-                default_value: json!(250),
+                default_value: json!(370), // Warm white (about 2700 K) until the bulb reports.
                 state_schema: color_temp_s.clone(),
                 request_schema: Some(color_temp_req),
                 extract_state: Arc::new(extract_color_temperature),

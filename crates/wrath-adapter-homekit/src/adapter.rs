@@ -377,8 +377,27 @@ impl Adapter for HomeKitBridgeAdapter {
             }
         }
 
-        // Initial Thing discovery + mDNS advertisement publish.
+        // Assign AIDs before replaying state, then advertise the populated snapshot.
         owner.refresh_accessories().await;
+
+        // Observe projected state without counting as a handler for Requests.
+        let mut schemas = self.registry.state_schemas();
+        let availability = wrath_adapter_sdk::schemas::availability();
+        if !schemas.contains(&availability) {
+            schemas.push(availability);
+        }
+        let state_subs: Vec<_> = schemas
+            .into_iter()
+            .map(|schema| {
+                let filter = RouteFilter::new(
+                    GrantTarget::PathGlob(self.config.scope.clone()),
+                    SchemaPattern::Exact(schema),
+                )
+                .with_retained(true);
+                ctx.subscribe_observer(filter, DeliveryClass::Latest { capacity: 128 })
+            })
+            .collect();
+        owner.drain_initial_state(&state_subs);
         owner.publish_advertisement().await;
 
         // Emit adapter health event on our own Thing.
@@ -397,27 +416,11 @@ impl Adapter for HomeKitBridgeAdapter {
             ));
         }
 
-        // Subscribe strictly as a passive observer (`RouteRole::Observer`) to the
-        // projected state schemas so the bridge observes every state Fact while
-        // never intercepting or counting as a handler for Requests.
         let mut observers = tokio::task::JoinSet::new();
-        let mut schemas = self.registry.state_schemas();
-        let availability = wrath_adapter_sdk::schemas::availability();
-        if !schemas.contains(&availability) {
-            schemas.push(availability);
-        }
-        let state_subs = schemas.into_iter().map(|schema| {
-            let filter = RouteFilter::new(
-                GrantTarget::PathGlob(self.config.scope.clone()),
-                SchemaPattern::Exact(schema),
-            )
-            .with_retained(true);
-            ctx.subscribe_observer(filter, DeliveryClass::Latest { capacity: 128 })
-        });
         for (sub, label) in label_subs
             .into_iter()
             .map(|s| (s, true))
-            .chain(state_subs.map(|s| (s, false)))
+            .chain(state_subs.into_iter().map(|s| (s, false)))
         {
             let state = owner.state.clone();
             observers.spawn(async move {

@@ -2024,8 +2024,8 @@ async fn projects_every_supported_service_from_a_paired_bridge() {
         .next_fact_matching("/homekit/lamp", schemas::color_temp(), FACT_TIMEOUT)
         .await
         .expect("initial color_temp@1 Fact");
-    assert_eq!(color_temp_fact.payload["mireds"], json!(250));
-    assert_eq!(color_temp_fact.payload["kelvin"], json!(4000));
+    assert_eq!(color_temp_fact.payload["mireds"], json!(370));
+    assert_eq!(color_temp_fact.payload["kelvin"], json!(2703));
     let mireds = color_temp_fact.payload["mireds"]
         .as_u64()
         .expect("mireds integer");

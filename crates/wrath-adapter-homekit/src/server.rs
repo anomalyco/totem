@@ -81,7 +81,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use wrath_adapter_sdk::wrath_core::{
     AdapterContext, CoreError, CorrelationId, Event, EventKind, GrantTarget, Origin, Path,
-    PathGlob, RejectionReason, SchemaName, SchemaPattern, ThingId, ThingRecord,
+    PathGlob, RejectionReason, SchemaName, SchemaPattern, Subscription, ThingId, ThingRecord,
 };
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -685,14 +685,14 @@ impl BridgeOwner {
             };
             let mut result = Ok(());
             match command {
-                Command::Refresh => self.refresh_accessories().await,
+                Command::Refresh => self.refresh_and_advertise().await,
                 Command::Publish => self.publish_advertisement().await,
                 Command::Prepare(conn, pid, expiry) => {
                     result = self.open_timed_write(conn, pid, expiry);
                 }
                 Command::Label(event) => {
                     if self.apply_label_fact(&event) {
-                        self.refresh_accessories().await;
+                        self.refresh_and_advertise().await;
                     }
                 }
                 Command::Event(event, writer) => self.handle_bus_event(&event, writer).await,
@@ -716,8 +716,8 @@ impl BridgeOwner {
             .apply_label_fact(event.thing_id, &event.schema, &event.payload)
     }
 
-    /// Serialize topology changes, including the durable c# bump, before acknowledging GET.
-    pub(crate) async fn refresh_accessories(&mut self) {
+    /// Discover accessories and return whether a new configuration number was committed.
+    pub(crate) async fn refresh_accessories(&mut self) -> bool {
         let visible = self.state.list_visible_things();
         let mapper = &mut Arc::make_mut(&mut self.current).mapper;
         let mapped = mapper.sync_things(&visible);
@@ -725,10 +725,34 @@ impl BridgeOwner {
         let changed = mapped || self.topology != topology;
         self.topology = topology;
         let pending = mapper.take_pending_aid_writes();
+        self.state.flush_store_writes(pending, changed).await && changed
+    }
+
+    /// Serialize live topology changes, including the durable c# bump, before acknowledging GET.
+    async fn refresh_and_advertise(&mut self) {
+        let changed = self.refresh_accessories().await;
         self.snapshots.send_replace(self.current.clone());
-        if self.state.flush_store_writes(pending, changed).await && changed {
+        if changed {
             self.publish_advertisement().await;
         }
+    }
+
+    /// No controllers are connected yet. Publish one snapshot for the whole replay,
+    /// including availability changes that produce no characteristic updates.
+    pub(crate) fn drain_initial_state(&mut self, subs: &[Subscription]) {
+        let mapper = &mut Arc::make_mut(&mut self.current).mapper;
+        for sub in subs {
+            while let Some(delivery) = sub.try_recv() {
+                let event = delivery.event;
+                if matches!(event.kind, EventKind::Fact) {
+                    mapper.apply_wrath_event(event.thing_id, &event.schema, &event.payload);
+                }
+                if let Some(ack) = delivery.ack {
+                    ack.ack();
+                }
+            }
+        }
+        self.snapshots.send_replace(self.current.clone());
     }
 }
 
@@ -955,7 +979,7 @@ impl BridgeOwner {
             })
         {
             self.last_unmapped_refresh = Some(tokio::time::Instant::now());
-            self.refresh_accessories().await;
+            self.refresh_and_advertise().await;
         }
         let mapper = &mut Arc::make_mut(&mut self.current).mapper;
         let updates = if matches!(event.kind, EventKind::Fact) {
@@ -3226,6 +3250,45 @@ mod tests {
     // ---------------------------------------------------------------------------------
     // Live mDNS `sf` / `c#` transitions
     // ---------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn initial_discovery_waits_for_retained_state_before_advertising() {
+        let h = harness().await;
+        let path = Path::new("/rooms/hall/lamp").unwrap();
+        let temperature = schema("color_temp@1");
+        h.bus.schemas().register(
+            Schema::new(temperature.clone(), json!({ "type": "object" })).with_retained(true),
+        ).unwrap();
+        let lamp = h.bus.paths().register(path.clone(), vec![temperature.clone()], vec![]).unwrap();
+        let emitter = PrincipalId::new("/adapters/lights").unwrap();
+        h.bus.grants().add_grant(Grant::new(
+            emitter.clone(), BusAction::Emit, GrantTarget::Thing(lamp),
+            SchemaPattern::Exact(temperature.clone()), GrantEffect::Allow, PrincipalId::root(),
+        )).unwrap();
+        h.bus.emit(Event::fact(
+            lamp, path.clone(), temperature.clone(), json!({ "kelvin": 5000 }),
+            emitter, Origin::Adapter,
+        )).unwrap();
+        let mut owner = BridgeOwner::new(
+            h.state.ctx.clone(), h.state.config.clone(), h.store.clone(), h.advertiser.clone(),
+            ProjectionRegistry::with_builtins(), 51_826, None,
+        );
+        owner.refresh_accessories().await;
+        let sub = owner.state.ctx.subscribe_observer(
+            RouteFilter::new(GrantTarget::ExactPath(path), SchemaPattern::Exact(temperature))
+                .with_retained(true),
+            DeliveryClass::Reliable { capacity: 1 },
+        );
+        owner.drain_initial_state(std::slice::from_ref(&sub));
+        assert!(sub.try_recv().is_none());
+        assert_eq!(sub.unacked_count(), 0);
+        let snapshot = owner.state.snapshot.borrow();
+        let (aid, iid) = snapshot.mapper
+            .find_characteristic(lamp, crate::mapper::hap_uuid::COLOR_TEMPERATURE)
+            .unwrap();
+        assert_eq!(snapshot.mapper.read_characteristic(aid, iid), Ok(json!(200)));
+        assert_eq!(h.advertiser.publish_count(), 0);
+    }
 
     #[tokio::test]
     async fn unpaired_boot_publishes_sf_1_and_c_1() {

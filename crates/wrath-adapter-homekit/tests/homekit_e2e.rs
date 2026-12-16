@@ -483,15 +483,18 @@ async fn start_bridge_with_config(
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind port 0");
     let addr = listener.local_addr().unwrap();
     let adapter = Arc::new(
-        HomeKitBridgeAdapter::with_listener(listener, config, store, advertiser).unwrap(),
+        HomeKitBridgeAdapter::with_listener(listener, config, store, advertiser.clone()).unwrap(),
     );
-    let watcher = adapter.bound_addr_watcher();
     supervisor
         .start_root_adapter(adapter)
         .expect("start homekit bridge adapter");
 
-    let _ = watcher.borrow();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    bounded(async {
+        while advertiser.publish_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     addr
 }
 
@@ -2297,6 +2300,52 @@ fn assert_char(service: &Value, char_type: &str, format: &str, perms: &[&str], v
 }
 
 #[tokio::test]
+async fn first_accessories_read_includes_retained_bulb_state_and_warm_default() {
+    let bus = EventBus::new("homekit-test-bus-retained");
+    register_all_schemas(&bus, false);
+    let supervisor = Supervisor::new(bus);
+    let bulbs = ["/rooms/hall/lamp", "/rooms/hall/desk", "/rooms/hall/spare"]
+        .into_iter()
+        .map(|path| {
+            ThingSpec::new(
+                path,
+                &["switch@1", "color_temp@1"],
+                &["switch.request@1", "color_temp.request@1"],
+            )
+        })
+        .collect();
+    let owner = Arc::new(HomeThingsAdapter::new(bulbs, false));
+    supervisor.start_root_adapter(owner.clone()).unwrap();
+    bounded(async {
+        while owner.ctx_slot.read().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    owner.emit_fact("/rooms/hall/lamp", "switch@1", json!({ "on": true }));
+    owner.emit_fact("/rooms/hall/lamp", "color_temp@1", json!({ "kelvin": 2700 }));
+    // A distinct retained temperature proves the fallback cannot mask a lost fact.
+    owner.emit_fact("/rooms/hall/desk", "color_temp@1", json!({ "kelvin": 5000 }));
+
+    let setup_code = "246-80-135";
+    let store = Arc::new(InMemoryPairingStore::new("02:5E:00:00:00:02", setup_code).unwrap());
+    let addr = start_bridge(&supervisor, store, Arc::new(InMemoryAdvertiser::new())).await;
+    let identity = ControllerIdentity::generate(b"controller-retained");
+    let mut client = bounded(HapControllerClient::connect(addr, identity)).await.unwrap();
+    bounded(client.pair_setup(setup_code)).await.unwrap();
+    bounded(client.pair_verify()).await.unwrap();
+
+    let (status, accessories) = bounded(client.get_accessories()).await.unwrap();
+    assert_eq!(status, 200);
+    let value = |name, kind| find_char(&accessories, name, kind).unwrap().1["value"].clone();
+    assert_eq!(value("lamp", hap_uuid::ON), json!(true));
+    assert_eq!(value("lamp", hap_uuid::COLOR_TEMPERATURE), json!(370));
+    assert_eq!(value("desk", hap_uuid::COLOR_TEMPERATURE), json!(200));
+    assert_eq!(value("spare", hap_uuid::COLOR_TEMPERATURE), json!(370));
+    supervisor.shutdown_all();
+}
+
+#[tokio::test]
 async fn every_new_hap_service_is_present_with_full_uuids_formats_perms_and_values() {
     watchdog(async {
         let bus = EventBus::new("homekit-test-bus-services");
@@ -2392,7 +2441,7 @@ async fn every_new_hap_service_is_present_with_full_uuids_formats_perms_and_valu
             hap_uuid::COLOR_TEMPERATURE,
             "uint16",
             PERMS_RW_EV,
-            json!(250),
+            json!(370),
         );
 
         // Window Covering (8C) from blind@1.
