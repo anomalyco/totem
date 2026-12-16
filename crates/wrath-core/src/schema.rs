@@ -236,6 +236,29 @@ pub enum SafetyClass {
     Critical,
 }
 
+/// Delivery and storage policy for a schema.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Retention {
+    /// Delivered to live subscribers only.
+    #[default]
+    Transient,
+    /// Replay the latest event per Thing and schema.
+    Retained,
+    /// Never cache or deliver to Storage or Agent subscribers.
+    Ephemeral,
+}
+
+impl Retention {
+    pub const fn is_retained(self) -> bool {
+        matches!(self, Self::Retained)
+    }
+
+    pub const fn is_ephemeral(self) -> bool {
+        matches!(self, Self::Ephemeral)
+    }
+}
+
 /// Versioned payload schema descriptor registered in `SchemaRegistry`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Schema {
@@ -269,14 +292,48 @@ impl Schema {
         }
     }
 
-    pub fn with_retained(mut self, retained: bool) -> Self {
-        self.retained = retained;
+    /// Interpret the legacy wire flags conservatively, even on an old descriptor
+    /// with both flags set. Ephemeral data must never enter the replay cache.
+    pub const fn retention(&self) -> Retention {
+        if self.ephemeral {
+            Retention::Ephemeral
+        } else if self.retained {
+            Retention::Retained
+        } else {
+            Retention::Transient
+        }
+    }
+
+    pub const fn is_retained(&self) -> bool {
+        self.retention().is_retained()
+    }
+
+    pub const fn is_ephemeral(&self) -> bool {
+        self.retention().is_ephemeral()
+    }
+
+    pub fn with_retention(mut self, policy: Retention) -> Self {
+        self.retained = policy.is_retained();
+        self.ephemeral = policy.is_ephemeral();
         self
     }
 
-    pub fn with_ephemeral(mut self, ephemeral: bool) -> Self {
-        self.ephemeral = ephemeral;
-        self
+    pub fn with_retained(self, retained: bool) -> Self {
+        let policy = match (self.retention(), retained) {
+            (Retention::Ephemeral, _) => Retention::Ephemeral,
+            (_, true) => Retention::Retained,
+            (_, false) => Retention::Transient,
+        };
+        self.with_retention(policy)
+    }
+
+    pub fn with_ephemeral(self, ephemeral: bool) -> Self {
+        let policy = match (self.retention(), ephemeral) {
+            (_, true) => Retention::Ephemeral,
+            (Retention::Retained, false) => Retention::Retained,
+            (_, false) => Retention::Transient,
+        };
+        self.with_retention(policy)
     }
 
     pub fn with_safety(mut self, safety: SafetyClass) -> Self {
@@ -317,7 +374,8 @@ impl SchemaRegistry {
     /// Registers a schema. Re-registering an identical descriptor is idempotent;
     /// re-registering with conflicting metadata or JSON schema fails.
     pub fn register(&self, schema: Schema) -> Result<(), CoreError> {
-        self.schemas.write().register(schema)
+        let policy = schema.retention();
+        self.schemas.write().register(schema.with_retention(policy))
     }
 
     /// Looks up a schema by exact `SchemaName`.
@@ -364,5 +422,22 @@ impl SchemaLookup for SchemaRegistry {
 impl SchemaLookup for Arc<SchemaRegistry> {
     fn schema_arc(&self, name: &SchemaName) -> Option<Arc<Schema>> {
         self.schemas.read().get_arc(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_wins_regardless_of_builder_order() {
+        let schema = Schema::new(SchemaName::parse("sample@1").unwrap(), serde_json::json!({}));
+        assert_eq!(schema.retention(), Retention::Transient);
+        let first = schema.clone().with_ephemeral(true).with_retained(true);
+        let last = schema.with_retained(true).with_ephemeral(true);
+        assert_eq!(first, last);
+        assert!(first.is_ephemeral());
+        assert!(!first.retained);
+        assert!(!first.with_ephemeral(false).is_retained());
     }
 }
