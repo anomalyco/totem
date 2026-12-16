@@ -9,16 +9,18 @@
 //! `color_temp@1`, and writes only under its own owned prefix plus `brightness@1` /
 //! `color_temp@1` Requests to the configured light paths.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use wrath_adapter_sdk::layout::{HomeLayout, LAYOUT_PATH, LAYOUT_SCHEMA};
 use wrath_adapter_sdk::schemas as sdk_schemas;
 use wrath_adapter_sdk::wrath_core::{
     AdapterContext, DeliveryClass, Event, EventKind, GrantTarget, Path, PathGlob, PrincipalSession,
-    RouteFilter, SchemaName, SchemaPattern,
+    RouteFilter, SchemaName, SchemaPattern, ThingId,
 };
 use wrath_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
@@ -165,7 +167,17 @@ struct Shell {
     reducer: AdaptiveLightingReducer,
     state: AdaptiveLightingState,
     mounts: Mounts,
-    request_permits: Arc<Semaphore>,
+    pending: VecDeque<LightRequest>,
+    busy: BTreeSet<String>,
+    requests: JoinSet<String>,
+}
+
+struct LightRequest {
+    path: String,
+    mount: Option<ThingId>,
+    schema: ActuationSchema,
+    payload: Value,
+    reason: crate::reducer::AdaptReason,
 }
 
 fn session(context: &AdapterContext) -> SdkResult<PrincipalSession> {
@@ -194,9 +206,12 @@ async fn run(
     };
     let sun = observe(&config.sun_glob, sdk_schemas::sun())?;
     let clock = observe(&config.clock_glob, sdk_schemas::clock_tick())?;
-    let switches = observe(&config.light_glob, sdk_schemas::switch())?;
-    let brightness = observe(&config.light_glob, sdk_schemas::brightness())?;
-    let warmth = observe(&config.light_glob, sdk_schemas::color_temp())?;
+    // Receive grants already cover the union of explicit paths and the room glob.
+    // One observer per schema delivers each fact once, including overlapping paths.
+    let light_paths = PathGlob::any();
+    let switches = observe(light_paths.as_str(), sdk_schemas::switch())?;
+    let brightness = observe(light_paths.as_str(), sdk_schemas::brightness())?;
+    let warmth = observe(light_paths.as_str(), sdk_schemas::color_temp())?;
     let layouts = dynamic
         .then(|| observe(LAYOUT_PATH, SchemaName::parse(LAYOUT_SCHEMA)?))
         .transpose()?;
@@ -207,7 +222,9 @@ async fn run(
         reducer: AdaptiveLightingReducer::new(config.clone()),
         state: AdaptiveLightingState::default(),
         mounts: Mounts::new(),
-        request_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+        pending: VecDeque::new(),
+        busy: BTreeSet::new(),
+        requests: JoinSet::new(),
     };
     let mut layout = HomeLayout::default();
     if let Some(sub) = &layouts {
@@ -226,6 +243,12 @@ async fn run(
     loop {
         let delivery = tokio::select! {
             _ = shutdown.changed() => break,
+            Some(result) = shell.requests.join_next(), if !shell.requests.is_empty() => {
+                let path = result.map_err(|error| SdkError::Protocol(error.to_string()))?;
+                shell.busy.remove(&path);
+                shell.dispatch_ready();
+                continue;
+            }
             Some(cmd) = commands.recv() => {
                 let _ = cmd.reply.send(shell.command(&cmd.event));
                 continue;
@@ -353,7 +376,7 @@ impl Shell {
         self.apply(effects, parent);
     }
 
-    fn apply(&self, effects: Vec<AdaptiveLightingEffect>, parent: Option<&Event>) {
+    fn apply(&mut self, effects: Vec<AdaptiveLightingEffect>, parent: Option<&Event>) {
         let runtime = &self.runtime;
         for effect in effects {
             match effect {
@@ -385,53 +408,86 @@ impl Shell {
                     payload,
                     reason,
                 } => {
-                    self.dispatch_request(path, schema, payload, reason);
+                    // A newer target supersedes a queued value for the same channel.
+                    self.pending
+                        .retain(|r| r.path != path || r.schema != schema);
+                    self.pending.push_back(LightRequest {
+                        mount: self.mounts.get(&path).copied(),
+                        path,
+                        schema,
+                        payload,
+                        reason,
+                    });
                 }
             }
         }
+        self.dispatch_ready();
     }
 
-    fn dispatch_request(
-        &self,
-        path: String,
-        schema: ActuationSchema,
-        payload: Value,
-        reason: crate::reducer::AdaptReason,
-    ) {
-        let runtime = self.runtime.clone();
-        let deadline_ms = self.reducer.config().command_deadline_ms;
-        let permits = Arc::clone(&self.request_permits);
-        let mount = self.mounts.get(&path).copied();
-        tokio::spawn(async move {
-            let Ok(_permit) = permits.acquire().await else {
-                return;
+    fn dispatch_ready(&mut self) {
+        // Keep reducer order for each lamp across steps. Other lamps can proceed
+        // while the owner of this one is still answering its previous request.
+        while self.requests.len() < MAX_IN_FLIGHT_REQUESTS {
+            let Some(index) = self
+                .pending
+                .iter()
+                .position(|r| !self.busy.contains(&r.path))
+            else {
+                break;
             };
-            let Ok(parsed) = Path::new(&path) else { return };
-            let Some(id) = session(runtime.ctx())
+            let Some(request) = self.pending.remove(index) else {
+                break;
+            };
+            let LightRequest {
+                path,
+                mount,
+                schema,
+                payload,
+                reason,
+            } = request;
+            let Some(light) = self.state.lights.get(&path) else {
+                continue;
+            };
+            if light.on != Some(true)
+                || light.manually_overridden
+                || !self.state.zones[&light.zone].enabled
+                || self.mounts.get(&path).copied() != mount
+            {
+                continue;
+            }
+            let Ok(parsed) = Path::new(&path) else {
+                continue;
+            };
+            let Some(id) = session(self.runtime.ctx())
                 .ok()
                 .and_then(|s| s.resolve_path(&parsed))
             else {
-                return;
+                continue;
             };
             if mount.is_some_and(|expected| expected != id) {
-                return;
+                continue;
             }
             let Ok(schema_name) = SchemaName::parse(schema.tag()) else {
-                return;
+                continue;
             };
+            let runtime = self.runtime.clone();
             let event = Event::request(
                 id,
                 parsed,
                 schema_name,
                 payload,
-                deadline_ms,
+                self.reducer.config().command_deadline_ms,
                 runtime.principal().clone(),
                 runtime.ctx().manifest().principal_kind.origin(),
             );
-            if let Err(error) = runtime.ctx().request(event).await {
-                tracing::debug!(path = %path, error = %error, ?reason, "light Request was not accepted");
-            }
-        });
+            self.busy.insert(path.clone());
+            self.requests.spawn(async move {
+                if let Err(error) = runtime.ctx().request(event).await {
+                    tracing::debug!(path = %path, error = %error, ?reason, "light Request was not accepted");
+                }
+                path
+            });
+        }
     }
 }
 

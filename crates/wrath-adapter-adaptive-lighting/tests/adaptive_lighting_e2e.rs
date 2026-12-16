@@ -43,7 +43,7 @@ impl Fixture {
 }
 
 /// Boots a two-light home with LAMP_A on and LAMP_B off, then mounts the adapter.
-async fn fixture() -> Fixture {
+async fn fixture(config: AdaptiveLightingConfig) -> Fixture {
     let harness = TestHarness::new();
     let (stub_app, stub, stub_principal) =
         common::stub_lights("stub-lights", "/lights", &[LAMP_A, LAMP_B])
@@ -85,7 +85,7 @@ async fn fixture() -> Fixture {
     )
     .expect("lamp B switch");
 
-    let app = wrath_adapter_adaptive_lighting::build_adapter(common::config())
+    let app = wrath_adapter_adaptive_lighting::build_adapter(config)
         .expect("adaptive lighting adapter builds");
     harness.mount_app(app).await.expect("adapter mounts");
 
@@ -97,8 +97,60 @@ async fn fixture() -> Fixture {
 }
 
 #[tokio::test]
+async fn explicit_lights_outside_the_room_glob_receive_all_three_reports() {
+    let mut config = common::config();
+    config.light_glob = "/other/**".into();
+    let fixture = fixture(config).await;
+    fixture.stub.wait_for(LAMP_A, "color_temp@1", 1).await;
+    fixture.stub.wait_for(LAMP_A, "brightness@1", 1).await;
+}
+
+#[tokio::test]
+async fn a_light_answers_the_colour_request_before_receiving_brightness() {
+    use wrath_adapter_adaptive_lighting::Capability;
+    use wrath_adapter_sdk::wrath_core::{
+        DeliveryClass, EventKind, GrantTarget, Path, Route, RouteFilter, SchemaPattern,
+        SubscriberClass,
+    };
+
+    let mut config = common::config();
+    config.zones[0].lights[1] = LightConfig::new(LAMP_B)
+        .with_color_temp(Capability::Yes)
+        .with_brightness(Capability::Yes);
+    let fixture = fixture(config).await;
+    let events = fixture.harness.bus().subscribe(Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(Path::new(LAMP_B).unwrap()),
+            SchemaPattern::Any,
+        )
+        .with_retained(false),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    fixture.light_fact(LAMP_B, switch(), json!({"on": true}));
+    let mut answered = false;
+    tokio::time::timeout(common::WAIT, async {
+        while let Some(delivery) = events.recv().await {
+            let event = delivery.event;
+            match event.kind {
+                EventKind::Response { .. } if event.schema == color_temp() => answered = true,
+                EventKind::Request { .. } if event.schema == brightness() => {
+                    assert!(answered, "brightness raced the colour request");
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("light subscription closed");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_low_sun_reaches_on_lights_and_never_touches_an_off_light() {
-    let fixture = fixture().await;
+    let fixture = fixture(common::config()).await;
 
     let brightness_requests = fixture.stub.wait_for(LAMP_A, "brightness@1", 1).await;
     assert_eq!(
@@ -133,7 +185,7 @@ async fn a_low_sun_reaches_on_lights_and_never_touches_an_off_light() {
 
 #[tokio::test]
 async fn a_human_change_pauses_adaptation_until_the_light_cycles() {
-    let fixture = fixture().await;
+    let fixture = fixture(common::config()).await;
     let before = fixture.stub.count(LAMP_A, "brightness@1");
 
     fixture.light_fact(LAMP_A, brightness(), json!({ "level": 0.9 }));
@@ -165,7 +217,7 @@ async fn a_human_change_pauses_adaptation_until_the_light_cycles() {
 
 #[tokio::test]
 async fn an_explicit_reset_clears_a_manual_override() {
-    let fixture = fixture().await;
+    let fixture = fixture(common::config()).await;
     let before = fixture.stub.count(LAMP_A, "brightness@1");
 
     fixture.light_fact(LAMP_A, brightness(), json!({ "level": 0.9 }));
@@ -193,7 +245,7 @@ async fn an_explicit_reset_clears_a_manual_override() {
 
 #[tokio::test]
 async fn sleep_mode_uses_the_sleep_target_and_a_disabled_zone_stops_requests() {
-    let fixture = fixture().await;
+    let fixture = fixture(common::config()).await;
     fixture.stub.wait_for(LAMP_A, "brightness@1", 1).await;
 
     let response = fixture
@@ -256,7 +308,7 @@ async fn sleep_mode_uses_the_sleep_target_and_a_disabled_zone_stops_requests() {
 
 #[tokio::test]
 async fn an_unknown_zone_command_is_rejected() {
-    let fixture = fixture().await;
+    let fixture = fixture(common::config()).await;
     let response = fixture
         .harness
         .request(
