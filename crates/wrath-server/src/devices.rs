@@ -826,6 +826,29 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_lighting_reports_zone_settings_and_activity() {
+        let zone = record("/adaptive_lighting/zone", &["adaptive_lighting.zone@1"], &[], None);
+        let family = "adaptive_lighting.zone";
+        let mut status = json!({
+            "enabled": true, "sleep_mode": false, "target_kelvin": 2200,
+            "light_count": 2, "active_lights": 2, "overridden_lights": 1
+        });
+        let reading = device(&zone, &[(family, status.clone())]);
+        assert_eq!(reading.summary, "2200 K, 2/2 active");
+        assert_eq!(Value::Object(reading.state), status);
+
+        status["sleep_mode"] = json!(true);
+        status["target_kelvin"] = json!(2000);
+        assert_eq!(device(&zone, &[(family, status.clone())]).summary, "Sleep 2000 K");
+        status["enabled"] = json!(false);
+        status["target_kelvin"] = Value::Null;
+        let paused = device(&zone, &[(family, status)]);
+        assert_eq!(paused.summary, "Paused");
+        assert!(!paused.state.contains_key("target_kelvin"));
+        assert_eq!(paused.state["overridden_lights"], 1);
+    }
+
+    #[test]
     fn the_sun_reports_where_it_is() {
         let sun = record("/astronomy/sun", &["sun@1", "sun.transition@1"], &[], None);
         let up = device(

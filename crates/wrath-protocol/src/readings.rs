@@ -939,6 +939,7 @@ fn project_readings(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
         }
     }
     project_energy(facts, p, lead);
+    project_adaptive_lighting(facts, p, lead);
     // Only typed, bounded radio readings become part of the home view.
     for (field, min, max) in [("lqi", 0, 255), ("rssi_dbm", -127, 20)] {
         if let Some(value) = ["link_quality", "signal", "battery"]
@@ -957,6 +958,46 @@ fn project_readings(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
         }
         if lead || low {
             p.part(format!("Battery {}%", level.round() as i64));
+        }
+    }
+}
+
+fn project_adaptive_lighting(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
+    let family = "adaptive_lighting.zone";
+    if facts.get(family).is_none() {
+        return;
+    }
+    let enabled = facts.bool(family, "enabled");
+    let sleep = facts.bool(family, "sleep_mode");
+    if let Some(enabled) = enabled {
+        p.set("enabled", enabled);
+    }
+    if let Some(sleep) = sleep {
+        p.set("sleep_mode", sleep);
+    }
+    let mut integer = |key: &str| {
+        let value = facts.int(family, key)?;
+        p.set(key, value);
+        Some(value)
+    };
+    let kelvin = integer("target_kelvin");
+    let active = integer("active_lights");
+    let total = integer("light_count");
+    integer("overridden_lights");
+    if !lead {
+        return;
+    }
+    match (enabled, sleep, kelvin) {
+        (Some(false), _, _) => p.part("Paused"),
+        (_, Some(true), Some(k)) => p.part(format!("Sleep {k} K")),
+        (_, Some(true), None) => p.part("Sleep"),
+        (_, _, Some(k)) => p.part(format!("{k} K")),
+        (Some(true), _, None) => p.part("Enabled"),
+        _ => {}
+    }
+    if enabled == Some(true) && sleep != Some(true) {
+        if let Some((on, count)) = active.zip(total).filter(|&(on, count)| on > 0 && on <= count) {
+            p.part(format!("{on}/{count} active"));
         }
     }
 }
