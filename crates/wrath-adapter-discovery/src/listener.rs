@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::debug;
 
 use crate::catalog::DiscoveryCatalog;
-use crate::mdns::{encode_mdns_ptr_query, parse_mdns_packet, MdnsServiceRecord};
+use crate::mdns::{encode_mdns_ptr_query, AddressLease, MdnsPacket, MdnsServiceRecord};
 use crate::schemas::{DiscoveryTransport, LostReason};
 use crate::ssdp::{encode_ssdp_msearch, parse_ssdp_packet, SsdpMessage, SsdpNotificationKind};
 
@@ -47,6 +47,12 @@ pub fn active_browse_backoff(attempt: u32, initial: Duration, max: Duration) -> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoveryObservation {
     Announce(RawCandidate),
+    /// Standalone A/AAAA answers change addresses without renewing a service.
+    MdnsAddresses {
+        scope: String,
+        host: String,
+        leases: BTreeMap<String, AddressLease>,
+    },
     Withdraw {
         transport: DiscoveryTransport,
         scope: String,
@@ -67,10 +73,46 @@ pub struct RawCandidate {
     pub instance_name: String,
     pub host: Option<String>,
     pub addresses: Vec<String>,
+    pub address_leases: BTreeMap<String, AddressLease>,
     pub port: Option<u16>,
     pub location: Option<String>,
     pub properties: BTreeMap<String, String>,
     pub ttl_secs: u32,
+}
+
+impl MdnsPacket {
+    pub(crate) fn observations(
+        self,
+        scope: &str,
+        source: Option<String>,
+    ) -> Vec<DiscoveryObservation> {
+        let mut observations = Vec::new();
+        let mut announced = std::collections::BTreeSet::new();
+        for rec in self.services {
+            let mut obs =
+                DiscoveryObservation::from_mdns_record_with_source(scope, source.clone(), rec);
+            if let DiscoveryObservation::Announce(candidate) = &mut obs {
+                if let Some(host) = &candidate.host {
+                    let key = host.to_ascii_lowercase();
+                    if let Some(leases) = self.addresses.get(&key) {
+                        candidate.address_leases.clone_from(leases);
+                        announced.insert(key);
+                    }
+                }
+            }
+            observations.push(obs);
+        }
+        for (host, leases) in self.addresses {
+            if !announced.contains(&host) {
+                observations.push(DiscoveryObservation::MdnsAddresses {
+                    scope: scope.to_owned(),
+                    host,
+                    leases,
+                });
+            }
+        }
+        observations
+    }
 }
 
 impl DiscoveryObservation {
@@ -103,6 +145,12 @@ impl DiscoveryObservation {
                 service_type: rec.service_type,
                 instance_name: rec.instance_name,
                 host: rec.host,
+                address_leases: rec
+                    .addresses
+                    .iter()
+                    .cloned()
+                    .map(|ip| (ip, rec.ttl_secs.into()))
+                    .collect(),
                 addresses: rec.addresses,
                 port: rec.port,
                 location: None,
@@ -140,6 +188,7 @@ impl DiscoveryObservation {
                 instance_name: msg.usn,
                 host: None,
                 addresses,
+                address_leases: BTreeMap::new(),
                 port: None,
                 location: msg.location,
                 properties: msg.headers,
@@ -284,18 +333,9 @@ impl UdpMdnsListener {
                 tokio::select! {
                     recv = udp.recv_from(&mut buf) => {
                         match recv {
-                            Ok((len, src)) => match parse_mdns_packet(&buf[..len]) {
-                                Ok(records) => {
-                                    let src_ip = src.ip().to_string();
-                                    for mut rec in records {
-                                        if rec.addresses.is_empty() {
-                                            rec.addresses.push(src_ip.clone());
-                                        }
-                                        let obs = DiscoveryObservation::from_mdns_record_with_source(
-                                            scope_clone.clone(),
-                                            Some(src_ip.clone()),
-                                            rec,
-                                        );
+                            Ok((len, src)) => match MdnsPacket::parse(&buf[..len]) {
+                                Ok(packet) => {
+                                    for obs in packet.observations(&scope_clone, Some(src.ip().to_string())) {
                                         if tx.send(obs).await.is_err() {
                                             return;
                                         }
@@ -535,13 +575,10 @@ impl MockDiscoveryListener {
 
     /// Parses and pushes raw binary mDNS wire bytes through the real mDNS parser.
     pub fn push_mdns_bytes(&self, packet: &[u8]) -> Result<usize, crate::mdns::MdnsParseError> {
-        let records = parse_mdns_packet(packet)?;
-        let count = records.len();
-        for rec in records {
-            self.push(DiscoveryObservation::from_mdns_record(
-                self.scope.clone(),
-                rec,
-            ));
+        let observations = MdnsPacket::parse(packet)?.observations(&self.scope, None);
+        let count = observations.len();
+        for observation in observations {
+            self.push(observation);
         }
         Ok(count)
     }

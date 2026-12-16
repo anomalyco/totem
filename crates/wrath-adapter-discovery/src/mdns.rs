@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::Instant;
 
 use thiserror::Error;
 
@@ -62,11 +63,29 @@ pub struct MdnsServiceRecord {
     pub addresses: Vec<String>,
     /// Key-value properties decoded from TXT record.
     pub txt: BTreeMap<String, String>,
-    /// Minimum observed TTL in seconds (`0` indicates an RFC 6762 goodbye packet).
+    /// Minimum service record TTL in seconds (`0` indicates an RFC 6762 goodbye packet).
     pub ttl_secs: u32,
 }
 
-#[derive(Debug)]
+/// An address can be renewed or withdrawn without changing the service lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressLease {
+    Withdraw,
+    Renew(std::num::NonZeroU32),
+}
+
+impl From<u32> for AddressLease {
+    fn from(ttl: u32) -> Self {
+        std::num::NonZeroU32::new(ttl).map_or(Self::Withdraw, Self::Renew)
+    }
+}
+
+pub(crate) struct MdnsPacket {
+    pub services: Vec<MdnsServiceRecord>,
+    pub addresses: BTreeMap<String, BTreeMap<String, AddressLease>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RecordData {
     Ptr(String),
     Srv {
@@ -79,7 +98,7 @@ enum RecordData {
     Other,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RawRecord {
     name: String,
     ttl: u32,
@@ -90,21 +109,45 @@ struct RawRecord {
 ///
 /// Queries (QR bit = 0) yield an empty `Vec`.
 pub fn parse_mdns_packet(packet: &[u8]) -> Result<Vec<MdnsServiceRecord>, MdnsParseError> {
-    Ok(correlate_records(&parse_records(packet)?))
+    Ok(MdnsPacket::parse(packet)?.services)
+}
+
+impl MdnsPacket {
+    pub fn parse(packet: &[u8]) -> Result<Self, MdnsParseError> {
+        Ok(correlate_records(&parse_records(packet)?))
+    }
+}
+
+impl RawRecord {
+    fn same_key(&self, other: &Self) -> bool {
+        self.name.eq_ignore_ascii_case(&other.name)
+            && match (&self.data, &other.data) {
+                (RecordData::Ptr(a), RecordData::Ptr(b)) => a.eq_ignore_ascii_case(b),
+                (RecordData::Srv { .. }, RecordData::Srv { .. })
+                | (RecordData::Txt(_), RecordData::Txt(_)) => true,
+                (a, b) => a == b,
+            }
+    }
+
+    fn instance(&self) -> Option<&str> {
+        match &self.data {
+            RecordData::Ptr(instance) if !is_ignored_ptr_service(&self.name) => Some(instance),
+            RecordData::Srv { .. } | RecordData::Txt(_) => Some(&self.name),
+            _ => None,
+        }
+    }
 }
 
 /// DNS-SD answers for one short browse on one link. A, AAAA and TXT answers
 /// can arrive separately from the PTR and SRV that give them meaning.
 #[derive(Default)]
-pub struct MdnsAnswers(Vec<RawRecord>);
+pub struct MdnsAnswers(Vec<(Instant, RawRecord)>);
 
 impl MdnsAnswers {
     pub fn ingest(&mut self, packet: &[u8]) -> Result<(), MdnsParseError> {
+        let now = Instant::now();
         for mut record in parse_records(packet)? {
-            if self.0.len() == 256 {
-                break;
-            }
-            if record.ttl == 0 {
+            if matches!(record.data, RecordData::Other) {
                 continue;
             }
             // A subtype browse returns the same full service instance as a base browse.
@@ -115,13 +158,41 @@ impl MdnsAnswers {
                     }
                 }
             }
-            self.0.push(record);
+            // A PTR goodbye must also suppress the SRV-only fallback for that
+            // instance. Address and TXT goodbyes remove just their own record.
+            let withdrawn = match record.data {
+                RecordData::Ptr(_) | RecordData::Srv { .. } if record.ttl == 0 => record.instance(),
+                _ => None,
+            };
+            self.0.retain(|(received, old)| {
+                now.duration_since(*received).as_secs() < u64::from(old.ttl)
+                    && !record.same_key(old)
+                    && !withdrawn
+                        .zip(old.instance())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            });
+            if record.ttl > 0 && self.0.len() < 256 {
+                self.0.push((now, record));
+            }
         }
         Ok(())
     }
 
     pub fn services(&self) -> Vec<MdnsServiceRecord> {
-        correlate_records(&self.0)
+        let now = Instant::now();
+        let live: Vec<_> = self
+            .0
+            .iter()
+            .filter_map(|(received, record)| {
+                let elapsed = u32::try_from(now.duration_since(*received).as_secs()).ok()?;
+                let ttl = record.ttl.saturating_sub(elapsed);
+                (ttl > 0).then(|| RawRecord {
+                    ttl,
+                    ..record.clone()
+                })
+            })
+            .collect();
+        correlate_records(&live).services
     }
 }
 
@@ -213,8 +284,8 @@ fn parse_records(packet: &[u8]) -> Result<Vec<RawRecord>, MdnsParseError> {
     Ok(records)
 }
 
-fn correlate_records(records: &[RawRecord]) -> Vec<MdnsServiceRecord> {
-    let mut host_addrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+fn correlate_records(records: &[RawRecord]) -> MdnsPacket {
+    let mut host_addrs: BTreeMap<String, BTreeMap<String, AddressLease>> = BTreeMap::new();
     let mut srvs: BTreeMap<String, (u16, String, u32)> = BTreeMap::new();
     let mut txts: BTreeMap<String, (BTreeMap<String, String>, u32)> = BTreeMap::new();
     let mut ptrs: Vec<(String, String, u32)> = Vec::new();
@@ -223,18 +294,16 @@ fn correlate_records(records: &[RawRecord]) -> Vec<MdnsServiceRecord> {
         let key = rec.name.to_ascii_lowercase();
         match &rec.data {
             RecordData::A(ip) => {
-                let list = host_addrs.entry(key).or_default();
-                let s = ip.to_string();
-                if !list.contains(&s) {
-                    list.push(s);
-                }
+                host_addrs
+                    .entry(key)
+                    .or_default()
+                    .insert(ip.to_string(), rec.ttl.into());
             }
             RecordData::Aaaa(ip) => {
-                let list = host_addrs.entry(key).or_default();
-                let s = ip.to_string();
-                if !list.contains(&s) {
-                    list.push(s);
-                }
+                host_addrs
+                    .entry(key)
+                    .or_default()
+                    .insert(ip.to_string(), rec.ttl.into());
             }
             RecordData::Srv { port, target } => {
                 srvs.insert(key, (*port, target.clone(), rec.ttl));
@@ -251,6 +320,15 @@ fn correlate_records(records: &[RawRecord]) -> Vec<MdnsServiceRecord> {
         }
     }
 
+    let addresses_for = |host: &str| {
+        host_addrs
+            .get(&host.to_ascii_lowercase())
+            .into_iter()
+            .flatten()
+            .filter(|(_, lease)| matches!(lease, AddressLease::Renew(_)))
+            .map(|(address, _)| address.clone())
+            .collect()
+    };
     let mut out = Vec::new();
     let mut seen_instances = std::collections::HashSet::new();
 
@@ -269,11 +347,7 @@ fn correlate_records(records: &[RawRecord]) -> Vec<MdnsServiceRecord> {
             .map(|(m, t)| (m.clone(), Some(*t)))
             .unwrap_or_default();
 
-        let addresses = host
-            .as_ref()
-            .and_then(|h| host_addrs.get(&h.to_ascii_lowercase()))
-            .cloned()
-            .unwrap_or_default();
+        let addresses = host.as_deref().map(addresses_for).unwrap_or_default();
 
         let ttl_secs = combine_ttls(&[Some(ptr_ttl), srv_ttl, txt_ttl]);
 
@@ -301,10 +375,7 @@ fn correlate_records(records: &[RawRecord]) -> Vec<MdnsServiceRecord> {
                 .get(&inst_key)
                 .map(|(m, t)| (m.clone(), Some(*t)))
                 .unwrap_or_default();
-            let addresses = host_addrs
-                .get(&host.to_ascii_lowercase())
-                .cloned()
-                .unwrap_or_default();
+            let addresses = addresses_for(&host);
             let ttl_secs = combine_ttls(&[Some(srv_ttl), txt_ttl]);
             out.push(MdnsServiceRecord {
                 service_type,
@@ -318,7 +389,10 @@ fn correlate_records(records: &[RawRecord]) -> Vec<MdnsServiceRecord> {
         }
     }
 
-    out
+    MdnsPacket {
+        services: out,
+        addresses: host_addrs,
+    }
 }
 
 /// Returns true for PTR owner names that are reverse lookups, subtype aliases, or meta-browse
@@ -333,20 +407,9 @@ fn is_ignored_ptr_service(name: &str) -> bool {
         || lower.contains("._sub.")
 }
 
-/// Combines constituent record TTLs from one mDNS packet.
-///
-/// Any TTL of `0` signals an RFC 6762 goodbye and propagates immediately. Otherwise the
-/// longest observed TTL wins so short SRV/TXT TTLs (120 s) do not prematurely expire a
-/// service whose PTR record carries the RFC 6762 default 4500 s TTL.
+/// A service snapshot is valid only while all of its contributing records are live.
 fn combine_ttls(ttls: &[Option<u32>]) -> u32 {
-    let mut max_ttl: Option<u32> = None;
-    for ttl in ttls.iter().copied().flatten() {
-        if ttl == 0 {
-            return 0;
-        }
-        max_ttl = Some(max_ttl.map_or(ttl, |cur| cur.max(ttl)));
-    }
-    max_ttl.unwrap_or(120)
+    ttls.iter().flatten().copied().min().unwrap_or(0)
 }
 
 fn infer_service_type_from_instance(instance: &str) -> Option<String> {
@@ -612,6 +675,34 @@ mod tests {
     }
 
     #[test]
+    fn browse_goodbyes_remove_one_address_then_the_whole_service() {
+        let rec = MdnsServiceRecord {
+            service_type: "_test._tcp.local".into(),
+            instance_name: "device._test._tcp.local".into(),
+            host: Some("device.local".into()),
+            port: Some(80),
+            addresses: vec!["192.0.2.1".into(), "::1".into()],
+            txt: BTreeMap::new(),
+            ttl_secs: 300,
+        };
+        let mut answers = MdnsAnswers::default();
+        answers.ingest(&encode_mdns_response(&rec)).unwrap();
+        let mut packet = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        write_rr(&mut packet, "DEVICE.local", TYPE_A, 0, &[192, 0, 2, 1]);
+        answers.ingest(&packet).unwrap();
+        assert_eq!(answers.services()[0].addresses, ["::1"]);
+
+        let mut ptr = Vec::new();
+        write_dns_name(&mut ptr, &rec.instance_name);
+        packet.truncate(12);
+        write_rr(&mut packet, &rec.service_type, TYPE_PTR, 0, &ptr);
+        answers.ingest(&packet).unwrap();
+        assert!(answers.services().is_empty(), "no stale SRV fallback");
+        answers.ingest(&encode_mdns_response(&rec)).unwrap();
+        assert_eq!(answers.services().len(), 1);
+    }
+
+    #[test]
     fn guards_against_compression_pointer_loop() {
         // Response header with 1 answer whose name points back to offset 12 (self-loop).
         let malicious = vec![
@@ -698,13 +789,13 @@ mod tests {
     }
 
     #[test]
-    fn keeps_longer_ptr_ttl_when_srv_and_txt_have_short_ttl() {
+    fn long_ptr_cannot_extend_short_srv_and_txt_leases() {
         let mut buf = Vec::new();
-        // Header: response, 3 answers (PTR=4500, SRV=120, TXT=120)
+        // Header: response, 5 answers including independent A and AAAA leases.
         buf.extend_from_slice(&0u16.to_be_bytes());
         buf.extend_from_slice(&0x8400u16.to_be_bytes());
         buf.extend_from_slice(&0u16.to_be_bytes());
-        buf.extend_from_slice(&3u16.to_be_bytes());
+        buf.extend_from_slice(&5u16.to_be_bytes());
         buf.extend_from_slice(&0u16.to_be_bytes());
         buf.extend_from_slice(&0u16.to_be_bytes());
 
@@ -724,11 +815,25 @@ mod tests {
         txt_rdata.extend_from_slice(txt_entry);
         write_rr(&mut buf, "Philips Hue._hue._tcp.local", TYPE_TXT, 120, &txt_rdata);
 
+        write_rr(&mut buf, "hue-bridge.local", TYPE_A, 2, &[192, 0, 2, 1]);
+        write_rr(
+            &mut buf,
+            "hue-bridge.local",
+            TYPE_AAAA,
+            7,
+            &Ipv6Addr::LOCALHOST.octets(),
+        );
+        let observations = MdnsPacket::parse(&buf).unwrap().observations("lan", None);
+        let [crate::DiscoveryObservation::Announce(candidate)] = observations.as_slice() else {
+            panic!("expected one candidate");
+        };
+        assert_eq!(candidate.address_leases["192.0.2.1"], 2.into());
+        assert_eq!(candidate.address_leases["::1"], 7.into());
         let parsed = parse_mdns_packet(&buf).expect("valid mDNS packet");
         assert_eq!(parsed.len(), 1);
         assert_eq!(
-            parsed[0].ttl_secs, 4500,
-            "short SRV/TXT TTL (120s) must not drag down PTR TTL (4500s)"
+            parsed[0].ttl_secs, 120,
+            "the service snapshot expires with its SRV and TXT records"
         );
     }
 
@@ -777,6 +882,6 @@ mod tests {
     fn goodbye_zero_ttl_overrides_other_non_zero_ttls() {
         assert_eq!(combine_ttls(&[Some(0), Some(4500), Some(120)]), 0);
         assert_eq!(combine_ttls(&[Some(4500), Some(0), Some(120)]), 0);
-        assert_eq!(combine_ttls(&[Some(4500), Some(120), Some(120)]), 4500);
+        assert_eq!(combine_ttls(&[Some(4500), Some(120), Some(120)]), 120);
     }
 }

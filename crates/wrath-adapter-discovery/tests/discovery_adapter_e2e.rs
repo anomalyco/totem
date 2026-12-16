@@ -604,7 +604,7 @@ async fn large_mdns_packet_over_4kb_is_received_and_parsed_without_truncation() 
 }
 
 #[tokio::test]
-async fn short_srv_refresh_never_shortens_existing_candidate_deadline() {
+async fn short_srv_refresh_replaces_existing_candidate_deadline() {
     let bus = EventBus::new("discovery-ttl-preserve-test");
     let sup = Supervisor::new(Arc::clone(&bus));
     let mock_listener = MockDiscoveryListener::new("eth0");
@@ -636,7 +636,7 @@ async fn short_srv_refresh_never_shortens_existing_candidate_deadline() {
     tokio::time::sleep(Duration::from_millis(40)).await;
     let first_expiry = adapter.active_candidates()[0].expires_at;
 
-    // Subsequent short-TTL refresh (1s) must not pull expires_at backwards.
+    // Subsequent short-TTL refresh (1s) must replace the previous lease.
     let short_refresh = encode_mdns_response(&MdnsServiceRecord {
         service_type: "_hue._tcp.local".to_string(),
         instance_name: "Philips Hue._hue._tcp.local".to_string(),
@@ -651,8 +651,8 @@ async fn short_srv_refresh_never_shortens_existing_candidate_deadline() {
     let after_expiry = adapter.active_candidates()[0].expires_at;
 
     assert!(
-        after_expiry >= first_expiry,
-        "short-TTL refresh must not shorten active expiry ({after_expiry} < {first_expiry})"
+        after_expiry < first_expiry,
+        "the latest service lease must replace the old expiry"
     );
 
     sup.shutdown_all();

@@ -19,6 +19,7 @@ use wrath_adapter_sdk::wrath_core::{
 };
 
 use crate::catalog::DiscoveryCatalog;
+use crate::mdns::AddressLease;
 use crate::listener::{DiscoveryListener, DiscoveryObservation, RawCandidate};
 use crate::schemas::{
     self, DiscoveryFoundPayload, DiscoveryLostPayload, DiscoveryTransport, LostReason,
@@ -75,6 +76,32 @@ struct ActiveEntry {
     payload: DiscoveryFoundPayload,
     // A and AAAA records have independent leases, even for the same SRV target.
     address_expiries: BTreeMap<String, DateTime<Utc>>,
+}
+
+fn apply_address_leases(
+    expiries: &mut BTreeMap<String, DateTime<Utc>>,
+    leases: &BTreeMap<String, AddressLease>,
+    now: DateTime<Utc>,
+    max_ttl: u32,
+) {
+    expiries.retain(|_, expiry| *expiry > now);
+    for (address, lease) in leases {
+        match lease {
+            AddressLease::Withdraw => {
+                expiries.remove(address);
+            }
+            AddressLease::Renew(ttl) => {
+                let seconds = ttl.get().min(max_ttl.max(1));
+                expiries.insert(
+                    address.clone(),
+                    now + ChronoDuration::seconds(seconds.into()),
+                );
+                if expiries.len() > MAX_ADDRESSES {
+                    expiries.pop_last();
+                }
+            }
+        }
+    }
 }
 
 impl ActiveEntry {
@@ -260,15 +287,9 @@ impl ActiveState {
             // Only renew addresses in this packet. A change of host drops the old set.
             if let Some(previous) = entry.as_deref_mut().filter(|e| e.payload.host == cand.host) {
                 address_expiries = std::mem::take(&mut previous.address_expiries);
-                address_expiries.retain(|_, expiry| *expiry > now);
             }
-            for address in cand.addresses.drain(..) {
-                address_expiries.insert(address, expires_at);
-                if address_expiries.len() > MAX_ADDRESSES {
-                    address_expiries.pop_last();
-                }
-            }
-            cand.addresses.extend(address_expiries.keys().cloned());
+            apply_address_leases(&mut address_expiries, &cand.address_leases, now, max_ttl);
+            cand.addresses = address_expiries.keys().cloned().collect();
         }
         if let Some(entry) = entry {
             entry.address_expiries = address_expiries;
@@ -287,9 +308,10 @@ impl ActiveState {
             existing.properties = cand.properties;
             existing.ttl_secs = ttl;
             existing.last_seen = now;
-            // Do not let a short-TTL refresh (for example a 120s SRV packet) shorten an
-            // active candidate's longer deadline from an earlier PTR announcement.
-            existing.expires_at = existing.expires_at.max(expires_at);
+            existing.expires_at = match cand.transport {
+                DiscoveryTransport::Mdns => expires_at,
+                DiscoveryTransport::Ssdp => existing.expires_at.max(expires_at),
+            };
             existing.matched_adapters = matched_adapters;
 
             return Ok(material_change.then(|| existing.clone()));
@@ -507,6 +529,36 @@ impl Adapter for DiscoveryAdapter {
                             Err(cap) => dropped = Some(cap),
                         }
                     }
+                    Some(DiscoveryObservation::MdnsAddresses {
+                        scope,
+                        host,
+                        leases,
+                    }) => {
+                        for entry in active.entries.values_mut() {
+                            let payload = &mut entry.payload;
+                            if payload.transport != DiscoveryTransport::Mdns
+                                || payload.scope != scope
+                                || !payload
+                                    .host
+                                    .as_deref()
+                                    .is_some_and(|h| h.eq_ignore_ascii_case(&host))
+                                || payload.expires_at <= now
+                            {
+                                continue;
+                            }
+                            apply_address_leases(
+                                &mut entry.address_expiries,
+                                &leases,
+                                now,
+                                self.config.max_ttl_secs,
+                            );
+                            if !payload.addresses.iter().eq(entry.address_expiries.keys()) {
+                                payload.addresses =
+                                    entry.address_expiries.keys().cloned().collect();
+                                found.push(payload.clone());
+                            }
+                        }
+                    }
                     Some(DiscoveryObservation::Withdraw {
                         transport,
                         scope,
@@ -604,6 +656,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_address_leases_expire_independently_of_the_service_and_each_other() {
+        let start = Utc::now();
+        let mut state = ActiveState::default();
+        let candidate = RawCandidate {
+            transport: DiscoveryTransport::Mdns,
+            scope: "lan".into(),
+            source_ip: None,
+            service_type: "_test._tcp.local".into(),
+            instance_name: "device".into(),
+            host: Some("device.local".into()),
+            addresses: vec!["192.0.2.1".into(), "::1".into()],
+            address_leases: BTreeMap::from([
+                ("192.0.2.1".into(), 2.into()),
+                ("::1".into(), 7.into()),
+            ]),
+            port: Some(80),
+            location: None,
+            properties: BTreeMap::new(),
+            ttl_secs: 4500,
+        };
+        state
+            .announce(
+                &DiscoveryAdapterConfig::default(),
+                candidate,
+                start,
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let entry = state.entries.values_mut().next().unwrap();
+        assert!(entry.prune_addresses(start + ChronoDuration::seconds(2)));
+        assert_eq!(entry.payload.addresses, ["::1"]);
+        assert!(entry.prune_addresses(start + ChronoDuration::seconds(7)));
+        assert!(entry.payload.addresses.is_empty());
+        assert_eq!(
+            entry.payload.expires_at,
+            start + ChronoDuration::seconds(3600)
+        );
+    }
+
+    #[test]
     fn mdns_renews_only_addresses_in_the_packet() {
         let config = DiscoveryAdapterConfig::default();
         let mut state = ActiveState::default();
@@ -617,6 +709,7 @@ mod tests {
                 instance_name: "light".into(),
                 host: Some("light.local".into()),
                 addresses: vec![address.into(), address.into()],
+                address_leases: BTreeMap::from([(address.into(), 10.into())]),
                 port: Some(80),
                 location: None,
                 properties: Default::default(),
