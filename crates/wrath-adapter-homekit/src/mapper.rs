@@ -3564,7 +3564,9 @@ impl BridgeMapper {
 
     /// Returns the AID assigned to `thing_id`, if currently bridged.
     pub fn aid_for_thing(&self, thing_id: ThingId) -> Option<u64> {
-        self.thing_to_aid.get(&thing_id).copied()
+        // A saved assignment reserves a slot even before its device mounts.
+        let aid = *self.thing_to_aid.get(&thing_id)?;
+        (self.accessories.get(&aid)?.thing_id == Some(thing_id)).then_some(aid)
     }
 
     /// Finds `(aid, iid)` for a bridged `thing_id` and HAP characteristic type.
@@ -4040,6 +4042,26 @@ mod tests {
         mapper.sync_things(&records);
         for rec in records {
             assert!(mapper.find_characteristic(rec.thing_id, hap_uuid::ON).is_some(), "{}", rec.primary_path);
+        }
+    }
+
+    #[test]
+    fn numeric_slots_use_the_device_name_until_a_label_arrives() {
+        let tree = PathTree::new();
+        let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        for (slot, expected) in [(0, "Thermostat"), (1, "Thermostat 2")] {
+            let id = tree.register(
+                Path::new(format!("/home/nest/thermostat/{slot}")).unwrap(),
+                vec![schema("thermostat@1"), schema("name@1")],
+                vec![],
+            ).unwrap();
+            mapper.sync_things(&tree.list());
+            let aid = mapper.aid_for_thing(id).unwrap();
+            assert_eq!(info_value(&mapper, aid, hap_uuid::NAME), json!(expected));
+
+            mapper.apply_label_fact(id, &schema("name@1"), &json!({"name": "Hallway Thermostat"}));
+            assert!(mapper.sync_things(&tree.list()));
+            assert_eq!(info_value(&mapper, aid, hap_uuid::NAME), json!("Hallway Thermostat"));
         }
     }
 

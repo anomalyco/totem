@@ -64,7 +64,7 @@
 //! 3. No `parking_lot` guard is ever held across an `.await`, so one connection cannot
 //!    stall the shared subscriber table or mapper.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -202,6 +202,9 @@ pub const DEFAULT_CRITICAL_REQUEST_DEADLINE_MS: u64 = 90_000;
 /// event, or any `GET /accessories` / `GET /characteristics`, still refreshes unconditionally, so
 /// no topology change is lost — only delayed by at most this cooldown.
 pub const DEFAULT_UNMAPPED_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Unprojectable devices can keep reporting indefinitely.
+const MAX_UNMAPPED_FACTS: usize = 2048;
 
 /// Minimum time between two malformed-request warnings logged for one peer IP address.
 pub const DEFAULT_MALFORMED_WARN_COOLDOWN: Duration = Duration::from_secs(10);
@@ -618,6 +621,8 @@ pub(crate) struct BridgeOwner {
     current: Arc<Snapshot>,
     topology: Option<Value>,
     last_unmapped_refresh: Option<tokio::time::Instant>,
+    unmapped_facts: BTreeMap<(ThingId, SchemaName), Value>,
+    unmapped_order: VecDeque<(ThingId, SchemaName)>,
     last_published: Option<HapServiceAdvertisement>,
     bound_port: u16,
 }
@@ -677,6 +682,8 @@ impl BridgeOwner {
             current,
             topology: None,
             last_unmapped_refresh: None,
+            unmapped_facts: BTreeMap::new(),
+            unmapped_order: VecDeque::new(),
             last_published: None,
             bound_port,
         }
@@ -723,11 +730,37 @@ impl BridgeOwner {
             .apply_label_fact(event.thing_id, &event.schema, &event.payload)
     }
 
+    /// Observer subscriptions deliver retained facts only once. Keep the latest
+    /// payload per key until discovery, evicting the oldest keys at capacity.
+    fn remember_unmapped_fact(&mut self, event: &Event) {
+        let key = (event.thing_id, event.schema.clone());
+        if self.unmapped_facts.insert(key.clone(), event.payload.clone()).is_some() {
+            return;
+        }
+        self.unmapped_order.push_back(key);
+        if self.unmapped_order.len() > MAX_UNMAPPED_FACTS {
+            if let Some(oldest) = self.unmapped_order.pop_front() {
+                self.unmapped_facts.remove(&oldest);
+            }
+        }
+    }
+
     /// Discover accessories and return whether a new configuration number was committed.
     pub(crate) async fn refresh_accessories(&mut self) -> bool {
         let visible = self.state.list_visible_things();
         let mapper = &mut Arc::make_mut(&mut self.current).mapper;
+        // Labels are already keyed by ThingId in the mapper, even before an AID exists.
         let mapped = mapper.sync_things(&visible);
+        self.unmapped_order.retain(|key| {
+            let (thing, schema) = key;
+            if mapper.aid_for_thing(*thing).is_none() {
+                return true;
+            }
+            if let Some(payload) = self.unmapped_facts.remove(key) {
+                mapper.apply_wrath_event(*thing, schema, &payload);
+            }
+            false
+        });
         let topology = structural_fingerprint(mapper.accessories_json());
         let pending = mapper.take_pending_aid_writes();
         if pending.is_empty() && !mapped && self.topology.as_ref() == Some(&topology) {
@@ -758,12 +791,15 @@ impl BridgeOwner {
     /// No controllers are connected yet. Publish one snapshot for the whole replay,
     /// including availability changes that produce no characteristic updates.
     pub(crate) fn drain_initial_state(&mut self, subs: &[Subscription]) {
-        let mapper = &mut Arc::make_mut(&mut self.current).mapper;
         for sub in subs {
             while let Some(delivery) = sub.try_recv() {
                 let event = delivery.event;
                 if matches!(event.kind, EventKind::Fact) {
-                    mapper.apply_wrath_event(event.thing_id, &event.schema, &event.payload);
+                    if self.current.mapper.aid_for_thing(event.thing_id).is_none() {
+                        self.remember_unmapped_fact(&event);
+                    }
+                    Arc::make_mut(&mut self.current).mapper
+                        .apply_wrath_event(event.thing_id, &event.schema, &event.payload);
                 }
                 if let Some(ack) = delivery.ack {
                     ack.ack();
@@ -1002,16 +1038,25 @@ impl BridgeOwner {
             }
             _ => return,
         };
+        let unmapped = self.current.mapper.aid_for_thing(event.thing_id).is_none();
+        let deferred = unmapped && matches!(event.kind, EventKind::Fact);
+        if deferred {
+            self.remember_unmapped_fact(event);
+        }
         // Only observer deliveries trigger discovery. A correlated write reply
         // already has a mapped target and must not consume the cooldown.
         if writer.is_none()
-            && self.current.mapper.aid_for_thing(event.thing_id).is_none()
+            && unmapped
             && self.last_unmapped_refresh.is_none_or(|last| {
                 last.elapsed() >= DEFAULT_UNMAPPED_REFRESH_COOLDOWN
             })
         {
             self.last_unmapped_refresh = Some(tokio::time::Instant::now());
             self.refresh_and_advertise().await;
+        }
+        // Availability can belong to a sibling that never gets an AID.
+        if deferred && event.schema.as_str() != "availability@1" {
+            return;
         }
         let mapper = &mut Arc::make_mut(&mut self.current).mapper;
         let updates = if matches!(event.kind, EventKind::Fact) {
@@ -3382,25 +3427,35 @@ mod tests {
             lamp, path.clone(), temperature.clone(), json!({ "kelvin": 5000 }),
             emitter, Origin::Adapter,
         )).unwrap();
-        let mut owner = BridgeOwner::new(
-            h.state.ctx.clone(), h.state.config.clone(), h.store.clone(), h.advertiser.clone(),
-            ProjectionRegistry::with_builtins(), 51_826, None,
-        );
-        owner.refresh_accessories().await;
-        let sub = owner.state.ctx.subscribe_observer(
-            RouteFilter::new(GrantTarget::ExactPath(path), SchemaPattern::Exact(temperature))
-                .with_retained(true),
-            DeliveryClass::Reliable { capacity: 1 },
-        );
-        owner.drain_initial_state(std::slice::from_ref(&sub));
-        assert!(sub.try_recv().is_none());
-        assert_eq!(sub.unacked_count(), 0);
-        let snapshot = owner.state.snapshot.borrow();
-        let (aid, iid) = snapshot.mapper
-            .find_characteristic(lamp, crate::mapper::hap_uuid::COLOR_TEMPERATURE)
-            .unwrap();
-        assert_eq!(snapshot.mapper.read_characteristic(aid, iid), Ok(json!(200)));
-        assert_eq!(h.advertiser.publish_count(), 0);
+        // Cover both a device in the first scan and one that mounts between
+        // that scan and retained replay, with a slot saved from a previous run.
+        h.store.save_aid_assignment(lamp, 7).unwrap();
+        for discovered in [true, false] {
+            let mut owner = BridgeOwner::new(
+                h.state.ctx.clone(), h.state.config.clone(), h.store.clone(), h.advertiser.clone(),
+                ProjectionRegistry::with_builtins(), 51_826, None,
+            );
+            if discovered {
+                owner.refresh_accessories().await;
+            }
+            let sub = owner.state.ctx.subscribe_observer(
+                RouteFilter::new(GrantTarget::ExactPath(path.clone()), SchemaPattern::Exact(temperature.clone()))
+                    .with_retained(true),
+                DeliveryClass::Reliable { capacity: 1 },
+            );
+            owner.drain_initial_state(std::slice::from_ref(&sub));
+            assert!(sub.try_recv().is_none());
+            assert_eq!(sub.unacked_count(), 0);
+            assert_eq!(h.advertiser.publish_count(), 0);
+            if !discovered {
+                assert_eq!(owner.current.mapper.aid_for_thing(lamp), None);
+                owner.refresh_and_advertise().await;
+            }
+            let snapshot = owner.state.snapshot.borrow();
+            let (aid, iid) = snapshot.mapper.find_characteristic(lamp, hap_uuid::COLOR_TEMPERATURE).unwrap();
+            assert_eq!(aid, 7);
+            assert_eq!(snapshot.mapper.read_characteristic(aid, iid), Ok(json!(200)));
+        }
     }
 
     #[tokio::test]
@@ -5207,6 +5262,47 @@ mod tests {
             2,
             "one topology change must bump c# exactly once"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_replays_thermostat_facts_received_during_discovery_cooldown() {
+        let h = harness().await;
+        let lamp = Path::new("/rooms/hall/lamp").unwrap();
+        let id = h.bus.paths().register(lamp.clone(), vec![schema("switch@1")], vec![]).unwrap();
+        let emitter = PrincipalId::new("/adapters/devices").unwrap();
+        h.state.submit(Command::Event(Event::fact(
+            id, lamp, schema("switch@1"), json!({"on": true}), emitter.clone(), Origin::Adapter,
+        ), None)).await.unwrap();
+
+        tokio::time::advance(DEFAULT_UNMAPPED_REFRESH_COOLDOWN / 2).await;
+        let path = Path::new("/rooms/hall/thermostat/0").unwrap();
+        let id = h.bus.paths().register(
+            path.clone(), vec![schema("thermostat@1"), schema("temperature@1"), schema("humidity@1")],
+            vec![],
+        ).unwrap();
+        for (name, payload) in [
+            ("thermostat@1", json!({"mode": "heat", "target_celsius": 22.0})),
+            ("thermostat@1", json!({
+                "mode": "cool", "current_celsius": 20.16, "target_celsius": 28.0, "humidity": 51.0,
+            })),
+            ("temperature@1", json!({"celsius": 20.16})),
+            ("humidity@1", json!({"percent": 51.0})),
+        ] {
+            let fact = Event::fact(id, path.clone(), schema(name), payload, emitter.clone(), Origin::Adapter);
+            h.state.submit(Command::Event(fact, None)).await.unwrap();
+        }
+        assert_eq!(h.state.snapshot.borrow().mapper.aid_for_thing(id), None);
+        h.state.submit(Command::Refresh).await.unwrap();
+        let snapshot = h.state.snapshot.borrow();
+        for (kind, expected) in [
+            (hap_uuid::TARGET_HEATING_COOLING_STATE, json!(2)),
+            (hap_uuid::CURRENT_TEMPERATURE, json!(20.16)),
+            (hap_uuid::TARGET_TEMPERATURE, json!(28.0)),
+            (hap_uuid::CURRENT_RELATIVE_HUMIDITY, json!(51.0)),
+        ] {
+            let (aid, iid) = snapshot.mapper.find_characteristic(id, kind).unwrap();
+            assert_eq!(snapshot.mapper.read_characteristic(aid, iid), Ok(expected), "{kind}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

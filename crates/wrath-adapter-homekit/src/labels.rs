@@ -186,11 +186,18 @@ pub fn hap_name(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Words made from the last part of a device path (`/helpers/porch-light` -> `Porch Light`),
-/// the way the hub names a device that has no name of its own.
+/// Turn the path into words. Numeric leaves are zero-based slots below the device kind.
 pub fn words_from_path(path: &str) -> String {
-    let leaf = path.rsplit('/').next().unwrap_or(path);
-    leaf.split(['-', '_', '.'])
+    let mut parts = path.rsplit('/');
+    let leaf = parts.next().unwrap_or_default();
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (stem, slot) = if numeric(leaf) {
+        let stem = parts.find(|s| !s.is_empty() && !numeric(s)).unwrap_or_default();
+        (stem, leaf.parse::<u64>().ok())
+    } else {
+        (leaf, None)
+    };
+    let words = stem.split(['-', '_', '.'])
         .filter(|part| !part.is_empty())
         .map(|part| {
             let mut chars = part.chars();
@@ -200,7 +207,11 @@ pub fn words_from_path(path: &str) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    match slot.and_then(|n| n.checked_add(1)) {
+        Some(number) if number > 1 && !words.is_empty() => format!("{words} {number}"),
+        _ => words,
+    }
 }
 
 /// A short serial number derived one way from the device's identity: the same device always
