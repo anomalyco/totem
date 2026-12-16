@@ -2131,3 +2131,83 @@ async fn legacy_frigate_stills_follow_the_live_camera_and_stay_out_of_facts() {
     daemon.shutdown().await.unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn ocpp_waits_for_the_matching_reply_while_meter_reports_are_arriving() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = DaemonConfig::from_toml_str_with_env(
+        &format!(
+            r#"
+            [daemon]
+            bind_addr="127.0.0.1:0"
+            data_dir="{0}"
+            root_token="${{ROOT}}"
+            [ev]
+            enabled=true
+            [[ev.chargers]]
+            name="garage-wallbox"
+            owned_prefix="/garage"
+            transport="ocpp"
+            bind="127.0.0.1"
+            port={port}
+            allowed_cidrs=["127.0.0.1/32"]
+            charge_point_id="fixture"
+            max_amps=32
+            "#,
+            dir.path().display()
+        ),
+        |_| Some(ROOT_TOKEN.to_string()),
+    )
+    .unwrap();
+    let daemon = DaemonRuntime::start(config).await.unwrap();
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+    let text = |v: Value| Message::Text(v.to_string().into());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut socket, response) = loop {
+            let mut req = format!("ws://127.0.0.1:{port}/fixture").into_client_request().unwrap();
+            req.headers_mut().insert("sec-websocket-protocol", "ocpp1.6".parse().unwrap());
+            match tokio_tungstenite::connect_async(req).await {
+                Ok(session) => break session,
+                Err(tokio_tungstenite::tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => tokio::task::yield_now().await,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert_eq!(response.headers()["sec-websocket-protocol"], "ocpp1.6");
+        let frame = |msg: Message| serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap();
+        socket.send(text(json!([2,"start","StartTransaction",{"connectorId":1}]))).await.unwrap();
+        let start = frame(socket.next().await.unwrap().unwrap());
+        assert_eq!(start[2]["transactionId"], 1);
+        let request = api.request(ROOT_TOKEN, "/garage/charger/1", "ev_charger@1", json!({"max_amps":16}));
+        tokio::pin!(request);
+        let charger = async {
+            let call = frame(socket.next().await.unwrap().unwrap());
+            assert_eq!(call[2], "SetChargingProfile");
+            let profile = &call[3]["csChargingProfiles"];
+            assert_eq!(profile["transactionId"], 1);
+            assert_eq!(profile["chargingSchedule"]["chargingSchedulePeriod"][0]["limit"], 16);
+            socket.send(text(json!([2,"m","MeterValues",{"connectorId":1,"meterValue":[{"sampledValue":[{"measurand":"Current.Import","value":"16"}]}]}]))).await.unwrap();
+            assert_eq!(frame(socket.next().await.unwrap().unwrap()), json!([3,"m",{}]));
+            socket.send(text(json!([3,call[1],{"status":"Accepted"}]))).await.unwrap();
+        };
+        tokio::select! {
+            result = &mut request => panic!("request ended before the reply: {result:?}"),
+            () = charger => {}
+        }
+        let (kind, body) = request.await;
+        assert_eq!(kind, "response", "{body}");
+        assert_eq!(body["outcome"]["payload"]["ok"], true, "{body}");
+    }).await.unwrap();
+    daemon.shutdown().await.unwrap();
+}

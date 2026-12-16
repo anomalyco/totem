@@ -72,7 +72,7 @@ impl Inbox {
         });
         Ok(Self {
             commands: Arc::new(commands),
-            local_ack: d.instance.is_some() && matches!(d.id.as_str(), "ev" | "bambu"),
+            local_ack: d.explicit_ack(),
             discovery,
             mdns: d.discovery.mdns.clone(),
             ssdp: d.discovery.ssdp_st.clone(),
@@ -201,13 +201,14 @@ impl<'a> Devices<'a> {
                 json!({"type":"object","required":[key],"properties":{(key):{"type":kind}}}),
             );
         }
+        let health = wrath_adapter_sdk::health::HealthTracker::new(ctx.manifest().name.clone());
         Self {
             ctx,
             derived,
             mounted: HashMap::new(),
             schemas,
             pending: None,
-            health: wrath_adapter_sdk::health::HealthTracker::new(derived.id.clone()),
+            health,
         }
     }
 
@@ -390,8 +391,7 @@ impl<'a> Devices<'a> {
             let path = Path::new(format!("{}/{id}", self.derived.owned_prefix().as_str()))
                 .map_err(|_| error("invalid path"))?;
             let mut emits = p.published();
-            if self.derived.instance.is_some() && matches!(self.derived.id.as_str(), "ev" | "bambu")
-            {
+            if self.derived.explicit_ack() {
                 emits.push(wrath_adapter_sdk::adapter_ack_name());
             }
             emits.push(SchemaName::parse(ADAPTER_ERROR_SCHEMA).expect("static schema"));
@@ -445,7 +445,8 @@ impl<'a> Devices<'a> {
         }
         let schema = SchemaName::parse(format!("{name}@1")).map_err(|_| error("invalid schema"))?;
         let request = self.pending.as_ref().filter(|r| {
-            r.thing_id == device.thing
+            !self.derived.explicit_ack()
+                && r.thing_id == device.thing
                 && (r.schema == schema
                     || matches!(
                         (r.schema.family(), name),

@@ -169,8 +169,17 @@ async function ocpp(ctx, d) {
           await ctx.stream.write(failure ? [4, id, failure, "", {}] : [3, id, result]);
         } else if (pending && msg?.[1] === pending.id) {
           if (msg[0] === 3 && msg[2]?.status === "Accepted") {
-            if (pending.change.amps) pending.port.limit = pending.change;
+            const { change, port, connector } = pending;
+            if (change.amps) {
+              port.limit = change;
+              delete port.fact.limit_amps;
+              delete port.fact.limit_watts;
+              if (change.watts === undefined) port.fact.limit_amps = change.amps;
+              else port.fact.limit_watts = change.watts;
+            } else port.on = change.on;
             await ctx.bus.ack();
+            pending = null;
+            await publish(ctx, connector, port);
           } else await ctx.bus.refuse();
           pending = null;
         }
@@ -181,7 +190,7 @@ async function ocpp(ctx, d) {
         try {
           const n = Number(cmd.id.split("/")[1]), port = ports.get(n);
           const change = command(cmd, d, port.fact);
-          pending = { id: String(++sequence), change, port, until: ctx.clock.now() + 10000 };
+          pending = { id: String(++sequence), change, port, connector: n, until: ctx.clock.now() + 10000 };
           await ctx.stream.write([2, pending.id, ...remote(n, port, change, d)]);
         } catch { pending = null; await ctx.bus.refuse(); }
       }

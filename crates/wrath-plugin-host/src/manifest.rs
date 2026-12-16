@@ -451,6 +451,12 @@ impl Derived {
         PrincipalId::new(format!("/adapters/{}", self.id)).expect("a checked id is a path segment")
     }
 
+    // A local transport can have a command outstanding while unrelated
+    // status reports arrive. Only its explicit reply completes that command.
+    pub(crate) fn explicit_ack(&self) -> bool {
+        self.instance.is_some() && matches!(self.id.as_str(), "ev" | "bambu")
+    }
+
     /// `/<id>`.
     pub fn owned_prefix(&self) -> Path {
         if let Some((_, path)) = &self.instance {
@@ -486,7 +492,7 @@ impl Derived {
             .values()
             .flat_map(DeviceProfile::published)
             .collect();
-        if self.instance.is_some() && matches!(self.id.as_str(), "ev" | "bambu") {
+        if self.explicit_ack() {
             set.insert(wrath_adapter_sdk::adapter_ack_name());
         }
         set.insert(SchemaName::parse(ADAPTER_ERROR_SCHEMA).expect("static schema is valid"));
