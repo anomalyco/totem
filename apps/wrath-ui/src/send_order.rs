@@ -104,16 +104,36 @@ mod tests {
     }
 
     #[test]
+    fn home_step_ignores_off_range_and_missing_targets() {
+        let path = "/home/living/thermostat".to_owned();
+        let key = (path.clone(), "thermostat@1".to_owned());
+        for report in [
+            json!({"mode": "off", "target_celsius": 20.0}),
+            json!({"target_mode": 0, "target_temp": 20.0}),
+            json!({"mode": "auto", "heat_celsius": 18.0, "cool_celsius": 24.0}),
+            json!({"mode": "heat", "heat_celsius": 18.0, "cool_celsius": 24.0}),
+            json!({"mode": "heat", "current_celsius": 19.0}),
+        ] {
+            let mut s = connected();
+            s.values.insert(key.clone(), report.clone());
+            let effects = update(&mut s, Msg::StepThermostat { path: path.clone(), delta_c: 0.5 });
+            assert!(effects.is_empty(), "{report}: {effects:?}");
+            assert_eq!(s.values[&key], report);
+        }
+    }
+
+    #[test]
     fn quick_thermostat_steps_arrive_in_the_order_they_were_pressed() {
-        const HALL: &str = "/home/hall/thermostat";
+        const PATH: &str = "/home/living/thermostat";
         let mut s = connected();
+        s.values.insert((PATH.into(), "thermostat@1".into()), json!({"mode": "heat", "target_celsius": 21.0}));
         s.devices.unit = crate::devices::format::TempUnit::Celsius;
         let mut sends = Vec::new();
         for _ in 0..3 {
-            sends.extend(sent(&update(&mut s, Msg::StepThermostat { path: HALL.to_owned(), delta_c: 0.5 })));
+            sends.extend(sent(&update(&mut s, Msg::StepThermostat { path: PATH.to_owned(), delta_c: 0.5 })));
         }
         for _ in 0..3 {
-            sends.extend(sent(&update(&mut s, Msg::RequestSettled { path: HALL.to_owned() })));
+            sends.extend(sent(&update(&mut s, Msg::RequestSettled { path: PATH.to_owned() })));
         }
         let targets: Vec<f64> = sends.iter().map(|(_, p)| p["target_celsius"].as_f64().unwrap()).collect();
         assert_eq!(targets, vec![21.5, 22.0, 22.5]);

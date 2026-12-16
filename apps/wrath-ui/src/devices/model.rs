@@ -293,6 +293,20 @@ impl ThermoMode {
         }
     }
 
+    pub(crate) fn reported(payload: &Value) -> Option<Self> {
+        let mode = payload.get("mode").or_else(|| payload.get("target_mode"))?;
+        if let Some(word) = mode.as_str() {
+            return Self::parse(word);
+        }
+        match mode.as_u64()? {
+            0 => Some(Self::Off),
+            1 => Some(Self::Heat),
+            2 => Some(Self::Cool),
+            3 => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Self::Off),
@@ -980,7 +994,7 @@ pub fn normalize_fraction(raw: f64) -> f64 {
 fn thermostat_view(f: &DeviceFacts<'_>) -> ThermostatView {
     let v = f.get("thermostat@1");
     let raw_mode = str_at(v, "mode");
-    let mode = raw_mode.and_then(ThermoMode::parse);
+    let mode = v.and_then(ThermoMode::reported);
     let other_mode = match (raw_mode, mode) {
         (Some(raw), None) => Some(humanize_word(raw)),
         _ => None,
@@ -1000,14 +1014,7 @@ fn thermostat_view(f: &DeviceFacts<'_>) -> ThermostatView {
         let (heat, cool) = range_keys.keys();
         Some((payload.get(heat)?.as_f64()?, payload.get(cool)?.as_f64()?))
     });
-    // A heat-only or cool-only thermostat with a range still reports the active side as its
-    // target; when it does not, the side that matches the mode stands in.
-    let side = match (mode, range) {
-        (Some(ThermoMode::Heat), Some((h, _))) => Some(h),
-        (Some(ThermoMode::Cool), Some((_, c))) => Some(c),
-        _ => None,
-    };
-    let target_c = v.and_then(|payload| thermostat::TARGET.read_f64(payload)).or(side);
+    let target_c = v.and_then(|payload| thermostat::TARGET.read_f64(payload));
     ThermostatView {
         eco: bool_at(v, "eco"),
         fan_timer_mode: match str_at(v, "fan_timer_mode") {
@@ -1021,7 +1028,12 @@ fn thermostat_view(f: &DeviceFacts<'_>) -> ThermostatView {
         current_c,
         humidity,
         target_c,
-        range: if mode == Some(ThermoMode::Auto) { range } else { None },
+        range: match mode {
+            Some(ThermoMode::Auto) => range,
+            Some(ThermoMode::Off) => None,
+            _ if target_c.is_none() => range,
+            _ => None,
+        },
         range_keys,
     }
 }

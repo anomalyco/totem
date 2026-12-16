@@ -3,20 +3,15 @@
 //! - Unified light dimmer pill (`0%` = Off, `1%–100%` = On & dimmed; no redundant switch)
 //! - Matching cover position fill-bar slider (`0%–100%`, same geometry as dimmer)
 //! - Clean 34 pt full-pill action buttons (`Unlock` / `Lock`, `Dismiss` / `Allow`)
-//! - Unified thermostat pill stepper (`−  21.5°  +`)
 
 use rune::tok::motion;
-use rune::{Align, Color, Drag, El, Icon, Key, KeyEvent, Phase, TextStyle, Tx, el, icon, row, text};
+use rune::{Color, Drag, El, Icon, Key, KeyEvent, Phase, TextStyle, Tx, el, icon, row, text};
 use rune_kit::Kit;
-use rune_theme_opencode::icons;
 
-use crate::protocol::NO_DATA;
 use crate::state::{Msg, State, dispatch};
 
 pub const PILL_HEIGHT: f32 = 34.0;
 const PILL_RADIUS: f32 = PILL_HEIGHT / 2.0;
-const THUMB_INSET: f32 = 3.0;
-const THUMB_SIZE: f32 = PILL_HEIGHT - 2.0 * THUMB_INSET; // 28 pt -> radius 14 pt (concentric)
 
 /// Unified full-pill light dimmer (`0%` = Off, `1%–100%` = On & dimmed).
 pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, width: f32) -> El {
@@ -566,82 +561,4 @@ fn pill_action_button_sized(
         btn = btn.on_press_tx(on_press);
     }
     btn
-}
-
-/// Sleek unified thermostat pill stepper (`−  21.5°  +`).
-pub fn thermostat_pill(k: &Kit, dark: bool, path: &str, name: &str, target: Option<f64>, unit: crate::devices::format::TempUnit) -> El {
-    let track_bg = if dark { k.c.layer_02 } else { k.c.layer_03 };
-    let cap_bg = if dark { k.c.layer_03 } else { k.c.white };
-    let label_text = match target {
-        Some(t) => crate::devices::format::temp(t, unit),
-        None => NO_DATA.to_owned(),
-    };
-    let path_dec = path.to_owned();
-    let path_inc = path.to_owned();
-
-    row()
-        .key(format!("thermo-pill-{path}"))
-        .w(140.0)
-        .h(PILL_HEIGHT)
-        .px(THUMB_INSET)
-        .center_y()
-        .justify_between()
-        .radius(PILL_RADIUS)
-        .fill(track_bg)
-        .border(1.0, k.c.border_base)
-        .child(
-            el().key(format!("thermo-dec-{path}"))
-                .role("button")
-                .label(format!("Decrease {name} temperature"))
-                .focusable(true)
-                .size(THUMB_SIZE, THUMB_SIZE)
-                .radius(THUMB_SIZE / 2.0)
-                .center()
-                .fill(cap_bg)
-                .border(1.0, k.c.border_muted)
-                .hover(k.c.hover)
-                .press(k.c.pressed)
-                .on_press_tx(move |s: &mut State, tx| {
-                    dispatch(
-                        s,
-                        Msg::StepThermostat {
-                            path: path_dec.clone(),
-                            delta_c: -unit.step_celsius(),
-                        },
-                        tx,
-                    );
-                })
-                .child(icon(&icons::MINUS, 12.0).color(k.c.icon_base).a11y_hidden()),
-        )
-        .child(
-            text(label_text)
-                .grow(1.0)
-                .font(TextStyle::new(13.0, 550.0).mono().lh(17.0))
-                .color(k.c.text_base)
-                .align(Align::Center),
-        )
-        .child(
-            el().key(format!("thermo-inc-{path}"))
-                .role("button")
-                .label(format!("Increase {name} temperature"))
-                .focusable(true)
-                .size(THUMB_SIZE, THUMB_SIZE)
-                .radius(THUMB_SIZE / 2.0)
-                .center()
-                .fill(cap_bg)
-                .border(1.0, k.c.border_muted)
-                .hover(k.c.hover)
-                .press(k.c.pressed)
-                .on_press_tx(move |s: &mut State, tx| {
-                    dispatch(
-                        s,
-                        Msg::StepThermostat {
-                            path: path_inc.clone(),
-                            delta_c: unit.step_celsius(),
-                        },
-                        tx,
-                    );
-                })
-                .child(icon(&icons::PLUS, 12.0).color(k.c.icon_base).a11y_hidden()),
-        )
 }

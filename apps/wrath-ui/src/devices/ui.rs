@@ -270,7 +270,8 @@ pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
             Vec::new()
         }
         DeviceMsg::StepThermostat { path, which, steps } => {
-            let Some(action) = thermostat_step(state, &path, which, steps) else {
+            let delta = state.devices.unit.step_celsius() * f64::from(steps);
+            let Some(action) = thermostat_step(state, &path, which, delta) else {
                 return Vec::new();
             };
             update(state, DeviceMsg::Run { path, action })
@@ -285,20 +286,19 @@ pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
 /// The action one stepper press asks for, from the setpoint the thermostat reports now.
 ///
 /// A thermostat that has never reported a setpoint is not stepped from a guess.
-fn thermostat_step(state: &State, path: &str, which: Setpoint, steps: i32) -> Option<DeviceAction> {
+pub(crate) fn thermostat_step(state: &State, path: &str, which: Setpoint, delta: f64) -> Option<DeviceAction> {
     let thing = state.things.iter().find(|t| t.primary_path == path)?;
     let view = crate::devices::view_for(state, thing);
     let Detail::Thermostat(t) = view.detail else {
         return None;
     };
-    if t.mode == Some(ThermoMode::Off) {
+    if t.mode == Some(ThermoMode::Off) || !delta.is_finite() {
         return None;
     }
     let unit = state.devices.unit;
-    let delta = unit.step_celsius() * f64::from(steps);
     let clamp = |c: f64| crate::state::THERMOSTAT_STEPPER.clamp(format::setpoint_celsius(c, unit));
     match (which, t.range) {
-        (Setpoint::Target, _) => Some(DeviceAction::SetThermostatTarget(clamp(t.target_c? + delta))),
+        (Setpoint::Target, None) => Some(DeviceAction::SetThermostatTarget(clamp(t.target_c? + delta))),
         (Setpoint::Heat, Some((h, c))) => {
             let heat = clamp(h + delta);
             // Heat-to stays below cool-to by at least one step.
@@ -718,13 +718,29 @@ mod tests {
     }
 
     #[test]
+    fn home_target_press_after_switching_to_auto_leaves_the_range_alone() {
+        let mut s = connected();
+        s.devices.unit = TempUnit::Celsius;
+        let path = "/home/living/thermostat".to_owned();
+        let key = (path.clone(), "thermostat@1".to_owned());
+        let report = json!({"mode": "auto", "target_celsius": 21.0, "heat_celsius": 18.0, "cool_celsius": 24.0});
+        s.values.insert(key.clone(), report.clone());
+        let step = |which| DeviceMsg::StepThermostat { path: path.clone(), which, steps: 1 };
+        assert!(dev(&mut s, step(Setpoint::Target)).is_empty());
+        assert_eq!(s.values[&key], report);
+        let effects = dev(&mut s, step(Setpoint::Heat));
+        let [Effect::SendRequest { body, .. }] = effects.as_slice() else { panic!() };
+        assert_eq!(body.payload, json!({"heat_celsius": 18.5, "cool_celsius": 24.0}));
+    }
+
+    #[test]
     fn thermostat_steps_from_the_reported_setpoint_and_rolls_back_on_refusal() {
         let mut s = connected();
         s.devices.unit = TempUnit::Celsius;
         let path = "/home/living/thermostat".to_owned();
-        for (steps, target) in [(-100, 10.), (100, 30.)] {
+        for (delta, target) in [(-100., 10.), (100., 30.)] {
             assert_eq!(
-                thermostat_step(&s, &path, Setpoint::Target, steps),
+                thermostat_step(&s, &path, Setpoint::Target, delta),
                 Some(DeviceAction::SetThermostatTarget(target))
             );
         }

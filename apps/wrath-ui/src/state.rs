@@ -2439,50 +2439,11 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::StepThermostat { path, delta_c } => {
-            if !state.preview_mode && !state.connection.is_connected() {
-                row_offline(state, &path);
+            use crate::devices::ui::{self, DeviceMsg, Setpoint};
+            let Some(action) = ui::thermostat_step(state, &path, Setpoint::Target, delta_c) else {
                 return Vec::new();
-            }
-            let key = (path.clone(), "thermostat@1".to_owned());
-            let previous = state.values.get(&key).cloned();
-            let current_target = previous
-                .as_ref()
-                .and_then(|v| wrath_traits::thermostat_fields::TARGET.read_f64(v))
-                .unwrap_or(21.0);
-            let updated_target = THERMOSTAT_STEPPER
-                .clamp(format::setpoint_celsius(current_target + delta_c, state.devices.unit));
-            let mut next = previous.clone().unwrap_or_else(|| json!({}));
-            if let Some(obj) = next.as_object_mut() {
-                obj.insert("target_celsius".to_owned(), json!(updated_target));
-            }
-            state.values.insert(key, next.clone());
-            let req_payload = json!({ "target_celsius": updated_target });
-            if state.connection.is_connected() {
-                let rollback = OptimisticRollback {
-                    path: path.clone(),
-                    schema: "thermostat@1".to_owned(),
-                    previous,
-                    optimistic: Some(next),
-                };
-                state
-                    .inflight_rollbacks
-                    .entry(path.clone())
-                    .or_default()
-                    .push(rollback.clone());
-                vec![Effect::SendRequest {
-                    body: SubmitRequestBody {
-                        path,
-                        schema: "thermostat@1".to_owned(),
-                        payload: req_payload,
-                        deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
-                        caused_by: None,
-                    },
-                    rollback: Some(rollback),
-                }]
-            } else {
-                push_local_preview_event(state, &path, "thermostat@1", req_payload);
-                Vec::new()
-            }
+            };
+            ui::update(state, DeviceMsg::Run { path, action })
         }
         Msg::RequestLock { path, locked } => send_lock_request(state, path, locked),
         Msg::ArmLockConfirm { path, locked } => {

@@ -15,9 +15,9 @@ use crate::state::{
 };
 use crate::view::controls::{
     CoverBadgeTone, PILL_HEIGHT, cover_position_pill, cover_status_badge_keyed, dimmer_pill,
-    pill_action_button, pill_action_button_compact, thermostat_pill,
+    pill_action_button, pill_action_button_compact,
 };
-use crate::devices::model::{CoverOffer, DeviceKind, Presence, Tone};
+use crate::devices::model::{CoverOffer, DeviceKind, Presence, ThermoMode, Tone};
 use crate::view::controls_devices;
 use crate::view::{
     Kit, error_banner, signal_danger, signal_warn, ty_device_title, ty_mono_strong,
@@ -841,27 +841,12 @@ pub(super) fn human_state_subtitle(s: &State, thing: &ThingRecord) -> Option<Str
         let current = val
             .and_then(|v| v.get("current_celsius").or_else(|| v.get("current_temp")))
             .and_then(Value::as_f64);
-        let mode_label = val
-            .and_then(|v| v.get("mode"))
-            .and_then(Value::as_str)
-            .and_then(|m| match m {
-                "heat" => Some("Heating"),
-                "cool" => Some("Cooling"),
-                "auto" => Some("Auto"),
-                "off" => Some("Off"),
-                _ => None,
-            })
-            .or_else(|| {
-                val.and_then(|v| v.get("target_mode"))
-                    .and_then(Value::as_u64)
-                    .and_then(|m| match m {
-                        0 => Some("Off"),
-                        1 => Some("Heating"),
-                        2 => Some("Cooling"),
-                        3 => Some("Auto"),
-                        _ => None,
-                    })
-            });
+        let mode_label = val.and_then(ThermoMode::reported).map(|mode| match mode {
+            ThermoMode::Heat => "Heating",
+            ThermoMode::Cool => "Cooling",
+            ThermoMode::Auto => "Auto",
+            ThermoMode::Off => "Off",
+        });
         return match (current, mode_label) {
             (Some(c), Some(m)) => Some(format!("{m}, now {}", crate::devices::format::temp(c, s.devices.unit))),
             (Some(c), None) => Some(crate::devices::format::temp(c, s.devices.unit)),
@@ -1082,16 +1067,8 @@ fn project_consumer_control(
         return cover_action_control(s, k, dark, path);
     }
 
-    // 6. Thermostat: sleek unified pill stepper.
-    if accepts_schema(thing, "thermostat") {
-        let target = s
-            .latest_value(path, "thermostat@1")
-            .and_then(|v| v.get("target_celsius").or_else(|| v.get("target_temp")))
-            .and_then(Value::as_f64);
-        return thermostat_pill(k, dark, path, name, target, s.devices.unit);
-    }
-
-    // 7. Read-only sensors: crisp tabular readout.
+    // Thermostats use the mode-aware control in controls_devices::slot_control.
+    // 6. Read-only sensors: crisp tabular readout.
     let mut parts: Vec<String> = energy_weather_parts(s, thing);
     if !weather_supplies(s, thing, "temperature_c")
         && emits("temperature@1")

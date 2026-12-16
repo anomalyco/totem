@@ -87,6 +87,29 @@ fn render_scene(name: &str) -> rune::Runtime<State> {
 }
 
 #[test]
+fn home_thermostat_only_offers_controls_for_reported_setpoints() {
+    let mut rt = render_scene("devices-living-thermostat-dark");
+    let path = "/home/living/thermostat";
+    let target = format!("thermo-target-{path}-inc");
+    assert!(rt.find(&target).is_some());
+    for (report, range) in [
+        (serde_json::json!({"target_mode": 0, "target_temp": 20.0}), false),
+        (serde_json::json!({"mode": "off", "target_celsius": 20.0}), false),
+        (serde_json::json!({"mode": "auto", "heat_celsius": 19.0, "cool_celsius": 24.0}), true),
+        (serde_json::json!({"heat_celsius": 19.0, "cool_celsius": 24.0}), true),
+    ] {
+        rt.state.values.insert((path.into(), "thermostat@1".into()), report.clone());
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&target).is_none(), "{report}");
+        assert!(rt.presented(&format!("thermo-readout-{path}")).is_some(), "{report}");
+        for side in ["heat", "cool"] {
+            assert_eq!(rt.find(&format!("thermo-{side}-{path}-inc")).is_some(), range, "{report}");
+        }
+    }
+}
+
+#[test]
 fn a_phone_can_switch_homes_from_the_header() {
     let mut rt = render_scene("narrow-home-dark");
     let (x, y) = rt.find("home-switcher-btn").expect("switch home in the header");
