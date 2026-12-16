@@ -400,11 +400,11 @@ async fn prepare(
             let path = device.path.as_str();
             if let Change::Name(_, body) = change {
                 let name = body.name.flatten();
-                check_device_name(&devices, device, name.as_deref())?;
+                check_device_name(&devices, device, device.room_id.as_deref(), name.as_deref())?;
                 rooms::set_device_name(&mut layout, path, name.as_deref())
                     .map_err(|err| layout_error(err, "device").into_response())?;
             } else if let Change::Move(_, body) = change {
-                rooms::assign_room(&mut layout, &listed, path, body.room.flatten().as_deref()).map_err(room_error)?;
+                move_device(&mut layout, &listed, &devices, device, body.room.flatten().as_deref())?;
             }
             let device = crate::session_devices(session, &layout).map_err(IntoResponse::into_response)?.devices
                 .into_iter().find(|d| d.path.as_str() == path).ok_or_else(unknown)?;
@@ -414,13 +414,39 @@ async fn prepare(
     Ok((layout, response))
 }
 
-fn check_device_name(devices: &[Device], device: &Device, name: Option<&str>) -> Result<(), Response> {
-    if let Some(other) = name_taken_in_room(devices, device.path.as_str(), name) {
+fn move_device(
+    layout: &mut HomeLayout,
+    listed: &[rooms::ListedRoom],
+    devices: &[Device],
+    device: &Device,
+    room: Option<&str>,
+) -> Result<(), Response> {
+    if room.is_some() && room != device.room_id.as_deref() {
+        // A display label can differ from both the saved name and the integration's name.
+        check_device_name(devices, device, room, Some(&device.name))?;
+        if let Some(user) = device.user_name.as_deref().filter(|user| *user != device.name) {
+            check_device_name(devices, device, room, Some(user))?;
+        }
+        if device.own_name != device.name {
+            check_device_name(devices, device, room, None)?;
+        }
+    }
+    rooms::assign_room(layout, listed, device.path.as_str(), room)
+        .map_err(|err| layout_error(err, "room").into_response())
+}
+
+fn check_device_name(
+    devices: &[Device],
+    device: &Device,
+    room: Option<&str>,
+    name: Option<&str>,
+) -> Result<(), Response> {
+    let wanted = name.unwrap_or(&device.own_name);
+    if let Some(other) = name_taken_in_room(devices, device.path.as_str(), room, wanted) {
         let place = match other.room.as_deref() {
             Some(room) => format!("in {room}"),
             None => "in no room".to_owned(),
         };
-        let wanted = name.unwrap_or(&device.own_name);
         let message = if wrath_routines::same_name::same(&other.name, wanted)
             || other.user_name.as_deref().is_some_and(|user| wrath_routines::same_name::same(user, wanted))
         {
@@ -442,20 +468,22 @@ fn check_device_name(devices: &[Device], device: &Device, name: Option<&str>) ->
     Ok(())
 }
 
-/// The other device a name for the device at `path` would clash with: one in the same room (or
-/// in no room with it) already called `name`, or whose own name there is `name`, since a lookup
-/// could then mean either. `None` for `name` means the
-/// device's own name. The same name typed in another Unicode form or letter case is the same
-/// name (see [`wrath_routines::same_name`]).
-fn name_taken_in_room<'a>(devices: &'a [Device], path: &str, name: Option<&str>) -> Option<&'a Device> {
-    let me = devices.iter().find(|device| device.path.as_str() == path)?;
-    let name = name.unwrap_or(&me.own_name);
+/// Prefer a display or user name clash over an integration's own name so the
+/// conflict tells the person which device they can see in the destination.
+fn name_taken_in_room<'a>(
+    devices: &'a [Device],
+    path: &str,
+    room: Option<&str>,
+    name: &str,
+) -> Option<&'a Device> {
     let same = wrath_routines::same_name::same;
-    let others = || devices.iter().filter(|other| other.path.as_str() != path);
+    let others = || devices.iter().filter(|other| {
+        other.path.as_str() != path && other.room_id.as_deref() == room
+    });
     others()
-        .find(|other| other.room_id == me.room_id && (same(&other.name, name)
-            || other.user_name.as_deref().is_some_and(|user| same(user, name))))
-        .or_else(|| others().find(|other| other.room_id == me.room_id && same(&other.own_name, name)))
+        .find(|other| same(&other.name, name)
+            || other.user_name.as_deref().is_some_and(|user| same(user, name)))
+        .or_else(|| others().find(|other| same(&other.own_name, name)))
 }
 
 #[cfg(test)]
@@ -487,11 +515,11 @@ mod tests {
             device("/helpers/b", "Lamp", None),
             device("/helpers/c", "Lamp", Some("Kitchen")),
         ];
-        assert!(name_taken_in_room(&devices, "/helpers/b", Some("Cafe\u{301}")).is_some());
-        assert!(name_taken_in_room(&devices, "/helpers/b", Some("CAF\u{c9}")).is_some());
-        assert!(name_taken_in_room(&devices, "/helpers/b", Some("Cafe")).is_none(), "an accent makes another name");
-        assert!(name_taken_in_room(&devices, "/helpers/c", Some("Caf\u{e9}")).is_none(), "another room");
-        assert!(name_taken_in_room(&devices, "/helpers/a", Some("caf\u{e9}")).is_none(), "its own name");
+        assert!(name_taken_in_room(&devices, "/helpers/b", None, "Cafe\u{301}").is_some());
+        assert!(name_taken_in_room(&devices, "/helpers/b", None, "CAF\u{c9}").is_some());
+        assert!(name_taken_in_room(&devices, "/helpers/b", None, "Cafe").is_none(), "an accent makes another name");
+        assert!(name_taken_in_room(&devices, "/helpers/c", Some("kitchen"), "Caf\u{e9}").is_none(), "another room");
+        assert!(name_taken_in_room(&devices, "/helpers/a", None, "caf\u{e9}").is_none(), "its own name");
     }
 
     #[test]
@@ -501,18 +529,53 @@ mod tests {
         let mut counter = device("/helpers/counter", "Second", None);
         counter.own_name = "Counter".to_owned();
         let devices = vec![porch, counter];
-        let taken = name_taken_in_room(&devices, "/helpers/counter", Some("Porch light"));
+        let taken = name_taken_in_room(&devices, "/helpers/counter", None, "Porch light");
         assert_eq!(taken.map(|d| d.path.as_str()), Some("/helpers/porch-light"));
         // In another room an own name is no clash.
         let mut kitchen = device("/helpers/kettle", "Tea", Some("Kitchen"));
         kitchen.own_name = "Kettle".to_owned();
         let devices = vec![kitchen, device("/helpers/fan", "Fan", Some("Study"))];
-        assert!(name_taken_in_room(&devices, "/helpers/fan", Some("kettle")).is_none());
+        assert!(name_taken_in_room(&devices, "/helpers/fan", Some("study"), "kettle").is_none());
         // Back to its own name: refused while another device in its room is called that.
         let mut renamed = device("/helpers/a", "Desk", None);
         renamed.own_name = "Lamp".to_owned();
         let devices = vec![renamed, device("/helpers/b", "Lamp", None)];
-        assert!(name_taken_in_room(&devices, "/helpers/a", None).is_some());
+        assert!(check_device_name(&devices, &devices[0], None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn moving_a_device_checks_names_only_when_entering_a_different_room() {
+        let mut lamp = device("/helpers/a", "Lamp", Some("Study"));
+        lamp.own_name = "Light".into();
+        lamp.user_name = Some("Lamp".into());
+        let devices = vec![
+            lamp,
+            device("/helpers/b", "LAMP", Some("Kitchen")),
+            device("/helpers/c", "Light", Some("Hall")),
+            device("/helpers/d", "Lamp", Some("Study")),
+            device("/helpers/e", "Lamp", None),
+            device("/helpers/f", "Fan", Some("Office")),
+        ];
+        let mut layout = HomeLayout::default();
+        let placements: Vec<_> = devices.iter().map(crate::devices::placement_of).collect();
+        let listed = rooms::list_rooms(&layout, &placements);
+        let move_to = |layout: &mut HomeLayout, room| {
+            move_device(layout, &listed, &devices, &devices[0], room)
+        };
+        for room in ["kitchen", "hall"] {
+            let conflict = move_to(&mut layout, Some(room)).unwrap_err();
+            assert_eq!(conflict.status(), StatusCode::CONFLICT);
+            let body = axum::body::to_bytes(conflict.into_body(), 4096).await.unwrap();
+            let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(response["error"]["code"], "device_name_taken");
+            assert_eq!(response["error"]["field"], "name");
+            assert_eq!(layout, HomeLayout::default());
+        }
+        move_to(&mut layout, Some("study")).unwrap();
+        move_to(&mut layout, None).unwrap();
+        assert_eq!(layout.device_rooms["/helpers/a"], None);
+        move_to(&mut layout, Some("office")).unwrap();
+        assert_eq!(layout.device_rooms["/helpers/a"].as_deref(), Some("office"));
     }
 
     #[test]
