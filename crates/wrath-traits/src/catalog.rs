@@ -346,9 +346,12 @@ const fn number(unit: Unit) -> FieldType {
     }
 }
 const fn range(unit: Unit, min: f64, max: f64) -> FieldType {
+    bounded(unit, Bounds { min, max })
+}
+const fn bounded(unit: Unit, bounds: Bounds) -> FieldType {
     FieldType::Number {
         unit,
-        bounds: Some(Bounds { min, max }),
+        bounds: Some(bounds),
         step: None,
     }
 }
@@ -367,8 +370,8 @@ const fn count(unit: Unit) -> FieldType {
     }
 }
 
-const FRACTION: FieldType = range(Unit::None, 0., 1.);
-const PERCENT: FieldType = range(Unit::Percent, 0., 100.);
+const FRACTION: FieldType = bounded(Unit::None, crate::UnitFloat::BOUNDS);
+const PERCENT: FieldType = bounded(Unit::Percent, crate::Percent::BOUNDS);
 const ROLE: FieldType = FieldType::Enum(&[
     "grid_import",
     "grid_export",
@@ -407,7 +410,7 @@ define_traits! {
             "Light colour: hue in degrees and saturation from 0.0 to 1.0",
             &["hue", "saturation"],
             &[
-                FieldSpec::new("hue", range(Unit::None,0.,360.), "Hue").writable(),
+                FieldSpec::new("hue", bounded(Unit::None, crate::HueDegrees::BOUNDS), "Hue").writable(),
                 FieldSpec::new("saturation", FRACTION, "Saturation").writable(),
                 FieldSpec::new("r", CHANNEL, "R").writable(),
                 FieldSpec::new("g", CHANNEL, "G").writable(),
@@ -420,8 +423,8 @@ define_traits! {
             "Normalized correlated color temperature in Kelvin",
             &["kelvin"],
             &[
-                FieldSpec::new("kelvin", integer(Unit::Kelvin,1000.,20000.), "Kelvin").required().writable(),
-                FieldSpec::new("mireds", integer(Unit::None,50.,1000.), "Mireds").writable(),
+                FieldSpec::new("kelvin", integer(Unit::Kelvin, crate::Kelvin::MIN as f64, crate::Kelvin::MAX as f64), "Kelvin").required().writable(),
+                FieldSpec::new("mireds", integer(Unit::None, crate::Mireds::MIN as f64, crate::Mireds::MAX as f64), "Mireds").writable(),
             ]
         },
         Fan => FAN {

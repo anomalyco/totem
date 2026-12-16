@@ -149,10 +149,15 @@ pub mod thermostat_fields {
     use super::*;
 
     pub const MODE: &str = "mode";
+    pub const TARGET_MODE: &str = "target_mode";
     pub const TARGET_C: &str = "target_celsius";
     pub const HEAT_SETPOINT_C: &str = "heat_setpoint_celsius";
     pub const COOL_SETPOINT_C: &str = "cool_setpoint_celsius";
     pub const CURRENT_C: &str = "current_celsius";
+    pub const DISPLAY_UNITS: &str = "display_units";
+    pub const ECO: &str = "eco";
+    pub const FAN_TIMER_SECONDS: &str = "fan_timer_seconds";
+    pub const FAN_TIMER_ALIAS: &str = "fan_timer";
     pub const HVAC_ACTION: &str = "hvac_action";
 
     // Adapters report their own setpoints. Ranges and increments belong to the
@@ -183,13 +188,31 @@ pub mod thermostat_fields {
         .writable();
     pub const FIELDS: &[FieldSpec] = &[
         FieldSpec::new(MODE, FieldType::String, "Operating mode")
-            .aliases(&["target_mode"])
+            .aliases(&[TARGET_MODE])
             .writable(),
         TARGET,
         HEAT,
         COOL,
         CURRENT,
         FieldSpec::new(HVAC_ACTION, FieldType::String, "Active stage"),
+        FieldSpec::new(
+            DISPLAY_UNITS,
+            FieldType::Enum(&["celsius", "fahrenheit"]),
+            "Display units",
+        )
+        .writable(),
+        FieldSpec::new(ECO, FieldType::Bool, "Eco mode").writable(),
+        FieldSpec::new(
+            FAN_TIMER_SECONDS,
+            FieldType::Number {
+                unit: Unit::Seconds,
+                bounds: None,
+                step: Some(1.),
+            },
+            "Fan timer",
+        )
+        .aliases(&[FAN_TIMER_ALIAS])
+        .writable(),
     ];
 
     /// Write back the pair spoken by the device. A new range on a single-setpoint

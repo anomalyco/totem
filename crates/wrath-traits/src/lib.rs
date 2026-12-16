@@ -2,7 +2,13 @@
 #![forbid(unsafe_code)]
 
 mod fields;
+#[cfg(test)]
+mod payload_tests;
+mod payloads;
+mod values;
 pub use fields::*;
+pub use payloads::*;
+pub use values::*;
 
 #[cfg(feature = "schema")]
 mod catalog;
