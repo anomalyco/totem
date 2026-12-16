@@ -128,7 +128,7 @@ fn p(raw: &str) -> Path {
 
 /// Where each device is kept, as its integration makes its path from the name it was given.
 const PATHS: [&str; 4] =
-    ["/wled/desk-strip-strip0", "/lifx/porch-bulb", "/tuya/hall-plug/channel/0", "/bambu/printer/unit1/chamber-light"];
+    ["/wled/desk-strip-strip0", "/lifx/porch-bulb", "/tuya/hall-plug-channel0", "/bambu/printer/unit1/chamber-light"];
 
 /// A scene "Evening" that turns every one of them on, saved before the hub starts (a scene
 /// keeps what was captured while its devices answered).
@@ -193,7 +193,7 @@ async fn a_device_that_does_not_answer_is_told_as_such_everywhere_for_each_way_t
     .await;
 
     // Scripts publish availability per device. Native adapters publish connection health.
-    let script = |device: &Value| matches!(device["integration"].as_str(), Some("wled" | "lifx"));
+    let script = |device: &Value| matches!(device["integration"].as_str(), Some("wled" | "lifx" | "tuya"));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     let listed: Vec<Value> = loop {
         let (_, body) = call(&daemon, reqwest::Method::GET, "/v1/devices", None).await;
@@ -224,18 +224,17 @@ async fn a_device_that_does_not_answer_is_told_as_such_everywhere_for_each_way_t
     }
     // Native integrations also name the unreachable device in the integration status.
     let (_, body) = call(&daemon, reqwest::Method::GET, "/v1/integrations", None).await;
-    for (id, name) in [("tuya", "Hall plug"), ("bambu", "Printer")] {
-        let status = body["integrations"]
-            .as_array()
-            .and_then(|list| list.iter().find(|item| item["id"] == json!(id)))
-            .cloned()
-            .unwrap_or(Value::Null);
-        assert_eq!(
-            status["message"],
-            json!(format!("{name} is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right")),
-            "{id}: {status}"
-        );
-    }
+    let (id, name) = ("bambu", "Printer");
+    let status = body["integrations"]
+        .as_array()
+        .and_then(|list| list.iter().find(|item| item["id"] == json!(id)))
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(
+        status["message"],
+        json!(format!("{name} is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right")),
+        "{id}: {status}"
+    );
     let path_of = |name: &str| {
         listed.iter().find(|device| device["name"] == json!(name)).and_then(|device| device["path"].as_str()).unwrap().to_string()
     };

@@ -486,7 +486,7 @@ async fn changes_keep_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<Stri
             None => problems.push(format!("{id}: {} is gone from the vault", secret.key)),
             Some((value, hosts)) => {
                 let value = String::from_utf8_lossy(&value).to_string();
-                if !value.contains(&wanted) && !matches!(secret.seal, catalog::Seal::Md5Hex) {
+                if !value.contains(&wanted) {
                     problems.push(format!("{id}: {} changed in the vault", secret.key));
                 }
                 if let Some(host) = &host {
@@ -517,7 +517,7 @@ async fn a_saved_secret_follows_its_device_through_every_change() {
         walked.push(id);
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-    for id in ["camera", "tuya", "irrigation", "frigate", "tv", "solar"] {
+    for id in ["camera", "ev", "frigate", "tv"] {
         assert!(walked.contains(&id), "{id} was not walked: {walked:?}");
     }
 }

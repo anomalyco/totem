@@ -15,6 +15,7 @@ name = "wrathd"
 path = "src/main.rs"
 
 [dependencies]
+md5.workspace = true
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
 async-trait.workspace = true
 futures-util.workspace = true
@@ -84,12 +85,8 @@ wrath-adapter-cast = { path = "../wrath-adapter-cast" }
 wrath-adapter-unifi = { path = "../wrath-adapter-unifi" }
 wrath-adapter-ble = { path = "../wrath-adapter-ble" }
 wrath-adapter-tv = { path = "../wrath-adapter-tv" }
-wrath-adapter-tuya = { path = "../wrath-adapter-tuya" }
 wrath-adapter-frigate = { path = "../wrath-adapter-frigate" }
-wrath-adapter-solar = { path = "../wrath-adapter-solar" }
 wrath-adapter-ev = { path = "../wrath-adapter-ev" }
-wrath-adapter-irrigation = { path = "../wrath-adapter-irrigation" }
-wrath-adapter-vacuum = { path = "../wrath-adapter-vacuum" }
 wrath-adapter-alarm = { path = "../wrath-adapter-alarm" }
 wrath-adapter-adaptive-lighting = { path = "../wrath-adapter-adaptive-lighting" }
 wrath-adapter-powercalc = { path = "../wrath-adapter-powercalc" }
@@ -98,7 +95,6 @@ wrath-adapter-scheduler = { path = "../wrath-adapter-scheduler" }
 wrath-adapter-room-presence = { path = "../wrath-adapter-room-presence" }
 wrath-adapter-nest = { path = "../wrath-adapter-nest" }
 wrath-adapter-bambu = { path = "../wrath-adapter-bambu" }
-wrath-adapter-hvac = { path = "../wrath-adapter-hvac" }
 wrath-plugin-host = { path = "../wrath-plugin-host" }
 rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
 rustls.workspace = true

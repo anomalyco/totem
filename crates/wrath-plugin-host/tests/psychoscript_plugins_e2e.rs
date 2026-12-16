@@ -62,7 +62,20 @@ fn first_party_specs_have_valid_authority_and_profiles() {
         let derived = package.derived();
         assert_eq!(id, derived.id);
         // A port must keep the installed device contract and vault bindings.
-        if !matches!(id, "govee" | "wled" | "lifx" | "meross" | "sonoff" | "ups") {
+        if !matches!(
+            id,
+            "govee"
+                | "wled"
+                | "lifx"
+                | "meross"
+                | "sonoff"
+                | "ups"
+                | "hvac"
+                | "irrigation"
+                | "solar"
+                | "tuya"
+                | "vacuum"
+        ) {
             let legacy = load_plugin(&example(id), None).unwrap().derived;
             assert_eq!(derived.secret_fields, legacy.secret_fields, "{id}");
             if !matches!(id, "kasa" | "shelly") {
@@ -93,7 +106,7 @@ fn first_party_specs_have_valid_authority_and_profiles() {
         count += 1;
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
-    assert_eq!(count, 20);
+    assert_eq!(count, 25);
 }
 
 fn script_source(id: &str) -> String {
@@ -168,6 +181,210 @@ async fn first_fact(
 }
 
 #[tokio::test]
+async fn lan_vacuum_discovers_capabilities_and_sends_a_single_start() {
+    let source = script_source("vacuum")
+        + r#"
+        let state = "docked", speed = "HIGH";
+        ctx.http.fetch = async req => {
+            const root = "/api/v2/robot/";
+            const cap = root + "capabilities/";
+            if (req.path === cap + "BasicControlCapability/start" && req.method === "POST" && state === "docked") {
+                state = "cleaning";
+                return {ok:true};
+            }
+            if (req.path === cap + "FanSpeedControlCapability/preset" && req.method === "PUT" && req.body.name === "low") {
+                speed = "low";
+                return {ok:true};
+            }
+            if (req.path === cap + "MapSegmentationCapability") return {ok:true, json:()=>({properties:{segments:[{id:2},"1","2","../"]}})};
+            if (req.path === cap + "FanSpeedControlCapability") return {ok:true, json:()=>({properties:{availablePresets:["HIGH","low"]}})};
+            if (req.path !== root + "state") throw Error("unexpected request");
+            return {ok:true,json:()=>({attributes:[
+                {__class:"StatusStateAttribute",value:state},
+                {__class:"BatteryStateAttribute",level:18,flag:"charging"},
+                {__class:"FanSpeedStateAttribute",value:speed},
+            ]})};
+        };
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("vacuum", &[]),
+        json!({"devices":[{"name":"Bot","host":"127.0.0.1"}]}),
+    )
+    .await;
+    let path = "/vacuum/bot-robot";
+    let status = first_fact(&hub, path, "select@1").await;
+    assert_eq!(status["segments"], json!(["1", "2"]));
+    assert_eq!(status["fan_speed"], "high");
+    assert_eq!(first_fact(&hub, path, "battery@1").await["low"], true);
+    let reply = hub
+        .request(path, hub::schema("select@1"), json!({"option":"start"}))
+        .await
+        .unwrap();
+    assert_eq!(reply.payload["state"], "cleaning");
+    let reply = hub
+        .request(
+            path,
+            hub::schema("select@1"),
+            json!({"option":"set_fan_speed","fan_speed":"low"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.payload["fan_speed"], "low");
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_irrigation_caps_the_run_and_confirms_the_zone() {
+    let source = script_source("irrigation")
+        + r#"
+        let active = 0, delay = 0;
+        ctx.http.fetch = async req => {
+            if (req.path === "/cv?rd=720") { delay = 1; return {ok:true,json:()=>({result:1})}; }
+            if (req.path === "/cm?sid=0&en=1&t=120" && !active) {
+                active = 1;
+                return {ok:true,json:()=>({result:1})};
+            }
+            const doc = {"/js":{sn:[active,0]}, "/jc":{rd:delay,devt:1000,ps:[[active*99,100,980],[0,0,0]]},
+                "/jn":{snames:["Grass","Tree"],stn_dis:[2]}, "/jo":{mas:0,wl:60}}[req.path];
+            return {ok:!!doc,json:()=>doc};
+        };
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("irrigation", &[]),
+        json!({"devices":[{"name":"Yard","host":"127.0.0.1","max_run_secs":120}]}),
+    )
+    .await;
+    let path = "/irrigation/yard-zone0";
+    assert_eq!(
+        first_fact(&hub, path, "valve@1").await["zone_name"],
+        "Grass"
+    );
+    assert_eq!(
+        first_fact(&hub, "/irrigation/yard-zone1", "valve@1").await["disabled"],
+        true
+    );
+    let member = hub::family_member(&hub, "/irrigation");
+    let reply = hub
+        .assert_ask_required(
+            &member,
+            path,
+            hub::schema("valve@1"),
+            json!({"active":true,"set_duration_secs":600}),
+        )
+        .await
+        .approve()
+        .await
+        .unwrap();
+    assert_eq!(reply.payload["active"], true);
+    assert_eq!(reply.payload["set_duration_secs"], 120);
+    let rain = hub
+        .assert_ask_required(
+            &member,
+            "/irrigation/yard-rain-delay",
+            hub::schema("valve@1"),
+            json!({"active":true,"hours":999}),
+        )
+        .await
+        .approve()
+        .await
+        .unwrap();
+    assert_eq!(rain.payload["active"], true);
+    let disabled = hub
+        .assert_ask_required(
+            &member,
+            "/irrigation/yard-zone1",
+            hub::schema("valve@1"),
+            json!({"active":true}),
+        )
+        .await
+        .approve()
+        .await
+        .unwrap();
+    assert_eq!(disabled.payload["code"], "not_confirmed");
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_hvac_converts_venstar_setpoints_and_preserves_schedule() {
+    let source = script_source("hvac").replace("const useTcp = true;", "const useTcp = false;")
+        + r#"
+        let heat = 68;
+        ctx.http.fetch = async req => {
+            if (req.path === "/control" && req.method === "POST" && req.body.schedule === 1
+                && req.body.heat_setpoint === 71.5 && req.body.cool_setpoint === 77) {
+                heat = req.body.heat_setpoint;
+                return {ok:true,json:()=>({success:true})};
+            }
+            if (req.path !== "/query/info") throw Error("unexpected request");
+            return {ok:true,json:()=>({mode:1,heat_setpoint:heat,cool_setpoint:77,temp:68,humidity:55,schedule:1})};
+        };
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("hvac", &[]),
+        json!({"devices":[{"name":"Hall","host":"127.0.0.1","kind":"venstar"}]}),
+    )
+    .await;
+    let path = "/hvac/hall-climate0";
+    let state = first_fact(&hub, path, "thermostat@1").await;
+    assert_eq!(state["target_celsius"], 20);
+    assert_eq!(state["mold_risk"], "low");
+    let answer = hub
+        .request(
+            path,
+            hub::schema("thermostat@1"),
+            json!({"target_celsius":22}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.payload["heat_setpoint_celsius"], 21.94);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_hvac_version_two_checks_the_token_before_reporting_state() {
+    use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyInit};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 39];
+        stream.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request[..7], &[0x5a, 0x5a, 36, 0xaa, 0xac, 2, 0x40]);
+        let aes = aes::Aes128::new_from_slice(&[0x23; 16]).unwrap();
+        let mut plain = vec![0x12; 16];
+        plain.push(0);
+        assert_eq!(
+            request[7..],
+            aes.clone().encrypt_padded_vec_mut::<Pkcs7>(&plain)
+        );
+        plain.pop();
+        plain.extend([3, 3, 2, 42, 0, 200, 127, 255, 55]);
+        plain.push(plain[16..].iter().fold(0, |a, b| a ^ b));
+        let mut reply = vec![0x5a, 0x5a, 36, 0xaa, 0xac, 2, 0xa0];
+        reply.extend(aes.encrypt_padded_vec_mut::<Pkcs7>(&plain));
+        stream.write_all(&reply).await.unwrap();
+    });
+    let source = script_source("hvac").replace("port: 6444", &format!("port: {port}"));
+    let secret = format!("{}:{}", "12".repeat(16), "23".repeat(16));
+    let hub = mount_script(
+        &source,
+        vault_broker("hvac", &[("key", &secret)]),
+        json!({"devices":[{"name":"Room","host":"127.0.0.1","kind":"midea","midea_version":"2"}]}),
+    )
+    .await;
+    let state = first_fact(&hub, "/hvac/room-climate0", "thermostat@1").await;
+    assert_eq!(state["mode"], "heat");
+    assert_eq!(state["eco"], true);
+    assert!(state.get("outdoor_celsius").is_none());
+    server.await.unwrap();
+    hub.shutdown();
+}
+
+#[tokio::test]
 async fn lan_tcp_cannot_use_a_secret_for_a_different_peer_or_read_unbounded_frames() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -217,6 +434,359 @@ async fn lan_tcp_cannot_use_a_secret_for_a_different_peer_or_read_unbounded_fram
     assert_eq!(
         first_fact(&hub, "/session/test", "power@1").await["watts"],
         2
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_hvac_binary_query_and_status_include_the_xor_byte() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut query = [0; 8];
+        stream.read_exact(&mut query).await.unwrap();
+        assert_eq!(query, [0x5a, 0x5a, 5, 0xaa, 0xac, 3, 0x40, 0x45]);
+        let mut reply = vec![
+            0x5a, 0x5a, 14, 0xaa, 0xac, 3, 0xa0, 1, 1, 2, 46, 0, 210, 0xff, 0xf6, 60,
+        ];
+        reply.push(reply[3..].iter().fold(0, |a, b| a ^ b));
+        stream.write_all(&reply).await.unwrap();
+    });
+    let source = script_source("hvac").replace("port: 6444", &format!("port: {port}"));
+    let hub = mount_script(
+        &source,
+        vault_broker("hvac", &[]),
+        json!({"devices":[{"name":"Room","host":"127.0.0.1","kind":"midea"}]}),
+    )
+    .await;
+    let state = first_fact(&hub, "/hvac/room-climate0", "thermostat@1").await;
+    assert_eq!(state["outdoor_celsius"], -1);
+    assert_eq!(state["mode"], "cool");
+    server.await.unwrap();
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_solar_merges_envoy_readings_and_splits_grid_power() {
+    let hub = mock_api("solar",&[
+        json!(["GET /production.json",{"production":[{"wNow":2750,"whLifetime":4321}],"storage":{"wNow":130,"soc":75}}]),
+        json!(["GET /ivp/meters/readings",[{"meterType":"net","activePower":-345,"whExported":8900}]])
+    ],json!({"devices":[{"name":"Roof","host":"127.0.0.1","dialect":"envoy"}]})).await;
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-production", "energy@1").await,
+        json!({"kwh":4.321,"role":"solar","cumulative":true})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-grid-export", "power@1").await["watts"],
+        345
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-battery", "battery@1").await["charging"],
+        true
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_solar_reads_only_the_integer_sunspec_model_and_its_scale_factors() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut data = vec![0u16; 37];
+        data[12] = 1250;
+        data[13] = 65535;
+        data[23] = 3500;
+        for (index, (start, registers)) in [
+            (40000u16, vec![0x5375, 0x6e53]),
+            (40002, vec![101, 50]),
+            (40004, data),
+            (40054, vec![65535, 0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut request = [0; 12];
+            stream.read_exact(&mut request).await.unwrap();
+            let n = registers.len() as u8;
+            assert_eq!(
+                request,
+                [
+                    0,
+                    index as u8 + 1,
+                    0,
+                    0,
+                    0,
+                    6,
+                    1,
+                    3,
+                    (start >> 8) as u8,
+                    start as u8,
+                    0,
+                    n
+                ]
+            );
+            let mut reply = vec![0, index as u8 + 1, 0, 0, 0, 3 + 2 * n, 1, 3, 2 * n];
+            reply.extend(registers.into_iter().flat_map(u16::to_be_bytes));
+            stream.write_all(&reply).await.unwrap();
+        }
+    });
+    let source = script_source("solar").replace(
+        "const transport = \"https\";",
+        "const transport = \"sunspec\";",
+    );
+    let package = wrath_plugin_host::ScriptPackage::compile(&source, None).unwrap();
+    assert!(package.derived().accepted_schemas().is_empty());
+    let source = source.replace("port: 502", &format!("port: {port}"));
+    let hub = mount_script(
+        &source,
+        vault_broker("solar", &[]),
+        json!({"devices":[{"name":"Roof","host":"127.0.0.1","dialect":"sunspec"}]}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-production", "power@1").await["watts"],
+        125
+    );
+    server.await.unwrap();
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() {
+    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyInit};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let key = "0123456789abcdef";
+    let server = tokio::spawn(async move {
+        let aes = aes::Aes128::new_from_slice(key.as_bytes()).unwrap();
+        for (cmd, on) in [(10u32, false), (7, true), (10, true)] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0; 16];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[..4], 0x55aau32.to_be_bytes());
+            assert_eq!(header[8..12], cmd.to_be_bytes());
+            let size = u32::from_be_bytes(header[12..].try_into().unwrap()) as usize;
+            assert!(size < 1024);
+            let mut body = vec![0; size];
+            stream.read_exact(&mut body).await.unwrap();
+            let covered = [&header[..], &body[..size - 8]].concat();
+            assert_eq!(
+                body[size - 8..size - 4],
+                crc32fast::hash(&covered).to_be_bytes()
+            );
+            let skip = if cmd == 7 { 15 } else { 0 };
+            let clear = aes
+                .clone()
+                .decrypt_padded_vec_mut::<Pkcs7>(&body[skip..size - 8])
+                .unwrap();
+            let request: Value = serde_json::from_slice(&clear).unwrap();
+            assert_eq!(request["devId"], "test");
+            if cmd == 7 {
+                assert_eq!(request["dps"], json!({"5":true}));
+            }
+            let payload = json!({"data":{"dps":{"5":on}}}).to_string();
+            let encrypted = aes
+                .clone()
+                .encrypt_padded_vec_mut::<Pkcs7>(payload.as_bytes());
+            header[12..].copy_from_slice(&(encrypted.len() as u32 + 12).to_be_bytes());
+            let mut frame = [&header[..], &[0; 4], &encrypted].concat();
+            frame.extend(crc32fast::hash(&frame).to_be_bytes());
+            frame.extend(0xaa55u32.to_be_bytes());
+            stream.write_all(&frame).await.unwrap();
+        }
+    });
+    let source = script_source("tuya").replace("port: 6668", &format!("port: {port}"));
+    let hub = mount_script(&source, vault_broker("tuya",&[("local_key",key)]),
+        json!({"devices":[{"name":"Plug","host":"127.0.0.1","device_id":"test","dp_map":r#"{"bindings":[{"dp":5,"surface":"switch"}]}"#}]})).await;
+    let path = "/tuya/plug-channel0";
+    assert_eq!(first_fact(&hub, path, "switch@1").await["on"], false);
+    let answer = hub
+        .request(path, hub::schema("switch@1"), json!({"on":true}))
+        .await
+        .unwrap();
+    assert_eq!(answer.payload["on"], true);
+    server.await.unwrap();
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_tuya_negotiates_a_fresh_authenticated_session_before_querying() {
+    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyInit};
+    use aes_gcm::{
+        aead::{Aead, Payload},
+        Aes128Gcm,
+    };
+    use hmac::{Hmac, Mac};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    fn mac(key: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut h = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).unwrap();
+        h.update(value);
+        h.finalize().into_bytes().to_vec()
+    }
+    for modern in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let local = "0123456789abcdef";
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut key = local.as_bytes().to_vec();
+            let mut session = Vec::new();
+            let peer = [72; 16];
+            for cmd in [3u8, 5, 10] {
+                let mut head = vec![0; if modern { 18 } else { 16 }];
+                stream.read_exact(&mut head).await.unwrap();
+                let len = head.len();
+                assert_eq!(head[len - 5], cmd);
+                let n = u32::from_be_bytes(head[len - 4..].try_into().unwrap()) as usize;
+                assert!(n < 1024);
+                let mut body = vec![0; n + if modern { 4 } else { 0 }];
+                stream.read_exact(&mut body).await.unwrap();
+                let aes = aes::Aes128::new_from_slice(&key).unwrap();
+                let gcm = Aes128Gcm::new_from_slice(&key).unwrap();
+                let clear = if modern {
+                    assert_eq!(head[..6], [0, 0, 0x66, 0x99, 0, 0]);
+                    assert_eq!(body[n..], [0, 0, 0x99, 0x66]);
+                    gcm.decrypt(
+                        (&body[..12]).into(),
+                        Payload {
+                            msg: &body[12..n],
+                            aad: &head[4..],
+                        },
+                    )
+                    .unwrap()
+                } else {
+                    let end = n - if cmd == 10 { 36 } else { 8 };
+                    let signed = [&head[..], &body[..end]].concat();
+                    if cmd == 10 {
+                        assert_eq!(body[end..n - 4], mac(&key, &signed));
+                    } else {
+                        assert_eq!(body[end..n - 4], crc32fast::hash(&signed).to_be_bytes());
+                    }
+                    aes.clone()
+                        .decrypt_padded_vec_mut::<Pkcs7>(&body[..end])
+                        .unwrap()
+                };
+                let reply = match cmd {
+                    3 => {
+                        assert_eq!(clear.len(), 16);
+                        let mixed = clear
+                            .iter()
+                            .zip(peer)
+                            .map(|(a, b)| a ^ b)
+                            .collect::<Vec<_>>();
+                        session = if modern {
+                            gcm.encrypt((&clear[..12]).into(), mixed.as_slice())
+                                .unwrap()
+                        } else {
+                            aes.clone().encrypt_padded_vec_mut::<Pkcs7>(&mixed)
+                        };
+                        head[len - 5] = 4;
+                        [&peer[..], &mac(&key, &clear)].concat()
+                    }
+                    5 => {
+                        assert_eq!(clear, mac(&key, &peer));
+                        key = session[..16].to_vec();
+                        continue;
+                    }
+                    _ => {
+                        assert!(serde_json::from_slice::<Value>(&clear).unwrap()["t"].is_number());
+                        br#"{"dps":{"1":true,"2":500,"3":1234}}"#.to_vec()
+                    }
+                };
+                if modern {
+                    let iv = [cmd; 12];
+                    head[len - 4..].copy_from_slice(&(reply.len() as u32 + 28).to_be_bytes());
+                    let sealed = gcm
+                        .encrypt(
+                            (&iv).into(),
+                            Payload {
+                                msg: &reply,
+                                aad: &head[4..],
+                            },
+                        )
+                        .unwrap();
+                    head.extend(iv);
+                    head.extend(sealed);
+                    head.extend(0x9966u32.to_be_bytes());
+                } else {
+                    let cipher = aes.encrypt_padded_vec_mut::<Pkcs7>(&reply);
+                    let extra = if cmd == 10 { 40 } else { 12 };
+                    head[len - 4..].copy_from_slice(&(cipher.len() as u32 + extra).to_be_bytes());
+                    head.extend([0; 4]);
+                    head.extend(cipher);
+                    if cmd == 10 {
+                        head.extend(mac(&key, &head));
+                    } else {
+                        head.extend(crc32fast::hash(&head).to_be_bytes());
+                    }
+                    head.extend(0xaa55u32.to_be_bytes());
+                }
+                stream.write_all(&head).await.unwrap();
+            }
+        });
+        let source = script_source("tuya").replace("port: 6668", &format!("port: {port}"));
+        let map = json!({"bindings":[{"dp":1,"surface":"switch"},{"dp":2,"surface":"brightness","scale":{"kind":"percent","min":0,"max":1000}},{"dp":3,"surface":"power","scale":{"kind":"scaled","divisor":10}}]});
+        let version = if modern { "3.5" } else { "3.4" };
+        let hub=mount_script(&source,vault_broker("tuya",&[("local_key",local)]),
+            json!({"devices":[{"name":"Lamp","host":"127.0.0.1","device_id":"fixture","version":version,"dp_map":map.to_string()}]})).await;
+        assert_eq!(
+            first_fact(&hub, "/tuya/lamp-channel0", "brightness@1").await["level"],
+            0.5
+        );
+        assert_eq!(
+            first_fact(&hub, "/tuya/lamp-power0", "power@1").await["watts"],
+            123.4
+        );
+        server.await.unwrap();
+        hub.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn lan_solar_reads_a_complete_meter_telegram_from_the_receive_only_broker() {
+    use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
+    let body = b"/METER\r\n\r\n1-0:1.7.0(001.230*kW)\r\n1-0:1.8.1(002.345*kWh)\r\n!";
+    let mut crc = 0u16;
+    for byte in body {
+        crc ^= u16::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xa001
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    let source = script_source("solar").replace(
+        "const transport = \"https\";",
+        "const transport = \"dsmr\";",
+    );
+    let package = ScriptPackage::compile(&source, None).unwrap();
+    let settings = json!({"devices":[{"name":"Home","dialect":"dsmr","transport":"mqtt","topic":"meter/Raw"}]});
+    let adapter = ScriptAdapter::new(
+        package,
+        vault_broker("solar", &[]),
+        Arc::new(MemoryKv::new()),
+        settings,
+    )
+    .with_clock(hub::clock())
+    .with_tcp_input(move || async move {
+        Some([&body[..], format!("{crc:04X}\r\n").as_bytes()].concat())
+    });
+    let hub = hub::hub();
+    hub.mount_adapter(Arc::new(adapter)).await.unwrap();
+    assert_eq!(
+        first_fact(&hub, "/solar/home-grid-import", "power@1").await["watts"],
+        1230
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/home-grid-import", "energy@1").await["kwh"],
+        2.345
     );
     hub.shutdown();
 }

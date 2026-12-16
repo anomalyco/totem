@@ -186,7 +186,7 @@ async fn an_integration_that_panics_is_shown_not_working_logged_once_and_restart
             })
         })
     };
-    let failures = three_failures("tuya", start, supervisor).await;
+    let failures = three_failures("ev", start, supervisor).await;
     assert_panics_are_plain_and_backed_off(&failures, starts.load(Ordering::SeqCst), &log.text());
 }
 

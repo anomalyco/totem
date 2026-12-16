@@ -280,12 +280,11 @@ fn read_secret(
 mod tests {
     use super::*;
 
-    fn tuya() -> DaemonConfig {
+    fn frigate() -> DaemonConfig {
         DaemonConfig::from_toml_str_with_env(
-            "[daemon]\ndata_dir = \"/srv/t\"\n[vault]\nenabled = true\n[tuya]\nenabled = true\n\
-             [[tuya.devices]]\nname = \"fan\"\nowned_prefix = \"/tuya/fan\"\nhost = \"192.168.1.95\"\n\
-             version = \"3.3\"\ndevice_id = \"bf0123456789abcdef\"\nsecret_handle = \"secret://tuya_fan_key\"\n\
-             dp_map = '{\"bindings\": [{\"dp\": 1, \"surface\": \"switch\", \"channel\": 0}]}'\n\
+            "[daemon]\ndata_dir = \"/srv/t\"\n[vault]\nenabled = true\n[frigate]\nenabled = true\n\
+             [[frigate.sources]]\nname = \"fan\"\nowned_prefix = \"/frigate/fan\"\nhost = \"192.168.1.95\"\n\
+             backend = \"reolink\"\nchannel = 1\nsecret_handle = \"secret://frigate_fan_key\"\n\
              allowed_cidrs = [\"192.168.1.95/32\"]\n",
             |_| None,
         )
@@ -294,13 +293,13 @@ mod tests {
 
     #[test]
     fn a_device_key_is_saved_where_the_hub_reads_it() {
-        let config = tuya();
-        assert_eq!(owner_for(&config, "tuya_fan_key", None).as_deref(), Ok("/adapters/fan"));
+        let config = frigate();
+        assert_eq!(owner_for(&config, "frigate_fan_key", None).as_deref(), Ok("/adapters/fan"));
         assert_eq!(
-            owner_for(&config, "tuya_fan_key", Some("/adapters/fan")).as_deref(),
+            owner_for(&config, "frigate_fan_key", Some("/adapters/fan")).as_deref(),
             Ok("/adapters/fan")
         );
-        let wrong = owner_for(&config, "tuya_fan_key", Some("/adapters/tuya")).expect_err("refused");
+        let wrong = owner_for(&config, "frigate_fan_key", Some("/adapters/frigate")).expect_err("refused");
         assert!(wrong.contains("--adapter /adapters/fan"), "{wrong}");
         assert_eq!(owner_for(&config, "other", Some("/adapters/x")).as_deref(), Ok("/adapters/x"));
         let unknown = owner_for(&config, "other", None).expect_err("needs --adapter");

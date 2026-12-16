@@ -1,9 +1,9 @@
 //! Every vault name the docs give is one the hub reads.
 //!
 //! A saved password or key is read by one owner, `/adapters/<owner>`: the device's own name for
-//! an integration with one entry per device (Tuya, Solar and the others), the
+//! an integration with one entry per device (Frigate, EV and the others), the
 //! integration's name otherwise. Before, the docs said to save every key under the
-//! integration's name, so a Tuya or Solar key saved as documented was never found and the
+//! integration's name, so a Frigate or EV key saved as documented was never found and the
 //! integration retried forever.
 //!
 //! For each integration section of the docs whose example uses `secret://`, this check builds

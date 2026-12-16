@@ -321,8 +321,20 @@ impl Plugins {
         id: &str,
         config: &crate::config::DaemonConfig,
     ) -> Option<DriverSettings> {
-        if matches!(id, "shelly" | "kasa" | "meross" | "sonoff" | "wled" | "lifx")
-            && matches!(self.get(id)?.program, Program::Script(_))
+        if matches!(
+            id,
+            "shelly"
+                | "kasa"
+                | "meross"
+                | "sonoff"
+                | "wled"
+                | "lifx"
+                | "tuya"
+                | "hvac"
+                | "solar"
+                | "irrigation"
+                | "vacuum"
+        ) && matches!(self.get(id)?.program, Program::Script(_))
         {
             return config.integrations.get(id).cloned();
         }
@@ -469,8 +481,13 @@ fn check_value(
                 return problem(key, format!("{label} is text."));
             };
             let text = text.trim();
-            if text.chars().count() > 256 {
-                return problem(key, format!("{label} is at most 256 characters."));
+            let max = if derived.id == "tuya" && spec.key == "dp_map" {
+                32768
+            } else {
+                256
+            };
+            if text.chars().count() > max {
+                return problem(key, format!("{label} is at most {max} characters."));
             }
             Ok((!text.is_empty()).then(|| Value::from(text)))
         }
@@ -496,6 +513,20 @@ fn check_value(
             Ok(Some(Value::from(text)))
         }
         PluginFieldKind::Number => match value.as_f64() {
+            Some(n)
+                if matches!(
+                    derived.id.as_str(),
+                    "tuya" | "vacuum" | "hvac" | "irrigation" | "solar"
+                ) =>
+            {
+                if n.fract() != 0. || !(0.0..=65535.0).contains(&n) {
+                    return problem(
+                        key,
+                        format!("{label} must be a whole number from 0 to 65535."),
+                    );
+                }
+                Ok(Some(Value::from(n as u64)))
+            }
             Some(n) if n.is_finite() => Ok(Some(value.clone())),
             _ => problem(key, format!("{label} is a number.")),
         },
@@ -609,6 +640,7 @@ pub fn check_form(
             return problem(&spec.key, format!("{} needs {}.", derived.name, spec.label));
         }
     }
+    digest::check_devices(derived, &checked, sealed)?;
     if derived.id == "kasa"
         && checked.values.get("tcp") == Some(&Value::Bool(true))
         && !checked.values.contains_key("devices")
@@ -793,11 +825,15 @@ impl IntegrationDriver for Installed {
         if !settings.secrets.is_empty() && vault.is_none() {
             return Err(format!("{} keeps a secret, and the hub's vault is turned off; turn on [vault] in wrath.toml", derived.name));
         }
-        if digest::grouped(derived) {
+        if digest::grouped(derived)
+            || (derived.id == "vacuum" && matches!(self.program, Program::Script(_)))
+        {
             let Program::Script(script) = &self.program else {
                 return Err("Device passwords require the bundled integration.".into());
             };
-            return Ok(vec![digest::adapter(script, &settings, vault)?]);
+            return Ok(vec![
+                digest::adapter(script, &settings, vault, ctx.mqtt).await?,
+            ]);
         }
         let broker = Arc::new(match vault {
             Some(store) => EgressBroker::with_http_oauth(Arc::clone(store)),
@@ -928,13 +964,11 @@ mod tests {
             .unwrap()
             .contains("part of the hub"));
         assert_eq!(
-            id_problem("tuya", false),
+            id_problem("ev", false),
             None,
             "a device integration not set up yields its id"
         );
-        assert!(id_problem("tuya", true)
-            .unwrap()
-            .contains("remove it before"));
+        assert!(id_problem("ev", true).unwrap().contains("remove it before"));
         assert_eq!(id_problem("nuki", false), None);
     }
 
@@ -977,6 +1011,7 @@ mod tests {
         assert_eq!(secret_hosts(&tesla.derived, &settings.values).len(), 3);
         let dir = tempfile::tempdir().unwrap();
         let ctx = DriverContext {
+            mqtt: None,
             sightings: watch::channel(Arc::default()).1,
             data_dir: dir.path(),
             vault: Some(&vault),

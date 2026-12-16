@@ -4,7 +4,7 @@
 //! A secret in the vault is saved for one integration: `wrathd vault seal-secret --adapter
 //! /adapters/<owner> --name <name>`. Which owner an integration reads depends on how it runs:
 //!
-//! - an integration with one part per device (Tuya, Solar and the others)
+//! - an integration with one part per device (Frigate, EV and the others)
 //!   reads each device's key as that device: `/adapters/<the device's name>`;
 //! - an integration that runs once reads its keys as itself: `/adapters/<its name setting>`;
 //! - the fields the hub resolves before an integration starts (Hue's key, the MQTT password and
@@ -20,15 +20,15 @@ use crate::config::DaemonConfig;
 /// One `secret://` value in an enabled part of the configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretUse {
-    /// The integration's section, for example `tuya`.
+    /// The integration's section, for example `frigate`.
     pub section: String,
     /// The setting, in the words `check` prints, for example `devices "fan" secret_handle`.
     pub setting: String,
-    /// The value as written, for example `secret://tuya_fan_key`.
+    /// The value as written, for example `secret://frigate_fan_key`.
     pub handle: String,
     /// The vault owner the hub reads it as, for example `/adapters/fan`.
     pub owner: String,
-    /// The secret's name in the vault, for example `tuya_fan_key`.
+    /// The secret's name in the vault, for example `frigate_fan_key`.
     pub name: String,
     /// The device's address, when the setting belongs to one device.
     pub host: Option<String>,
@@ -291,13 +291,9 @@ pub(crate) fn inspect(config: &DaemonConfig) -> (Vec<SecretUse>, Vec<(String, St
             }
         };
     }
-    per_device!(tuya, devices, "devices", secret_handle);
     per_device!(frigate, sources, "sources", secret_handle);
-    per_device!(solar, devices, "devices", secret_handle);
     per_device!(ev, chargers, "chargers", secret_handle);
-    per_device!(irrigation, controllers, "controllers", secret_handle);
     per_device!(bambu, printers, "printers", access_code_handle);
-    per_device!(hvac, controllers, "controllers", secret_handle);
     if let Some(s) = on!(media) {
         c.flat("media", "secret_handle".into(), s.secret_handle.as_deref(), &s.name, None);
     }
@@ -433,25 +429,24 @@ mod tests {
     #[test]
     fn a_per_device_key_is_read_as_the_device() {
         let config = config(
-            "[tuya]\nenabled = true\n[[tuya.devices]]\nname = \"fan\"\nowned_prefix = \"/tuya/fan\"\n\
-             host = \"192.168.1.95\"\ndevice_id = \"bf0123456789abcdef\"\nversion = \"3.3\"\n\
-             secret_handle = \"secret://tuya_fan_key\"\n\
-             dp_map = '{\"bindings\": [{\"dp\": 1, \"surface\": \"switch\", \"channel\": 0}]}'\n\
+            "[frigate]\nenabled = true\n[[frigate.sources]]\nname = \"fan\"\nowned_prefix = \"/frigate/fan\"\n\
+             host = \"192.168.1.95\"\nbackend = \"reolink\"\nchannel = 1\n\
+             secret_handle = \"secret://frigate_fan_key\"\n\
              allowed_cidrs = [\"192.168.1.95/32\"]\n",
         );
         let uses = secret_uses(&config);
         assert_eq!(uses.len(), 1, "{uses:?}");
         assert_eq!(uses[0].owner, "/adapters/fan");
-        assert_eq!(uses[0].name, "tuya_fan_key");
+        assert_eq!(uses[0].name, "frigate_fan_key");
         assert_eq!(
             uses[0].seal_command(),
-            "wrathd vault seal-secret --adapter /adapters/fan --name tuya_fan_key --kind password --allowed-host 192.168.1.95"
+            "wrathd vault seal-secret --adapter /adapters/fan --name frigate_fan_key --kind password --allowed-host 192.168.1.95"
         );
-        let saved = vec![("/adapters/tuya".to_string(), "tuya_fan_key".to_string())];
+        let saved = vec![("/adapters/frigate".to_string(), "frigate_fan_key".to_string())];
         let missing = not_found(&uses, &saved);
-        assert_eq!(missing[0].1, NotFound::SavedFor(vec!["/adapters/tuya".to_string()]));
+        assert_eq!(missing[0].1, NotFound::SavedFor(vec!["/adapters/frigate".to_string()]));
         let (problem, fix) = explain(missing[0].0, &missing[0].1);
-        assert!(problem.contains("saved for /adapters/tuya, but the hub reads it as /adapters/fan"), "{problem}");
+        assert!(problem.contains("saved for /adapters/frigate, but the hub reads it as /adapters/fan"), "{problem}");
         assert!(fix.contains("--adapter /adapters/fan"), "{fix}");
     }
 

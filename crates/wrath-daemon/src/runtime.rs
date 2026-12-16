@@ -88,11 +88,7 @@ use wrath_adapter_http::{
     HttpAdapter, PayloadMapping, PollTargetConfig, UnifiedHttpConfig, WebhookEndpointConfig,
 };
 use wrath_adapter_hue::{HueAdapter, HueAdapterConfig};
-use wrath_adapter_hvac::{
-    build_hvac_adapter_with_vault, HvacConfig, HvacKind, MideaVersion, VenstarUnit,
-};
 use wrath_adapter_insteon::{InsteonAdapter, InsteonConfig, SerialPortTransport};
-use wrath_adapter_irrigation::{build_irrigation_adapter_with_vault, IrrigationConfig};
 use wrath_adapter_lutron::{build_lutron_tls_adapter, leap_tls_config, LutronConfig};
 use wrath_adapter_matter::{
     build_matter_adapter, MatterConfig, NativeMatterAdapter, NativeMatterConfig,
@@ -117,11 +113,8 @@ use wrath_adapter_recorder::{
 use wrath_adapter_room_presence::RoomPresenceAdapter;
 use wrath_adapter_scheduler::build_scheduler_adapter;
 use wrath_adapter_sdk::tls_pin::PinnedBridgeCertVerifier;
-use wrath_adapter_sdk::{AdapterApp, EgressPolicy, HttpClient, HttpClientConfig, SdkError, SdkResult};
+use wrath_adapter_sdk::{EgressPolicy, HttpClient, HttpClientConfig};
 use wrath_adapter_setup::{SetupAdapter, SetupAdapterConfig};
-use wrath_adapter_solar::{
-    build_solar_adapter_with_vault, dsmr, MeterRole, SolarConfig, SolarDialect, SolarInput, SolarState,
-};
 use wrath_adapter_sonos::{build_sonos_adapter, SonosConfig, SpeakerEndpoint};
 use wrath_adapter_state::{
     restore_state_into_bus, PrincipalRecord, PrincipalRole, RoleGrants, StartupRestoreReport, StateAdapter,
@@ -129,12 +122,10 @@ use wrath_adapter_state::{
 };
 use wrath_adapter_sun::{build_sun_adapter, SolarCoordinates, SunConfig};
 use wrath_adapter_tv::{build_tv_adapter, TvConfig, TvDialect, TvEndpoint};
-use wrath_adapter_tuya::{build_tuya_adapter_with_vault, DpMap, TuyaConfig, TuyaVersion};
 use wrath_adapter_unifi::{
     UnifiAdapter, UnifiAdapterConfig, UnifiAuthKind, UnifiCredential, UnifiError,
     UnifiSecretResolver,
 };
-use wrath_adapter_vacuum::{build_vacuum_adapter, VacuumConfig};
 use wrath_adapter_vault::network::ip_in_cidrs;
 use wrath_adapter_vault::{EgressBroker, VaultAdapter, VaultStore};
 use wrath_adapter_voice::{
@@ -991,12 +982,8 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "unifi" => on!(unifi),
         "ble" => on!(ble),
         "tv" => on!(tv),
-        "tuya" => on!(tuya),
         "frigate" => on!(frigate),
-        "solar" => on!(solar),
         "ev" => on!(ev),
-        "irrigation" => on!(irrigation),
-        "vacuum" => on!(vacuum),
         "alarm" => on!(alarm),
         "adaptive_lighting" => on!(adaptive_lighting),
         "powercalc" => on!(powercalc),
@@ -1005,7 +992,6 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "room_presence" => on!(room_presence),
         "nest" => on!(nest),
         "bambu" => on!(bambu),
-        "hvac" => on!(hvac),
         "federation" => config.federation.as_ref().is_some_and(|federation| {
             federation.hub.as_ref().is_some_and(|hub| hub.enabled)
                 || federation.edge.as_ref().is_some_and(|edge| edge.enabled)
@@ -1108,6 +1094,7 @@ async fn start_integration(
         let settings = driver.validate(section).map_err(DaemonError::Startup)?;
         crate::plugins::schemas::register(&ctx.bus)?;
         let context = crate::driver::DriverContext {
+            mqtt: config.mqtt.as_ref(),
             data_dir: &config.daemon.data_dir,
             vault,
             network: ctx.plugins.network(),
@@ -1281,17 +1268,11 @@ async fn start_integration(
         }
         "ble" => start_ble_adapter(supervisor, grants, section!(ble)).await,
         "tv" => start_tv_adapter(supervisor, grants, section!(tv), vault).await,
-        "tuya" => start_tuya_adapters(supervisor, grants, section!(tuya), vault).await,
         "frigate" => {
             let history = config.daemon.camera_event_history();
             start_frigate_adapters(supervisor, grants, section!(frigate), vault, history).await
         }
-        "solar" => start_solar_adapters(supervisor, grants, section!(solar), config.mqtt.as_ref(), vault).await,
         "ev" => start_ev_adapters(supervisor, grants, section!(ev), vault).await,
-        "irrigation" => {
-            start_irrigation_adapters(supervisor, grants, section!(irrigation), vault).await
-        }
-        "vacuum" => start_vacuum_adapters(supervisor, grants, section!(vacuum)).await,
         "alarm" => start_alarm_adapter(supervisor, grants, section!(alarm), vault).await,
         "adaptive_lighting" => {
             start_adaptive_lighting_adapter(supervisor, grants, section!(adaptive_lighting)).await
@@ -1307,7 +1288,6 @@ async fn start_integration(
             start_nest_adapter(supervisor, grants, section!(nest), vault, history).await
         }
         "bambu" => start_bambu_adapters(supervisor, &ctx.grants, section!(bambu), vault).await,
-        "hvac" => start_hvac_adapters(supervisor, grants, section!(hvac), vault).await,
         "federation" => {
             let federation = config.federation.as_ref().ok_or_else(not_enabled)?;
             start_federation_adapters(supervisor, grants, federation).map(|_| ())
@@ -3564,7 +3544,7 @@ fn start_energy_adapter(
     Ok(())
 }
 
-fn mqtt_egress(mqtt: &crate::config::MqttSection) -> EgressRule {
+pub(crate) fn mqtt_egress(mqtt: &crate::config::MqttSection) -> EgressRule {
     if mqtt.allowed_cidrs.is_empty() {
         MqttAdapterConfig::default().egress
     } else {
@@ -3574,29 +3554,12 @@ fn mqtt_egress(mqtt: &crate::config::MqttSection) -> EgressRule {
     }
 }
 
-async fn mqtt_client_config(
+pub(crate) async fn mqtt_client_config(
     mqtt: &crate::config::MqttSection,
     vault: Option<&Arc<VaultStore>>,
-    meter: Option<&SolarConfig>,
 ) -> Result<RumqttcConfig, DaemonError> {
     let mut transport_config =
         RumqttcConfig::new(mqtt.client_id.clone(), mqtt.host.clone(), mqtt.port);
-    if let Some(meter) = meter {
-        let addr = tokio::time::timeout(
-            meter.request_timeout,
-            resolve_local_addr("solar", &mqtt.host, mqtt.port, &meter.egress_cidrs),
-        )
-        .await
-        .map_err(|_| adapter_failed("solar", "MQTT broker lookup timed out"))??;
-        let EgressRule::LocalOnly { cidrs } = mqtt_egress(mqtt) else {
-            return Err(adapter_failed("solar", "MQTT requires a local broker"));
-        };
-        if !ip_in_cidrs(addr.ip(), &cidrs) {
-            return Err(adapter_failed("solar", "Broker address outside mqtt.allowed_cidrs"));
-        }
-        transport_config.host = addr.ip().to_string();
-        transport_config.client_id = format!("{}-solar-{}", mqtt.client_id, meter.name);
-    }
     if let (Some(username), Some(password)) = (&mqtt.username, &mqtt.password) {
         let password = resolve_config_secret(vault, "mqtt.password", "/adapters/mqtt", password)?;
         transport_config = transport_config.with_credentials(username, password);
@@ -3628,7 +3591,7 @@ async fn start_mqtt_adapter(
     vault: Option<&Arc<VaultStore>>,
     zigbee_enabled: bool,
 ) -> Result<(), DaemonError> {
-    let transport_config = mqtt_client_config(mqtt, vault, None).await?;
+    let transport_config = mqtt_client_config(mqtt, vault).await?;
     let transport: Arc<dyn MqttTransport> = Arc::new(RumqttcTransport::connect(transport_config));
 
     let skip_z2m_bridge_devices = mqtt.skip_z2m_bridge_devices.unwrap_or(zigbee_enabled);
@@ -5920,94 +5883,6 @@ async fn authorize_request(
     next.run(request).await
 }
 
-/// Starts one Tuya Adapter per declared device.
-///
-/// A device's local key is resolved from the Vault at build time, so a device whose sealed key is
-/// missing or malformed fails the boot rather than silently polling without a credential.
-async fn start_tuya_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::TuyaSection,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    let vault = vault_store
-        .cloned()
-        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
-    let mut started = Vec::new();
-    for device in &section.devices {
-        let version = TuyaVersion::parse(device.version.trim()).ok_or_else(|| {
-            adapter_failed(
-                "tuya",
-                format!("unsupported tuya version '{}'", device.version.trim()),
-            )
-        })?;
-        let handle = device
-            .secret_handle
-            .as_deref()
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty())
-            .ok_or_else(|| {
-                adapter_failed(
-                    "tuya",
-                    "tuya.devices[].secret_handle is required when the Adapter is enabled",
-                )
-            })?;
-        let map =
-            DpMap::from_json(device.dp_map.trim()).map_err(|err| adapter_failed("tuya", err))?;
-        let mut config = TuyaConfig::new(version, device.host.trim(), handle, map)
-            .map_err(|err| adapter_failed("tuya", err))?
-            .with_name(device.name.trim())
-            .with_owned_prefix(device.owned_prefix.trim())
-            .with_egress_cidrs(device.allowed_cidrs.iter().map(|cidr| cidr.trim().to_string()))
-            .with_poll_interval(Duration::from_secs(device.poll_interval_secs.max(1)))
-            .with_heartbeat_interval(Duration::from_secs(device.heartbeat_interval_secs.max(1)))
-            .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)));
-        // Port `0` in configuration means "the protocol's default port", which
-        // `TuyaConfig::new` has already applied.
-        if device.port != 0 {
-            config = config.with_port(device.port);
-        }
-        if let Some(device_id) = device
-            .device_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|device_id| !device_id.is_empty())
-        {
-            config = config
-                .with_device_id(device_id)
-                .map_err(|err| adapter_failed("tuya", err))?;
-        }
-        if let Some(uid) = device
-            .uid
-            .as_deref()
-            .map(str::trim)
-            .filter(|uid| !uid.is_empty())
-        {
-            config = config
-                .with_uid(uid)
-                .map_err(|err| adapter_failed("tuya", err))?;
-        }
-
-        let app = build_tuya_adapter_with_vault(config, Arc::clone(&vault))
-            .map_err(|err| adapter_failed("tuya", err))?;
-        let principal =
-            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-        started.push((principal, app));
-    }
-    // Every device is started before any is waited for, so each one the person entered is
-    // listed at once, not only after the ones before it have answered or given up.
-    for (principal, app) in started {
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async { app.wait_ready().await.map_err(CoreError::from) },
-            "tuya",
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 /// Both polling and stills use the same source, egress policy and vault owner.
 fn camera_source(
     source: &crate::config::FrigateSource,
@@ -6186,176 +6061,6 @@ async fn start_frigate_adapters(
     Ok(())
 }
 
-/// A subscription belongs to one run. Dropping the runner stops its MQTT event loop.
-fn mqtt_meter(
-    config: SolarConfig,
-    topic: String,
-    connect: impl Fn() -> Arc<dyn MqttTransport> + Send + Sync + 'static,
-) -> SdkResult<Arc<AdapterApp>> {
-    let app = config.app_builder()?.on_run(move |rt| {
-        let (config, topic, client) = (config.clone(), topic.clone(), connect());
-        async move {
-            let codec = config.codec();
-            let mut state = SolarState::default();
-            let mut stream = dsmr::PackedDsmrStream::default();
-            let mut shutdown = rt.shutdown();
-            config.apply_effects(&rt, codec.entered_mounts());
-            let stale = config.poll_interval.max(wrath_adapter_solar::MIN_POLL_INTERVAL)
-                .saturating_mul(wrath_adapter_solar::MAX_STALE_POLLS);
-            let expiry = tokio::time::sleep(stale);
-            tokio::pin!(expiry);
-            loop {
-                let inputs = tokio::select! {
-                    _ = shutdown.changed() => return Ok(()),
-                    _ = &mut expiry => {
-                        rt.not_connected("No meter telegram received");
-                        vec![SolarInput::Reset]
-                    }
-                    event = client.next_event() => match event {
-                        Some(MqttTransportEvent::Connected) => {
-                            stream.reset();
-                            tokio::select! {
-                                _ = shutdown.changed() => return Ok(()),
-                                result = client.subscribe(&topic, QoS::AtMostOnce) => {
-                                    result.map_err(|err| SdkError::handler("mqtt_subscribe", err.to_string()))?;
-                                }
-                            }
-                            continue;
-                        }
-                        Some(MqttTransportEvent::Disconnected { reason }) => {
-                            rt.not_connected(reason);
-                            continue;
-                        }
-                        Some(MqttTransportEvent::Message(msg)) => {
-                            if msg.topic != topic {
-                                continue;
-                            }
-                            stream.decode(msg.payload).into_iter()
-                                .map(|bytes| SolarInput::DsmrTelegram { bytes })
-                                .collect()
-                        }
-                        None => return Err(SdkError::handler("mqtt_closed", "MQTT connection closed")),
-                    }
-                };
-                for input in inputs {
-                    let (next, effects) = codec.reduce(&state, input);
-                    state = next;
-                    config.apply_effects(&rt, effects);
-                    if let Some(reason) = codec.answered_otherwise(&state) {
-                        rt.answered_otherwise(reason);
-                        continue;
-                    }
-                    expiry.set(tokio::time::sleep(stale));
-                    if state.polled {
-                        rt.connected();
-                    }
-                }
-            }
-        }
-    }).build()?;
-    Ok(Arc::new(app))
-}
-
-/// Starts one read-only solar Adapter per declared device.
-async fn start_solar_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::SolarSection,
-    mqtt: Option<&crate::config::MqttSection>,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    let vault = vault_store
-        .cloned()
-        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
-    let mut started = Vec::new();
-    for device in &section.devices {
-        let dialect = match device.dialect.trim() {
-            "envoy" => SolarDialect::Envoy,
-            "sunspec" => SolarDialect::SunSpec,
-            "dsmr" => SolarDialect::Dsmr,
-            other => {
-                return Err(adapter_failed(
-                    "solar",
-                    format!("unsupported solar dialect '{other}'"),
-                ));
-            }
-        };
-        let meter_role = match device.meter_role.trim() {
-            "grid" => MeterRole::Grid,
-            "production" => MeterRole::Production,
-            "consumption" => MeterRole::Consumption,
-            other => {
-                return Err(adapter_failed(
-                    "solar",
-                    format!("unsupported solar meter_role '{other}'"),
-                ));
-            }
-        };
-        let broker = if device.transport.trim() == "mqtt" {
-            Some(mqtt.filter(|m| m.enabled).ok_or_else(|| adapter_failed("solar", "Enable [mqtt] first"))?)
-        } else {
-            None
-        };
-        let host = broker.map_or(device.host.trim(), |m| m.host.as_str());
-        let mut config = SolarConfig::new(dialect, host)
-            .map_err(|err| adapter_failed("solar", err))?
-            .with_name(device.name.trim())
-            .with_owned_prefix(device.owned_prefix.trim())
-            .with_scheme(device.scheme.trim())
-            .with_sunspec_base(device.sunspec_base)
-            .with_unit_id(device.unit_id)
-            .with_meter_role(meter_role)
-            .with_egress_cidrs(device.allowed_cidrs.iter().map(|cidr| cidr.trim().to_string()))
-            .with_poll_interval(Duration::from_secs(device.poll_interval_secs.max(1)))
-            .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)));
-        // Port `0` in configuration means "the dialect's default port", which
-        // `SolarConfig::new` has already applied.
-        if device.port != 0 {
-            config = config.with_port(device.port);
-        }
-        if let Some(handle) = device
-            .secret_handle
-            .as_deref()
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty())
-        {
-            config = config
-                .with_secret_handle(handle)
-                .map_err(|err| adapter_failed("solar", err))?;
-        }
-        if let Some(pem) = device
-            .pinned_ca_pem
-            .as_deref()
-            .filter(|pem| !pem.trim().is_empty())
-        {
-            config = config.with_local_ca_pem(pem.as_bytes().to_vec());
-        }
-
-        let app = if let Some(broker) = broker {
-            let client = mqtt_client_config(broker, vault_store, Some(&config)).await?;
-            let topic = device.topic.clone().ok_or_else(|| adapter_failed("solar", "Missing MQTT topic"))?;
-            mqtt_meter(config.with_port(broker.port), topic, move || Arc::new(RumqttcTransport::connect(client.clone())))
-        } else {
-            build_solar_adapter_with_vault(config, Arc::clone(&vault))
-        }.map_err(|err| adapter_failed("solar", err))?;
-        let principal =
-            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-        started.push((principal, app));
-    }
-    // Every device is started before any is waited for, so each one the person entered is
-    // listed at once, not only after the ones before it have answered or given up.
-    for (principal, app) in started {
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async { app.wait_ready().await.map_err(CoreError::from) },
-            "solar",
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 /// Starts one EV charger Adapter per declared charger.
 ///
 /// The OCPP transport listens for a charge point that dials in, so it needs no Vault credential;
@@ -6437,109 +6142,6 @@ async fn start_ev_adapters(
             &principal,
             async { app.wait_ready().await.map_err(CoreError::from) },
             "ev",
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-/// Starts one irrigation Adapter per declared controller.
-async fn start_irrigation_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::IrrigationSection,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    let vault = vault_store
-        .cloned()
-        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
-    let mut started = Vec::new();
-    for controller in &section.controllers {
-        let mut config = IrrigationConfig::new(controller.host.trim())
-            .map_err(|err| adapter_failed("irrigation", err))?
-            .with_name(controller.name.trim())
-            .with_owned_prefix(controller.owned_prefix.trim())
-            .with_egress_cidrs(
-                controller
-                    .allowed_cidrs
-                    .iter()
-                    .map(|cidr| cidr.trim().to_string()),
-            )
-            .with_poll_interval(Duration::from_secs(controller.poll_interval_secs.max(1)))
-            .with_request_timeout(Duration::from_secs(controller.request_timeout_secs.max(1)))
-            .with_max_run_secs(controller.max_run_secs)
-            .with_default_run_secs(controller.default_run_secs)
-            .with_max_rain_delay_hours(controller.max_rain_delay_hours);
-        // Port `0` in configuration means the default HTTP port, which
-        // `IrrigationConfig::new` has already applied.
-        if controller.port != 0 {
-            config = config.with_port(controller.port);
-        }
-        if let Some(handle) = controller
-            .secret_handle
-            .as_deref()
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty())
-        {
-            config = config
-                .with_secret_handle(handle)
-                .map_err(|err| adapter_failed("irrigation", err))?;
-        }
-
-        let app = build_irrigation_adapter_with_vault(config, Arc::clone(&vault))
-            .map_err(|err| adapter_failed("irrigation", err))?;
-        let principal =
-            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-        started.push((principal, app));
-    }
-    // Every controller is started before any is waited for, so each one entered is listed at once.
-    for (principal, app) in started {
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async { app.wait_ready().await.map_err(CoreError::from) },
-            "irrigation",
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-/// Starts one Valetudo robot vacuum Adapter per declared robot.
-///
-/// Valetudo's local API is unauthenticated and the daemon wires no MQTT bridge behind the
-/// Adapter's MQTT seam, so every command travels over REST.
-async fn start_vacuum_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::VacuumSection,
-) -> Result<(), DaemonError> {
-    let mut started = Vec::new();
-    for robot in &section.robots {
-        let config = VacuumConfig::new(robot.device_base_url.trim())
-            .map_err(|err| adapter_failed("vacuum", err))?
-            .with_name(robot.name.trim())
-            .with_owned_prefix(robot.owned_prefix.trim())
-            .with_egress_cidrs(robot.allowed_cidrs.iter().map(|cidr| cidr.trim().to_string()))
-            .with_poll_interval(Duration::from_secs(robot.poll_interval_secs.max(1)))
-            .with_request_timeout(Duration::from_secs(robot.request_timeout_secs.max(1)))
-            .with_connect_timeout(Duration::from_secs(robot.connect_timeout_secs.max(1)));
-
-        let app = Arc::new(
-            build_vacuum_adapter(config).map_err(|err| adapter_failed("vacuum", err))?,
-        );
-        let principal =
-            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-        started.push((principal, app));
-    }
-    // Every device is started before any is waited for, so each one the person entered is
-    // listed at once, not only after the ones before it have answered or given up.
-    for (principal, app) in started {
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async { app.wait_ready().await.map_err(CoreError::from) },
-            "vacuum",
         )
         .await?;
     }
@@ -6886,89 +6488,6 @@ async fn start_bambu_adapters(
     Ok(())
 }
 
-/// Starts one local HVAC Adapter per declared controller.
-async fn start_hvac_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::HvacSection,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    let vault = vault_store
-        .cloned()
-        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
-    let mut started = Vec::new();
-    for controller in &section.controllers {
-        let kind = match controller.kind.trim().to_ascii_lowercase().as_str() {
-            "midea" => HvacKind::MideaAc,
-            "venstar" => HvacKind::Venstar,
-            other => {
-                return Err(adapter_failed(
-                    "hvac",
-                    format!("unsupported hvac kind '{other}'"),
-                ))
-            }
-        };
-        let mut config = HvacConfig::new(kind, controller.host.trim())
-            .map_err(|err| adapter_failed("hvac", err))?
-            .with_name(controller.name.trim())
-            .with_owned_prefix(controller.owned_prefix.trim())
-            .with_egress_cidrs(
-                controller
-                    .allowed_cidrs
-                    .iter()
-                    .map(|cidr| cidr.trim().to_string()),
-            )
-            .with_poll_interval(Duration::from_secs(controller.poll_interval_secs.max(1)))
-            .with_request_timeout(Duration::from_secs(controller.request_timeout_secs.max(1)));
-        if controller.port != 0 {
-            config = config.with_port(controller.port);
-        }
-        if controller.midea_version.trim() == "2" {
-            config = config.with_midea_version(MideaVersion::V2);
-        }
-        if kind == HvacKind::Venstar {
-            let unit = if controller
-                .venstar_unit
-                .trim()
-                .eq_ignore_ascii_case("celsius")
-            {
-                VenstarUnit::Celsius
-            } else {
-                VenstarUnit::Fahrenheit
-            };
-            config = config.with_venstar_unit(unit);
-        }
-        if let Some(handle) = controller
-            .secret_handle
-            .as_deref()
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty())
-        {
-            config = config
-                .with_secret_handle(handle)
-                .map_err(|err| adapter_failed("hvac", err))?;
-        }
-
-        let app = build_hvac_adapter_with_vault(config, Arc::clone(&vault))
-            .map_err(|err| adapter_failed("hvac", err))?;
-        let principal =
-            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-        started.push((principal, app));
-    }
-    // Every device is started before any is waited for, so each one the person entered is
-    // listed at once, not only after the ones before it have answered or given up.
-    for (principal, app) in started {
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async { app.wait_ready().await.map_err(CoreError::from) },
-            "hvac",
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 /// Reads the sealed Bambu LAN access code from the Vault under the Adapter's principal.
 fn resolve_bambu_access_code(
     vault: &VaultStore,
@@ -7134,7 +6653,7 @@ impl BambuTransport for BambuMqttTransport {
 ///
 /// Failing closed on *any* out-of-policy answer is what stops a DNS rebind: the broker is dialled
 /// by the verified IP, never by the name.
-async fn resolve_local_addr(
+pub(crate) async fn resolve_local_addr(
     adapter: &'static str,
     host: &str,
     port: u16,
@@ -7339,83 +6858,6 @@ mod tests {
         let _next = acquire_hub_lock(dir.path()).expect("immediate restart");
         drop(inherited);
         assert!(hub_is_running(dir.path()));
-    }
-
-    #[tokio::test]
-    async fn mqtt_meter_inherits_broker_auth_and_tls_but_has_its_own_client_id() {
-        let mut broker = crate::config::MqttSection {
-            host: "127.0.0.1".into(), port: 8883, tls: true,
-            username: Some("reader".into()), password: Some("fixture".into()),
-            ..Default::default()
-        };
-        let meter = SolarConfig::dsmr(&broker.host).unwrap();
-        let client = mqtt_client_config(&broker, None, Some(&meter)).await.unwrap();
-        assert!(client.tls && client.port == 8883);
-        assert_eq!(client.username, broker.username);
-        assert_eq!(client.password, broker.password);
-        assert_ne!(client.client_id, broker.client_id);
-        let second = meter.with_name("other");
-        assert_ne!(client.client_id, mqtt_client_config(&broker, None, Some(&second)).await.unwrap().client_id);
-        broker.allowed_cidrs = vec!["10.0.0.0/8".into()];
-        assert!(mqtt_client_config(&broker, None, Some(&second)).await.is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn mqtt_meter_accepts_only_whole_telegrams_and_resubscribes() {
-        use wrath_adapter_mqtt::MockMqttBroker;
-        use wrath_adapter_sdk::TestHarness;
-
-        let broker = MockMqttBroker::new();
-        let client = broker.connect_client();
-        let id = client.client_id();
-        let topic = "han/Raw";
-        let config = SolarConfig::dsmr("127.0.0.1").unwrap();
-        let app = mqtt_meter(config, topic.into(), move || client.clone()).unwrap();
-        let harness = TestHarness::new();
-        let _handle = harness.mount_app(app).await.unwrap();
-        assert_eq!(broker.subscriptions_for(id), [topic.to_string()].into());
-        let frame = |kwh| {
-            let text = format!("/HAN\r\n1-0:1.8.0({kwh}*kWh)\r\n!");
-            format!("{text}{:04X}\r\n", dsmr::crc16_arc(text.as_bytes()))
-        };
-        let other = frame(9);
-        broker.publish_str("han/raw", &other, false);
-        for junk in [r#"{"status":"ok"}"#, "ok", "/HAN", &other[..other.len()-3],
-            &other[4..], &other.replace("9*kWh", "3*kWh"), &format!("{other}trailing")]
-        {
-            broker.publish_str(topic, junk, false);
-        }
-        broker.publish_str(topic, frame(11), false);
-        let read = || harness.next_fact_matching(
-            "/solar-dsmr/grid-import", SchemaName::parse("energy@1").unwrap(), Duration::from_secs(1)
-        );
-        assert_eq!(read().await.unwrap().payload["kwh"], 11.0);
-        broker.simulate_reconnect(id);
-        broker.publish_str(topic, frame(12), true);
-        assert_eq!(read().await.unwrap().payload["kwh"], 12.0);
-
-        // Synthetic frames 13 through 16 from the same /HAN fixture, compressed
-        // together with zlib wbits=11 and Z_SYNC_FLUSH after each telegram.
-        let packed = |encoded| {
-            use base64::{engine::general_purpose::STANDARD, Engine};
-            let bytes = STANDARD.decode(encoded).unwrap();
-            broker.publish_from_device(wrath_adapter_mqtt::MqttMessage::new(topic, bytes));
-        };
-        packed(concat!(
-            "CAESOQkNAAAAAAAAABICUDEaKDhP0vdw9OPlMtQ1sDLUs9Az0DA01soOz9Dk5VJ0dHU04uUCAAAA",
-            "//8gIBIjCQ4AAAAAAAAAEgJQMRoS0keXN4HJW7pamPByAQAAAP//ICAYAQ=="
-        ));
-        assert_eq!(read().await.unwrap().payload["kwh"], 13.0);
-        assert_eq!(read().await.unwrap().payload["kwh"], 14.0);
-        packed("CAISIgkPAAAAAAAAABICUDEaEcKQN4XJG7haWPJyAQAAAP//ICAYAQ==");
-        assert_eq!(read().await.unwrap().payload["kwh"], 15.0);
-        broker.simulate_reconnect(id);
-        broker.publish_str(topic, frame(17), true);
-        assert_eq!(read().await.unwrap().payload["kwh"], 17.0);
-        packed("CAMSIgkQAAAAAAAAABICUDEaEcKQN4PJu7lauvByAQAAAP//ICAYAQ==");
-        broker.publish_str(topic, frame(18), false);
-        assert_eq!(read().await.unwrap().payload["kwh"], 18.0);
-        harness.shutdown();
     }
 
     #[tokio::test(start_paused = true)]

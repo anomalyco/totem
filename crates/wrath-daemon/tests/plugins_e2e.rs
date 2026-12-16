@@ -612,19 +612,19 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
 #[test]
 fn overlapping_scan_cannot_refuse_an_already_loaded_plugin() {
     let dir = tempfile::tempdir().unwrap();
-    install(dir.path(), "wiz", "id = \"wiz\"", "id = \"tuya\"");
-    std::fs::rename(dir.path().join("plugins/wiz"), dir.path().join("plugins/tuya")).unwrap();
+    install(dir.path(), "wiz", "id = \"wiz\"", "id = \"ev\"");
+    std::fs::rename(dir.path().join("plugins/wiz"), dir.path().join("plugins/ev")).unwrap();
     let plugins = wrath_daemon::plugins::Plugins::new(dir.path(), None);
     plugins.scan(&|_| true);
-    assert!(plugins.refused().contains_key("tuya"));
+    assert!(plugins.refused().contains_key("ev"));
 
     // Finish a successful scan while the older scan is still checking for a conflict.
     plugins.scan(&|_| {
         plugins.scan(&|_| false);
         true
     });
-    assert!(plugins.get("tuya").is_some());
-    assert!(!plugins.refused().contains_key("tuya"));
+    assert!(plugins.get("ev").is_some());
+    assert!(!plugins.refused().contains_key("ev"));
 }
 
 #[cfg(unix)]
@@ -1816,24 +1816,29 @@ async fn saved_lan_devices_keep_their_names_and_scoped_passwords_across_restarts
             SecretValue::from_utf8(format!("fixture-{name}")), None,
         )).unwrap();
     }
-    for (id, ip, extra) in [
-        ("sonoff", "192.168.2.5", "device_id = \"sample\"\nsealed = true"),
-        ("meross", "192.168.2.6", "family = \"outlet\""),
-    ] {
+    let devices = [
+        ("sonoff", "192.168.2.5", "device_id = \"sample\"\nsealed = true", "key", "fixture-sonoff"),
+        ("meross", "192.168.2.6", "family = \"outlet\"", "key", "fixture-meross"),
+        ("tuya", "192.168.2.7", "device_id = \"sample\"", "local_key", "0123456789abcdef"),
+        ("irrigation", "192.168.2.8", "port = 8080", "password", "0123456789abcdef0123456789abcdef"),
+        ("solar", "192.168.2.9", "dialect = \"envoy\"", "token", "fixture-envoy"),
+    ];
+    for (id, ip, extra, field, value) in devices {
+        let group = if id == "irrigation" {"controllers"} else {"devices"};
         hub.vault_store().unwrap().put(SecretEntry::new(
             PrincipalId::new(format!("/adapters/{id}-desk")).unwrap(),
-            format!("{id}-desk-key"),
+            format!("{id}-desk-{field}"),
             vec![ip.to_owned()], SecretKind::StaticToken,
-            SecretValue::from_utf8(format!("fixture-{id}")), None,
+            SecretValue::from_utf8(value.to_owned()), None,
         )).unwrap();
         std::fs::write(files.join(format!("{id}.toml")), format!(r#"
             [{id}]
             enabled = false
-            [[{id}.devices]]
+            [[{id}.{group}]]
             name = "{id}-desk"
             owned_prefix = "/{id}/desk"
             host = "{ip}"
-            secret_handle = "secret://{id}-desk-key"
+            secret_handle = "secret://{id}-desk-{field}"
             {extra}
             [device_names]
             "devices.desk" = "Desk"
@@ -1895,17 +1900,18 @@ async fn saved_lan_devices_keep_their_names_and_scoped_passwords_across_restarts
         assert_eq!(kasa["values"]["devices"][0]["name"], "Kettle");
         assert_eq!(kasa["values"]["tcp"], true);
         assert!(!files.join("tplink.toml").exists());
-        for (id, ip) in [("sonoff", "192.168.2.5"), ("meross", "192.168.2.6")] {
+        for (id, ip, _, field, value) in devices {
+            let slot = format!("devices.desk.{field}");
             let settings = api.get(&format!("/v1/integrations/{id}/settings")).await;
             assert_eq!(settings["values"]["devices"][0]["name"], "Desk", "{settings}");
-            assert_eq!(settings["secrets"]["devices.desk.key"]["saved"], true, "{settings}");
+            assert_eq!(settings["secrets"][&slot]["saved"], true, "{settings}");
             assert!(!settings.to_string().contains("fixture-"));
             let owner = PrincipalId::new(format!("/adapters/{id}")).unwrap();
-            let entry = hub.vault_store().unwrap().get(&owner, "devices.desk.key").unwrap().unwrap();
+            let entry = hub.vault_store().unwrap().get(&owner, &slot).unwrap().unwrap();
             assert_eq!(entry.metadata.allowed_hosts, [ip]);
-            assert_eq!(entry.value.as_bytes(), format!("fixture-{id}").as_bytes());
+            assert_eq!(entry.value.as_bytes(), value.as_bytes());
         }
-        assert_eq!(wrath_daemon::managed::kept_copies(dir.path()).len(), 4);
+        assert_eq!(wrath_daemon::managed::kept_copies(dir.path()).len(), 7);
         hub.shutdown().await.unwrap();
     }
 }
@@ -1934,6 +1940,21 @@ fn old_lan_tables_translate_without_overwriting_new_settings() {
         [meross]
         enabled = true
         devices = [{ name = "strip", host = "192.168.1.14", family = "outlet", secret_handle = "secret://old" }]
+        [hvac]
+        enabled = true
+        controllers = [{ name = "hall", host = "192.168.1.15", kind = "venstar" }]
+        [irrigation]
+        enabled = true
+        controllers = [{ name = "yard", host = "192.168.1.16", max_run_secs = 900, secret_handle = "secret://old" }]
+        [solar]
+        enabled = true
+        devices = [{ name = "roof", host = "192.168.1.17", dialect = "sunspec", unit_id = 2 }]
+        [tuya]
+        enabled = true
+        devices = [{ name = "plug", device_id = "test", host = "192.168.1.18", version = "3.5", secret_handle = "secret://old" }]
+        [vacuum]
+        enabled = true
+        robots = [{ name = "robot", device_base_url = "http://192.168.1.19" }]
         [wiz]
         enabled = true
         static_targets = ["192.168.1.8:38899"]
@@ -1950,15 +1971,19 @@ fn old_lan_tables_translate_without_overwriting_new_settings() {
     let settings = parsed.integrations;
     let dir = tempfile::tempdir().unwrap();
     let plugins = wrath_daemon::plugins::Plugins::new(dir.path(), None);
-    for id in ["wled", "lifx", "sonoff", "meross", "ups"] {
+    for id in ["wled", "lifx", "sonoff", "meross", "ups", "tuya", "irrigation", "solar", "hvac", "vacuum"] {
         let plugin = plugins.get(id).unwrap();
-        assert_eq!(plugin.spec().controls_devices, id != "ups", "{id} watch-only policy");
+        assert_eq!(plugin.spec().controls_devices, !matches!(id,"ups" | "solar"), "{id} watch-only policy");
         plugin.validate(&settings[id]).unwrap_or_else(|err| panic!("{id}: {err}"));
         let mut public = settings[id].clone();
         let group = if id == "lifx" { "lights" } else { "devices" };
         public.fields[group][0]["host"] = json!("8.8.8.8");
         assert!(plugin.validate(&public).is_err(), "{id} accepted public address");
     }
+    assert_eq!(settings["tuya"].fields["devices.plug.local_key"], "secret://devices.plug.local_key");
+    assert_eq!(settings["irrigation"].fields["devices.yard.password"], "secret://devices.yard.password");
+    assert_eq!(settings["irrigation"].fields["devices"][0]["max_run_secs"], 900);
+    assert_eq!(settings["solar"].fields["devices"][0]["unit_id"], 2);
     let mut missing = settings["meross"].clone();
     missing.fields.remove("devices.strip.key");
     assert!(plugins.get("meross").unwrap().validate(&missing).is_err());

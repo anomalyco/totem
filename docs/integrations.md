@@ -4,8 +4,8 @@ What each integration connects and how to add it. In the `wrath.toml` examples, 
 like `192.168.1.11` are placeholders for your own network.
 
 Open **Settings > Integrations > Add an integration** and search by name. The hub includes
-the [20 integrations below](#bundled-integrations) and the integrations in the
-[configuration reference](#all-integrations). Of those with a `wrath.toml` section, 34 are
+the [25 integrations below](#bundled-integrations) and the integrations in the
+[configuration reference](#all-integrations). Of those with a `wrath.toml` section, 29 are
 added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 8
 need settings in `wrath.toml`, such as rules or a cloud sign-in (see
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file)).
@@ -28,17 +28,22 @@ the hub's vault first if the form asks for a password, key or token.
 | [Ecobee](#ecobee) | Cloud | Existing developer API key and refresh token |
 | Govee Cloud | Cloud | API key from Govee Home under **Profile > Settings > Apply for API Key** |
 | [Govee LAN](#govee) | Home network | Lights with LAN Control on |
+| [Heating and cooling](#heating-and-cooling) | Home network | Venstar or Midea controller address |
+| [Irrigation](#irrigation) | Home network | OpenSprinkler address and password |
 | [LIFX](#lifx) | Home network | Bulbs or strips on your network |
 | [Meross](#meross) | Home network | Address and local key of each device |
 | Nuki | Home network | Bridge address and token from **Manage Bridge > HTTP API** in the Nuki app |
 | [Rachio](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | API key from **Profile** in the Rachio app |
 | [Ring](#ring) | Cloud | Refresh token and matching hardware ID |
+| [Robot vacuums](#robot-vacuums) | Home network | Valetudo robot address |
 | [Schlage Encode](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | Allegion access token and API key |
 | [Shelly](#shelly) | Home network | Address of each relay, dimmer or shutter and its password if set |
+| [Solar and smart meters](#solar-and-smart-meters) | Home network | Gateway or meter address |
 | Somfy TaHoma | Home network | Hub address and local API token from Developer Mode |
 | [Sonoff](#sonoff) | Home network | Address, device ID and optional key |
 | [Tesla](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | North American Fleet API client ID and refresh token |
 | [TP-Link Kasa](#tp-link-kasa-and-tapo) | Home network | Bulb, plug or power strip on your network. Its address is optional. |
+| [Tuya](#tuya) | Home network | Address, device ID, protocol version and local key |
 | [WiZ](#wiz) | Home network | Lights and plugs on your network |
 | [WLED](#wled) | Home network | Controller address |
 | Yeelight | Home network | Name and address of each bulb or strip |
@@ -50,23 +55,28 @@ the hub keeps its files and uses its form.
 ### Moving from the old device settings
 
 The hub reads old `[shelly]`, `[wiz]`, `[govee]`, `[tplink]`, `[wled]`, `[lifx]`,
-`[meross]`, `[sonoff]` and `[ups]` tables at startup.
+`[meross]`, `[sonoff]`, `[ups]`, `[tuya]`, `[irrigation]`, `[solar]`, `[hvac]` and
+`[vacuum]` tables at startup.
 Review their devices in **Settings > Integrations**. The hub leaves `wrath.toml`
 alone. When you edit that file, use `[integrations.<id>]` as shown below.
 The new table takes precedence. Use `kasa` for `tplink`. Use private IPv4 addresses.
 Review routines that use custom paths, zones or segments. Custom network ranges
 and timeouts no longer apply. The hub moves host-bound keys saved through the
 app. For keys named in an old hand-written file, save each one again under
-`/adapters/meross` or `/adapters/sonoff` as `devices.<device-name>.key`,
-using the lowercase name with spaces replaced by hyphens.
-These integrations use the standard device ports and polling intervals.
+the integration's name. Use `devices.<device-name>.<field>` with the
+lowercase device name and hyphens for spaces. The field is `key` for Meross,
+Sonoff and Midea, `local_key` for Tuya, `password` for irrigation and `token`
+for Envoy. Use the bundled polling intervals. Tuya, irrigation, vacuum,
+solar and HVAC accept a custom `port` from 1024 to 65535.
 When the hub upgrades settings saved from the app, it keeps a copy of the old file
 beside the new one. If both `tplink.toml` and `kasa.toml` exist, review the old
 file and add any missing devices to TP-Link Kasa.
 
 For named devices the hub keeps standard channel paths as aliases for Shelly,
 Kasa, Meross and Sonoff, along with WLED strips and segments and configured
-LIFX zones. Check the new paths for power readings and custom device names.
+LIFX zones. The hub also keeps aliases for Tuya channels and power readings,
+thermostats, watering zones and controllers, meters and robots. Check the
+new paths for custom device names.
 For commands, use the current device path in the app. For example,
 `/shelly/kitchen-relay/switch/0` becomes `/shelly/kitchen-relay-switch0`.
 
@@ -197,6 +207,106 @@ is unavailable.
 devices = [{ host = "192.168.1.5" }]
 ```
 
+### Tuya
+
+Enter the IPv4 address, device ID, protocol version (3.3, 3.4 or 3.5) and
+local key from the Tuya developer site. The hub opens a new connection on
+port 6668 for each exchange. It contacts only the devices you list.
+
+By default, data point 1 is a switch. Set `dp_map` to the device's JSON
+map for other channels, lights, fans, outlets, blinds or power readings.
+The key stays in the vault. For a configuration file, save the key under
+the lowercase device name as shown here.
+
+```toml
+[integrations.tuya]
+devices = [{ name = "Lamp", host = "192.168.1.95", device_id = "sample", version = "3.3", dp_map = '{"bindings":[{"dp":1,"surface":"switch"}]}' }]
+"devices.lamp.local_key" = "secret://devices.lamp.local_key"
+```
+
+```sh
+wrathd vault seal-secret --adapter /adapters/tuya --name devices.lamp.local_key --kind password --allowed-host 192.168.1.95
+```
+
+### Heating and cooling
+
+Choose `venstar` for a Venstar thermostat with its local API enabled on
+port 80, or `midea` for an air conditioner on port 6444. The hub reports
+temperatures in Celsius and checks the thermostat after a change. When
+the controller reports humidity, the thermostat can also report dew point
+and mold risk. These readings now appear on the thermostat itself. Midea defaults to version 3. For version 2, enter the token
+and key as two 32-digit hex strings separated by a colon in the app.
+
+```toml
+[integrations.hvac]
+devices = [{ name = "Hall", host = "192.168.1.78", kind = "venstar" }]
+```
+
+### Solar and smart meters
+
+Choose `envoy` for an Enphase gateway, `sunspec` for a Modbus inverter
+or meter, or `dsmr` for a P1 reader with a TCP bridge. The hub reads watts,
+cumulative kilowatt-hours and battery charge when available. Match energy
+rules to the new channel paths, for example `/solar/roof-production`.
+
+Envoy uses HTTPS on port 443 with a trusted certificate. Enter the access
+token in the app. For an older gateway without authentication, set `scheme`
+to `http` for port 80. SunSpec reads integer models on port 502, starting
+at register 40000 on unit 1. Set `sunspec_base`, `unit_id` and `meter_role`
+if needed. The meter role defaults to `grid`. DSMR reads complete P1
+telegrams on port 1502. For an MQTT reader, enable the hub's local MQTT
+broker connection, choose `mqtt` and enter the exact topic carrying raw
+telegrams. Compressed streams and custom Envoy certificate authorities
+are unavailable. Review those settings before upgrading.
+
+```toml
+[integrations.solar]
+devices = [{ name = "Roof", host = "192.168.1.70", dialect = "sunspec" }]
+```
+
+### Irrigation
+
+Enter the address of an OpenSprinkler controller on port 80. Enter the
+password in the app unless the controller ignores passwords. The hub saves
+its MD5 digest in the vault and sends that digest over plain HTTP. Use a
+trusted home network. For the vault command below, supply the 32 lowercase
+hex digits of the digest.
+
+Each zone is a valve. The controller valve shows how many zones are running
+or queued. Switch it off to stop all zones. A run lasts 600 seconds by
+default. Use `default_run_secs` and `max_run_secs` to change the usual run
+and its limit. The hub caps a single run at two hours.
+Send a duration with the command that starts a zone. If the controller
+reports rain delay, its separate rain delay valve turns the delay on for
+one hour or off. Include `hours` when turning it on to choose the length.
+The limit is `max_rain_delay_hours`, which defaults to 720. Update routines
+that used the old irrigation controller commands.
+
+```toml
+[integrations.irrigation]
+devices = [{ name = "Garden", host = "192.168.1.76", max_run_secs = 3600 }]
+"devices.garden.password" = "secret://devices.garden.password"
+```
+
+```sh
+wrathd vault seal-secret --adapter /adapters/irrigation --name devices.garden.password --kind password --allowed-host 192.168.1.76
+```
+
+### Robot vacuums
+
+Enter the address of a robot running Valetudo with its local REST API
+available on port 80. Use a trusted home network. The hub reads the
+battery, status, fan speed and room list. The robot uses the standard
+`select` control with options `start`, `pause`, `stop` and `dock`.
+Use `set_fan_speed` with `fan_speed`, or `clean_segments` with `segment_ids`
+and an optional `repeat` from 1 to 3. The robot acknowledges `locate` without
+reporting a separate status. Review routines that use the old `vacuum` control.
+
+```toml
+[integrations.vacuum]
+devices = [{ name = "Downstairs", host = "192.168.1.77" }]
+```
+
 ## All integrations
 
 Integrations with a `wrath.toml` section, by category. For the other integrations, see
@@ -213,7 +323,6 @@ checks this table against the hub's own list.
 | [Insteon](#insteon) | `insteon` | Lights | Form | Real equipment |
 | [Lutron Caseta](#lutron-caseta) | `lutron` | Lights | Button press | Real equipment |
 | [Philips Hue](#philips-hue) | `hue` | Lights | Button press | Real equipment |
-| [Tuya](#tuya) | `tuya` | Lights | Form | Simulated devices |
 | [Apple Home](#apple-home) | `homekit` | Bridges and hubs | Form | Simulated devices |
 | [Home Assistant](#home-assistant) | `ha_bridge` | Bridges and hubs | Form | Real equipment |
 | [HomeKit accessories](#homekit-accessories) | `homekit_controller` | Bridges and hubs | Form | Simulated devices |
@@ -223,11 +332,9 @@ checks this table against the hub's own list.
 | [Z-Wave](#z-wave) | `zwave` | Bridges and hubs | Form | Simulated devices |
 | [Zigbee](#zigbee) | `zigbee` | Bridges and hubs | Form | Simulated devices |
 | [Google Nest](#google-nest) | `nest` | Climate | Config file | Simulated devices |
-| [Heating and cooling](#heating-and-cooling) | `hvac` | Climate | Form | Simulated devices |
 | [Energy](#energy) | `energy` | Energy | Form | Simulated devices |
 | [EV chargers](#ev-chargers) | `ev` | Energy | Form | Simulated devices |
 | [Power estimates](#power-estimates) | `powercalc` | Energy | Config file | Simulated devices |
-| [Solar and smart meters](#solar-and-smart-meters) | `solar` | Energy | Form | Simulated devices |
 | [Alarm panel](#alarm-panel) | `alarm` | Security | Form | Simulated devices |
 | [Cameras](#cameras) | `camera` | Security | Form | Simulated devices |
 | [Frigate cameras](#frigate-cameras) | `frigate` | Security | Form | Simulated devices |
@@ -246,9 +353,7 @@ checks this table against the hub's own list.
 | [Bambu Lab printers](#bambu-lab-printers) | `bambu` | Other | Form | Simulated devices |
 | [Calendar](#calendar) | `calendar` | Other | Form | Simulated devices |
 | [Helpers](#helpers) | `helpers` | Other | Form | Simulated devices |
-| [Irrigation](#irrigation) | `irrigation` | Other | Form | Simulated devices |
 | [Notifications](#notifications) | `notify` | Other | Form | Simulated devices |
-| [Robot vacuums](#robot-vacuums) | `vacuum` | Other | Form | Simulated devices |
 | [Schedules](#schedules) | `scheduler` | Other | Config file | Simulated devices |
 | [Sunrise and sunset](#sunrise-and-sunset) | `sun` | Other | Form | Real equipment |
 | [Voice control](#voice-control) | `voice` | Other | Config file | Simulated devices |
@@ -276,8 +381,8 @@ The command finds the integration that uses that name in `wrath.toml` and saves 
 where the hub reads it. Each section below shows the full command for its example. A saved
 value belongs to one reader, written `--adapter /adapters/<reader>`:
 
-- an integration with one entry per device (Tuya, Solar,
-  EV chargers, Irrigation, Bambu, HVAC, Frigate and Cameras) reads each device's value as that
+- an integration with one entry per device (EV chargers, Bambu, Frigate
+  and Cameras) reads each device's value as that
   device: `/adapters/<the device's name>`;
 - any other integration reads it as itself: `/adapters/<its name setting>`, or the section name
   (with `-` for `_`, like `/adapters/ha-bridge`) when it has none.
@@ -423,55 +528,6 @@ serial_port = "/dev/ttyUSB0"
 | `ignore_addresses` | `[]` | Skip old modem links without contacting them. For example, `ignore_addresses = ["AA.BB.CC", "112233"]`. |
 | `hide_unresponsive` | `false` | Check devices before listing them. A device that does not answer stays hidden until the next discovery. This can slow startup. |
 | `poll_initial_status` | `true` | Ask every device for its state when the hub starts. |
-
-### Tuya
-
-`[tuya]`. Connects to Tuya-based Wi-Fi plugs, bulbs, fans and blinds on your home network, without
-the Tuya cloud. One entry per device.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Tuya**. It asks
-for each device's name, address, device ID, local key and protocol version. Select **Add another
-device** for each one after the first. The configuration file below is the alternative.
-
-**You need:** each device's address, device ID and local key (saved in the vault), and which of
-the device's numbered data points does what. The local key and data points come from the Tuya
-developer site for your account.
-
-**Devices that appear:** what you map: switches, outlets, brightness, color, color
-temperature, blinds, fans and power. A device added in the app is a plug or switch. Each one is
-listed from the moment it is added, before it answers; power readings follow when it does. A
-device that answers without a data point it was set up with says so on the integration's status
-line.
-
-```toml
-[tuya]
-enabled = true
-
-[[tuya.devices]]
-name = "fan"
-owned_prefix = "/tuya/fan"
-host = "192.168.1.95"
-version = "3.3"
-device_id = "bf0123456789abcdef"
-secret_handle = "secret://tuya_fan_key"
-dp_map = '{"bindings": [{"dp": 1, "surface": "switch", "channel": 0}]}'
-allowed_cidrs = ["192.168.1.95/32"]
-```
-
-Save the local key as the device: the hub reads each Tuya key as `/adapters/<the device's name>`,
-here `/adapters/fan`:
-
-```sh
-wrathd vault seal-secret --adapter /adapters/fan --name tuya_fan_key --kind password --allowed-host 192.168.1.95
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `host` | none | The device's address. |
-| `version` | `"3.3"` | The device's protocol version: `"3.3"`, `"3.4"` or `"3.5"`. |
-| `device_id` | none | The device ID. |
-| `secret_handle` | none | The local key from the vault. Required. |
-| `dp_map` | none | Which data point does what, as shown above. `surface` is `switch`, `brightness`, `color`, `color_temp`, `blind`, `fan` or `power`. |
 
 ### Adaptive lighting
 
@@ -945,122 +1001,6 @@ wrathd vault seal-oauth --adapter /adapters/nest --name nest-oauth --token-url h
 
 ## Climate and energy
 
-### Heating and cooling
-
-`[hvac]`. Connects to Midea-family air conditioners (also sold as MrCool and Carrier) and Venstar
-ColorTouch thermostats on your home network. One entry per unit.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Heating and
-cooling**. It asks for each unit's name, address and type. Select **Add another device** for each
-one after the first. The configuration file below is the alternative.
-
-**You need:** each unit's address. Older Midea units (protocol 2) also need their token and key,
-saved in the vault.
-
-**Devices that appear:** a thermostat with mode, target and current temperature and humidity,
-plus a comfort reading. The thermostat is listed from the moment it is added, before it answers;
-the comfort reading follows when it does. A unit that answers but not as the type chosen says so
-on the integration's status line.
-
-```toml
-[hvac]
-enabled = true
-
-[[hvac.controllers]]
-name = "hallway-thermostat"
-owned_prefix = "/hvac/hallway"
-kind = "venstar"
-host = "192.168.1.104"
-allowed_cidrs = ["192.168.1.104/32"]
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `kind` | `"midea"` | `"midea"` or `"venstar"`. |
-| `host` | none | The unit's address. |
-| `midea_version` | `"3"` | `"2"` or `"3"`. |
-| `venstar_unit` | `"fahrenheit"` | `"fahrenheit"` or `"celsius"`. |
-| `secret_handle` | none | Token and key for Midea protocol 2. |
-
-### Solar and smart meters
-
-`[solar]`. Reads solar inverters and meters on your home network: Enphase Envoy and IQ Gateway,
-inverters and meters that speak SunSpec over Modbus, and smart meters with a P1 port. One entry
-per device. It only reads.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Solar and smart
-meters**. Choose a type and enter the address. Leave **Port** blank to use the default.
-For a smart meter reader that publishes to MQTT, add [MQTT](#mqtt) first, then choose
-**MQTT broker** and enter the exact topic instead of an address and port.
-
-**You need:** the device's address or its MQTT topic. An Enphase gateway also needs its access
-token, saved in the vault.
-
-**Devices that appear:** power and energy readings for production, consumption and the grid,
-and battery level where there is one. From the moment a device is added, before it answers, it
-is listed with the reading every device of its type has: production for an Envoy or an
-inverter, what is taken from the grid for a smart meter reader. Its other readings follow when
-it answers. A device that answers but not as the type chosen says so on the integration's
-status line.
-
-```toml
-[solar]
-enabled = true
-
-[[solar.devices]]
-name = "roof"
-owned_prefix = "/solar/roof"
-dialect = "envoy"
-host = "192.168.1.97"
-secret_handle = "secret://envoy_token"
-allowed_cidrs = ["192.168.1.97/32"]
-```
-
-Save the Enphase access token as the device, `/adapters/roof` here:
-
-```sh
-wrathd vault seal-secret --adapter /adapters/roof --name envoy_token --kind password --allowed-host 192.168.1.97
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `dialect` | `"envoy"` | `"envoy"`, `"sunspec"` or `"dsmr"`. |
-| `host` | none | Device address for direct connections. Omit for MQTT. |
-| `port` | `0` | Direct connection port in `[[solar.devices]]`. Zero or omitted selects Envoy 443, SunSpec 502 or DSMR 1502. |
-| `transport` | `"tcp"` | DSMR: a serial-to-TCP bridge or `"mqtt"` for a reader on the enabled `[mqtt]` broker. |
-| `topic` | none | Required for MQTT. One case-sensitive topic without wildcards. |
-| `meter_role` | `"grid"` | For a SunSpec meter: what it measures. |
-| `secret_handle` | none | The Envoy access token from the vault. |
-| `poll_interval_secs` | `15` | How often to poll. For MQTT the meter is marked offline after four intervals without a valid telegram. |
-
-For a P1/HAN reader that publishes to MQTT, add a device to the enabled solar section.
-If you already have an `[mqtt]` section, keep it and add just the `[[solar.devices]]` entry.
-
-```toml
-[mqtt]
-enabled = true
-host = "192.168.1.20"
-allowed_cidrs = ["192.168.1.20/32"]
-
-[[solar.devices]]
-name = "grid"
-owned_prefix = "/solar/grid"
-dialect = "dsmr"
-transport = "mqtt"
-topic = "meter/telegram"
-```
-
-Wrath reads both plaintext DSMR (one complete telegram per message) and packed, compressed
-DSMR from Tibber Pulse firmware 1.0.8 on the same topic. It skips status messages and checks
-each telegram's CRC. After a reconnect, packed readings resume at the next zlib header.
-
-The meter uses the broker's port, sign-in and TLS settings with its own client ID.
-Its resolved address must be local and allowed by both sets of CIDRs. For TLS,
-the certificate must cover that IP address because Wrath connects to the checked IP.
-
-For both connections, import and export use the billing totals `1-0:1.8.0` and `1-0:2.8.0`
-in kWh. If one is missing, Wrath adds tariffs 1 and 2 for that direction when both are present.
-
 ### EV chargers
 
 `[ev]`. Controls electric car chargers on your home network: OpenEVSE chargers, and chargers that
@@ -1124,7 +1064,7 @@ glob = "/meters/grid"
 role = "grid_import"
 
 [[energy.bindings]]
-glob = "/solar/roof/**"
+glob = "/solar/roof-production"
 role = "solar"
 ```
 
@@ -1654,68 +1594,6 @@ enabled = true
 ```
 
 ## Outdoors and appliances
-
-### Irrigation
-
-`[irrigation]`. Controls OpenSprinkler irrigation controllers on your home network. One entry per
-controller.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Irrigation**. It
-asks for each controller's name, address and password. Select **Add another device** for each one
-after the first. The configuration file below is the alternative.
-
-**You need:** the controller's address and its password, saved in the vault.
-
-**Devices that appear:** a valve per zone, with run and stop, and the controller's rain delay.
-Every run has a maximum time.
-
-```toml
-[irrigation]
-enabled = true
-
-[[irrigation.controllers]]
-name = "garden"
-owned_prefix = "/irrigation/garden"
-host = "192.168.1.99"
-secret_handle = "secret://opensprinkler_password"
-allowed_cidrs = ["192.168.1.99/32"]
-```
-
-Save the controller's password as the controller, `/adapters/garden` here:
-
-```sh
-wrathd vault seal-secret --adapter /adapters/garden --name opensprinkler_password --kind password --allowed-host 192.168.1.99
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `host` | none | The controller's address. |
-| `secret_handle` | none | The controller's password from the vault. |
-| `max_run_secs` | built in | The longest a zone may run. |
-| `default_run_secs` | built in | How long a zone runs when no time is given. |
-
-### Robot vacuums
-
-`[vacuum]`. Controls robot vacuums running Valetudo on your home network. One entry per robot.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Robot vacuums**.
-It asks for each robot's name and address. Select **Add another device** for each one after the
-first. The configuration file below is the alternative.
-
-**You need:** the robot's address.
-
-**Devices that appear:** the vacuum with start, pause, return to dock, and battery.
-
-```toml
-[vacuum]
-enabled = true
-
-[[vacuum.robots]]
-name = "downstairs"
-owned_prefix = "/vacuum/downstairs"
-device_base_url = "http://192.168.1.100"
-allowed_cidrs = ["192.168.1.100/32"]
-```
 
 ### Bambu Lab printers
 

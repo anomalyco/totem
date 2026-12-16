@@ -4749,19 +4749,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wrath-adapter-hvac"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "parking_lot",
- "serde_json",
- "tokio",
- "tracing",
- "wrath-adapter-sdk",
- "wrath-adapter-vault",
-]
-
-[[package]]
 name = "wrath-adapter-insteon"
 version = "0.1.0"
 dependencies = [
@@ -4775,18 +4762,6 @@ dependencies = [
  "tracing",
  "wrath-adapter-sdk",
  "wrath-core",
-]
-
-[[package]]
-name = "wrath-adapter-irrigation"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde_json",
- "tokio",
- "tracing",
- "wrath-adapter-sdk",
- "wrath-adapter-vault",
 ]
 
 [[package]]
@@ -5045,19 +5020,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wrath-adapter-solar"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "parking_lot",
- "serde_json",
- "tokio",
- "tracing",
- "wrath-adapter-sdk",
- "wrath-adapter-vault",
-]
-
-[[package]]
 name = "wrath-adapter-sonos"
 version = "0.1.0"
 dependencies = [
@@ -5111,23 +5073,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wrath-adapter-tuya"
-version = "0.1.0"
-dependencies = [
- "getrandom 0.4.3",
- "hmac 0.12.1",
- "parking_lot",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tokio",
- "tracing",
- "wrath-adapter-sdk",
- "wrath-adapter-vault",
-]
-
-[[package]]
 name = "wrath-adapter-tv"
 version = "0.1.0"
 dependencies = [
@@ -5167,21 +5112,6 @@ dependencies = [
  "wrath-adapter-sdk",
  "wrath-adapter-vault",
  "wrath-core",
-]
-
-[[package]]
-name = "wrath-adapter-vacuum"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "parking_lot",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "url",
- "wrath-adapter-sdk",
 ]
 
 [[package]]
@@ -5391,6 +5321,7 @@ dependencies = [
  "clap",
  "futures-util",
  "getrandom 0.4.3",
+ "md-5",
  "rcgen",
  "regex",
  "reqwest",
@@ -5440,9 +5371,7 @@ dependencies = [
  "wrath-adapter-homekit-controller",
  "wrath-adapter-http",
  "wrath-adapter-hue",
- "wrath-adapter-hvac",
  "wrath-adapter-insteon",
- "wrath-adapter-irrigation",
  "wrath-adapter-lutron",
  "wrath-adapter-matter",
  "wrath-adapter-media",
@@ -5456,14 +5385,11 @@ dependencies = [
  "wrath-adapter-scheduler",
  "wrath-adapter-sdk",
  "wrath-adapter-setup",
- "wrath-adapter-solar",
  "wrath-adapter-sonos",
  "wrath-adapter-state",
  "wrath-adapter-sun",
- "wrath-adapter-tuya",
  "wrath-adapter-tv",
  "wrath-adapter-unifi",
- "wrath-adapter-vacuum",
  "wrath-adapter-vault",
  "wrath-adapter-voice",
  "wrath-adapter-weather",

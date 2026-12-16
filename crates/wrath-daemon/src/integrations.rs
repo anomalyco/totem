@@ -288,7 +288,7 @@ fn running_health_named(
 /// Integrations that start one part per device in their list, where every part says on its
 /// first attempt whether its device answered.
 pub const DEVICE_LIST_INTEGRATIONS: &[&str] = &[
-    "camera", "tuya", "frigate", "solar", "ev", "irrigation", "bambu", "hvac",
+    "camera", "frigate", "ev", "bambu",
 ];
 
 /// How long an integration that reaches a device or a service is given to answer for the first
@@ -304,9 +304,9 @@ pub fn first_answer_within(id: &str) -> Option<Duration> {
         // Time for a Bluetooth scan.
         "ble" => 15,
         // Local devices asked over HTTP or a short TCP connection.
-        "tuya" | "camera" | "tv" | "appletv"
-        | "cast" | "sonos" | "media" | "esphome" | "vacuum" | "irrigation" | "ev" | "solar"
-        | "hvac" | "bambu" | "frigate" | "hue" | "lutron" | "homekit_controller" | "insteon" => 20,
+        "camera" | "tv" | "appletv"
+        | "cast" | "sonos" | "media" | "esphome" | "ev"
+        | "bambu" | "frigate" | "hue" | "lutron" | "homekit_controller" | "insteon" => 20,
         // Brokers, bridges and services that take a connection and a first sync.
         "mqtt" | "zigbee" | "zwave" | "matter" | "unifi" | "ha_bridge" | "weather" | "calendar"
         | "aladdin" | "nest" => 30,
@@ -329,7 +329,7 @@ pub fn integration_health(
 }
 
 /// The names given to the devices a report of integration `id` is about: the device a part
-/// kept for it reaches (`tuya-cafe-strip` is `cafe-strip`); or, for a part every device shares,
+/// kept for it reaches (`ev-cafe-strip` is `cafe-strip`); or, for a part every device shares,
 /// its one device, or every device when it reaches none of them.
 fn part_names(
     id: &str,
@@ -478,12 +478,8 @@ pub const INTEGRATION_IDS: &[&str] = &[
     "unifi",
     "ble",
     "tv",
-    "tuya",
     "frigate",
-    "solar",
     "ev",
-    "irrigation",
-    "vacuum",
     "alarm",
     "adaptive_lighting",
     "powercalc",
@@ -492,7 +488,6 @@ pub const INTEGRATION_IDS: &[&str] = &[
     "room_presence",
     "nest",
     "bambu",
-    "hvac",
     "federation",
 ];
 
@@ -540,12 +535,8 @@ pub fn display_name(id: &str) -> &str {
         "unifi" => "UniFi",
         "ble" => "Bluetooth sensors",
         "tv" => "Smart TVs",
-        "tuya" => "Tuya",
         "frigate" => "Frigate cameras",
-        "solar" => "Solar and smart meters",
         "ev" => "EV chargers",
-        "irrigation" => "Irrigation",
-        "vacuum" => "Robot vacuums",
         "alarm" => "Alarm panel",
         "adaptive_lighting" => "Adaptive lighting",
         "powercalc" => "Power estimates",
@@ -554,7 +545,6 @@ pub fn display_name(id: &str) -> &str {
         "room_presence" => "Room presence",
         "nest" => "Google Nest",
         "bambu" => "Bambu Lab printers",
-        "hvac" => "Heating and cooling",
         "federation" => "Linked hubs",
         "recorder" => "Activity history",
         "flows" => "Routines",
@@ -1019,17 +1009,17 @@ mod tests {
             ("hall-plug".to_string(), "Hall plug".to_string()),
         ]);
         let soon = Duration::from_secs(1);
-        let strip = HealthReport::disconnected("tuya-cafe-strip", "I/O: Connection refused (os error 61)");
-        let plug = HealthReport::disconnected("tuya-hall-plug", "operation timed out");
-        let up = HealthReport::running("tuya-hall-plug");
+        let strip = HealthReport::disconnected("ev-cafe-strip", "I/O: Connection refused (os error 61)");
+        let plug = HealthReport::disconnected("ev-hall-plug", "operation timed out");
+        let up = HealthReport::running("ev-hall-plug");
 
-        let (state, message, _) = integration_health_named("tuya", &[strip.clone(), up], 2, soon, &names);
+        let (state, message, _) = integration_health_named("ev", &[strip.clone(), up], 2, soon, &names);
         assert_eq!(state, IntegrationState::Running);
         assert_eq!(
             message.as_deref(),
             Some("Café Strip is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right")
         );
-        let (state, message, _) = integration_health_named("tuya", &[strip.clone(), plug], 2, soon, &names);
+        let (state, message, _) = integration_health_named("ev", &[strip.clone(), plug], 2, soon, &names);
         assert_eq!(state, IntegrationState::Retrying);
         assert_eq!(
             message.as_deref(),
@@ -1037,10 +1027,10 @@ mod tests {
         );
         // A device that answered as something else is named in what it says.
         let otherwise = HealthReport::degraded(
-            "tuya-cafe-strip",
+            "ev-cafe-strip",
             "It answered as a bulb, not a plug or switch: change its type to Bulb in the integration's settings",
         );
-        let (_, message, _) = integration_health_named("tuya", &[otherwise], 1, soon, &names);
+        let (_, message, _) = integration_health_named("ev", &[otherwise], 1, soon, &names);
         assert_eq!(
             message.as_deref(),
             Some("Café Strip answered as a bulb, not a plug or switch: change its type to Bulb in the integration's settings")
@@ -1056,20 +1046,20 @@ mod tests {
         assert!(message.as_deref().is_some_and(|m| m.starts_with("Café Strip and Hall plug are not answering: check")), "{message:?}");
         // A device that never answered within its time is named too.
         let late = Duration::from_secs(60);
-        let (_, message, _) = integration_health_named("tuya", &[], 2, late, &names);
+        let (_, message, _) = integration_health_named("ev", &[], 2, late, &names);
         assert_eq!(
             message.as_deref(),
             Some("Café Strip and Hall plug are not answering: check that they are switched on and connected to the network, and that their addresses in the integration's settings are right")
         );
         // An integration that could not start because its devices did not answer names them.
         assert_eq!(
-            named_failure("tuya", "adapter 'tuya' did not become ready within 10s", &one),
+            named_failure("ev", "adapter 'ev' did not become ready within 10s", &one),
             "Bedroom TV is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right"
         );
-        assert_eq!(named_failure("tuya", "401 Unauthorized", &one), "The device refused the saved sign-in");
+        assert_eq!(named_failure("ev", "401 Unauthorized", &one), "The device refused the saved sign-in");
         // A wrong password is not a device that does not answer.
-        let refused = HealthReport::disconnected("tuya-cafe-strip", "401 Unauthorized");
-        let (_, message, _) = integration_health_named("tuya", &[refused], 1, soon, &names);
+        let refused = HealthReport::disconnected("ev-cafe-strip", "401 Unauthorized");
+        let (_, message, _) = integration_health_named("ev", &[refused], 1, soon, &names);
         assert_eq!(message.as_deref(), Some("The device refused the saved sign-in"));
     }
 
@@ -1186,7 +1176,7 @@ mod tests {
         );
         // A device integration still says the device.
         assert_eq!(
-            named_failure("tuya", "timed out", &Default::default()),
+            named_failure("ev", "timed out", &Default::default()),
             "Could not connect: the device did not answer in time"
         );
     }
@@ -1217,8 +1207,8 @@ mod tests {
         }
         // One of two devices answered and the other never did: says so once the time is up.
         let up = HealthReport::running("a");
-        let within = first_answer_within("tuya").expect("tuya reaches devices");
-        let (state, message, _) = integration_health("tuya", std::slice::from_ref(&up), 2, within);
+        let within = first_answer_within("ev").expect("ev reaches devices");
+        let (state, message, _) = integration_health("ev", std::slice::from_ref(&up), 2, within);
         assert_eq!(state, IntegrationState::Running);
         assert!(message.is_some_and(|m| m.starts_with("1 of 2 devices is not answering")));
     }

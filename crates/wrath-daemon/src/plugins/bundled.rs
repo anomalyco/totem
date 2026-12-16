@@ -26,6 +26,8 @@ const BUNDLES: &[Bundle] = &[
     bundle!("ecobee"),
     bundle!("govee"),
     bundle!("govee-cloud"),
+    bundle!("hvac"),
+    bundle!("irrigation"),
     bundle!("kasa"),
     bundle!("lifx"),
     bundle!("meross"),
@@ -34,10 +36,13 @@ const BUNDLES: &[Bundle] = &[
     bundle!("ring"),
     bundle!("schlage"),
     bundle!("shelly"),
+    bundle!("solar"),
     bundle!("somfy-tahoma"),
     bundle!("sonoff"),
     bundle!("tesla"),
+    bundle!("tuya"),
     bundle!("ups"),
+    bundle!("vacuum"),
     bundle!("wiz"),
     bundle!("wled"),
     bundle!("yeelight"),
@@ -99,10 +104,102 @@ pub(super) fn kasa_tcp(ranges: Option<&[&str]>) -> Result<ScriptPackage, String>
     Ok(package)
 }
 
+/// Compile each device's network capability before it starts. Only constants
+/// from bundled programs and checked integer ports can enter the source.
+pub(super) fn instance(
+    script: &ScriptPackage,
+    device: &serde_json::Value,
+    authenticated: bool,
+) -> Result<ScriptPackage, String> {
+    let d = script.derived();
+    let id = d.id.as_str();
+    let (mut source, default) = match id {
+        "hvac" if device["kind"] == "venstar" => (
+            bundle!("hvac")
+                .source
+                .replacen("const useTcp = true;", "const useTcp = false;", 1),
+            80,
+        ),
+        "hvac" => (bundle!("hvac").source.to_owned(), 6444),
+        "tuya" => (bundle!("tuya").source.to_owned(), 6668),
+        "vacuum" => (bundle!("vacuum").source.to_owned(), 80),
+        "irrigation" => (bundle!("irrigation").source.to_owned(), 80),
+        "solar" => {
+            let (transport, port) = match device["dialect"].as_str() {
+                Some("sunspec") => ("sunspec", 502),
+                Some("dsmr") => ("dsmr", 1502),
+                Some("envoy") if device["scheme"] == "http" => ("http", 80),
+                _ => ("https", 443),
+            };
+            (
+                bundle!("solar").source.replacen(
+                    "const transport = \"https\";",
+                    &format!("const transport = \"{transport}\";"),
+                    1,
+                ),
+                port,
+            )
+        }
+        _ => return Ok(script.clone()),
+    };
+    if !authenticated && matches!(id, "irrigation" | "solar") {
+        source = source.replacen(
+            "const authenticated = true;",
+            "const authenticated = false;",
+            1,
+        );
+    }
+    if let Some(port) = device["port"].as_u64() {
+        source = source.replacen(&format!("port: {default}"), &format!("port: {port}"), 1);
+    }
+    let ranges = d.lan_cidrs.iter().map(String::as_str).collect::<Vec<_>>();
+    let instance = ScriptPackage::compile(&source, Some(&ranges)).map_err(|e| e.to_string())?;
+    let expected = device["port"].as_u64().unwrap_or(default);
+    if !matches!(instance.derived().transport, wrath_plugin_host::manifest::Transport::LanHttp { port } if u64::from(port)==expected)
+    {
+        return Err("Could not select the configured device port.".into());
+    }
+    Ok(instance)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, path::Path};
+
+    #[test]
+    fn device_transports_keep_only_the_requested_port_and_credentials() {
+        use serde_json::json;
+        use wrath_plugin_host::manifest::Transport;
+        let all = catalog(None);
+        for (id, device, port, tcp) in [
+            ("irrigation", json!({"port":8080}), 8080, false),
+            ("vacuum", json!({"port":8888}), 8888, false),
+            ("solar", json!({"dialect":"envoy"}), 443, false),
+            (
+                "solar",
+                json!({"dialect":"envoy","scheme":"http","port":8888}),
+                8888,
+                false,
+            ),
+            ("solar", json!({"dialect":"sunspec"}), 502, true),
+            ("solar", json!({"dialect":"dsmr","port":1520}), 1520, true),
+            ("hvac", json!({"kind":"venstar"}), 80, false),
+        ] {
+            let Program::Script(base) = &all[id].program else {
+                panic!()
+            };
+            let script = instance(base, &device, false).unwrap();
+            let plan = script.derived();
+            assert!(plan.secret_fields.is_empty(), "{id}");
+            if tcp {
+                assert_eq!(plan.tcp.as_ref().unwrap().port, port);
+            } else {
+                assert!(plan.tcp.is_none());
+                assert!(matches!(plan.transport,Transport::LanHttp{port: p} if p==port));
+            }
+        }
+    }
 
     #[test]
     fn every_first_party_plugin_is_bundled() {

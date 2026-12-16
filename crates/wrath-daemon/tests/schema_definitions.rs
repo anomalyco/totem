@@ -249,17 +249,7 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             wrath_adapter_http::schemas::builtin_http_schemas(),
         ),
         source("wrath-adapter-hue", "Hue", wrath_adapter_hue::payloads::hue_schemas()),
-        source(
-            "wrath-adapter-hvac",
-            "HVAC",
-            wrath_adapter_hvac::adapter::hvac_schemas(),
-        ),
         source("wrath-adapter-insteon", "Insteon", sdk::common_schemas()),
-        source(
-            "wrath-adapter-irrigation",
-            "irrigation",
-            wrath_adapter_irrigation::adapter::irrigation_schemas(),
-        ),
         source("wrath-adapter-lutron", "Lutron", sdk::common_schemas()),
         source("wrath-adapter-matter", "Matter", {
             let mut all = wrath_adapter_matter::schemas::matter_schemas();
@@ -321,11 +311,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             wrath_adapter_setup::schemas::all_setup_schemas(),
         ),
         source(
-            "wrath-adapter-solar",
-            "solar",
-            wrath_adapter_solar::adapter::solar_schemas(),
-        ),
-        source(
             "wrath-adapter-sonos",
             "Sonos",
             ok(wrath_adapter_sonos::sonos_schemas(), "Sonos"),
@@ -338,11 +323,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             ]
         }),
         source(
-            "wrath-adapter-tuya",
-            "Tuya",
-            wrath_adapter_tuya::adapter::tuya_schemas(),
-        ),
-        source(
             "wrath-adapter-tv",
             "TV",
             ok(wrath_adapter_tv::host_tv_schemas(), "TV"),
@@ -351,11 +331,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             "wrath-adapter-unifi",
             "UniFi Protect",
             wrath_adapter_unifi::schemas::unifi_schemas_with_history(history),
-        ),
-        source(
-            "wrath-adapter-vacuum",
-            "vacuum",
-            wrath_adapter_vacuum::schemas::vacuum_schemas(),
         ),
         source("wrath-adapter-vault", "vault", Vec::new()),
         source(

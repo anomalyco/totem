@@ -3,7 +3,7 @@ use crate::config::{require_strictly_local_cidrs, ConfigError};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-pub(crate) const IDS: [(&str, &str); 9] = [
+pub(crate) const IDS: [(&str, &str); 14] = [
     ("shelly", "shelly"),
     ("wiz", "wiz"),
     ("govee", "govee"),
@@ -13,7 +13,144 @@ pub(crate) const IDS: [(&str, &str); 9] = [
     ("meross", "meross"),
     ("sonoff", "sonoff"),
     ("ups", "ups"),
+    ("tuya", "tuya"),
+    ("irrigation", "irrigation"),
+    ("vacuum", "vacuum"),
+    ("solar", "solar"),
+    ("hvac", "hvac"),
 ];
+
+// Keep the per-device options the script understands. Never reinterpret an
+// MQTT topic, custom trust anchor or HTTPS origin as an ordinary LAN address.
+fn device_list(key: &str) -> &'static str {
+    match key {
+        "hvac" | "irrigation" => "controllers",
+        "vacuum" => "robots",
+        _ => "devices",
+    }
+}
+
+fn device_settings(key: &str, old: &Value, section: &mut Value) -> Result<(), ConfigError> {
+    let list = device_list(key);
+    let mut devices = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    for (index, item) in old[list].as_array().into_iter().flatten().enumerate() {
+        let invalid = |field: &str| {
+            ConfigError::Validation(format!(
+                "{key}.{list}[{index}].{field} is not supported by the bundled integration. Check the device settings."
+            ))
+        };
+        if item["pinned_ca_pem"].is_string() {
+            return Err(invalid("pinned_ca_pem"));
+        }
+        let name = item["owned_prefix"]
+            .as_str()
+            .and_then(|p| p.rsplit('/').next())
+            .or_else(|| item["name"].as_str())
+            .unwrap_or_default();
+        let slug = crate::catalog::slug(name).ok_or_else(|| invalid("name"))?;
+        if !names.insert(slug.clone()) {
+            return Err(invalid("name"));
+        }
+        if key == "solar" && item["transport"] == "mqtt" {
+            if item["dialect"] != "dsmr"
+                || item["secret_handle"].is_string()
+                || item["host"].as_str().is_some_and(|s| !s.is_empty())
+                || item["port"].as_u64().is_some_and(|n| n != 0)
+                || item["topic"].as_str().is_none_or(|t| {
+                    wrath_adapter_mqtt::discovery::validate_concrete_mqtt_topic("topic", t).is_err()
+                })
+            {
+                return Err(invalid("topic"));
+            }
+            devices.push(
+                json!({"name":name,"dialect":"dsmr","transport":"mqtt","topic":item["topic"]}),
+            );
+            continue;
+        }
+        let mut port = match item.get("port") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .filter(|n| *n <= 65535)
+                .ok_or_else(|| invalid("port"))?,
+        };
+        let host = if key == "vacuum" {
+            let url = url::Url::parse(item["device_base_url"].as_str().unwrap_or_default())
+                .map_err(|_| invalid("device_base_url"))?;
+            if url.scheme() != "http"
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || url.password().is_some()
+                || !url.username().is_empty()
+            {
+                return Err(invalid("device_base_url"));
+            }
+            port = u64::from(url.port().unwrap_or_default());
+            url.host_str().unwrap_or_default().to_string()
+        } else {
+            item["host"].as_str().unwrap_or_default().trim().to_string()
+        };
+        if old["enabled"] == true
+            && !host
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| crate::config::is_strictly_local_ip(ip.into()))
+        {
+            return Err(invalid(if key == "vacuum" {
+                "device_base_url"
+            } else {
+                "host"
+            }));
+        }
+        let mut device = json!({"name":name,"host":host});
+        if port > 0 {
+            device["port"] = json!(port);
+        }
+        let fields: &[&str] = match key {
+            "tuya" => &["device_id", "uid", "version", "dp_map"],
+            "hvac" => &["kind", "midea_version", "venstar_unit"],
+            "solar" => &["dialect", "scheme", "sunspec_base", "unit_id", "meter_role"],
+            "irrigation" => &["max_run_secs", "default_run_secs", "max_rain_delay_hours"],
+            _ => &[],
+        };
+        for field in fields {
+            if !item[field].is_null() && item[field] != "" {
+                device[field] = item[field].clone();
+            }
+        }
+        if key == "solar" && device["dialect"].is_null() {
+            device["dialect"] = json!("envoy");
+        }
+        if !item["secret_handle"].is_null() {
+            if key == "vacuum"
+                || !item["secret_handle"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("secret://"))
+                    .is_some_and(wrath_adapter_vault::is_valid_secret_name)
+            {
+                return Err(invalid("secret_handle"));
+            }
+            let field = super::digest::credential_name(key);
+            let slot = format!("devices.{slug}.{field}");
+            section[&slot] = Value::from(format!("secret://{slot}"));
+            tracing::warn!(%key, %slot, "Save credentials from a hand-written file under the integration in Settings.");
+        } else if old["enabled"] == true
+            && (key == "tuya"
+                || key == "hvac" && device["kind"] == "midea" && device["midea_version"] == "2")
+        {
+            return Err(invalid("secret_handle"));
+        }
+        devices.push(device);
+    }
+    if old["enabled"] == true && devices.is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "{key}.{list} must list a device"
+        )));
+    }
+    section["devices"] = Value::Array(devices);
+    Ok(())
+}
 
 pub(crate) fn translate(root: &mut toml::Value) -> Result<(), ConfigError> {
     let Some(table) = root.as_table_mut() else {
@@ -37,7 +174,8 @@ pub(crate) fn translate(root: &mut toml::Value) -> Result<(), ConfigError> {
             continue;
         }
         if old["enabled"] == true {
-            for node in std::iter::once(&old).chain(old["devices"].as_array().into_iter().flatten())
+            for node in
+                std::iter::once(&old).chain(old[device_list(key)].as_array().into_iter().flatten())
             {
                 if let Some(ranges) = node.get("allowed_cidrs") {
                     let field = format!("{key}.allowed_cidrs");
@@ -50,7 +188,9 @@ pub(crate) fn translate(root: &mut toml::Value) -> Result<(), ConfigError> {
             }
         }
         let mut section = json!({"enabled": old["enabled"] == true});
-        if key == "ups" {
+        if matches!(key, "tuya" | "hvac" | "solar" | "irrigation" | "vacuum") {
+            device_settings(key, &old, &mut section)?;
+        } else if key == "ups" {
             section["devices"] = old["targets"]
                 .as_array()
                 .into_iter()
@@ -159,7 +299,7 @@ pub(crate) fn translate(root: &mut toml::Value) -> Result<(), ConfigError> {
                 .map(|(host, name)| json!({"host": host, "name": name}))
                 .collect();
         }
-        tracing::warn!(%key, %id, "Using the bundled integration. Review its devices in Settings > Integrations. Custom ports, network ranges, device paths and polling intervals no longer apply.");
+        tracing::warn!(%key, %id, "Using the bundled integration. Review its devices in Settings > Integrations. Custom network ranges, device paths and polling intervals no longer apply.");
         if let Ok(value) = toml::Value::try_from(section) {
             sections.insert(id.into(), value);
         }
@@ -211,9 +351,12 @@ pub(crate) fn migrate_saved(
                     }
                 }
             }
-            if matches!(old, "shelly" | "meross" | "sonoff") {
+            if matches!(
+                old,
+                "shelly" | "meross" | "sonoff" | "tuya" | "irrigation" | "solar" | "hvac"
+            ) {
                 let protected = doc[old]
-                    .get("devices")
+                    .get(device_list(old))
                     .and_then(toml::Value::as_array)
                     .into_iter()
                     .flatten()
@@ -254,7 +397,7 @@ fn migrate_credential(
         .and_then(toml::Value::as_str)
         .ok_or_else(missing)?;
     let slug = name.strip_prefix(&format!("{id}-")).ok_or_else(missing)?;
-    let field = if id == "shelly" { "password" } else { "key" };
+    let field = super::digest::credential_name(id);
     let key = format!("{name}-{field}");
     if device.get("secret_handle").and_then(toml::Value::as_str)
         != Some(format!("secret://{key}").as_str())
@@ -269,7 +412,9 @@ fn migrate_credential(
     let principal = PrincipalId::new(format!("/adapters/{id}")).map_err(Error::other)?;
     let slot = format!("devices.{slug}.{field}");
     let host = super::digest::host(&section.fields, &slot).ok_or_else(missing)?;
-    if !entry.metadata.allows_host(&host) {
+    if entry.metadata.kind != wrath_adapter_vault::SecretKind::StaticToken
+        || !entry.metadata.allows_host(&host)
+    {
         return Err(missing());
     }
     entry.metadata.adapter_id = principal.clone();
@@ -317,10 +462,42 @@ pub(crate) fn channel_alias(
         }
         return wrath_core::Path::new(format!("/lifx/{slug}/zones/{zone}")).ok();
     }
+    let configured = |slug: &str| {
+        settings
+            .fields
+            .get("devices")
+            .and_then(Value::as_array)
+            .is_some_and(|list| {
+                list.iter().any(|d| {
+                    d["name"].as_str().and_then(crate::catalog::slug).as_deref() == Some(slug)
+                })
+            })
+    };
+    let named: &[&str] = match id {
+        "vacuum" => &["robot"],
+        "irrigation" => &["controller"],
+        "solar" => &[
+            "production",
+            "consumption",
+            "grid-import",
+            "grid-export",
+            "grid-net",
+            "battery",
+        ],
+        _ => &[],
+    };
+    for key in named {
+        if let Some(slug) = device.strip_suffix(&format!("-{key}")) {
+            return configured(slug)
+                .then(|| wrath_core::Path::new(format!("/{id}/{slug}/{key}")).ok())
+                .flatten();
+        }
+    }
     let (slug, channel) = device.rsplit_once('-')?;
     let at = channel.find(|c: char| c.is_ascii_digit())?;
     let (family, index) = channel.split_at(at);
     let prefix = match (id, family) {
+        ("tuya", "channel" | "power") | ("hvac", "climate") | ("irrigation", "zone") => id,
         ("meross", "switch" | "outlet" | "bulb" | "cover") => "meross",
         ("sonoff", "switch" | "outlet") => "sonoff",
         ("wled", "strip" | "seg") => "wled",
@@ -330,23 +507,38 @@ pub(crate) fn channel_alias(
     };
     let family = if family == "plug" { "switch" } else { family };
     let index = index.parse::<u16>().ok()?;
-    let known = settings
-        .fields
-        .get("devices")?
-        .as_array()?
-        .iter()
-        .any(|device| {
-            device["name"]
-                .as_str()
-                .and_then(crate::catalog::slug)
-                .as_deref()
-                == Some(slug)
-        });
-    if !known {
+    if !configured(slug) {
         return None;
     }
+    if id == "tuya" && family == "power" {
+        return wrath_core::Path::new(format!("/tuya/{slug}/channel/{index}/power")).ok();
+    }
+    let family = if family == "zone" { "zones" } else { family };
     if id == "wled" && family == "strip" && index == 0 {
         return wrath_core::Path::new(format!("/wled/{slug}/strip")).ok();
     }
     wrath_core::Path::new(format!("/{prefix}/{slug}/{family}/{index}")).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_cover_only_configured_devices_and_known_channels() {
+        let settings = serde_json::from_value(json!({"devices":[{"name":"Front room"}]})).unwrap();
+        for (id, channel, alias) in [
+            ("hvac", "climate0", "climate/0"),
+            ("vacuum", "robot", "robot"),
+            ("irrigation", "zone1", "zones/1"),
+            ("irrigation", "controller", "controller"),
+            ("tuya", "channel2", "channel/2"),
+            ("tuya", "power2", "channel/2/power"),
+            ("solar", "grid-import", "grid-import"),
+        ] {
+            let actual = channel_alias(&format!("/{id}/front-room-{channel}"), &settings).unwrap();
+            assert_eq!(actual.as_str(), format!("/{id}/front-room/{alias}"));
+            assert!(channel_alias(&format!("/{id}/other-{channel}"), &settings).is_none());
+        }
+    }
 }

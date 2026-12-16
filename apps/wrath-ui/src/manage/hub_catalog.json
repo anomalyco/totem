@@ -1257,85 +1257,6 @@
    "steps": []
   },
   {
-   "id": "tuya",
-   "name": "Tuya",
-   "category": "lights",
-   "summary": "Tuya plugs, switches and lights on your network.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per plug or switch.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The device's address, for example 192.168.1.95.",
-       "default": null
-      },
-      {
-       "key": "device_id",
-       "label": "Device ID",
-       "kind": "text",
-       "required": true,
-       "help": "From the Tuya developer site for your account.",
-       "default": null
-      },
-      {
-       "key": "local_key",
-       "label": "Local key",
-       "kind": "secret",
-       "required": true,
-       "help": "16 characters, from the Tuya developer site for your account. Saved in the hub's vault.",
-       "default": null
-      },
-      {
-       "key": "version",
-       "label": "Protocol version",
-       "kind": "select",
-       "required": true,
-       "help": "Shown on the Tuya developer site. It is usually 3.3.",
-       "default": "3.3",
-       "options": [
-        {
-         "value": "3.3",
-         "label": "3.3"
-        },
-        {
-         "value": "3.4",
-         "label": "3.4"
-        },
-        {
-         "value": "3.5",
-         "label": "3.5"
-        }
-       ]
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
    "id": "frigate",
    "name": "Frigate cameras",
    "category": "security",
@@ -1431,131 +1352,6 @@
    "steps": []
   },
   {
-   "id": "solar",
-   "name": "Solar and smart meters",
-   "category": "energy",
-   "summary": "Solar inverters and smart meters.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per inverter or meter.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "dialect",
-       "label": "Type",
-       "kind": "select",
-       "required": true,
-       "help": "What the device is.",
-       "default": "envoy",
-       "options": [
-        {
-         "value": "envoy",
-         "label": "Enphase Envoy"
-        },
-        {
-         "value": "sunspec",
-         "label": "SunSpec inverter"
-        },
-        {
-         "value": "dsmr",
-         "label": "Smart meter reader"
-        }
-       ]
-      },
-      {
-       "key": "transport",
-       "label": "Connection",
-       "kind": "select",
-       "required": false,
-       "help": "Choose how the reader sends meter readings.",
-       "default": "tcp",
-       "options": [
-        {
-         "value": "tcp",
-         "label": "Direct connection"
-        },
-        {
-         "value": "mqtt",
-         "label": "MQTT broker"
-        }
-       ],
-       "only_when": {
-        "field": "dialect",
-        "value": "dsmr"
-       }
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The device's address, for example 192.168.1.70.",
-       "default": null,
-       "only_when": {
-        "field": "transport",
-        "value": "tcp"
-       }
-      },
-      {
-       "key": "port",
-       "label": "Port",
-       "kind": "number",
-       "required": false,
-       "help": "Leave blank for the device type's usual port.",
-       "default": null,
-       "only_when": {
-        "field": "transport",
-        "value": "tcp"
-       }
-      },
-      {
-       "key": "topic",
-       "label": "MQTT topic",
-       "kind": "text",
-       "required": true,
-       "help": "Enter the exact topic for raw telegrams on the hub's MQTT broker.",
-       "default": null,
-       "only_when": {
-        "field": "transport",
-        "value": "mqtt"
-       }
-      },
-      {
-       "key": "token",
-       "label": "Access token",
-       "kind": "secret",
-       "required": false,
-       "help": "Only for an Enphase Envoy that asks for one. Saved in the hub's vault.",
-       "default": null,
-       "only_when": {
-        "field": "dialect",
-        "value": "envoy"
-       }
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
    "id": "ev",
    "name": "EV chargers",
    "category": "energy",
@@ -1603,96 +1399,6 @@
        "kind": "secret",
        "required": false,
        "help": "Only if the charger's web page asks you to sign in. Saved in the hub's vault.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
-   "id": "irrigation",
-   "name": "Irrigation",
-   "category": "other",
-   "summary": "Garden watering with OpenSprinkler.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per OpenSprinkler controller.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The controller's address, for example 192.168.1.76.",
-       "default": null
-      },
-      {
-       "key": "password",
-       "label": "Password",
-       "kind": "secret",
-       "required": true,
-       "help": "The controller's password. It is opendoor unless you changed it. Saved in the hub's vault.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
-   "id": "vacuum",
-   "name": "Robot vacuums",
-   "category": "other",
-   "summary": "Robot vacuums running Valetudo.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per robot running Valetudo.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The robot's address, for example 192.168.1.77.",
        "default": null
       }
      ],
@@ -2058,65 +1764,6 @@
    "steps": []
   },
   {
-   "id": "hvac",
-   "name": "Heating and cooling",
-   "category": "climate",
-   "summary": "Thermostats, heat pumps and air conditioners.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per thermostat or air conditioner.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The unit's address, for example 192.168.1.78.",
-       "default": null
-      },
-      {
-       "key": "kind",
-       "label": "Type",
-       "kind": "select",
-       "required": true,
-       "help": "Venstar thermostats, or Midea, MrCool and Carrier air conditioners with newer firmware.",
-       "default": "venstar",
-       "options": [
-        {
-         "value": "venstar",
-         "label": "Venstar thermostat"
-        },
-        {
-         "value": "midea",
-         "label": "Midea air conditioner"
-        }
-       ]
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
    "id": "federation",
    "name": "Linked hubs",
    "category": "hubs",
@@ -2290,6 +1937,210 @@
      "required": true,
      "help": "In the Govee Home app: Profile, Settings, Apply for API Key. It arrives by email.",
      "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "hvac",
+   "name": "Heating and cooling",
+   "category": "climate",
+   "summary": "Adjust Venstar thermostats and Midea air conditioners on your network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Controllers",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "kind",
+       "label": "Type",
+       "kind": "select",
+       "required": true,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "venstar",
+         "label": "venstar"
+        },
+        {
+         "value": "midea",
+         "label": "midea"
+        }
+       ]
+      },
+      {
+       "key": "venstar_unit",
+       "label": "Default unit",
+       "kind": "select",
+       "required": false,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "fahrenheit",
+         "label": "fahrenheit"
+        },
+        {
+         "value": "celsius",
+         "label": "celsius"
+        }
+       ],
+       "only_when": {
+        "field": "kind",
+        "value": "venstar"
+       }
+      },
+      {
+       "key": "midea_version",
+       "label": "Midea version",
+       "kind": "select",
+       "required": false,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "3",
+         "label": "3"
+        },
+        {
+         "value": "2",
+         "label": "2"
+        }
+       ],
+       "only_when": {
+        "field": "kind",
+        "value": "midea"
+       }
+      },
+      {
+       "key": "key",
+       "label": "Midea token and key",
+       "kind": "secret",
+       "required": false,
+       "help": "For version 2, enter the hex token and key separated by a colon.",
+       "default": null,
+       "only_when": {
+        "field": "midea_version",
+        "value": "2"
+       }
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "irrigation",
+   "name": "Irrigation",
+   "category": "other",
+   "summary": "Water garden zones with an OpenSprinkler controller.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Controllers",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "max_run_secs",
+       "label": "Longest run in seconds",
+       "kind": "number",
+       "required": false,
+       "help": "Defaults to 3600. At most 7200.",
+       "default": null
+      },
+      {
+       "key": "default_run_secs",
+       "label": "Usual run in seconds",
+       "kind": "number",
+       "required": false,
+       "help": "Defaults to 600.",
+       "default": null
+      },
+      {
+       "key": "max_rain_delay_hours",
+       "label": "Longest rain delay in hours",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "password",
+       "label": "Password",
+       "kind": "secret",
+       "required": false,
+       "help": "Password crosses your network unencrypted. Leave empty only if the controller ignores passwords.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
     }
    ],
    "steps": []
@@ -2667,6 +2518,203 @@
    "steps": []
   },
   {
+   "id": "solar",
+   "name": "Solar and smart meters",
+   "category": "energy",
+   "summary": "Read production, consumption and grid use from an inverter or smart meter.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Meters",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "dialect",
+       "label": "Type",
+       "kind": "select",
+       "required": true,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "envoy",
+         "label": "envoy"
+        },
+        {
+         "value": "sunspec",
+         "label": "sunspec"
+        },
+        {
+         "value": "dsmr",
+         "label": "dsmr"
+        }
+       ]
+      },
+      {
+       "key": "transport",
+       "label": "Connection",
+       "kind": "select",
+       "required": false,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "tcp",
+         "label": "tcp"
+        },
+        {
+         "value": "mqtt",
+         "label": "mqtt"
+        }
+       ],
+       "only_when": {
+        "field": "dialect",
+        "value": "dsmr"
+       }
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "tcp"
+       }
+      },
+      {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "tcp"
+       }
+      },
+      {
+       "key": "topic",
+       "label": "MQTT topic",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "mqtt"
+       }
+      },
+      {
+       "key": "scheme",
+       "label": "Envoy connection",
+       "kind": "select",
+       "required": false,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "https",
+         "label": "https"
+        },
+        {
+         "value": "http",
+         "label": "http"
+        }
+       ],
+       "only_when": {
+        "field": "dialect",
+        "value": "envoy"
+       }
+      },
+      {
+       "key": "sunspec_base",
+       "label": "SunSpec base register",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "dialect",
+        "value": "sunspec"
+       }
+      },
+      {
+       "key": "unit_id",
+       "label": "Modbus unit",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "dialect",
+        "value": "sunspec"
+       }
+      },
+      {
+       "key": "meter_role",
+       "label": "Meter role",
+       "kind": "select",
+       "required": false,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "grid",
+         "label": "grid"
+        },
+        {
+         "value": "production",
+         "label": "production"
+        },
+        {
+         "value": "consumption",
+         "label": "consumption"
+        }
+       ],
+       "only_when": {
+        "field": "dialect",
+        "value": "sunspec"
+       }
+      },
+      {
+       "key": "token",
+       "label": "Envoy access token",
+       "kind": "secret",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "dialect",
+        "value": "envoy"
+       }
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "somfy-tahoma",
    "name": "Somfy TaHoma",
    "category": "hubs",
@@ -2832,6 +2880,109 @@
    "steps": []
   },
   {
+   "id": "tuya",
+   "name": "Tuya",
+   "category": "lights",
+   "summary": "Control Tuya plugs, switches, lights, blinds and fans on your network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "device_id",
+       "label": "Device ID",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "uid",
+       "label": "User ID",
+       "kind": "text",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "version",
+       "label": "Protocol version",
+       "kind": "select",
+       "required": false,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "3.3",
+         "label": "3.3"
+        },
+        {
+         "value": "3.4",
+         "label": "3.4"
+        },
+        {
+         "value": "3.5",
+         "label": "3.5"
+        }
+       ]
+      },
+      {
+       "key": "dp_map",
+       "label": "Data point map",
+       "kind": "text",
+       "required": false,
+       "help": "Leave blank for a switch on data point 1.",
+       "default": null
+      },
+      {
+       "key": "local_key",
+       "label": "Local key",
+       "kind": "secret",
+       "required": true,
+       "help": "Enter the 16 characters shown on the Tuya developer site.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "ups",
    "name": "Battery backup (UPS)",
    "category": "energy",
@@ -2861,6 +3012,55 @@
        "key": "name",
        "label": "Name",
        "kind": "text",
+       "required": false,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "vacuum",
+   "name": "Robot vacuums",
+   "category": "other",
+   "summary": "Run a Valetudo robot, clean selected rooms and check the battery.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Robots",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
        "required": false,
        "help": "",
        "default": null

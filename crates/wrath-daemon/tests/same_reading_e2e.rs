@@ -2,7 +2,7 @@
 //! device came from.
 //!
 //! Each case builds the payload with the integration's own code, fed what its device really
-//! sends (a Tuya data-point document, a Zigbee2MQTT state document or a native ZCL frame, a
+//! sends (a Zigbee2MQTT state document or a native ZCL frame, a
 //! HomeKit accessory database), emits it under the shared definition from
 //! `wrath_adapter_sdk::schemas`, and reads the device list back over HTTP. A name that two
 //! integrations counted differently (a blind's position as a percent in one and a fraction in
@@ -193,48 +193,6 @@ fn same_reading(states: &BTreeMap<String, Value>, paths: &[&str], expected: &Val
 // What each integration makes of its own device
 // ---------------------------------------------------------------------------
 
-mod tuya {
-    use serde_json::Value;
-    use wrath_adapter_tuya::{
-        DpBinding, DpField, DpMap, RequestPurpose, WrathSurface, TuyaCodec, TuyaEffect,
-        TuyaInput, TuyaState, TuyaVersion,
-    };
-
-    /// The fact one Tuya device reports for `schema` after answering a status poll with `dps`.
-    pub fn report(bindings: Vec<DpBinding>, dps: &str, schema: &str) -> Value {
-        let codec = TuyaCodec::new(TuyaVersion::V35, DpMap::new(bindings).expect("map"));
-        let (_, effects) = codec.reduce(
-            &TuyaState::default(),
-            TuyaInput::Poll {
-                purpose: RequestPurpose::Status,
-                body: format!(r#"{{"devId":"dev1","dps":{dps}}}"#).into_bytes(),
-            },
-        );
-        effects
-            .into_iter()
-            .find_map(|effect| match effect {
-                TuyaEffect::EmitFact {
-                    schema: tag,
-                    payload,
-                    ..
-                } if tag.as_str() == schema => Some(payload),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("Tuya reported no {schema}"))
-    }
-
-    pub fn binding(dp: u16, surface: WrathSurface, field: DpField) -> DpBinding {
-        DpBinding {
-            dp,
-            surface,
-            field: Some(field),
-            channel: 0,
-            scale: None,
-            invert: false,
-        }
-    }
-}
-
 mod zigbee {
     use serde_json::Value;
     use wrath_adapter_sdk::pure::ThingDelta;
@@ -326,20 +284,7 @@ mod homekit {
 
 #[tokio::test]
 async fn a_blind_forty_percent_open_reads_the_same_from_every_integration() {
-    use wrath_adapter_tuya::{DpField, WrathSurface};
-
     let hub = Hub::start(vec![wrath_adapter_sdk::schemas::blind_schema()]).await;
-
-    // Tuya: data point 1 is the blind's position in percent open.
-    hub.report(
-        "/home/tuya/blind",
-        "blind@1",
-        tuya::report(
-            vec![tuya::binding(1, WrathSurface::Blind, DpField::Position)],
-            r#"{"1":40}"#,
-            "blind@1",
-        ),
-    );
 
     // Zigbee2MQTT state document: `position` is percent open.
     let exposes = r#"[{ "type": "cover", "name": "cover", "property": "cover", "features": [
@@ -389,7 +334,6 @@ async fn a_blind_forty_percent_open_reads_the_same_from_every_integration() {
     same_reading(
         &states,
         &[
-            "/home/tuya/blind",
             "/home/zigbee/blind",
             "/home/zigbee-zcl/blind",
             "/home/homekit/blind",
@@ -402,33 +346,9 @@ async fn a_blind_forty_percent_open_reads_the_same_from_every_integration() {
 // color@1
 // ---------------------------------------------------------------------------
 
-/// Hue 230 degrees at 80% saturation, as an RGB triple at full value.
-const BLUE_RGB: (u8, u8, u8) = (51, 85, 255);
-
 #[tokio::test]
 async fn a_blue_light_reads_the_same_from_every_integration() {
-    use wrath_adapter_tuya::WrathSurface;
-
     let hub = Hub::start(vec![wrath_adapter_sdk::schemas::color_schema()]).await;
-    let (r, g, b) = BLUE_RGB;
-
-    // Tuya: the colour data point is an RGB hex string.
-    hub.report(
-        "/home/tuya/light",
-        "color@1",
-        tuya::report(
-            vec![wrath_adapter_tuya::DpBinding {
-                dp: 5,
-                surface: WrathSurface::Color,
-                field: None,
-                channel: 0,
-                scale: None,
-                invert: false,
-            }],
-            &format!(r#"{{"5":"{r:02x}{g:02x}{b:02x}"}}"#),
-            "color@1",
-        ),
-    );
 
     // Zigbee2MQTT: hue in degrees, saturation in percent.
     let exposes = r#"[{ "type": "light", "name": "light", "property": "light", "features": [
@@ -465,7 +385,6 @@ async fn a_blue_light_reads_the_same_from_every_integration() {
     same_reading(
         &states,
         &[
-            "/home/tuya/light",
             "/home/zigbee/light",
             "/home/homekit/light",
         ],

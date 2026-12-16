@@ -96,8 +96,6 @@ pub enum Seal {
     Plain,
     /// `{"username": <the text field named here>, "password": <the secret>}`.
     WithUser(&'static str),
-    /// The lowercase MD5 hex digest the device firmware expects instead of the password.
-    Md5Hex,
 }
 
 /// One app-facing field.
@@ -566,24 +564,6 @@ const SONOS_ITEMS: &[FieldSpec] = &[
     .required(),
 ];
 
-const TUYA_ITEMS: &[FieldSpec] = &[
-    DEVICE_NAME,
-    host("Address", "The device's address, for example 192.168.1.95."),
-    text("device_id", "Device ID", "From the Tuya developer site for your account.").required(),
-    secret(
-        "local_key",
-        "Local key",
-        "16 characters, from the Tuya developer site for your account. Saved in the hub's vault.",
-    )
-    .required(),
-    select(
-        "version",
-        "Protocol version",
-        "Shown on the Tuya developer site. It is usually 3.3.",
-        &[("3.3", "3.3"), ("3.4", "3.4"), ("3.5", "3.5")],
-    ),
-];
-
 const BAMBU_ITEMS: &[FieldSpec] = &[
     DEVICE_NAME,
     host("Address", "The printer's address, shown on its screen under Network."),
@@ -683,39 +663,6 @@ const FRIGATE_ITEMS: &[FieldSpec] = &[
     .only_when("backend", "reolink"),
 ];
 
-const SOLAR_ITEMS: &[FieldSpec] = &[
-    DEVICE_NAME,
-    select(
-        "dialect",
-        "Type",
-        "What the device is.",
-        &[
-            ("envoy", "Enphase Envoy"),
-            ("sunspec", "SunSpec inverter"),
-            ("dsmr", "Smart meter reader"),
-        ],
-    ),
-    FieldSpec {
-        required: false,
-        ..select("transport", "Connection", "Choose how the reader sends meter readings.",
-            &[("tcp", "Direct connection"), ("mqtt", "MQTT broker")])
-            .only_when("dialect", "dsmr")
-    },
-    host("Address", "The device's address, for example 192.168.1.70.").only_when("transport", "tcp"),
-    FieldSpec::base("port", "Port", FieldKind::Number, "Leave blank for the device type's usual port.")
-        .number(None, 1.0, 65535.0)
-        .only_when("transport", "tcp"),
-    text("topic", "MQTT topic", "Enter the exact topic for raw telegrams on the hub's MQTT broker.")
-        .required()
-        .only_when("transport", "mqtt"),
-    secret(
-        "token",
-        "Access token",
-        "Only for an Enphase Envoy that asks for one. Saved in the hub's vault.",
-    )
-    .only_when("dialect", "envoy"),
-];
-
 const EV_ITEMS: &[FieldSpec] = &[
     DEVICE_NAME,
     host("Address", "The charger's address, for example 192.168.1.75."),
@@ -731,34 +678,6 @@ const EV_ITEMS: &[FieldSpec] = &[
         "Only if the charger's web page asks you to sign in. Saved in the hub's vault.",
     )
     .sealed(Seal::WithUser("username")),
-];
-
-const IRRIGATION_ITEMS: &[FieldSpec] = &[
-    DEVICE_NAME,
-    host("Address", "The controller's address, for example 192.168.1.76."),
-    secret(
-        "password",
-        "Password",
-        "The controller's password. It is opendoor unless you changed it. Saved in the hub's vault.",
-    )
-    .required()
-    .sealed(Seal::Md5Hex),
-];
-
-const VACUUM_ITEMS: &[FieldSpec] = &[
-    DEVICE_NAME,
-    host("Address", "The robot's address, for example 192.168.1.77."),
-];
-
-const HVAC_ITEMS: &[FieldSpec] = &[
-    DEVICE_NAME,
-    host("Address", "The unit's address, for example 192.168.1.78."),
-    select(
-        "kind",
-        "Type",
-        "Venstar thermostats, or Midea, MrCool and Carrier air conditioners with newer firmware.",
-        &[("venstar", "Venstar thermostat"), ("midea", "Midea air conditioner")],
-    ),
 ];
 
 macro_rules! device_group {
@@ -798,7 +717,6 @@ const HELPERS_FIELDS: &[FieldSpec] = &[group(
     MAX_DEVICES,
 )];
 const SONOS_FIELDS: &[FieldSpec] = device_group!(SONOS_ITEMS, "One entry per speaker.");
-const TUYA_FIELDS: &[FieldSpec] = device_group!(TUYA_ITEMS, "One entry per plug or switch.");
 const BAMBU_FIELDS: &[FieldSpec] = device_group!(
     BAMBU_ITEMS,
     "One entry per printer, with LAN mode turned on. When you add a printer, the hub saves the certificate it shows and from then on connects only to a printer showing that certificate."
@@ -807,11 +725,7 @@ const APPLETV_FIELDS: &[FieldSpec] = device_group!(APPLETV_ITEMS, "One entry per
 const CAST_FIELDS: &[FieldSpec] = device_group!(CAST_ITEMS, "One entry per speaker or screen.");
 const TV_FIELDS: &[FieldSpec] = device_group!(TV_ITEMS, "One entry per TV.");
 const FRIGATE_FIELDS: &[FieldSpec] = device_group!(FRIGATE_ITEMS, "One entry per recorder or camera.");
-const SOLAR_FIELDS: &[FieldSpec] = device_group!(SOLAR_ITEMS, "One entry per inverter or meter.");
 const EV_FIELDS: &[FieldSpec] = device_group!(EV_ITEMS, "One entry per OpenEVSE charger.");
-const IRRIGATION_FIELDS: &[FieldSpec] = device_group!(IRRIGATION_ITEMS, "One entry per OpenSprinkler controller.");
-const VACUUM_FIELDS: &[FieldSpec] = device_group!(VACUUM_ITEMS, "One entry per robot running Valetudo.");
-const HVAC_FIELDS: &[FieldSpec] = device_group!(HVAC_ITEMS, "One entry per thermostat or air conditioner.");
 const CAMERA_FIELDS: &[FieldSpec] = &[group(
     "devices",
     "Cameras",
@@ -983,7 +897,6 @@ pub fn spec(id: &str) -> Option<Spec> {
                 | "unifi"
                 | "ble"
                 | "frigate"
-                | "solar"
                 | "powercalc"
                 | "room_presence"
                 | "ha_bridge"
@@ -1001,18 +914,13 @@ pub fn spec(id: &str) -> Option<Spec> {
         "ble" => (Engine::Generic, &[], &[]),
         "insteon" => (Engine::Generic, INSTEON_FIELDS, &[]),
         "sonos" => (Engine::Generic, SONOS_FIELDS, &[]),
-        "tuya" => (Engine::Generic, TUYA_FIELDS, &[]),
         "bambu" => (Engine::Generic, BAMBU_FIELDS, &[]),
         "camera" => (Engine::Generic, CAMERA_FIELDS, &[]),
         "appletv" => (Engine::Generic, APPLETV_FIELDS, &[]),
         "cast" => (Engine::Generic, CAST_FIELDS, &[]),
         "tv" => (Engine::Generic, TV_FIELDS, &[]),
         "frigate" => (Engine::Generic, FRIGATE_FIELDS, &[]),
-        "solar" => (Engine::Generic, SOLAR_FIELDS, &[]),
         "ev" => (Engine::Generic, EV_FIELDS, &[]),
-        "irrigation" => (Engine::Generic, IRRIGATION_FIELDS, &[]),
-        "vacuum" => (Engine::Generic, VACUUM_FIELDS, &[]),
-        "hvac" => (Engine::Generic, HVAC_FIELDS, &[]),
         "unifi" => (Engine::Generic, UNIFI_FIELDS, &[]),
         "media" => (Engine::Generic, MEDIA_FIELDS, &[]),
         "calendar" => (Engine::Generic, CALENDAR_FIELDS, &[]),
@@ -1084,12 +992,8 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "unifi" => ("unifi", "security", "UniFi network and camera status."),
         "ble" => ("ble", "sensors", "Bluetooth temperature and humidity sensors, heard through ESPHome Bluetooth proxies."),
         "tv" => ("tv", "media", "Smart TVs from LG, Samsung, Sony, Hisense and Roku."),
-        "tuya" => ("tuya", "lights", "Tuya plugs, switches and lights on your network."),
         "frigate" => ("frigate", "security", "Motion and person alerts from Frigate."),
-        "solar" => ("solar", "energy", "Solar inverters and smart meters."),
         "ev" => ("ev", "energy", "EV chargers."),
-        "irrigation" => ("irrigation", "other", "Garden watering with OpenSprinkler."),
-        "vacuum" => ("vacuum", "other", "Robot vacuums running Valetudo."),
         "alarm" => ("alarm", "security", "A home alarm with codes and sirens."),
         "adaptive_lighting" => ("adaptive_lighting", "lights", "Lights that follow the sun through the day."),
         "powercalc" => ("powercalc", "energy", "Estimates of what your devices use."),
@@ -1097,7 +1001,6 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "room_presence" => ("room_presence", "sensors", "Which room people are in, from Bluetooth."),
         "nest" => ("nest", "climate", "Google Nest thermostats and cameras."),
         "bambu" => ("bambu", "other", "Bambu Lab 3D printers."),
-        "hvac" => ("hvac", "climate", "Thermostats, heat pumps and air conditioners."),
         "federation" => ("federation", "hubs", "Other Wrath hubs linked to this one."),
         "helpers" => ("helpers", "other", "On and off switches that live in the hub, for routines and scenes."),
         _ => return None,
@@ -1795,11 +1698,6 @@ fn check_secret(field: &FieldSpec, value: &Value) -> Result<Zeroizing<String>, F
     if field.key == "access_code" && wrath_adapter_bambu::AccessCode::new(text).is_err() {
         return Err(FieldError::invalid(field.key, BAMBU_ACCESS_CODE_MESSAGE));
     }
-    // Checked now, with the rule the Tuya integration reads it by, so a key it cannot use is
-    // never saved.
-    if field.key == "local_key" && wrath_adapter_tuya::session::parse_local_key(text).is_none() {
-        return Err(FieldError::invalid(field.key, TUYA_LOCAL_KEY_MESSAGE));
-    }
     Ok(Zeroizing::new(text.to_string()))
 }
 
@@ -1810,10 +1708,6 @@ pub const BAMBU_ACCESS_CODE_MESSAGE: &str = "Enter the access code as the printe
 /// Shown for a setup code no accessory has.
 pub const SAMPLE_SETUP_CODE_MESSAGE: &str = "That is a sample code from the documentation, not one an \
      accessory has. Enter the setup code printed on the accessory or its box.";
-
-/// Shown for a Tuya local key the integration could not use.
-const TUYA_LOCAL_KEY_MESSAGE: &str =
-    "Enter the 16-character local key, exactly as the Tuya developer site shows it.";
 
 /// A setup code as `XXX-XX-XXX`, from eight digits typed with the dashes, without them or
 /// with spaces between the groups (strength is checked again by the guided setup).
@@ -1933,7 +1827,7 @@ pub fn section_key(id: &str) -> &str {
     }
 }
 
-/// Name of the adapter a device of a per-device integration runs as (`vacuum-kitchen`).
+/// Name of the adapter a device of a per-device integration runs as (`ev-kitchen`).
 pub fn device_adapter_name(id: &str, slug: &str) -> String {
     format!("{}-{slug}", id.replace('_', "-"))
 }
@@ -1965,8 +1859,7 @@ pub fn runs_one_adapter_per_device(id: &str) -> bool {
 fn per_device(id: &str) -> bool {
     matches!(
         id,
-        "tuya" | "bambu" | "frigate" | "solar"
-            | "ev" | "irrigation" | "vacuum" | "hvac"
+        "bambu" | "frigate" | "ev"
     )
 }
 
@@ -2032,7 +1925,6 @@ pub fn secret_value(spec: &Spec, key: &str, values: &Validated) -> Option<Zeroiz
     let field = spec.field_at(key)?;
     Some(match field.seal {
         Seal::Plain => typed.clone(),
-        Seal::Md5Hex => Zeroizing::new(wrath_adapter_irrigation::md5::md5_hex(typed.as_bytes())),
         Seal::WithUser(user) => {
             let user_key = match key.rsplit_once('.') {
                 Some((stem, _)) => format!("{stem}.{user}"),
@@ -2337,8 +2229,6 @@ pub fn build_section(
                 "bambu" => "printers",
                 "frigate" => "sources",
                 "ev" => "chargers",
-                "irrigation" | "hvac" => "controllers",
-                "vacuum" => "robots",
                 _ => "devices",
             };
             table.insert(list_key.into(), toml::Value::Array(entries));
@@ -2442,24 +2332,9 @@ fn device_entry(
     let text = |value: String| toml::Value::String(value);
     put("name", text(device_adapter_name(id, name)));
     put("owned_prefix", text(format!("/{id}/{name}")));
-    if id == "solar" && get("transport").as_deref() == Some("mqtt") {
-        put("dialect", text(get("dialect")?));
-        put("transport", text("mqtt".into()));
-        put("topic", text(get("topic")?));
-        return Some(entry);
-    }
     let host = device.get("host")?.as_str()?;
     put("allowed_cidrs", strings(pinned_cidrs(host, ctx.local_cidrs)));
-    let base = |scheme: &str| format!("{scheme}://{}", url_host(host));
     match id {
-        "vacuum" => put("device_base_url", text(base("http"))),
-        "tuya" => {
-            put("host", text(host.to_string()));
-            put("device_id", text(get("device_id")?));
-            put("version", text(get("version")?));
-            put("secret_handle", text(secret("local_key")?));
-            put("dp_map", text(TUYA_SWITCH_DP_MAP.to_string()));
-        }
         "bambu" => {
             put("host", text(host.to_string()));
             put("serial", text(get("serial")?));
@@ -2477,32 +2352,12 @@ fn device_entry(
             }
             put("backend", text(backend));
         }
-        "solar" => {
-            put("host", text(host.to_string()));
-            if let Some(port) = item_port(device) {
-                put("port", toml::Value::Integer(port as i64));
-            }
-            let dialect = get("dialect")?;
-            put("scheme", text(if dialect == "envoy" { "https" } else { "http" }.to_string()));
-            put("dialect", text(dialect));
-            if let Some(token) = secret("token") {
-                put("secret_handle", text(token));
-            }
-        }
         "ev" => {
             put("host", text(host.to_string()));
             put("transport", text("openevse".to_string()));
             if let Some(password) = secret("password") {
                 put("secret_handle", text(password));
             }
-        }
-        "irrigation" => {
-            put("host", text(host.to_string()));
-            put("secret_handle", text(secret("password")?));
-        }
-        "hvac" => {
-            put("host", text(host.to_string()));
-            put("kind", text(get("kind")?));
         }
         _ => return None,
     }
@@ -2518,9 +2373,6 @@ fn frigate_secret_field(backend: &str) -> &'static str {
         "token"
     }
 }
-
-/// The data-point map the app gives a Tuya device: data point 1 switches it on and off.
-pub const TUYA_SWITCH_DP_MAP: &str = r#"{"bindings": [{"dp": 1, "surface": "switch", "channel": 0}]}"#;
 
 /// Renders a section as the managed file's contents.
 ///
@@ -2562,7 +2414,7 @@ pub struct SavedValues {
     pub handles: BTreeMap<String, String>,
 }
 
-/// The device name a per-device adapter name was made from (`vacuum-kitchen` -> `kitchen`).
+/// The device name a per-device adapter name was made from (`ev-kitchen` -> `kitchen`).
 fn device_slug<'a>(id: &str, adapter_name: &'a str) -> &'a str {
     let prefix = format!("{}-", id.replace('_', "-"));
     adapter_name.strip_prefix(prefix.as_str()).unwrap_or(adapter_name)
@@ -2896,33 +2748,6 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
             section.enabled
         }
-        "vacuum" => {
-            let section = config.vacuum.as_ref()?;
-            for robot in &section.robots {
-                let name = device_slug(id, &robot.name).to_string();
-                let mut item = serde_json::json!({"name": name});
-                if let Some(host) = url_host_of(&robot.device_base_url) {
-                    item["host"] = Value::from(host);
-                }
-                items.push(item);
-            }
-            put(values, "devices", Value::Array(std::mem::take(&mut items)));
-            section.enabled
-        }
-        "tuya" => {
-            let section = config.tuya.as_ref()?;
-            for device in &section.devices {
-                let name = device_slug(id, &device.name).to_string();
-                items.push(serde_json::json!({
-                    "name": name, "host": device.host,
-                    "device_id": device.device_id.clone().unwrap_or_default(),
-                    "version": device.version,
-                }));
-                secrets.push((format!("devices.{name}.local_key"), device.secret_handle.clone()));
-            }
-            put(values, "devices", Value::Array(std::mem::take(&mut items)));
-            section.enabled
-        }
         "bambu" => {
             let section = config.bambu.as_ref()?;
             for printer in &section.printers {
@@ -2944,53 +2769,12 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
             section.enabled
         }
-        "solar" => {
-            let section = config.solar.as_ref()?;
-            for device in &section.devices {
-                let name = device_slug(id, &device.name).to_string();
-                let mut item = serde_json::json!({"name": name, "dialect": device.dialect});
-                if device.dialect == "dsmr" {
-                    item["transport"] = Value::from(device.transport.clone());
-                }
-                if device.transport == "mqtt" {
-                    item["topic"] = Value::from(device.topic.clone());
-                } else {
-                    item["host"] = Value::from(device.host.clone());
-                    if device.port != 0 {
-                        item["port"] = Value::from(device.port);
-                    }
-                }
-                items.push(item);
-                secrets.push((format!("devices.{name}.token"), device.secret_handle.clone()));
-            }
-            put(values, "devices", Value::Array(std::mem::take(&mut items)));
-            section.enabled
-        }
         "ev" => {
             let section = config.ev.as_ref()?;
             for charger in &section.chargers {
                 let name = device_slug(id, &charger.name).to_string();
                 items.push(serde_json::json!({"name": name, "host": charger.host}));
                 secrets.push((format!("devices.{name}.password"), charger.secret_handle.clone()));
-            }
-            put(values, "devices", Value::Array(std::mem::take(&mut items)));
-            section.enabled
-        }
-        "irrigation" => {
-            let section = config.irrigation.as_ref()?;
-            for controller in &section.controllers {
-                let name = device_slug(id, &controller.name).to_string();
-                items.push(serde_json::json!({"name": name, "host": controller.host}));
-                secrets.push((format!("devices.{name}.password"), controller.secret_handle.clone()));
-            }
-            put(values, "devices", Value::Array(std::mem::take(&mut items)));
-            section.enabled
-        }
-        "hvac" => {
-            let section = config.hvac.as_ref()?;
-            for controller in &section.controllers {
-                let name = device_slug(id, &controller.name).to_string();
-                items.push(serde_json::json!({"name": name, "host": controller.host, "kind": controller.kind}));
             }
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
             section.enabled
@@ -3261,7 +3045,6 @@ mod tests {
             "homekit_controller" => json!({"host": "192.168.1.60", "port": 5001, "setup_code": "482-91-375"}),
             "homekit" => json!({}),
             "sonos" => json!({"devices": [{"host": "192.168.1.90", "speaker_id": "RINCON_000E58000001"}]}),
-            "tuya" => json!({"devices": [{"name": "Fan", "host": "192.168.1.95", "device_id": "bf0123456789abcdef", "local_key": "0123456789abcdef", "version": "3.3"}]}),
             "bambu" => json!({"devices": [{"name": "X1", "host": "192.168.1.96", "serial": "01S00A000000001", "access_code": "12345678"}]}),
             "camera" => json!({"devices": [
                 {"name": "Porch", "host": "192.168.1.80", "username": "viewer", "password": "pw"},
@@ -3272,11 +3055,7 @@ mod tests {
             "frigate" => json!({"devices": [
                 {"name": "NVR", "host": "192.168.1.97", "backend": "frigate"},
                 {"name": "Door", "host": "192.168.1.98", "backend": "reolink", "username": "admin", "password": "pw"}]}),
-            "solar" => json!({"devices": [{"name": "Roof", "host": "192.168.1.70", "dialect": "envoy", "token": "t"}]}),
             "ev" => json!({"devices": [{"name": "Driveway", "host": "192.168.1.75"}]}),
-            "irrigation" => json!({"devices": [{"name": "Garden", "host": "192.168.1.76", "password": "opendoor"}]}),
-            "vacuum" => json!({"devices": [{"name": "Robot", "host": "192.168.1.77"}]}),
-            "hvac" => json!({"devices": [{"name": "Hall", "host": "192.168.1.78", "kind": "venstar"}]}),
             "unifi" => json!({"host": "192.168.1.1", "api_key": "k"}),
             "media" => json!({"host": "192.168.1.79", "token": "t"}),
             "calendar" => json!({"host": "192.168.1.81", "feed_path": "/calendars/home.ics"}),
@@ -3519,12 +3298,12 @@ mod tests {
 
         let long = check("helpers", json!({"switches": [{"name": "x".repeat(41)}]})).unwrap_err();
         assert_eq!((long.field.as_str(), long.message.as_str()), ("switches.0.name", "Use a device name of 40 characters or fewer."));
-        let unseen = check("vacuum", json!({"devices": [{"name": "\u{200b}", "host": "192.168.1.91"}]})).unwrap_err();
+        let unseen = check("ev", json!({"devices": [{"name": "\u{200b}", "host": "192.168.1.91"}]})).unwrap_err();
         assert_eq!((unseen.field.as_str(), unseen.message.as_str()), ("devices.0.name", "Give the device a name."));
         let close = check("helpers", json!({"switches": [{"name": "Bob's lamp"}, {"name": "Bob s lamp"}]})).unwrap_err();
         assert_eq!(close.field, "switches.1.name");
         // Any integration takes a name in any language.
-        assert!(check("vacuum", json!({"devices": [{"name": "客厅", "host": "192.168.1.91"}]})).is_ok());
+        assert!(check("ev", json!({"devices": [{"name": "客厅", "host": "192.168.1.91"}]})).is_ok());
     }
 
     #[test]
@@ -3603,21 +3382,19 @@ mod tests {
 
     #[test]
     fn devices_are_named_by_the_person_and_kept_apart() {
-        let dup = check("vacuum", json!({"devices": [{"name": "Desk", "host": "192.168.1.91"}, {"name": "desk!", "host": "192.168.1.92"}]}));
+        let dup = check("ev", json!({"devices": [{"name": "Desk", "host": "192.168.1.91"}, {"name": "desk!", "host": "192.168.1.92"}]}));
         let err = dup.unwrap_err();
         assert_eq!(err.field.as_str(), "devices.1.name");
         assert!(err.message.starts_with(CLOSE_NAME_MESSAGE), "{}", err.message);
-        let outside = check("vacuum", json!({"devices": [{"name": "Desk", "host": "8.8.8.8"}]})).unwrap_err();
+        let outside = check("ev", json!({"devices": [{"name": "Desk", "host": "8.8.8.8"}]})).unwrap_err();
         assert_eq!((outside.code, outside.field.as_str()), ("host_not_local", "devices.0.host"));
-        let unknown = check("vacuum", json!({"devices": [{"name": "Desk", "host": "192.168.1.91", "owned_prefix": "/x"}]})).unwrap_err();
+        let unknown = check("ev", json!({"devices": [{"name": "Desk", "host": "192.168.1.91", "owned_prefix": "/x"}]})).unwrap_err();
         assert_eq!(unknown.field, "devices.0.owned_prefix");
-        assert_eq!(check("vacuum", json!({"devices": []})).unwrap_err().field, "devices");
+        assert_eq!(check("ev", json!({"devices": []})).unwrap_err().field, "devices");
         let many: Vec<Value> = (0..33).map(|n| json!({"name": format!("d{n}"), "host": "192.168.1.91"})).collect();
-        assert_eq!(check("vacuum", json!({"devices": many})).unwrap_err().field, "devices");
+        assert_eq!(check("ev", json!({"devices": many})).unwrap_err().field, "devices");
         let cameras: Vec<Value> = (0..33).map(|n| json!({"name": format!("c{n}"), "host": "192.168.1.80"})).collect();
         assert_eq!(check("camera", json!({"devices": cameras})).unwrap_err().field, "devices");
-        let missing_key = check("tuya", json!({"devices": [{"name": "Garage", "host": "192.168.1.102", "device_id": "sample", "version": "3.3"}]})).unwrap_err();
-        assert_eq!(missing_key.field, "devices.0.local_key");
         assert_eq!(slug("  Kitchen  relay #2 "), Some("kitchen-relay-2".to_string()));
         assert!(slug("!!!").is_some_and(|id| id.starts_with("device-")));
         assert_eq!(slug("\u{200b}"), None);
@@ -3702,29 +3479,6 @@ mod tests {
     }
 
     #[test]
-    fn a_change_keeps_the_saved_secrets_of_devices_that_stay() {
-        let saved_secrets: BTreeSet<String> = ["devices.garage.local_key".to_string()].into();
-        let current: BTreeMap<String, Value> =
-            [("devices".to_string(), json!([{"name": "garage", "host": "192.168.1.102", "device_id": "sample", "version": "3.3"}]))].into();
-        let renamed = check_with(
-            "tuya",
-            json!({"devices": [{"name": "Garage", "host": "192.168.1.103", "device_id": "sample", "version": "3.3"}]}),
-            &current,
-            &saved_secrets,
-        )
-        .unwrap();
-        assert!(renamed.secrets.is_empty());
-        assert!(secret_in_use("devices.garage.local_key", &renamed));
-        let other = check_with(
-            "tuya",
-            json!({"devices": [{"name": "Shed", "host": "192.168.1.104", "device_id": "sample", "version": "3.3"}]}),
-            &current,
-            &saved_secrets,
-        );
-        assert_eq!(other.unwrap_err().field, "devices.0.local_key", "a new device needs its own key");
-    }
-
-    #[test]
     fn secrets_are_sealed_where_their_adapter_looks_and_in_the_shape_it_reads() {
         let tv = secret_target("tv", "devices.living-room.key").unwrap();
         assert_eq!((tv.owner.as_str(), tv.handle.as_str()), ("/adapters/tv", "secret://tv-living-room-key"));
@@ -3735,10 +3489,6 @@ mod tests {
         let camera = secret_target("camera", "devices.porch.password").unwrap();
         assert_eq!(camera.owner, "/adapters/camera-porch");
         assert_eq!(camera.handle, "secret://adapters/camera-porch/camera.app.password");
-
-        let irrigation = check("irrigation", sample("irrigation")).unwrap();
-        let digest = secret_value(&spec("irrigation").unwrap(), "devices.garden.password", &irrigation).unwrap();
-        assert_eq!(digest.len(), 32);
 
         // A user name and its password go together.
         let other_half = check("frigate", json!({"devices": [{"name": "Door", "host": "192.168.1.98", "backend": "reolink", "password": "pw"}]}));
@@ -3779,7 +3529,7 @@ mod tests {
             json!({"id":"press_link_button","title":"Press the link button",
                    "message":"Press the round button on top of the bridge, then select Continue.","physical":true})
         );
-        let group = serde_json::to_value(spec("vacuum").unwrap().fields[0].form_field()).unwrap();
+        let group = serde_json::to_value(spec("ev").unwrap().fields[0].form_field()).unwrap();
         assert_eq!(group["kind"], "group");
         assert_eq!(group["max_items"], 32);
         assert_eq!(group["add_label"], ADD_ANOTHER_LABEL);
@@ -3844,32 +3594,6 @@ mod tests {
         assert_eq!(code.unwrap_err().field, "setup_code");
     }
 
-    #[test]
-    fn solar_meter_transports_round_trip_and_reject_non_concrete_topics() {
-        let checked = check("solar", json!({"devices": [
-            {"name": "Bridge", "host": "192.168.1.70", "dialect": "dsmr", "port": 2323},
-            {"name": "Meter", "dialect": "dsmr", "transport": "mqtt", "topic": "han/Raw"}
-        ]})).unwrap();
-        let section = build_section("solar", &checked, &BTreeMap::new(), true, &ctx(false)).unwrap();
-        let file = render_managed_file("solar", section, &BTreeMap::new());
-        let raw = format!("{}{}", base("/tmp/catalog-test", false), file);
-        assert!(crate::config::DaemonConfig::from_toml_str(&raw).is_err());
-        let raw = format!("{raw}\n[mqtt]\nenabled = true\nhost = \"127.0.0.1\"\n");
-        let config = crate::config::DaemonConfig::from_toml_str(&raw).unwrap();
-        assert_eq!(values_from_config("solar", &config).unwrap().values["devices"], json!([
-            {"name": "bridge", "host": "192.168.1.70", "dialect": "dsmr", "port": 2323, "transport": "tcp"},
-            {"name": "meter", "dialect": "dsmr", "transport": "mqtt", "topic": "han/Raw"}
-        ]));
-        for bad in ["", "han/#", "+/Raw", "$share/g/han/Raw"] {
-            assert!(crate::config::DaemonConfig::from_toml_str(&raw.replace("han/Raw", bad)).is_err());
-        }
-        assert!(crate::config::DaemonConfig::from_toml_str(&raw.replace("127.0.0.1", "8.8.8.8")).is_err());
-        assert!(crate::config::DaemonConfig::from_toml_str(&raw.replace("dsmr", "sunspec")).is_err());
-    }
-
-    /// Every list item with a type (a select) of every integration: each field that belongs to
-    /// one type says so, and an item of each type is taken with only its own type's fields,
-    /// while a field of another type is refused by name.
     #[test]
     fn every_type_asks_only_for_its_own_fields() {
         let mut typed = Vec::new();
@@ -3944,12 +3668,11 @@ mod tests {
                 }
             }
         }
-        for id in ["frigate", "tv", "solar"] {
+        for id in ["frigate", "tv"] {
             assert!(typed.contains(&id), "{id} was not walked: {typed:?}");
         }
         let only = |id: &str, key: &str| spec(id).unwrap().field_at(&format!("devices.x.{key}")).unwrap().only_when;
         assert_eq!(only("tv", "key"), Some(("brand", "bravia")));
-        assert_eq!(only("solar", "token"), Some(("dialect", "envoy")));
     }
 
     /// A password that only works with a user name is never taken alone and dropped: in every
@@ -4117,23 +3840,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tuya_local_key_is_taken_as_the_device_shows_it_and_checked_when_it_is_added() {
-        let device = |key: &str| {
-            json!({"devices": [{"name": "Hall plug", "host": "192.168.1.95", "device_id": "bf1234567890abc", "local_key": key, "version": "3.4"}]})
-        };
-        for key in ["0123456789abcdef", "a#b'c<d|e{f}g~h1", "0123456789abcdef0123456789abcdef"] {
-            let checked = check("tuya", device(key)).unwrap_or_else(|err| panic!("{key}: {err:?}"));
-            let sealed = secret_value(&spec("tuya").unwrap(), "devices.hall-plug.local_key", &checked).unwrap();
-            assert!(wrath_adapter_tuya::session::parse_local_key(&sealed).is_some(), "{key}");
-        }
-        for bad in ["k", "0123456789abcde", "0123456789abcdef0"] {
-            let err = check("tuya", device(bad)).unwrap_err();
-            assert_eq!(err.field, "devices.0.local_key", "{bad}");
-            assert_eq!(err.message, "Enter the 16-character local key, exactly as the Tuya developer site shows it.");
-        }
-    }
-
-    #[test]
     fn a_frigate_secret_belongs_to_the_type_it_was_saved_for() {
         let frigate = spec("frigate").unwrap();
         let token = frigate.field_at("devices.nvr.token").expect("a Frigate server has its own token field");
@@ -4247,7 +3953,7 @@ mod tests {
     #[test]
     fn every_list_keeps_device_names_exactly_as_typed() {
         let lists = named_lists();
-        for id in ["vacuum", "camera", "frigate", "helpers", "tuya"] {
+        for id in ["camera", "frigate", "helpers", "ev"] {
             assert!(lists.iter().any(|(listed, _)| *listed == id), "{id} is not a named list: {lists:?}");
         }
         for (id, group) in lists {

@@ -53,9 +53,7 @@ const TABLE: &[(&str, Reports)] = &[
     ("homekit-controller", Reports::RuntimeHelper),
     ("http", Reports::NoConnection("each polled address is its own device with its own availability")),
     ("hue", Reports::RuntimeHelper),
-    ("hvac", Reports::RuntimeHelper),
     ("insteon", Reports::RuntimeHelper),
-    ("irrigation", Reports::RuntimeHelper),
     ("lutron", Reports::RuntimeHelper),
     ("matter", Reports::RuntimeHelper),
     ("media", Reports::StreamTransport),
@@ -69,14 +67,11 @@ const TABLE: &[(&str, Reports)] = &[
     ("scheduler", Reports::NoConnection("schedules made of your own times")),
     ("sdk", Reports::NoConnection("the kit integrations are built with")),
     ("setup", Reports::NoConnection("a hub part that guides pairing")),
-    ("solar", Reports::RuntimeHelper),
     ("sonos", Reports::RuntimeHelper),
     ("state", Reports::NoConnection("a hub part that keeps state")),
     ("sun", Reports::NoConnection("it works sunrise and sunset out from your location")),
-    ("tuya", Reports::RuntimeHelper),
     ("tv", Reports::RuntimeHelper),
     ("unifi", Reports::RuntimeHelper),
-    ("vacuum", Reports::RuntimeHelper),
     ("vault", Reports::NoConnection("a hub part that keeps secrets")),
     ("voice", Reports::NoConnection("speech services are reached per request, and a failure answers it")),
     ("weather", Reports::PollInterpreter),
@@ -164,7 +159,7 @@ fn every_integration_is_placed_and_every_device_integration_reports_its_connecti
 
 #[test]
 fn the_named_integrations_that_kept_looping_quietly_now_report() {
-    for name in ["tuya", "sonos"] {
+    for name in ["ev", "sonos"] {
         let (_, how) = TABLE.iter().find(|(n, _)| *n == name).expect("listed");
         assert!(matches!(how, Reports::RuntimeHelper), "{name}");
     }

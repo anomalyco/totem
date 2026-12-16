@@ -99,6 +99,7 @@ pub struct IntegrationSpec {
 pub type Sightings = BTreeMap<String, Arc<wrath_adapter_discovery::DiscoveryFoundPayload>>;
 
 pub struct DriverContext<'a> {
+    pub mqtt: Option<&'a crate::config::MqttSection>,
     pub sightings: tokio::sync::watch::Receiver<Arc<Sightings>>,
     pub data_dir: &'a Path,
     pub vault: Option<&'a Arc<VaultStore>>,

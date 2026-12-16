@@ -22,13 +22,12 @@
 //!   `media.secret_handle`, `calendar.secret_handle`,
 //!   `camera.cameras[].secret_handle`,
 //!   `appletv.devices[].secret_handle`, `unifi.secret_handle`,
-//!   `tv.televisions[].secret_handle`, `tuya.devices[].secret_handle`,
-//!   `frigate.sources[].secret_handle`, `solar.devices[].secret_handle`,
+//!   `tv.televisions[].secret_handle`,
+//!   `frigate.sources[].secret_handle`,
 //!   `ev.chargers[].secret_handle`,
-//!   `irrigation.controllers[].secret_handle`, `nest.secret_handle`,
+//!   `nest.secret_handle`,
 //!   `alarm.users[].pin_secret_handle`,
-//!   `bambu.printers[].access_code_handle` and
-//!   `hvac.controllers[].secret_handle`
+//!   `bambu.printers[].access_code_handle`
 //!   must instead be opaque `secret://`
 //!   Vault references: the cleartext stays in the sealed Vault and only the
 //!   reference is written here.
@@ -864,18 +863,10 @@ pub struct DaemonConfig {
     pub ble: Option<BleSection>,
     /// Optional Smart TV (webOS / Tizen / Bravia / Roku) Adapter section.
     pub tv: Option<TvSection>,
-    /// Optional Tuya local LAN Adapter section.
-    pub tuya: Option<TuyaSection>,
     /// Optional read-only Frigate NVR / Reolink camera Adapter section.
     pub frigate: Option<FrigateSection>,
-    /// Optional read-only local solar and smart-meter Adapter section.
-    pub solar: Option<SolarSection>,
     /// Optional local EV charger (OCPP 1.6J / OpenEVSE) Adapter section.
     pub ev: Option<EvSection>,
-    /// Optional OpenSprinkler irrigation Adapter section.
-    pub irrigation: Option<IrrigationSection>,
-    /// Optional Valetudo robot vacuum Adapter section.
-    pub vacuum: Option<VacuumSection>,
     /// Optional security and alarm panel Adapter section.
     pub alarm: Option<AlarmSection>,
     /// Optional Circadian Adaptive Lighting Adapter section.
@@ -892,8 +883,6 @@ pub struct DaemonConfig {
     pub nest: Option<NestSection>,
     /// Optional Bambu Lab LAN-mode printer Adapter section.
     pub bambu: Option<BambuSection>,
-    /// Optional local HVAC and thermal-comfort Adapter section.
-    pub hvac: Option<HvacSection>,
     /// The names each integration's listed devices were given, exactly as typed, by integration
     /// id and then by the id each device is kept by. They come from the settings saved by the
     /// app or the wrath command (`[device_names]`), never from wrath.toml, and each listed
@@ -1956,28 +1945,12 @@ max_active_candidates = 128
             validate_tv_section(section, &mut adapter_names)?;
         }
 
-        if let Some(section) = &self.tuya {
-            validate_tuya_section(section, &mut adapter_names)?;
-        }
-
         if let Some(section) = &self.frigate {
             validate_frigate_section(section, &mut adapter_names)?;
         }
 
-        if let Some(section) = &self.solar {
-            validate_solar_section(section, self.mqtt.as_ref(), &mut adapter_names)?;
-        }
-
         if let Some(section) = &self.ev {
             validate_ev_section(section, &mut adapter_names)?;
-        }
-
-        if let Some(section) = &self.irrigation {
-            validate_irrigation_section(section, &mut adapter_names)?;
-        }
-
-        if let Some(section) = &self.vacuum {
-            validate_vacuum_section(section, &mut adapter_names)?;
         }
 
         if let Some(section) = &self.alarm {
@@ -2010,10 +1983,6 @@ max_active_candidates = 128
 
         if let Some(section) = &self.bambu {
             validate_bambu_section(section, &mut adapter_names)?;
-        }
-
-        if let Some(section) = &self.hvac {
-            validate_hvac_section(section, &mut adapter_names)?;
         }
 
         require_vault_for_secret_handles(self)?;
@@ -2094,15 +2063,6 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             declared.push("tv.televisions[].secret_handle");
         }
     }
-    if let Some(section) = config.tuya.as_ref().filter(|section| section.enabled) {
-        if section
-            .devices
-            .iter()
-            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
-        {
-            declared.push("tuya.devices[].secret_handle");
-        }
-    }
     if let Some(section) = config.frigate.as_ref().filter(|section| section.enabled) {
         if section
             .sources
@@ -2112,15 +2072,6 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             declared.push("frigate.sources[].secret_handle");
         }
     }
-    if let Some(section) = config.solar.as_ref().filter(|section| section.enabled) {
-        if section
-            .devices
-            .iter()
-            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
-        {
-            declared.push("solar.devices[].secret_handle");
-        }
-    }
     if let Some(section) = config.ev.as_ref().filter(|section| section.enabled) {
         if section
             .chargers
@@ -2128,19 +2079,6 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             .any(|charger| secret_handle_of(charger.secret_handle.as_deref()).is_some())
         {
             declared.push("ev.chargers[].secret_handle");
-        }
-    }
-    if let Some(section) = config
-        .irrigation
-        .as_ref()
-        .filter(|section| section.enabled)
-    {
-        if section
-            .controllers
-            .iter()
-            .any(|controller| secret_handle_of(controller.secret_handle.as_deref()).is_some())
-        {
-            declared.push("irrigation.controllers[].secret_handle");
         }
     }
     if let Some(section) = config.nest.as_ref().filter(|section| section.enabled) {
@@ -2164,15 +2102,6 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             .any(|printer| secret_handle_of(printer.access_code_handle.as_deref()).is_some())
         {
             declared.push("bambu.printers[].access_code_handle");
-        }
-    }
-    if let Some(section) = config.hvac.as_ref().filter(|section| section.enabled) {
-        if section
-            .controllers
-            .iter()
-            .any(|controller| secret_handle_of(controller.secret_handle.as_deref()).is_some())
-        {
-            declared.push("hvac.controllers[].secret_handle");
         }
     }
     if declared.is_empty() {
@@ -4235,6 +4164,13 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
         .and_then(|federation| federation.edge.as_ref())
         .is_some_and(|edge| edge.enabled);
 
+    // Keep early configuration diagnostics for the migrated write-capable sections.
+    // The registry checks every driver's declared capabilities again at startup.
+    for id in ["hvac", "irrigation", "tuya", "vacuum"] {
+        if config.integrations.get(id).is_some_and(|section| section.enabled) {
+            return Some(id);
+        }
+    }
     let candidates = [
         ("flows", config.flows.enabled),
         ("hue", config.hue.as_ref().is_some_and(|s| s.enabled)),
@@ -4288,13 +4224,7 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
         ),
         ("cast", config.cast.as_ref().is_some_and(|s| s.enabled)),
         ("tv", config.tv.as_ref().is_some_and(|s| s.enabled)),
-        ("tuya", config.tuya.as_ref().is_some_and(|s| s.enabled)),
         ("ev", config.ev.as_ref().is_some_and(|s| s.enabled)),
-        (
-            "irrigation",
-            config.irrigation.as_ref().is_some_and(|s| s.enabled),
-        ),
-        ("vacuum", config.vacuum.as_ref().is_some_and(|s| s.enabled)),
         ("alarm", config.alarm.as_ref().is_some_and(|s| s.enabled)),
         (
             "adaptive_lighting",
@@ -4306,7 +4236,6 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
         ),
         ("nest", config.nest.as_ref().is_some_and(|s| s.enabled)),
         ("bambu", config.bambu.as_ref().is_some_and(|s| s.enabled)),
-        ("hvac", config.hvac.as_ref().is_some_and(|s| s.enabled)),
     ];
 
     candidates
@@ -7381,101 +7310,6 @@ pub struct VoiceSection {
     pub tts: Option<VoiceTtsSection>,
 }
 
-/// One Tuya device on the local LAN.
-///
-/// The device's local key is its only secret and it is mandatory: the Adapter cannot be built
-/// without one, so `secret_handle` must name an opaque `secret://` Vault reference.
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct TuyaDevice {
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Path prefix this device owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
-    pub host: String,
-    /// Device port; `0` means the protocol's default port (6668).
-    pub port: u16,
-    /// Which local protocol revision the device speaks: `"3.3"`, `"3.4"` or `"3.5"`.
-    pub version: String,
-    /// Optional device identifier request documents carry.
-    pub device_id: Option<String>,
-    /// Optional `uid` member request documents carry.
-    pub uid: Option<String>,
-    /// Opaque `secret://` handle holding the device's local key. Required when enabled.
-    pub secret_handle: Option<String>,
-    /// Data-point to Wrath mapping, as the JSON document `DpMap::from_json` reads.
-    pub dp_map: String,
-    /// Interval between polls in seconds.
-    pub poll_interval_secs: u64,
-    /// Interval between heartbeats on an open connection in seconds.
-    pub heartbeat_interval_secs: u64,
-    /// Per-exchange timeout in seconds.
-    pub request_timeout_secs: u64,
-    /// Strictly local CIDRs the device may be reached on.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for TuyaDevice {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            owned_prefix: String::new(),
-            host: String::new(),
-            port: 0,
-            version: "3.3".to_string(),
-            device_id: None,
-            uid: None,
-            secret_handle: None,
-            dp_map: String::new(),
-            poll_interval_secs: wrath_adapter_tuya::DEFAULT_POLL_INTERVAL.as_secs(),
-            heartbeat_interval_secs: wrath_adapter_tuya::DEFAULT_HEARTBEAT_INTERVAL.as_secs(),
-            request_timeout_secs: wrath_adapter_tuya::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-            allowed_cidrs: wrath_adapter_tuya::DEFAULT_DEVICE_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
-        }
-    }
-}
-
-impl fmt::Debug for TuyaDevice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TuyaDevice")
-            .field("name", &self.name)
-            .field("owned_prefix", &self.owned_prefix)
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("version", &self.version)
-            .field("device_id", &self.device_id)
-            .field("uid", &self.uid)
-            .field(
-                "secret_handle",
-                &self.secret_handle.as_ref().map(|_| REDACTED),
-            )
-            .field("dp_map", &self.dp_map)
-            .field("poll_interval_secs", &self.poll_interval_secs)
-            .field("heartbeat_interval_secs", &self.heartbeat_interval_secs)
-            .field("request_timeout_secs", &self.request_timeout_secs)
-            .field("allowed_cidrs", &self.allowed_cidrs)
-            .finish()
-    }
-}
-
-/// Tuya local LAN Adapter settings: one Adapter per declared device.
-///
-/// A device mapping can bind a `blind@1` surface, which actuates a physical barrier, and
-/// `switch@1`, `outlet@1`, `brightness@1`, `color@1`, `color_temp@1` and `fan@1` all accept
-/// Requests, so this section is refused under [`SafetyProfile::SideBySideReadonly`].
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct TuyaSection {
-    /// Whether the Adapters are started.
-    pub enabled: bool,
-    /// Declared devices.
-    pub devices: Vec<TuyaDevice>,
-}
-
 /// One Frigate NVR or Reolink camera channel.
 ///
 /// The Adapter accepts no Request at all, so this section is safe under
@@ -7591,114 +7425,6 @@ pub struct FrigateSection {
     pub enabled: bool,
     /// Declared sources.
     pub sources: Vec<FrigateSource>,
-}
-
-/// One solar gateway, inverter or smart meter.
-///
-/// The Adapter is read-only, so this section is safe under
-/// [`SafetyProfile::SideBySideReadonly`]. A bearer token is optional: only the Envoy dialect
-/// authenticates, and only when the gateway is configured to.
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct SolarDevice {
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Path prefix this device owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// Which local protocol the device speaks: `"envoy"`, `"sunspec"` or `"dsmr"`.
-    pub dialect: String,
-    /// DSMR reader connection: a TCP bridge or an exact topic on the configured MQTT broker.
-    pub transport: String,
-    /// Raw meter telegram topic for MQTT.
-    pub topic: Option<String>,
-    /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
-    pub host: String,
-    /// Device port; `0` means the dialect's default port.
-    pub port: u16,
-    /// URL scheme for the Envoy dialect: `"http"` or `"https"`.
-    pub scheme: String,
-    /// SunSpec base register address.
-    pub sunspec_base: u16,
-    /// Modbus unit id.
-    pub unit_id: u8,
-    /// How a SunSpec meter's signed real power is read: `"grid"`, `"production"` or
-    /// `"consumption"`.
-    pub meter_role: String,
-    /// Optional opaque `secret://` handle holding the Envoy bearer token.
-    pub secret_handle: Option<String>,
-    /// Optional PEM certificate(s) pinned as the only TLS trust anchor.
-    pub pinned_ca_pem: Option<String>,
-    /// Interval between polls in seconds.
-    pub poll_interval_secs: u64,
-    /// Per-exchange timeout in seconds.
-    pub request_timeout_secs: u64,
-    /// Strictly local CIDRs the device may be reached on.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for SolarDevice {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            owned_prefix: String::new(),
-            dialect: "envoy".to_string(),
-            transport: "tcp".to_string(),
-            topic: None,
-            host: String::new(),
-            port: 0,
-            scheme: "https".to_string(),
-            sunspec_base: wrath_adapter_solar::DEFAULT_SUNSPEC_BASE,
-            unit_id: wrath_adapter_solar::DEFAULT_MODBUS_UNIT_ID,
-            meter_role: "grid".to_string(),
-            secret_handle: None,
-            pinned_ca_pem: None,
-            poll_interval_secs: wrath_adapter_solar::DEFAULT_POLL_INTERVAL.as_secs(),
-            request_timeout_secs: wrath_adapter_solar::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-            allowed_cidrs: wrath_adapter_solar::DEFAULT_DEVICE_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
-        }
-    }
-}
-
-impl fmt::Debug for SolarDevice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SolarDevice")
-            .field("name", &self.name)
-            .field("owned_prefix", &self.owned_prefix)
-            .field("dialect", &self.dialect)
-            .field("transport", &self.transport)
-            .field("topic", &self.topic)
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("scheme", &self.scheme)
-            .field("sunspec_base", &self.sunspec_base)
-            .field("unit_id", &self.unit_id)
-            .field("meter_role", &self.meter_role)
-            .field(
-                "secret_handle",
-                &self.secret_handle.as_ref().map(|_| REDACTED),
-            )
-            .field("pinned_ca_pem", &self.pinned_ca_pem)
-            .field("poll_interval_secs", &self.poll_interval_secs)
-            .field("request_timeout_secs", &self.request_timeout_secs)
-            .field("allowed_cidrs", &self.allowed_cidrs)
-            .finish()
-    }
-}
-
-/// Read-only local solar and smart-meter Adapter settings: one Adapter per declared device.
-///
-/// The Adapter accepts no Request schema and every surface stays standard-class telemetry, so
-/// this section is safe under [`SafetyProfile::SideBySideReadonly`].
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct SolarSection {
-    /// Whether the Adapters are started.
-    pub enabled: bool,
-    /// Declared devices.
-    pub devices: Vec<SolarDevice>,
 }
 
 /// One EV charger.
@@ -7818,147 +7544,6 @@ pub struct EvSection {
     pub enabled: bool,
     /// Declared chargers.
     pub chargers: Vec<EvCharger>,
-}
-
-/// One OpenSprinkler irrigation controller.
-///
-/// Opening a valve releases water into a yard, so `valve@1`, `valve.request@1` and
-/// `irrigation.control@1` are all critical-class and this section is refused under
-/// [`SafetyProfile::SideBySideReadonly`].
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct IrrigationController {
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Path prefix this controller owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// Controller host: a private IPv4 literal or a hostname the shell resolves and re-checks.
-    pub host: String,
-    /// Controller HTTP port; `0` means the default HTTP port.
-    pub port: u16,
-    /// Optional opaque `secret://` handle holding the device password or its MD5 digest.
-    pub secret_handle: Option<String>,
-    /// Upper bound on one manual zone run, in seconds.
-    pub max_run_secs: u32,
-    /// Run applied when a request opens a zone without naming a duration, in seconds.
-    pub default_run_secs: u32,
-    /// Upper bound on a rain delay, in hours.
-    pub max_rain_delay_hours: u32,
-    /// Interval between polls in seconds.
-    pub poll_interval_secs: u64,
-    /// Per-exchange timeout in seconds.
-    pub request_timeout_secs: u64,
-    /// Strictly local CIDRs the controller may be reached on.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for IrrigationController {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            owned_prefix: String::new(),
-            host: String::new(),
-            port: 0,
-            secret_handle: None,
-            max_run_secs: wrath_adapter_irrigation::DEFAULT_MAX_RUN_SECS,
-            default_run_secs: wrath_adapter_irrigation::DEFAULT_RUN_SECS,
-            max_rain_delay_hours: wrath_adapter_irrigation::DEFAULT_MAX_RAIN_DELAY_HOURS,
-            poll_interval_secs: wrath_adapter_irrigation::DEFAULT_POLL_INTERVAL.as_secs(),
-            request_timeout_secs: wrath_adapter_irrigation::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-            allowed_cidrs: wrath_adapter_irrigation::DEFAULT_DEVICE_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
-        }
-    }
-}
-
-impl fmt::Debug for IrrigationController {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IrrigationController")
-            .field("name", &self.name)
-            .field("owned_prefix", &self.owned_prefix)
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field(
-                "secret_handle",
-                &self.secret_handle.as_ref().map(|_| REDACTED),
-            )
-            .field("max_run_secs", &self.max_run_secs)
-            .field("default_run_secs", &self.default_run_secs)
-            .field("max_rain_delay_hours", &self.max_rain_delay_hours)
-            .field("poll_interval_secs", &self.poll_interval_secs)
-            .field("request_timeout_secs", &self.request_timeout_secs)
-            .field("allowed_cidrs", &self.allowed_cidrs)
-            .finish()
-    }
-}
-
-/// OpenSprinkler irrigation Adapter settings: one Adapter per declared controller.
-///
-/// Every actuatable schema is critical-class, so this section is refused under
-/// [`SafetyProfile::SideBySideReadonly`].
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct IrrigationSection {
-    /// Whether the Adapters are started.
-    pub enabled: bool,
-    /// Declared controllers.
-    pub controllers: Vec<IrrigationController>,
-}
-
-/// One robot vacuum running Valetudo.
-///
-/// Valetudo's local API is unauthenticated by design, so this section carries no secret at all.
-/// Commands are carried over REST: the daemon wires no MQTT bridge behind the Adapter's MQTT
-/// seam, so a publishing command transport cannot be configured here.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct VacuumRobot {
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Path prefix this robot owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// Robot origin (`http://` or `https://`, no userinfo, no query, no path).
-    pub device_base_url: String,
-    /// Interval between state polls in seconds.
-    pub poll_interval_secs: u64,
-    /// Per-request timeout in seconds.
-    pub request_timeout_secs: u64,
-    /// TCP connect timeout in seconds.
-    pub connect_timeout_secs: u64,
-    /// Strictly local CIDRs the robot may be reached on.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for VacuumRobot {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            owned_prefix: String::new(),
-            device_base_url: String::new(),
-            poll_interval_secs: wrath_adapter_vacuum::DEFAULT_POLL_INTERVAL.as_secs(),
-            request_timeout_secs: wrath_adapter_vacuum::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-            connect_timeout_secs: wrath_adapter_vacuum::DEFAULT_CONNECT_TIMEOUT.as_secs(),
-            allowed_cidrs: wrath_adapter_vacuum::DEFAULT_DEVICE_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
-        }
-    }
-}
-
-/// Valetudo robot vacuum Adapter settings: one Adapter per declared robot.
-///
-/// `vacuum@1` accepts Requests, so this section is refused under
-/// [`SafetyProfile::SideBySideReadonly`].
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct VacuumSection {
-    /// Whether the Adapters are started.
-    pub enabled: bool,
-    /// Declared robots.
-    pub robots: Vec<VacuumRobot>,
 }
 
 /// Security and alarm panel Adapter settings.
@@ -9180,89 +8765,6 @@ pub struct BambuSection {
     pub printers: Vec<BambuPrinter>,
 }
 
-/// One local HVAC controller (Midea LAN or Venstar ColorTouch).
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct HvacController {
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Path prefix this controller owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// Protocol family: `"midea"` or `"venstar"`.
-    pub kind: String,
-    /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
-    pub host: String,
-    /// Device port; `0` means the protocol's default port.
-    pub port: u16,
-    /// Midea protocol revision: `"2"` or `"3"`.
-    pub midea_version: String,
-    /// Preferred Venstar unit: `"fahrenheit"` or `"celsius"`.
-    pub venstar_unit: String,
-    /// Opaque `secret://` handle holding a Midea v2 token/key pair. Required for v2.
-    pub secret_handle: Option<String>,
-    /// Interval between polls in seconds.
-    pub poll_interval_secs: u64,
-    /// Per-exchange timeout in seconds.
-    pub request_timeout_secs: u64,
-    /// Strictly local CIDRs the controller may be reached on.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for HvacController {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            owned_prefix: String::new(),
-            kind: "midea".to_string(),
-            host: String::new(),
-            port: 0,
-            midea_version: "3".to_string(),
-            venstar_unit: "fahrenheit".to_string(),
-            secret_handle: None,
-            poll_interval_secs: wrath_adapter_hvac::DEFAULT_POLL_INTERVAL.as_secs(),
-            request_timeout_secs: wrath_adapter_hvac::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-            allowed_cidrs: wrath_adapter_hvac::DEFAULT_HVAC_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
-        }
-    }
-}
-
-impl fmt::Debug for HvacController {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HvacController")
-            .field("name", &self.name)
-            .field("owned_prefix", &self.owned_prefix)
-            .field("kind", &self.kind)
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("midea_version", &self.midea_version)
-            .field("venstar_unit", &self.venstar_unit)
-            .field(
-                "secret_handle",
-                &self.secret_handle.as_ref().map(|_| REDACTED),
-            )
-            .field("poll_interval_secs", &self.poll_interval_secs)
-            .field("request_timeout_secs", &self.request_timeout_secs)
-            .field("allowed_cidrs", &self.allowed_cidrs)
-            .finish()
-    }
-}
-
-/// Local HVAC and thermal-comfort Adapter settings: one Adapter per declared controller.
-///
-/// `thermostat@1` accepts Requests, so this section is refused under
-/// [`SafetyProfile::SideBySideReadonly`].
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct HvacSection {
-    /// Whether the Adapters are started.
-    pub enabled: bool,
-    /// Declared controllers.
-    pub controllers: Vec<HvacController>,
-}
-
 fn validate_nest_section(
     section: &NestSection,
     adapter_names: &mut HashSet<String>,
@@ -9339,10 +8841,7 @@ fn validate_bambu_section(
                 "{field}.owned_prefix duplicates another Bambu printer prefix"
             )));
         }
-        // The printer crate takes a host-owned transport and does not ship a host validator of
-        // its own; the HVAC policy is the same private-literal-or-name rule every LAN Adapter
-        // here uses.
-        wrath_adapter_hvac::net_policy::validate_host(printer.host.trim()).map_err(|err| {
+        wrath_adapter_ev::net_policy::validate_host(printer.host.trim()).map_err(|err| {
             ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
         })?;
         if printer.port == 0 {
@@ -9404,178 +8903,6 @@ fn validate_bambu_section(
     if section.printers.len() > MAX_DECLARED_DEVICES {
         return Err(ConfigError::Validation(format!(
             "bambu.printers must declare at most {MAX_DECLARED_DEVICES} printers"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_hvac_section(
-    section: &HvacSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    let mut prefixes: HashSet<String> = HashSet::new();
-    for (index, controller) in section.controllers.iter().enumerate() {
-        let field = format!("hvac.controllers[{index}]");
-        require_flat_secret_handle(
-            controller.secret_handle.as_deref(),
-            &format!("{field}.secret_handle"),
-        )?;
-        if !section.enabled {
-            continue;
-        }
-        require_adapter_name(&controller.name, &format!("{field}.name"), adapter_names)?;
-        require_owned_prefix_outside_reserved(
-            &controller.owned_prefix,
-            &format!("{field}.owned_prefix"),
-        )?;
-        require_wrath_path(&controller.owned_prefix, &format!("{field}.owned_prefix"))?;
-        if !prefixes.insert(controller.owned_prefix.trim().to_string()) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.owned_prefix duplicates another HVAC controller prefix"
-            )));
-        }
-        let kind = controller.kind.trim().to_ascii_lowercase();
-        if !matches!(kind.as_str(), "midea" | "venstar") {
-            return Err(ConfigError::Validation(format!(
-                "{field}.kind must be midea or venstar"
-            )));
-        }
-        wrath_adapter_hvac::net_policy::validate_host(controller.host.trim()).map_err(|err| {
-            ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
-        })?;
-        if controller.port != 0 {
-            wrath_adapter_hvac::net_policy::validate_port(controller.port).map_err(|err| {
-                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
-            })?;
-        }
-        if !matches!(controller.midea_version.trim(), "" | "2" | "3") {
-            return Err(ConfigError::Validation(format!(
-                "{field}.midea_version must be 2 or 3"
-            )));
-        }
-        if !matches!(
-            controller.venstar_unit.trim().to_ascii_lowercase().as_str(),
-            "" | "fahrenheit" | "celsius"
-        ) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.venstar_unit must be fahrenheit or celsius"
-            )));
-        }
-        // A Midea v2 unit encrypts its payload with a per-device token/key pair, so the
-        // Adapter cannot be built without one.
-        if kind == "midea"
-            && controller.midea_version.trim() == "2"
-            && secret_handle_of(controller.secret_handle.as_deref()).is_none()
-        {
-            return Err(ConfigError::Validation(format!(
-                "{field}.secret_handle is required for a Midea v2 controller"
-            )));
-        }
-        if controller.poll_interval_secs == 0 || controller.request_timeout_secs == 0 {
-            return Err(ConfigError::Validation(format!(
-                "{field} poll_interval_secs and request_timeout_secs must both be greater than zero"
-            )));
-        }
-        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &controller.allowed_cidrs)?;
-    }
-    if section.enabled && section.controllers.is_empty() {
-        return Err(ConfigError::Validation(
-            "hvac.controllers must not be empty when the HVAC Adapter is enabled".to_string(),
-        ));
-    }
-    if section.controllers.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "hvac.controllers must declare at most {MAX_DECLARED_DEVICES} controllers"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_tuya_section(
-    section: &TuyaSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    let mut prefixes: HashSet<String> = HashSet::new();
-    for (index, device) in section.devices.iter().enumerate() {
-        let field = format!("tuya.devices[{index}]");
-        require_flat_secret_handle(
-            device.secret_handle.as_deref(),
-            &format!("{field}.secret_handle"),
-        )?;
-        if !section.enabled {
-            continue;
-        }
-        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
-        require_owned_prefix_outside_reserved(
-            &device.owned_prefix,
-            &format!("{field}.owned_prefix"),
-        )?;
-        require_wrath_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
-        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.owned_prefix duplicates another Tuya device prefix"
-            )));
-        }
-        wrath_adapter_tuya::net_policy::validate_host(device.host.trim()).map_err(|err| {
-            ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
-        })?;
-        // Port `0` means the protocol's default port, which the shell applies.
-        if device.port != 0 {
-            wrath_adapter_tuya::net_policy::validate_port(device.port).map_err(|err| {
-                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
-            })?;
-        }
-        if wrath_adapter_tuya::TuyaVersion::parse(device.version.trim()).is_none() {
-            return Err(ConfigError::Validation(format!(
-                "{field}.version must be one of 3.3, 3.4, 3.5"
-            )));
-        }
-        for (label, value) in [
-            ("device_id", device.device_id.as_deref()),
-            ("uid", device.uid.as_deref()),
-        ] {
-            if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
-                // The codec's own rule: a short run of ASCII alphanumerics, `-` and `_`.
-                let safe = value.len() <= wrath_adapter_tuya::MAX_IDENTIFIER_BYTES
-                    && value
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-                if !safe {
-                    return Err(ConfigError::Validation(format!(
-                        "{field}.{label} must be at most {} bytes of [A-Za-z0-9_-]",
-                        wrath_adapter_tuya::MAX_IDENTIFIER_BYTES
-                    )));
-                }
-            }
-        }
-        // The Adapter cannot be built without a local key, so a missing handle is refused here
-        // rather than aborting the boot.
-        if secret_handle_of(device.secret_handle.as_deref()).is_none() {
-            return Err(ConfigError::Validation(format!(
-                "{field}.secret_handle must be set when the Tuya Adapter is enabled"
-            )));
-        }
-        wrath_adapter_tuya::DpMap::from_json(device.dp_map.trim()).map_err(|err| {
-            ConfigError::Validation(format!("{field}.dp_map is not a usable mapping: {err}"))
-        })?;
-        if device.poll_interval_secs == 0
-            || device.heartbeat_interval_secs == 0
-            || device.request_timeout_secs == 0
-        {
-            return Err(ConfigError::Validation(format!(
-                "{field} poll_interval_secs, heartbeat_interval_secs and request_timeout_secs must all be greater than zero"
-            )));
-        }
-        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &device.allowed_cidrs)?;
-    }
-    if section.enabled && section.devices.is_empty() {
-        return Err(ConfigError::Validation(
-            "tuya.devices must not be empty when the Tuya Adapter is enabled".to_string(),
-        ));
-    }
-    if section.devices.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "tuya.devices must declare at most {MAX_DECLARED_DEVICES} devices"
         )));
     }
     Ok(())
@@ -9666,112 +8993,6 @@ fn validate_frigate_section(
     if section.sources.len() > MAX_DECLARED_DEVICES {
         return Err(ConfigError::Validation(format!(
             "frigate.sources must declare at most {MAX_DECLARED_DEVICES} sources"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_solar_section(
-    section: &SolarSection,
-    mqtt: Option<&MqttSection>,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    let mut prefixes: HashSet<String> = HashSet::new();
-    for (index, device) in section.devices.iter().enumerate() {
-        let field = format!("solar.devices[{index}]");
-        require_flat_secret_handle(
-            device.secret_handle.as_deref(),
-            &format!("{field}.secret_handle"),
-        )?;
-        if !section.enabled {
-            continue;
-        }
-        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
-        require_owned_prefix_outside_reserved(
-            &device.owned_prefix,
-            &format!("{field}.owned_prefix"),
-        )?;
-        require_wrath_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
-        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.owned_prefix duplicates another solar device prefix"
-            )));
-        }
-        require_one_of(
-            &device.dialect,
-            &["envoy", "sunspec", "dsmr"],
-            &format!("{field}.dialect"),
-        )?;
-        require_one_of(&device.transport, &["tcp", "mqtt"], &format!("{field}.transport"))?;
-        let host = if device.transport.trim() == "mqtt" {
-            if device.dialect.trim() != "dsmr" || !device.host.is_empty() || device.port != 0
-                || device.secret_handle.is_some() || device.pinned_ca_pem.is_some()
-            {
-                return Err(ConfigError::Validation(format!(
-                    "{field}.transport = mqtt requires dsmr and uses the host, port and credentials from [mqtt]"
-                )));
-            }
-            let topic = device.topic.as_deref().unwrap_or_default();
-            if topic.len() > u16::MAX as usize || topic.starts_with("$share/") || topic.starts_with("$queue/")
-                || topic.chars().any(char::is_control)
-                || wrath_adapter_mqtt::discovery::validate_concrete_mqtt_topic("topic", topic).is_err()
-            {
-                return Err(ConfigError::Validation(format!("{field}.topic must be one exact MQTT topic")));
-            }
-            let broker = mqtt.filter(|broker| broker.enabled).ok_or_else(|| {
-                ConfigError::Validation(format!("{field}.transport = mqtt requires an enabled [mqtt] broker"))
-            })?;
-            broker.host.as_str()
-        } else {
-            if device.topic.is_some() {
-                return Err(ConfigError::Validation(format!("{field}.topic requires transport = mqtt")));
-            }
-            device.host.trim()
-        };
-        wrath_adapter_solar::net_policy::validate_host(host).map_err(|err| {
-            ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
-        })?;
-        // Port `0` means the dialect's default port, which the shell applies.
-        if device.port != 0 {
-            wrath_adapter_solar::net_policy::validate_port(device.port).map_err(|err| {
-                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
-            })?;
-        }
-        wrath_adapter_solar::net_policy::validate_scheme(device.scheme.trim()).map_err(|err| {
-            ConfigError::Validation(format!("{field}.scheme must be http or https: {err}"))
-        })?;
-        require_one_of(
-            &device.meter_role,
-            &["grid", "production", "consumption"],
-            &format!("{field}.meter_role"),
-        )?;
-        if device.unit_id == 0 || device.unit_id > 247 {
-            return Err(ConfigError::Validation(format!(
-                "{field}.unit_id must be in 1..=247"
-            )));
-        }
-        if let Some(pem) = device
-            .pinned_ca_pem
-            .as_deref()
-            .filter(|pem| !pem.trim().is_empty())
-        {
-            require_non_empty(pem, &format!("{field}.pinned_ca_pem"))?;
-        }
-        if device.poll_interval_secs == 0 || device.request_timeout_secs == 0 {
-            return Err(ConfigError::Validation(format!(
-                "{field} poll_interval_secs and request_timeout_secs must both be greater than zero"
-            )));
-        }
-        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &device.allowed_cidrs)?;
-    }
-    if section.enabled && section.devices.is_empty() {
-        return Err(ConfigError::Validation(
-            "solar.devices must not be empty when the solar Adapter is enabled".to_string(),
-        ));
-    }
-    if section.devices.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "solar.devices must declare at most {MAX_DECLARED_DEVICES} devices"
         )));
     }
     Ok(())
@@ -9885,144 +9106,6 @@ fn validate_ev_section(
     if section.chargers.len() > MAX_DECLARED_DEVICES {
         return Err(ConfigError::Validation(format!(
             "ev.chargers must declare at most {MAX_DECLARED_DEVICES} chargers"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_irrigation_section(
-    section: &IrrigationSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    let mut prefixes: HashSet<String> = HashSet::new();
-    for (index, controller) in section.controllers.iter().enumerate() {
-        let field = format!("irrigation.controllers[{index}]");
-        require_flat_secret_handle(
-            controller.secret_handle.as_deref(),
-            &format!("{field}.secret_handle"),
-        )?;
-        if !section.enabled {
-            continue;
-        }
-        require_adapter_name(&controller.name, &format!("{field}.name"), adapter_names)?;
-        require_owned_prefix_outside_reserved(
-            &controller.owned_prefix,
-            &format!("{field}.owned_prefix"),
-        )?;
-        require_wrath_path(&controller.owned_prefix, &format!("{field}.owned_prefix"))?;
-        if !prefixes.insert(controller.owned_prefix.trim().to_string()) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.owned_prefix duplicates another irrigation controller prefix"
-            )));
-        }
-        wrath_adapter_irrigation::net_policy::validate_host(controller.host.trim()).map_err(
-            |err| {
-                ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
-            },
-        )?;
-        // Port `0` means the default HTTP port, which the shell applies.
-        if controller.port != 0 {
-            wrath_adapter_irrigation::net_policy::validate_port(controller.port).map_err(
-                |err| ConfigError::Validation(format!("{field}.port is not usable: {err}")),
-            )?;
-        }
-        // The pure core clamps both bounds, but a configuration that asks for more than the hard
-        // ceiling is refused here rather than silently shortened.
-        if controller.max_run_secs == 0
-            || controller.max_run_secs > wrath_adapter_irrigation::HARD_MAX_RUN_SECS
-        {
-            return Err(ConfigError::Validation(format!(
-                "{field}.max_run_secs must be in 1..={}",
-                wrath_adapter_irrigation::HARD_MAX_RUN_SECS
-            )));
-        }
-        if controller.default_run_secs == 0 || controller.default_run_secs > controller.max_run_secs
-        {
-            return Err(ConfigError::Validation(format!(
-                "{field}.default_run_secs must be in 1..={field}.max_run_secs"
-            )));
-        }
-        if controller.max_rain_delay_hours > wrath_adapter_irrigation::HARD_MAX_RAIN_DELAY_HOURS {
-            return Err(ConfigError::Validation(format!(
-                "{field}.max_rain_delay_hours must be at most {}",
-                wrath_adapter_irrigation::HARD_MAX_RAIN_DELAY_HOURS
-            )));
-        }
-        if controller.poll_interval_secs == 0 || controller.request_timeout_secs == 0 {
-            return Err(ConfigError::Validation(format!(
-                "{field} poll_interval_secs and request_timeout_secs must both be greater than zero"
-            )));
-        }
-        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &controller.allowed_cidrs)?;
-    }
-    if section.enabled && section.controllers.is_empty() {
-        return Err(ConfigError::Validation(
-            "irrigation.controllers must not be empty when the irrigation Adapter is enabled"
-                .to_string(),
-        ));
-    }
-    if section.controllers.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "irrigation.controllers must declare at most {MAX_DECLARED_DEVICES} controllers"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_vacuum_section(
-    section: &VacuumSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    let mut prefixes: HashSet<String> = HashSet::new();
-    for (index, robot) in section.robots.iter().enumerate() {
-        let field = format!("vacuum.robots[{index}]");
-        require_url_hygiene(
-            Some(robot.device_base_url.as_str()),
-            &format!("{field}.device_base_url"),
-        )?;
-        if !section.enabled {
-            continue;
-        }
-        require_adapter_name(&robot.name, &format!("{field}.name"), adapter_names)?;
-        require_owned_prefix_outside_reserved(&robot.owned_prefix, &format!("{field}.owned_prefix"))?;
-        require_wrath_path(&robot.owned_prefix, &format!("{field}.owned_prefix"))?;
-        if !prefixes.insert(robot.owned_prefix.trim().to_string()) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.owned_prefix duplicates another vacuum robot prefix"
-            )));
-        }
-        require_endpoint_url(
-            &robot.device_base_url,
-            &format!("{field}.device_base_url"),
-        )?;
-        // The Adapter resolves every relative request against this origin, so it must be an
-        // origin: a path, query or fragment would silently change every request target.
-        let url = url::Url::parse(robot.device_base_url.trim()).map_err(|err| {
-            ConfigError::Validation(format!("{field}.device_base_url is not a valid URL: {err}"))
-        })?;
-        if !url.path().is_empty() && url.path() != "/" {
-            return Err(ConfigError::Validation(format!(
-                "{field}.device_base_url must be an origin, without a path"
-            )));
-        }
-        if robot.poll_interval_secs == 0
-            || robot.request_timeout_secs == 0
-            || robot.connect_timeout_secs == 0
-        {
-            return Err(ConfigError::Validation(format!(
-                "{field} poll_interval_secs, request_timeout_secs and connect_timeout_secs must all be greater than zero"
-            )));
-        }
-        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &robot.allowed_cidrs)?;
-    }
-    if section.enabled && section.robots.is_empty() {
-        return Err(ConfigError::Validation(
-            "vacuum.robots must not be empty when the vacuum Adapter is enabled".to_string(),
-        ));
-    }
-    if section.robots.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "vacuum.robots must declare at most {MAX_DECLARED_DEVICES} robots"
         )));
     }
     Ok(())
@@ -10961,20 +10044,8 @@ owned_prefix = "/adapters/ha-bridge"
             "[tv]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[tv.televisions]]\nid = \"unit-tv\"\ndialect = \"roku\"\nhost = \"192.168.0.82\"\n",
         ),
         (
-            "tuya",
-            "[vault]\nenabled = true\npath = \"/var/lib/wrath-unit/vault.bin\"\npassphrase = \"${WRATH_ROOT_TOKEN}\"\n\n[tuya]\nenabled = true\n\n[[tuya.devices]]\nname = \"unit-tuya\"\nowned_prefix = \"/tuya/unit\"\nhost = \"192.168.0.85\"\nversion = \"3.3\"\nsecret_handle = \"secret://tuya-unit\"\ndp_map = \"{\\\"bindings\\\":[{\\\"dp\\\":1,\\\"surface\\\":\\\"switch\\\"}]}\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
-        ),
-        (
             "ev",
             "[ev]\nenabled = true\n\n[[ev.chargers]]\nname = \"unit-ev\"\nowned_prefix = \"/ev/unit\"\ntransport = \"openevse\"\nhost = \"192.168.0.86\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
-        ),
-        (
-            "irrigation",
-            "[irrigation]\nenabled = true\n\n[[irrigation.controllers]]\nname = \"unit-irrigation\"\nowned_prefix = \"/irrigation/unit\"\nhost = \"192.168.0.87\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
-        ),
-        (
-            "vacuum",
-            "[vacuum]\nenabled = true\n\n[[vacuum.robots]]\nname = \"unit-vacuum\"\nowned_prefix = \"/vacuum/unit\"\ndevice_base_url = \"http://192.168.0.88\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
         ),
         (
             "alarm",
@@ -11373,7 +10444,7 @@ address = "AA:BB:CC:DD:EE:01"
         assert!(config.unifi.as_ref().is_some_and(|s| s.enabled));
         assert!(config.ble.as_ref().is_some_and(|s| s.enabled));
         assert!(config.frigate.as_ref().is_some_and(|s| s.enabled));
-        assert!(config.solar.as_ref().is_some_and(|s| s.enabled));
+        assert!(config.integrations["solar"].enabled);
         assert!(config.integrations["ups"].enabled);
         assert!(config.powercalc.as_ref().is_some_and(|s| s.enabled));
         assert!(config.health.as_ref().is_some_and(|s| s.enabled));
@@ -12572,16 +11643,9 @@ owned_prefix = "/homekit/three"
                 .unwrap_or_else(|err| panic!("[{section}] must validate: {err}"));
             match *section {
                 "tuya" => {
-                    let tuya = config.tuya.expect("tuya section");
-                    assert!(tuya.enabled);
-                    assert_eq!(tuya.devices.len(), 1);
-                    assert_eq!(tuya.devices[0].version, "3.4");
-                    assert_eq!(
-                        tuya.devices[0].secret_handle.as_deref(),
-                        Some("secret://tuya-unit")
-                    );
-                    // A redacted `Debug` must never render the handle.
-                    assert!(!format!("{tuya:?}").contains("secret://tuya-unit"));
+                    let settings = &config.integrations["tuya"];
+                    assert!(settings.enabled);
+                    assert_eq!(settings.fields["devices"][0]["version"], "3.4");
                 }
                 "frigate" => {
                     let frigate = config.frigate.expect("frigate section");
@@ -12592,11 +11656,9 @@ owned_prefix = "/homekit/three"
                     assert!(!format!("{frigate:?}").contains("secret://frigate-unit"));
                 }
                 "solar" => {
-                    let solar = config.solar.expect("solar section");
-                    assert!(solar.enabled);
-                    assert_eq!(solar.devices.len(), 1);
-                    assert_eq!(solar.devices[0].dialect, "envoy");
-                    assert!(!format!("{solar:?}").contains("secret://solar-unit"));
+                    let settings = &config.integrations["solar"];
+                    assert!(settings.enabled);
+                    assert_eq!(settings.fields["devices"][0]["dialect"], "envoy");
                 }
                 "ev" => {
                     let ev = config.ev.expect("ev section");
@@ -12606,16 +11668,14 @@ owned_prefix = "/homekit/three"
                     assert!(!format!("{ev:?}").contains("secret://ev-unit"));
                 }
                 "irrigation" => {
-                    let irrigation = config.irrigation.expect("irrigation section");
-                    assert!(irrigation.enabled);
-                    assert_eq!(irrigation.controllers.len(), 1);
-                    assert!(!format!("{irrigation:?}").contains("secret://irrigation-unit"));
+                    let settings = &config.integrations["irrigation"];
+                    assert!(settings.enabled);
+                    assert_eq!(settings.fields["devices"][0]["host"], "192.168.0.87");
                 }
                 "vacuum" => {
-                    let vacuum = config.vacuum.expect("vacuum section");
-                    assert!(vacuum.enabled);
-                    assert_eq!(vacuum.robots.len(), 1);
-                    assert_eq!(vacuum.robots[0].device_base_url, "http://192.168.0.88");
+                    let settings = &config.integrations["vacuum"];
+                    assert!(settings.enabled);
+                    assert_eq!(settings.fields["devices"][0]["host"], "192.168.0.88");
                 }
                 "ups" => {
                     let ups = &config.integrations["ups"];
@@ -12641,7 +11701,11 @@ owned_prefix = "/homekit/three"
             let err = DaemonConfig::from_toml_str_with_env(&raw, secret_env_lookup)
                 .expect_err("a secret handle with no Vault must be refused");
             assert!(
-                err.to_string().contains("requires [vault]"),
+                if matches!(*section, "tuya" | "irrigation" | "solar") {
+                    err.to_string().contains("the vault is turned off")
+                } else {
+                    err.to_string().contains("requires [vault]")
+                },
                 "[{section}] must name the Vault requirement: {err}"
             );
         }
@@ -12750,10 +11814,9 @@ owned_prefix = "/homekit/three"
                     assert!(!format!("{bambu:?}").contains("secret://bambu-unit"));
                 }
                 "hvac" => {
-                    let hvac = config.hvac.expect("hvac section");
-                    assert!(hvac.enabled);
-                    assert_eq!(hvac.controllers.len(), 1);
-                    assert_eq!(hvac.controllers[0].kind, "midea");
+                    let settings = &config.integrations["hvac"];
+                    assert!(settings.enabled);
+                    assert_eq!(settings.fields["devices"][0]["kind"], "midea");
                 }
                 other => panic!("unexpected section {other}"),
             }
