@@ -393,11 +393,15 @@ fn sanitize_suggested_endpoint(raw: &str) -> Option<String> {
 /// Extracts the host from a `host[:port]` hint (IPv6 literals keep their brackets).
 fn bare_host_part(raw: &str) -> Option<&str> {
     let value = raw.trim();
-    if let Some(rest) = value.strip_prefix('[') {
-        let (host, _) = rest.split_once(']')?;
-        return Some(host);
+    if LocalHost::parse(value).is_some() {
+        return Some(value);
     }
-    Some(value.split(':').next().unwrap_or(value))
+    let (host, port) = value.rsplit_once(':')?;
+    port.parse::<std::num::NonZeroU16>().ok()?;
+    if host.contains(':') && !host.starts_with('[') {
+        return None;
+    }
+    Some(host)
 }
 
 /// One classified flow: kind, matched/default adapter id, display name and suggested endpoint.
@@ -2249,8 +2253,6 @@ impl FlowRegistry {
                 inputs,
                 "token",
                 &handle,
-                HA_BRIDGE_ADAPTER_ID,
-                HA_SECRET_PREFIX,
             );
         }
 
@@ -2302,7 +2304,7 @@ impl FlowRegistry {
     /// Records a credential a caller pre-sealed out-of-band instead of accepting the value.
     ///
     /// The handle is scope-bound: it must point into the downstream adapter's own vault scope
-    /// and carry the expected instance prefix, so a caller cannot point this flow at another
+    /// and name the exact instance and credential, so a caller cannot point this flow at another
     /// adapter's secret or probe for foreign handles. Anything else answers the one uniform
     /// [`INVALID_SECRET_HANDLE`] retry, which keeps the step (and the flow) alive.
     fn accept_sealed_handle(
@@ -2311,8 +2313,6 @@ impl FlowRegistry {
         inputs: &BTreeMap<String, Value>,
         value_field: &str,
         handle: &str,
-        expected_adapter: &str,
-        expected_instance_prefix: &str,
     ) -> StepAdvance {
         if inputs
             .get(value_field)
@@ -2326,14 +2326,8 @@ impl FlowRegistry {
         if let Err(message) = self.require_vault() {
             return StepAdvance::Fail(message);
         }
-        // Touch the instance so every sealed credential of a flow shares one slug.
-        self.resolve_instance(flow);
-        match verify_vault_handle(
-            &self.vault,
-            handle,
-            expected_adapter,
-            expected_instance_prefix,
-        ) {
+        let instance = self.resolve_instance(flow);
+        match verify_vault_handle(&self.vault, handle, flow.kind, &instance) {
             Ok(handle) => {
                 flow.vault_handles.push(handle);
                 flow.status = SetupFlowStatus::Completed;
@@ -2770,8 +2764,6 @@ impl FlowRegistry {
                 inputs,
                 "setup_code",
                 &handle,
-                HOMEKIT_CONTROLLER_ADAPTER_ID,
-                HOMEKIT_SECRET_PREFIX,
             );
         }
 
@@ -2917,8 +2909,6 @@ impl FlowRegistry {
                 inputs,
                 "encryption_key",
                 &handle,
-                ESPHOME_ADAPTER_ID,
-                ESPHOME_SECRET_PREFIX,
             );
         }
 
@@ -3121,8 +3111,6 @@ impl FlowRegistry {
                 inputs,
                 "password",
                 &handle,
-                MQTT_ADAPTER_ID,
-                MQTT_SECRET_PREFIX,
             );
         }
 
@@ -3336,41 +3324,61 @@ pub fn parse_vault_handle(handle: &str) -> Result<(PrincipalId, String), String>
     Ok((principal, name.to_string()))
 }
 
-/// Verifies that a caller-supplied handle already resolves to a sealed secret **inside the
-/// scope this flow is allowed to reference**.
-///
-/// A valid handle must name `expected_adapter` as its principal, carry a secret name inside
-/// `expected_instance_prefix` and resolve to a sealed secret. Every failure — malformed handle,
-/// foreign scope, wrong prefix, missing secret, vault read error — answers the single uniform
-/// [`INVALID_SECRET_HANDLE`] message, so a caller cannot use this adapter to probe another
-/// adapter's vault scope.
+/// A vault key checked against the same instance and credential used for inline sealing.
+struct InstanceSecretHandle {
+    adapter: PrincipalId,
+    name: String,
+}
+
+impl InstanceSecretHandle {
+    fn parse(handle: &str, kind: SetupFlowKind, instance: &str) -> Option<Self> {
+        let (expected_adapter, prefix, suffix) = match kind {
+            SetupFlowKind::HomeAssistantMirror => {
+                (HA_BRIDGE_ADAPTER_ID, HA_SECRET_PREFIX, HA_TOKEN_SECRET_NAME)
+            }
+            SetupFlowKind::HomeKitController => (
+                HOMEKIT_CONTROLLER_ADAPTER_ID,
+                HOMEKIT_SECRET_PREFIX,
+                HOMEKIT_SETUP_CODE_SECRET_NAME,
+            ),
+            SetupFlowKind::EsphomeNode => (
+                ESPHOME_ADAPTER_ID,
+                ESPHOME_SECRET_PREFIX,
+                ESPHOME_ENCRYPTION_KEY_SECRET_NAME,
+            ),
+            SetupFlowKind::MqttBroker => (
+                MQTT_ADAPTER_ID,
+                MQTT_SECRET_PREFIX,
+                MQTT_PASSWORD_SECRET_NAME,
+            ),
+            _ => return None,
+        };
+        let (adapter, name) = parse_vault_handle(handle).ok()?;
+        if adapter.as_str() != expected_adapter
+            || name != instance_secret_name(prefix, instance, suffix)
+        {
+            return None;
+        }
+        Some(Self { adapter, name })
+    }
+}
+
+/// Verify the complete expected key before any vault read. A mismatched key, missing
+/// secret and read failure all produce the same retryable error.
 pub fn verify_vault_handle(
     vault: &Option<Arc<VaultStore>>,
     handle: &str,
-    expected_adapter: &str,
-    expected_instance_prefix: &str,
+    kind: SetupFlowKind,
+    instance: &str,
 ) -> Result<String, String> {
-    let Some(vault) = vault.as_ref() else {
-        return Err(VAULT_UNAVAILABLE.to_string());
-    };
-    let Ok((principal, name)) = parse_vault_handle(handle) else {
-        return Err(INVALID_SECRET_HANDLE.to_string());
-    };
-    let Ok(expected) = PrincipalId::new(expected_adapter) else {
-        return Err(INVALID_SECRET_HANDLE.to_string());
-    };
-    if principal != expected {
-        return Err(INVALID_SECRET_HANDLE.to_string());
-    }
-    // `<prefix>.<instance>.<suffix>`: matching the dot too keeps `hue` from accepting `hue2.x`.
-    let expected_name_prefix = format!("{}.", expected_instance_prefix.trim_end_matches('.'));
-    if !name.starts_with(&expected_name_prefix) {
-        return Err(INVALID_SECRET_HANDLE.to_string());
-    }
-    match vault.get(&principal, &name) {
-        Ok(Some(_)) => Ok(vault_handle(principal.as_str(), &name)),
-        Ok(None) => Err(INVALID_SECRET_HANDLE.to_string()),
-        Err(_) => Err(INVALID_SECRET_HANDLE.to_string()),
+    let vault = vault
+        .as_ref()
+        .ok_or_else(|| VAULT_UNAVAILABLE.to_string())?;
+    let key = InstanceSecretHandle::parse(handle, kind, instance)
+        .ok_or_else(|| INVALID_SECRET_HANDLE.to_string())?;
+    match vault.get(&key.adapter, &key.name) {
+        Ok(Some(_)) => Ok(vault_handle(key.adapter.as_str(), &key.name)),
+        _ => Err(INVALID_SECRET_HANDLE.to_string()),
     }
 }
 
@@ -3720,17 +3728,14 @@ pub fn validate_local_host(
             "{field_name}: must not contain whitespace or control characters"
         ));
     }
-    if value.contains(['/', '?', '#', '@', ':']) {
-        return Err(format!(
-            "{field_name}: must be a bare host without scheme, port or path"
-        ));
-    }
+    let host = LocalHost::parse(value)
+        .ok_or_else(|| format!("{field_name}: must be a bare host without scheme, port or path"))?;
     if is_metadata_host(value) {
         return Err(format!(
             "{field_name}: cloud metadata endpoints are never a valid target"
         ));
     }
-    if !host_is_local(value, allowed_cidrs) {
+    if !host.is_local(allowed_cidrs) {
         return Err(format!(
             "{field_name}: '{value}' is not a local address, localhost or a .local name"
         ));
@@ -3738,27 +3743,45 @@ pub fn validate_local_host(
     Ok(())
 }
 
+enum LocalHost<'a> {
+    Ip(IpAddr),
+    Dns(&'a str),
+}
+
+impl<'a> LocalHost<'a> {
+    fn parse(host: &'a str) -> Option<Self> {
+        if let Some(bare) = host.strip_prefix('[') {
+            let v6 = bare.strip_suffix(']')?.parse().ok()?;
+            return Some(Self::Ip(IpAddr::V6(v6)));
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Some(Self::Ip(ip));
+        }
+        let valid_label = |label: &str| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        host.split('.').all(valid_label).then_some(Self::Dns(host))
+    }
+
+    fn is_local(&self, allowed_cidrs: &[String]) -> bool {
+        match self {
+            Self::Ip(ip) => ip_in_cidrs(*ip, allowed_cidrs),
+            Self::Dns(name) => match name.rsplit_once('.') {
+                Some((_, suffix)) => suffix.eq_ignore_ascii_case("local"),
+                None => !name.bytes().all(|b| b.is_ascii_digit()),
+            },
+        }
+    }
+}
+
 fn host_is_local(host: &str, allowed_cidrs: &[String]) -> bool {
-    let bare = host.trim_matches(['[', ']']);
-    if is_metadata_host(bare) {
-        return false;
-    }
-    if bare.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        return ip_in_cidrs(ip, allowed_cidrs);
-    }
-    let lower = bare.to_ascii_lowercase();
-    if lower.ends_with(".local") {
-        return lower.len() > ".local".len()
-            && lower
-                .trim_end_matches(".local")
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'));
-    }
-    // A single-label name is an mDNS/multicast hostname on the local segment.
-    !lower.contains('.') && lower.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    !is_metadata_host(host)
+        && LocalHost::parse(host).is_some_and(|host| host.is_local(allowed_cidrs))
 }
 
 /// Validates a PEM document that will pin TLS trust or be sealed as a radio key.
@@ -4527,6 +4550,38 @@ mod tests {
         "-----BEGIN CERTIFICATE-----\nMOCK-BRIDGE-CA\n-----END CERTIFICATE-----\n";
 
     #[test]
+    fn local_hosts_accept_ipv6_but_reject_ports_bad_brackets_and_metadata() {
+        let cidrs = default_local_cidrs();
+        for host in [
+            "[::1]",
+            "::1",
+            "fd12:3456::1",
+            "[fc00::2]",
+            "192.168.1.2",
+            "node.local",
+            "node",
+        ] {
+            assert!(validate_local_host(host, &cidrs, "host").is_ok(), "{host}");
+        }
+        for host in [
+            "[::1]:80",
+            "[::1",
+            "::1]",
+            "[localhost]",
+            "[127.0.0.1]",
+            "node:80",
+            "node..local",
+            "https://node",
+            "2001:db8::1",
+            "[fd00:ec2::254]",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(validate_local_host(host, &cidrs, "host").is_err(), "{host}");
+        }
+        assert!(validate_local_host("[::1]", &[], "host").is_err());
+    }
+
+    #[test]
     fn ipv4_mapped_ipv6_and_instance_data_are_metadata_hosts() {
         for host in [
             "[::ffff:169.254.169.254]",
@@ -4655,6 +4710,28 @@ mod tests {
         assert_eq!(snapshot.status, SetupFlowStatus::AwaitingInput);
         assert_eq!(snapshot.error.as_deref(), Some(INVALID_SECRET_HANDLE));
 
+        // Even existing secrets in this adapter's scope are invisible to the wrong flow.
+        for name in ["mqtt.other.password", "mqtt.192-168-1-60-1883.other"] {
+            seed_secret(&store, MQTT_ADAPTER_ID, name, "other");
+            let response = registry.begin_step(
+                &caller,
+                &step(
+                    &flow_id,
+                    BTreeMap::from([
+                        ("username".to_string(), json!("broker-user")),
+                        (
+                            "password_handle".to_string(),
+                            json!(vault_handle(MQTT_ADAPTER_ID, name)),
+                        ),
+                    ]),
+                ),
+            );
+            let snapshot = response.snapshot.expect("snapshot");
+            assert_eq!(snapshot.status, SetupFlowStatus::AwaitingInput);
+            assert_eq!(snapshot.error.as_deref(), Some(INVALID_SECRET_HANDLE));
+            assert!(snapshot.vault_handles.is_empty());
+        }
+
         // A hand-typed value is equally recoverable, and the flow still completes afterwards.
         for bad in [
             "not-a-handle",
@@ -4683,7 +4760,7 @@ mod tests {
         seed_secret(
             &store,
             MQTT_ADAPTER_ID,
-            "mqtt.broker-1.password",
+            "mqtt.192-168-1-60-1883.password",
             "broker-pass",
         );
         let snapshot = registry
@@ -4695,7 +4772,7 @@ mod tests {
                         ("username".to_string(), json!("broker-user")),
                         (
                             "password_handle".to_string(),
-                            json!("secret://adapters/mqtt/mqtt.broker-1.password"),
+                            json!("secret://adapters/mqtt/mqtt.192-168-1-60-1883.password"),
                         ),
                     ]),
                 ),
@@ -4705,7 +4782,7 @@ mod tests {
         assert_eq!(snapshot.status, SetupFlowStatus::Completed);
         assert_eq!(
             snapshot.vault_handles,
-            vec!["secret://adapters/mqtt/mqtt.broker-1.password".to_string()]
+            vec!["secret://adapters/mqtt/mqtt.192-168-1-60-1883.password".to_string()]
         );
     }
 

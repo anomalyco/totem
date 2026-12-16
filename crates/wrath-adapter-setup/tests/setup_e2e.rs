@@ -1716,12 +1716,12 @@ async fn a_pre_sealed_handle_is_accepted_without_sending_the_value() {
     let store = Arc::new(VaultStore::in_memory());
     let rig = boot(Some(Arc::clone(&store)), Arc::new(MockLutronPairer::new())).await;
 
-    let handle = "secret://adapters/ha-bridge/ha.node-1.access_token";
+    let handle = "secret://adapters/ha-bridge/ha.127-0-0-1-8123.access_token";
     let principal = PrincipalId::new("/adapters/ha-bridge").expect("principal");
     store
         .put(SecretEntry::new(
             principal.clone(),
-            "ha.node-1.access_token",
+            "ha.127-0-0-1-8123.access_token",
             vec!["127.0.0.1".to_string()],
             SecretKind::StaticToken,
             SecretValue::from_utf8(HA_TOKEN),
@@ -1742,6 +1742,19 @@ async fn a_pre_sealed_handle_is_accepted_without_sending_the_value() {
     assert!(!serde_json::to_string(&flow)
         .expect("snapshot json")
         .contains(HA_TOKEN));
+
+    // A valid key for the first endpoint cannot be substituted at another endpoint.
+    let other = start_flow(&rig, SetupFlowKind::HomeAssistantMirror, None).await;
+    let other = submit(
+        &rig,
+        &other.flow_id,
+        json!({ "ws_url": "ws://127.0.0.1:8124/api/websocket" }),
+    )
+    .await;
+    let other = submit(&rig, &other.flow_id, json!({ "token_handle": handle })).await;
+    assert_eq!(other.status, SetupFlowStatus::AwaitingInput);
+    assert_eq!(other.error.as_deref(), Some(INVALID_SECRET_HANDLE));
+    assert!(other.vault_handles.is_empty());
 
     // An unknown handle is a single, uniform, retryable answer: the flow survives and the
     // caller learns nothing about which vault scopes exist.
