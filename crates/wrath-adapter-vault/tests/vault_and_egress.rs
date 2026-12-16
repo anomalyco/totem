@@ -392,7 +392,21 @@ async fn oauth_broker_persists_sealed_bundle_across_restarts_and_serializes_refr
         }
         assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
 
-        let other = VaultStore::encrypted_file(&vault_path, master).unwrap();
+        let other = Arc::new(VaultStore::encrypted_file(&vault_path, master).unwrap());
+        let sign_in = reopened_oauth
+            .load_persisted_bundle(&adapter_id, "oauth_main")
+            .unwrap()
+            .unwrap();
+        let result = reopened_oauth.edit(&adapter_id, "new", |existing| {
+            assert!(existing.is_none());
+            OAuthBroker::disabled(other.clone())
+                .register(adapter_id.clone(), "new", sign_in.clone())
+                .unwrap();
+            Ok::<_, ()>(sign_in)
+        });
+        assert!(result.is_err(), "a concurrent sign-in won the empty slot");
+        assert!(other.delete(&adapter_id, "new").unwrap());
+
         // A separate writer deletes the grant between reading it for an edit
         // and committing that edit. The stale edit must not restore it.
         let result = reopened_oauth.edit(&adapter_id, "oauth_main", |existing| {

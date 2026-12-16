@@ -26,7 +26,7 @@ use crate::error::VaultError;
 use crate::secret::{
     SecretEntry, SecretKey, SecretKind, SecretValue, INTERNAL_OAUTH_BUNDLE_PREFIX,
 };
-use crate::store::VaultStore;
+use crate::store::{OAuthWrite, VaultStore};
 
 /// Default lifetime assumed when a token endpoint omits `expires_in`, in seconds.
 const DEFAULT_ACCESS_TOKEN_TTL_SECS: u64 = 3000;
@@ -569,7 +569,7 @@ impl OAuthBroker {
         adapter_id: &PrincipalId,
         secret_name: &str,
         credential: &OAuthCredential,
-        previous: Option<&SecretValue>,
+        write: OAuthWrite<'_>,
     ) -> Result<(), VaultError> {
         let kind = SecretKind::OAuthToken {
             token_url: credential.token_url.clone(),
@@ -596,7 +596,7 @@ impl OAuthBroker {
             SecretValue::new(serialized.as_slice().to_vec()),
             credential.expires_at,
         );
-        self.store.put_oauth(access, bundle, previous)
+        self.store.put_oauth(access, bundle, write)
     }
 
     /// The grant sealed under `(adapter_id, secret_name)` as it stands, rotations included.
@@ -635,7 +635,12 @@ impl OAuthBroker {
         credential: OAuthCredential,
     ) -> Result<(), VaultError> {
         let _records = self.store.grants.lock_records();
-        self.seal(&adapter_id, &secret_name.into(), &credential, None)
+        self.seal(
+            &adapter_id,
+            &secret_name.into(),
+            &credential,
+            OAuthWrite::Register,
+        )
     }
 
     /// Stores an OAuth credential under `(adapter_id, secret_name)`.
@@ -670,7 +675,7 @@ impl OAuthBroker {
                     adapter_id,
                     secret_name,
                     &credential,
-                    previous.as_ref().map(|entry| &entry.value),
+                    OAuthWrite::IfUnchanged(previous.as_ref().map(|entry| &entry.value)),
                 )
                 .map(Ok),
             Err(refused) => Ok(Err(refused)),
@@ -799,7 +804,12 @@ impl OAuthBroker {
             sealed.refresh_token = refreshed.refresh_token;
         }
         sealed.expires_at = refreshed.expires_at;
-        self.seal(adapter_id, secret_name, &sealed, Some(&previous.value))?;
+        self.seal(
+            adapter_id,
+            secret_name,
+            &sealed,
+            OAuthWrite::IfUnchanged(Some(&previous.value)),
+        )?;
         // Even a zero-lifetime response may have rotated the grant. Keep the new grant,
         // but never hand out an already expired access token.
         if sealed.expires_at.is_some_and(|expiry| expiry <= Utc::now()) {

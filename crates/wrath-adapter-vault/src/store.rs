@@ -28,6 +28,13 @@ use crate::secret::{
 /// Current encrypted local vault file format version (v2 = Argon2id header).
 pub const VAULT_FORMAT_VERSION: u32 = 2;
 
+/// A sign-in can deliberately replace a grant. Edits and rotations may only
+/// commit if the bundle they read is unchanged, including when it was absent.
+pub enum OAuthWrite<'a> {
+    Register,
+    IfUnchanged(Option<&'a SecretValue>),
+}
+
 /// Storage backend trait for sealed adapter secrets.
 pub trait VaultBackend: Send + Sync {
     /// Seals (inserts or replaces) a secret scoped to `(adapter_id, secret_name)`.
@@ -39,7 +46,7 @@ pub trait VaultBackend: Send + Sync {
         &self,
         access: SecretEntry,
         bundle: SecretEntry,
-        _previous: Option<&SecretValue>,
+        _write: OAuthWrite<'_>,
     ) -> Result<(), VaultError> {
         self.put(access)?;
         self.put(bundle)
@@ -174,10 +181,10 @@ impl VaultStore {
         &self,
         access: SecretEntry,
         bundle: SecretEntry,
-        previous: Option<&SecretValue>,
+        write: OAuthWrite<'_>,
     ) -> Result<(), VaultError> {
         let meta = access.metadata.clone();
-        self.backend.put_oauth(access, bundle, previous)?;
+        self.backend.put_oauth(access, bundle, write)?;
         self.audit_stored(&meta);
         Ok(())
     }
@@ -702,10 +709,10 @@ impl VaultBackend for EncryptedFileVault {
         &self,
         access: SecretEntry,
         bundle: SecretEntry,
-        previous: Option<&SecretValue>,
+        write: OAuthWrite<'_>,
     ) -> Result<(), VaultError> {
         self.mutate(|disk| {
-            if let Some(previous) = previous {
+            if let OAuthWrite::IfUnchanged(previous) = write {
                 let key = SecretKey::new(
                     bundle.metadata.adapter_id.clone(),
                     &bundle.metadata.secret_name,
@@ -715,10 +722,10 @@ impl VaultBackend for EncryptedFileVault {
                     .get(&Self::record_id(&key))
                     .map(|record| self.decrypt_record(record).map(SecretValue::new))
                     .transpose()?;
-                if current.as_ref().map(SecretValue::as_bytes) != Some(previous.as_bytes()) {
+                if current.as_ref().map(SecretValue::as_bytes) != previous.map(SecretValue::as_bytes) {
                     return Err(VaultError::OAuthRefreshFailed {
                         secret_name: access.metadata.secret_name,
-                        reason: "the sign-in was removed or replaced".into(),
+                        reason: "the sign-in changed during the edit".into(),
                     });
                 }
             }
