@@ -91,7 +91,7 @@ use crate::http::{
     encode_hap_event, try_parse_request, HapHttpRequest, HapHttpResponse, HttpError,
 };
 use crate::mapper::{
-    BridgeMapper, BridgeMetadata, HapStatus, PendingAidWrite, ProjectionRegistry, WriteResolution,
+    hap_uuid, BridgeMapper, BridgeMetadata, HapStatus, PendingAidWrite, ProjectionRegistry, WriteResolution,
 };
 use crate::mdns::{Advertiser, BridgeMode, HapServiceAdvertisement};
 use crate::pairing::{
@@ -414,10 +414,14 @@ pub struct HomeKitBridgeConfig {
     ///
     /// Apple Home is answered within [`HomeKitBridgeConfig::put_total_timeout`] whatever this
     /// says: when the answer is not back by then, the write is reported as timed out
-    /// (`-70408 OperationTimedOut`, never success) and the Wrath request keeps its own deadline,
+    /// (`-70408 OperationTimedOut`). A direct garage target can be acknowledged sooner (see
+    /// `garage_target_ack_wait`). The Wrath request keeps its own deadline,
     /// so an approval the owner is still being asked for stays open and a door that is moving is
     /// still confirmed (or reported as not confirmed) by its integration.
     pub critical_request_deadline_ms: u64,
+    /// Wait for immediate errors before acknowledging a single garage door target
+    /// when critical control is allowed without approval. Confirmation continues on the bus.
+    pub garage_target_ack_wait: Duration,
     /// How long one `PUT /characteristics` may take in total before every unanswered item is
     /// reported as `-70408 OperationTimedOut` (see [`DEFAULT_PUT_TOTAL_TIMEOUT`]).
     pub put_total_timeout: Duration,
@@ -470,6 +474,7 @@ impl Default for HomeKitBridgeConfig {
             allow_critical_control: false,
             request_deadline_ms: 5_000,
             critical_request_deadline_ms: DEFAULT_CRITICAL_REQUEST_DEADLINE_MS,
+            garage_target_ack_wait: Duration::from_millis(2_500),
             put_total_timeout: DEFAULT_PUT_TOTAL_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_connections_per_peer: DEFAULT_MAX_CONNECTIONS_PER_PEER,
@@ -601,6 +606,7 @@ pub(crate) enum Command {
     Prepare(Uuid, u64, tokio::time::Instant),
     Label(Event),
     Event(Event, Option<Uuid>),
+    ReconcileDoor(ThingId),
 }
 
 /// Only this task updates the projection. Connection tasks await Wrath approvals
@@ -695,6 +701,7 @@ impl BridgeOwner {
                         self.refresh_and_advertise().await;
                     }
                 }
+                Command::ReconcileDoor(door) => self.reconcile_door_target(door),
                 Command::Event(event, writer) => self.handle_bus_event(&event, writer).await,
             }
             let _ = reply.send(result);
@@ -957,6 +964,34 @@ impl BridgeOwner {
         sessions.insert(pid, TimedWriteSession { expires_at, conn_id });
         self.snapshots.send_replace(self.current.clone());
         Ok(())
+    }
+
+    /// Send the writer a correction even when the previous target is still cached:
+    /// its controller may have displayed the accepted target locally.
+    fn reconcile_door_target(&mut self, door: ThingId) {
+        let mapper = &self.current.mapper;
+        let Some((aid, iid)) = mapper.find_characteristic(door, hap_uuid::TARGET_DOOR_STATE) else {
+            return;
+        };
+        let Some((_, current)) = mapper.find_characteristic(door, hap_uuid::CURRENT_DOOR_STATE) else {
+            return;
+        };
+        let Ok(state) = mapper.read_characteristic(aid, current) else { return };
+        let Ok(cached) = mapper.read_characteristic(aid, iid) else { return };
+        let target = match state.as_u64() {
+            Some(0 | 2) => json!(0), // open or opening
+            Some(1 | 3) => json!(1), // closed or closing
+            // Stopped has no HAP target equivalent. Keep the last known target.
+            _ => cached.clone(),
+        };
+        if cached != target {
+            let cover = SchemaName::parse("cover@1").expect("static schema");
+            Arc::make_mut(&mut self.current).mapper.apply_wrath_response(
+                door, &cover, &json!({ "target_state": target }),
+            );
+            self.snapshots.send_replace(self.current.clone());
+        }
+        self.state.broadcast_characteristic_updates(&[(aid, iid, target)], None);
     }
 
     async fn handle_bus_event(&mut self, event: &Event, writer: Option<Uuid>) {
@@ -2280,7 +2315,7 @@ async fn handle_verified_request(
     req: HapHttpRequest,
     conn_id: Uuid,
     controller: &VerifiedController,
-    state: &BridgeState,
+    state: &Arc<BridgeState>,
     conn_cancel: &CancellationToken,
 ) -> (HapHttpResponse, bool) {
     match (req.method.as_str(), req.path.as_str()) {
@@ -2544,6 +2579,42 @@ fn invalid_write_response() -> HapHttpResponse {
     invalid_value_response()
 }
 
+/// Both immediate and late replies must recognize the same bus and adapter errors.
+fn write_reply(result: Result<Event, CoreError>) -> Result<Event, HapStatus> {
+    let reply = result.map_err(|err| match err {
+        CoreError::Denied(_) => HapStatus::InsufficientPrivileges,
+        CoreError::RateLimited { .. } => HapStatus::ResourceBusy,
+        _ => HapStatus::ServiceCommunicationFailure,
+    })?;
+    match &reply.kind {
+        EventKind::Response { .. } => match error_response_status(&reply) {
+            Some(status) => Err(status),
+            None => Ok(reply),
+        },
+        EventKind::Rejection { reason, .. } => Err(map_rejection_to_hap_status(reason)),
+        _ => Err(HapStatus::ServiceCommunicationFailure),
+    }
+}
+
+async fn finish_garage_write(
+    state: Arc<BridgeState>,
+    door: ThingId,
+    conn_id: Uuid,
+    pending: JoinHandle<Result<Event, CoreError>>,
+) {
+    let result = pending.await
+        .map_err(|_| HapStatus::ServiceCommunicationFailure)
+        .and_then(write_reply);
+    let command = match result {
+        Ok(reply) => Command::Event(reply, Some(conn_id)),
+        Err(status) => {
+            warn!(?door, ?status, "Garage door did not confirm an acknowledged Apple Home write");
+            Command::ReconcileDoor(door)
+        }
+    };
+    let _ = state.submit(command).await;
+}
+
 /// Handles one `PUT /characteristics` request.
 ///
 /// Three bounds keep a single request from outliving the controller's authorisation:
@@ -2557,14 +2628,15 @@ fn invalid_write_response() -> HapHttpResponse {
 /// * a write to a protected device carries
 ///   [`HomeKitBridgeConfig::critical_request_deadline_ms`] and runs on its own task, so the
 ///   bridge giving up on its answer never withdraws an approval the owner is being asked for,
-///   nor cuts short the confirmation of a door that is already moving. Apple Home is still
-///   told the truth: `-70408` (not finished), `-70401` (refused), never success;
+///   nor cuts short the confirmation of a door that is already moving. A single direct
+///   garage target can be acknowledged while confirmation continues. Writes needing
+///   approval still time out with `-70408` and refusals return `-70401`;
 /// * the caller additionally races this whole handler against `conn_cancel`.
 async fn handle_put_characteristics(
     req: &HapHttpRequest,
     conn_id: Uuid,
     controller: &VerifiedController,
-    state: &BridgeState,
+    state: &Arc<BridgeState>,
     conn_cancel: &CancellationToken,
 ) -> HapHttpResponse {
     // Bound the body before parsing: a controller cannot force an unbounded JSON parse or
@@ -2587,6 +2659,7 @@ async fn handle_put_characteristics(
     let mut any_write_response = false;
     let deadline = tokio::time::Instant::now() + state.config.put_total_timeout;
 
+    let single_write = body.characteristics.len() == 1;
     let mut items = body.characteristics.into_iter();
     while let Some(item) = items.next() {
         // Revocation check before EVERY item: a removed controller must not keep issuing Wrath
@@ -2652,7 +2725,6 @@ async fn handle_put_characteristics(
         if item_status == HapStatus::Success {
             if let Some(val) = item.value {
                 let resolution = snapshot.mapper.resolve_write(item.aid, item.iid, &val);
-                drop(snapshot);
                 match resolution {
                     WriteResolution::Identify { aid, thing_id } => {
                         state.emit_identify_event(aid, thing_id);
@@ -2661,6 +2733,10 @@ async fn handle_put_characteristics(
                         item_status = status;
                     }
                     WriteResolution::WrathRequest(target) => {
+                        let direct_door = protected && single_write && state.config.allow_critical_control
+                            && snapshot.mapper.find_characteristic(target.thing_id, hap_uuid::TARGET_DOOR_STATE)
+                                == Some((item.aid, item.iid));
+                        drop(snapshot);
                         tracing::info!(
                             path = %target.path, schema = %target.request_schema, protected,
                             aid = item.aid, iid = item.iid,
@@ -2697,66 +2773,53 @@ async fn handle_put_characteristics(
                             // giving up on the answer must not withdraw the owner's approval
                             // request, nor stop a moving door from being confirmed.
                             let ctx = state.ctx.clone();
-                            let pending = tokio::spawn(async move { ctx.request(req_event).await });
-                            tokio::time::timeout_at(deadline, pending)
-                                .await
-                                .ok()
-                                .map(|joined| {
-                                    joined.unwrap_or_else(|err| {
-                                        Err(CoreError::Adapter(format!(
-                                            "the request task stopped: {err}"
-                                        )))
-                                    })
-                                })
+                            let wait_until = if direct_door && !ctx.would_ask(req_event.clone(), false) {
+                                tokio::time::Instant::now()
+                                    .checked_add(state.config.garage_target_ack_wait)
+                                    .unwrap_or(deadline)
+                                    .min(deadline)
+                            } else {
+                                deadline
+                            };
+                            let mut pending = tokio::spawn(async move { ctx.request(req_event).await });
+                            match tokio::time::timeout_at(wait_until, &mut pending).await {
+                                Ok(joined) => Some(joined.unwrap_or_else(|err| {
+                                    Err(CoreError::Adapter(format!("the request task stopped: {err}")))
+                                })),
+                                Err(_) if wait_until < deadline => {
+                                    // Only the target is accepted. The bus still owns the
+                                    // full confirmation deadline; only facts move the door.
+                                    tokio::spawn(finish_garage_write(
+                                        state.clone(), target.thing_id, conn_id, pending,
+                                    ));
+                                    return HapHttpResponse::no_content();
+                                }
+                                Err(_) => None,
+                            }
                         } else {
                             tokio::time::timeout_at(deadline, state.ctx.request(req_event))
                                 .await
                                 .ok()
                         };
-                        match req_res {
-                            None => {
-                                item_status = HapStatus::OperationTimedOut;
-                            }
-                            Some(Ok(reply)) => match reply.kind {
-                                EventKind::Response { .. } => {
-                                    if let Some(status) = error_response_status(&reply) {
-                                        // The handler answered with a correlated error
-                                        // Response: nothing acted. Report a real HAP failure,
-                                        // leave the cached characteristic value untouched and
-                                        // broadcast no EVENT/1.0, so Apple Home does not show
-                                        // a write as succeeded and invite a retry of a
-                                        // physical actuation.
-                                        item_status = status;
-                                    } else {
-                                        let apply = state.submit(Command::Event(reply, Some(conn_id)));
-                                        match tokio::time::timeout_at(deadline, apply).await {
-                                            Err(_) => item_status = HapStatus::OperationTimedOut,
-                                            Ok(Err(status)) => item_status = status,
-                                            Ok(Ok(())) if item.r.unwrap_or(false) => {
-                                                any_write_response = true;
-                                                response_val = state.snapshot.borrow().mapper
-                                                    .read_characteristic(item.aid, item.iid).ok();
-                                            }
-                                            Ok(Ok(())) => {}
-                                        }
+                        rejected = matches!(
+                            &req_res,
+                            Some(Ok(Event { kind: EventKind::Rejection { .. }, .. }))
+                        );
+                        match req_res.map(write_reply) {
+                            None => item_status = HapStatus::OperationTimedOut,
+                            Some(Err(status)) => item_status = status,
+                            Some(Ok(reply)) => {
+                                let apply = state.submit(Command::Event(reply, Some(conn_id)));
+                                match tokio::time::timeout_at(deadline, apply).await {
+                                    Err(_) => item_status = HapStatus::OperationTimedOut,
+                                    Ok(Err(status)) => item_status = status,
+                                    Ok(Ok(())) if item.r.unwrap_or(false) => {
+                                        any_write_response = true;
+                                        response_val = state.snapshot.borrow().mapper
+                                            .read_characteristic(item.aid, item.iid).ok();
                                     }
+                                    Ok(Ok(())) => {}
                                 }
-                                EventKind::Rejection { reason, .. } => {
-                                    rejected = true;
-                                    item_status = map_rejection_to_hap_status(&reason);
-                                }
-                                _ => {
-                                    item_status = HapStatus::ServiceCommunicationFailure;
-                                }
-                            },
-                            Some(Err(CoreError::Denied(_))) => {
-                                item_status = HapStatus::InsufficientPrivileges;
-                            }
-                            Some(Err(CoreError::RateLimited { .. })) => {
-                                item_status = HapStatus::ResourceBusy;
-                            }
-                            Some(Err(_)) => {
-                                item_status = HapStatus::ServiceCommunicationFailure;
                             }
                         }
                         // The suppression entry is deliberately NOT removed here: the observer
@@ -5076,8 +5139,8 @@ mod tests {
     struct HeldGarageAdapter {
         manifest: AdapterManifest,
         deadlines: Arc<parking_lot::Mutex<Vec<u64>>>,
-        release: Arc<tokio::sync::Notify>,
-        ready: Arc<AtomicBool>,
+        release: watch::Receiver<Option<Value>>,
+        ready: tokio::sync::Notify,
     }
 
     #[async_trait]
@@ -5096,7 +5159,8 @@ mod tests {
                 SchemaPattern::Exact(schema("cover@1")),
             );
             let sub = ctx.subscribe(filter, DeliveryClass::Latest { capacity: 8 });
-            self.ready.store(true, Ordering::SeqCst);
+            let mut release = self.release.clone();
+            self.ready.notify_one();
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => {
@@ -5110,11 +5174,11 @@ mod tests {
                         };
                         if let EventKind::Request { deadline_ms, .. } = delivery.event.kind {
                             self.deadlines.lock().push(deadline_ms);
-                            self.release.notified().await;
+                            let Ok(payload) = release.wait_for(Option::is_some).await else { break };
                             let _ = ctx.emit(Event::response_to(
                                 &delivery.event,
                                 schema("cover@1"),
-                                json!({ "state": "open", "position": 1.0 }),
+                                payload.clone().unwrap(),
                                 ctx.principal().clone(),
                                 Origin::Adapter,
                             ));
@@ -5160,7 +5224,7 @@ mod tests {
     }
 
     /// A bridge in front of one garage door whose integration holds every request until
-    /// \`release\` is notified. The bridge waits at most \`put_total\` for an answer.
+    /// the test provides a reply.
     ///
     /// Who may open the door is the core's decision, tested in \`wrath-daemon\`
     /// (\`tests/homekit_critical.rs\`); here the door simply lets the bridge through (a grant
@@ -5171,38 +5235,31 @@ mod tests {
         h: Harness,
         state: Arc<BridgeState>,
         deadlines: Arc<parking_lot::Mutex<Vec<u64>>>,
-        release: Arc<tokio::sync::Notify>,
+        release: watch::Sender<Option<Value>>,
+        door: ThingId,
+        conn: Uuid,
         aid: u64,
         iid: u64,
     }
 
-    async fn garage_scene(put_total: Duration) -> GarageScene {
+    async fn garage_scene(config: HomeKitBridgeConfig) -> GarageScene {
         let h = harness().await;
         let _ = h.bus.schemas().register(
             Schema::new(schema("cover@1"), json!({ "type": "object" }))
                 .with_safety(wrath_adapter_sdk::wrath_core::SafetyClass::Critical),
         );
         let deadlines = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let release = Arc::new(tokio::sync::Notify::new());
-        let ready = Arc::new(AtomicBool::new(false));
+        let (release, reply) = watch::channel(None);
+        let adapter = Arc::new(HeldGarageAdapter {
+            manifest: garage_owner_manifest(),
+            deadlines: Arc::clone(&deadlines),
+            release: reply,
+            ready: tokio::sync::Notify::new(),
+        });
         h.supervisor
-            .start_root_adapter(Arc::new(HeldGarageAdapter {
-                manifest: garage_owner_manifest(),
-                deadlines: Arc::clone(&deadlines),
-                release: Arc::clone(&release),
-                ready: Arc::clone(&ready),
-            }) as Arc<dyn Adapter>)
+            .start_root_adapter(adapter.clone())
             .expect("start the garage door's integration");
-        for _ in 0..400 {
-            if ready.load(Ordering::SeqCst) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(
-            ready.load(Ordering::SeqCst),
-            "the door's integration listens"
-        );
+        adapter.ready.notified().await;
 
         let door = Path::new("/rooms/garage/door").expect("static path valid");
         let tid = h
@@ -5231,11 +5288,6 @@ mod tests {
                 .expect("pin the bridge to the door");
         }
 
-        let config = HomeKitBridgeConfig {
-            bridge_name: "Wrath Bridge".to_string(),
-            put_total_timeout: put_total,
-            ..HomeKitBridgeConfig::default()
-        };
         let state = h.start(config);
         state.submit(Command::Refresh).await.unwrap();
         let (aid, iid) = state
@@ -5250,19 +5302,21 @@ mod tests {
             state,
             deadlines,
             release,
+            door: tid,
+            conn: Uuid::now_v7(),
             aid,
             iid,
         }
     }
 
-    async fn open_the_door(scene: &GarageScene) -> HapHttpResponse {
+    async fn write_door(scene: &GarageScene, value: u8) -> HapHttpResponse {
         let body = serde_json::to_vec(&json!({
-            "characteristics": [{ "aid": scene.aid, "iid": scene.iid, "value": 0 }]
+            "characteristics": [{ "aid": scene.aid, "iid": scene.iid, "value": value }]
         }))
         .expect("serialize put body");
         handle_put_characteristics(
             &put_request(body),
-            Uuid::now_v7(),
+            scene.conn,
             &verified_admin(b"ios-iphone"),
             &scene.state,
             &CancellationToken::new(),
@@ -5270,11 +5324,147 @@ mod tests {
         .await
     }
 
+    const ACK_WAIT: Duration = Duration::from_millis(10);
+
+    async fn open_garage(allow_critical_control: bool) -> GarageScene {
+        let scene = garage_scene(HomeKitBridgeConfig {
+            allow_critical_control,
+            garage_target_ack_wait: ACK_WAIT,
+            ..HomeKitBridgeConfig::default()
+        }).await;
+        scene.report(json!({ "state": "open" })).await;
+        scene
+    }
+
+    impl GarageScene {
+        async fn report(&self, payload: Value) {
+            let fact = Event::fact(
+                self.door,
+                Path::new("/rooms/garage/door").unwrap(),
+                schema("cover@1"),
+                payload,
+                garage_owner_manifest().principal,
+                Origin::Adapter,
+            );
+            self.state.submit(Command::Event(fact, None)).await.unwrap();
+        }
+
+        fn subscribe(&self, iid: u64) -> mpsc::Receiver<OutboundCommand> {
+            let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
+            self.state.register_subscriber(
+                self.conn, b"ios-iphone".to_vec(), tx, CancellationToken::new(),
+            );
+            self.state.set_subscription(self.conn, self.aid, iid, true);
+            rx
+        }
+
+        async fn expect_update(&self, rx: &mut mpsc::Receiver<OutboundCommand>, iid: u64, value: u8) {
+            let cmd = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+            let OutboundCommand::Send(bytes) = cmd else { panic!("connection closed") };
+            assert_eq!(bytes, encode_hap_event(&json!({
+                "characteristics": [{ "aid": self.aid, "iid": iid, "value": value }]
+            })));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn garage_ack_accepts_the_target_but_only_a_fact_closes_the_door() {
+        let scene = open_garage(true).await;
+        let (aid, current) = scene.state.snapshot.borrow().mapper
+            .find_characteristic(scene.door, hap_uuid::CURRENT_DOOR_STATE).unwrap();
+        let mut rx = scene.subscribe(current);
+        let start = tokio::time::Instant::now();
+        let response = write_door(&scene, 1).await;
+        assert_eq!(response.status, 204);
+        assert_eq!(start.elapsed(), ACK_WAIT);
+        assert_eq!(scene.h.bus.pending_request_count(), 1);
+        assert_eq!(*scene.deadlines.lock(), [DEFAULT_CRITICAL_REQUEST_DEADLINE_MS]);
+
+        tokio::time::advance(DEFAULT_PUT_TOTAL_TIMEOUT).await;
+        let mut snapshots = scene.state.snapshot.clone();
+        scene.release.send_replace(Some(json!({ "state": "closed", "confirmed": true })));
+        tokio::time::timeout(Duration::from_secs(1), snapshots.wait_for(|snapshot| {
+            snapshot.mapper.read_characteristic(aid, scene.iid) == Ok(json!(1))
+        })).await.unwrap().unwrap();
+        assert_eq!(scene.h.bus.pending_request_count(), 0);
+        assert_eq!(scene.state.snapshot.borrow().mapper.read_characteristic(aid, current), Ok(json!(0)));
+        assert!(rx.is_empty());
+        scene.report(json!({ "state": "closed" })).await;
+        scene.expect_update(&mut rx, current, 1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn garage_ack_returns_a_fast_adapter_error() {
+        let scene = open_garage(true).await;
+        scene.release.send_replace(Some(json!({ "ok": false, "code": "invalid_value" })));
+        let start = tokio::time::Instant::now();
+        let response = write_door(&scene, 1).await;
+        assert_eq!(response.status, 207);
+        assert_eq!(item_status(&serde_json::from_slice(&response.body).unwrap()),
+            HapStatus::InvalidValueInRequest.as_i32());
+        assert!(start.elapsed() < ACK_WAIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn garage_ack_reconciles_a_failed_close_even_when_the_cached_target_is_open() {
+        let scene = open_garage(true).await;
+        let mut rx = scene.subscribe(scene.iid);
+        assert_eq!(write_door(&scene, 1).await.status, 204);
+        assert!(rx.is_empty());
+        scene.release.send_replace(Some(json!({ "ok": false, "code": "confirmation_timeout" })));
+        scene.expect_update(&mut rx, scene.iid, 0).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn garage_ack_bus_timeout_corrects_a_stale_target_in_events_and_reads() {
+        let scene = open_garage(true).await;
+        assert_eq!(write_door(&scene, 1).await.status, 204);
+        scene.report(json!({ "state": "open", "target_state": "closed" })).await;
+        let mut rx = scene.subscribe(scene.iid);
+        tokio::time::advance(Duration::from_millis(DEFAULT_CRITICAL_REQUEST_DEADLINE_MS)).await;
+        scene.expect_update(&mut rx, scene.iid, 0).await;
+        assert_eq!(scene.h.bus.pending_request_count(), 0);
+        assert_eq!(
+            scene.state.snapshot.borrow().mapper.read_characteristic(scene.aid, scene.iid),
+            Ok(json!(0))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn garage_ack_never_short_circuits_a_batch() {
+        let scene = open_garage(true).await;
+        let body = serde_json::to_vec(&json!({ "characteristics": [
+            { "aid": scene.aid, "iid": scene.iid, "value": 1 },
+            { "aid": scene.aid, "iid": scene.iid, "value": 2 }
+        ] })).unwrap();
+        let response = handle_put_characteristics(
+            &put_request(body),
+            scene.conn,
+            &verified_admin(b"ios-iphone"),
+            &scene.state,
+            &CancellationToken::new(),
+        ).await;
+        assert_eq!(response.status, 207);
+        assert_eq!(item_status(&serde_json::from_slice(&response.body).unwrap()),
+            HapStatus::OperationTimedOut.as_i32());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn garage_ack_waits_for_completion_when_approval_is_required() {
+        let scene = open_garage(false).await;
+        let write = write_door(&scene, 1);
+        tokio::pin!(write);
+        assert!(tokio::time::timeout(ACK_WAIT * 2, &mut write).await.is_err());
+        assert_eq!(scene.h.bus.pending_request_count(), 1);
+        scene.release.send_replace(Some(json!({ "ok": false })));
+        assert_eq!(write.await.status, 207);
+    }
+
     #[tokio::test]
     async fn a_garage_door_write_gets_the_protected_deadline_not_the_everyday_one() {
-        let scene = garage_scene(DEFAULT_PUT_TOTAL_TIMEOUT).await;
-        scene.release.notify_one();
-        let resp = open_the_door(&scene).await;
+        let scene = garage_scene(HomeKitBridgeConfig::default()).await;
+        scene.release.send_replace(Some(json!({ "state": "open", "position": 1.0 })));
+        let resp = write_door(&scene, 0).await;
         assert_eq!(resp.status, 204, "an answered door write is accepted");
         let path = Path::new("/rooms/garage/door").unwrap();
         let door = scene.h.bus.paths().resolve(&path).unwrap();
@@ -5296,8 +5486,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_bridge_giving_up_reports_a_timeout_and_leaves_the_door_its_request() {
-        let scene = garage_scene(Duration::from_millis(200)).await;
-        let resp = open_the_door(&scene).await;
+        let scene = garage_scene(HomeKitBridgeConfig {
+            put_total_timeout: Duration::from_millis(200),
+            ..HomeKitBridgeConfig::default()
+        }).await;
+        let resp = write_door(&scene, 0).await;
         let body: Value = serde_json::from_slice(&resp.body).expect("multi-status body");
         assert_eq!(
             resp.status, 207,
@@ -5320,7 +5513,7 @@ mod tests {
         );
 
         // The door finishes; its answer still lands on the bus.
-        scene.release.notify_one();
+        scene.release.send_replace(Some(json!({ "state": "open", "position": 1.0 })));
         for _ in 0..400 {
             if scene.h.bus.pending_request_count() == 0 {
                 break;
