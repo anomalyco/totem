@@ -117,6 +117,15 @@ pub struct TcpLanPolicy {
 impl TcpLanPolicy {
     /// Builds a validated local TCP policy.
     pub fn new(cidrs: Vec<String>, ports: Vec<u16>, framing: TcpFraming) -> Result<Self, TcpError> {
+        Self::checked(cidrs, ports, framing, false)
+    }
+
+    fn checked(
+        cidrs: Vec<String>,
+        ports: Vec<u16>,
+        framing: TcpFraming,
+        raw: bool,
+    ) -> Result<Self, TcpError> {
         if cidrs.is_empty() {
             return Err(TcpError::InvalidCapability(
                 "local TCP needs at least one private IPv4 range".to_string(),
@@ -135,7 +144,7 @@ impl TcpLanPolicy {
             ));
         }
         for &port in &ports {
-            if port < MIN_TCP_LAN_PORT {
+            if port < MIN_TCP_LAN_PORT && !(raw && port == 502) {
                 return Err(TcpError::InvalidCapability(format!(
                     "port {port} belongs to the computer's own services; a device port is {MIN_TCP_LAN_PORT} or above"
                 )));
@@ -151,7 +160,12 @@ impl TcpLanPolicy {
     /// Derives a validated local TCP policy from a plugin's [`Derived`] manifest.
     pub fn from_derived(derived: &Derived) -> Result<Self, TcpError> {
         let tcp = derived.tcp.as_ref().ok_or(TcpError::NoCapability)?;
-        Self::new(derived.lan_cidrs.clone(), vec![tcp.port], tcp.framing)
+        Self::checked(
+            derived.lan_cidrs.clone(),
+            vec![tcp.port],
+            tcp.framing,
+            derived.raw_tcp,
+        )
     }
 
     /// The wire framing configured for this plugin.

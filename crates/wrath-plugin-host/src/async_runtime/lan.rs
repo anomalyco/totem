@@ -2,18 +2,20 @@
 //! checks as the request/reply brokers.
 
 use super::{bytes, error, text, V};
+use super::{session::Session, EgressBroker};
 use crate::manifest::{Derived, Transport};
 use crate::tcp::{encode_frame, read_frame, TcpLanPolicy, MAX_TCP_FRAME_BYTES};
 use crate::udp::{UdpLanPolicy, MAX_DATAGRAM_BYTES};
 use psychoscript::HostResult;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket};
 
 pub(super) struct Sockets {
     bind: Ipv4Addr,
     broadcast: Ipv4Addr,
     udp: Option<UdpSocket>,
+    session: Session,
     tcp: Option<BufReader<TcpStream>>,
 }
 
@@ -33,14 +35,21 @@ impl Sockets {
             broadcast,
             udp: None,
             tcp: None,
+            session: Session::default(),
         }
     }
 
-    pub async fn call(&mut self, d: &Derived, op: &str, args: &[V]) -> HostResult {
+    pub async fn call(
+        &mut self,
+        d: &Derived,
+        broker: &EgressBroker,
+        op: &str,
+        args: &[V],
+    ) -> HostResult {
         let arg = args.first().unwrap_or(&V::Null);
         let result = tokio::time::timeout(d.request_timeout, async {
             if d.is_tcp() {
-                self.tcp(d, op, arg).await
+                self.tcp(d, broker, op, arg).await
             } else {
                 self.udp(d, op, arg).await
             }
@@ -53,7 +62,7 @@ impl Sockets {
         result
     }
 
-    async fn tcp(&mut self, d: &Derived, op: &str, arg: &V) -> HostResult {
+    async fn tcp(&mut self, d: &Derived, broker: &EgressBroker, op: &str, arg: &V) -> HostResult {
         let plan = d.tcp.as_ref().ok_or_else(|| error("TCP denied"))?;
         match op {
             "connect" => {
@@ -64,12 +73,35 @@ impl Sockets {
                 let stream = TcpStream::connect(target)
                     .await
                     .map_err(|_| error("connection failed"))?;
+                self.session = Session::default();
                 self.tcp = Some(BufReader::new(stream));
             }
             "close" => self.tcp = None,
             _ => {
                 let stream = self.tcp.as_mut().ok_or_else(|| error("socket closed"))?;
+                if op == "crypt" {
+                    let peer = stream
+                        .get_ref()
+                        .peer_addr()
+                        .map_err(|_| error("socket closed"))?;
+                    return self.session.crypt(d, broker, &peer.ip().to_string(), arg);
+                }
                 if op == "recv" {
+                    if d.raw_tcp {
+                        let limit = arg
+                            .as_f64()
+                            .filter(|n| {
+                                n.fract() == 0. && *n >= 1. && *n <= MAX_TCP_FRAME_BYTES as f64
+                            })
+                            .ok_or_else(|| error("invalid read size"))?
+                            as usize;
+                        let mut bytes = vec![0; limit];
+                        stream
+                            .read_exact(&mut bytes)
+                            .await
+                            .map_err(|_| error("short TCP read"))?;
+                        return Ok(V::Bytes(bytes));
+                    }
                     let frame = read_frame(stream, plan.framing, MAX_TCP_FRAME_BYTES)
                         .await
                         .map_err(|_| error("invalid TCP frame"))?;
@@ -79,9 +111,27 @@ impl Sockets {
                     return Ok(frame.map_or(V::Null, V::Bytes));
                 }
                 let data = bytes(arg.get("bytes").or(Some(arg)))?;
-                let mut frame =
-                    encode_frame(plan.framing, &data).map_err(|_| error("invalid TCP frame"))?;
-                if plan.framing == crate::manifest::TcpFraming::Newline
+                // Port 502 permits only a single Modbus read-holding-registers query.
+                if plan.port == 502
+                    && (data.len() != 12
+                        || data[2..6] != [0, 0, 0, 6]
+                        || data[7] != 3
+                        || !(1..=247).contains(&data[6])
+                        || data[10] != 0
+                        || !(1..=125).contains(&data[11]))
+                {
+                    return Err(error("expected a register read"));
+                }
+                let mut frame = if d.raw_tcp {
+                    if data.len() > MAX_TCP_FRAME_BYTES {
+                        return Err(error("TCP frame too large"));
+                    }
+                    data
+                } else {
+                    encode_frame(plan.framing, &data).map_err(|_| error("invalid TCP frame"))?
+                };
+                if !d.raw_tcp
+                    && plan.framing == crate::manifest::TcpFraming::Newline
                     && matches!(arg.get("lf"), Some(V::Bool(true)))
                 {
                     frame.remove(frame.len() - 2);

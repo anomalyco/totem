@@ -168,6 +168,60 @@ async fn first_fact(
 }
 
 #[tokio::test]
+async fn lan_tcp_cannot_use_a_secret_for_a_different_peer_or_read_unbounded_frames() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let source = format!(
+        r#"
+        export const spec = {{
+            id:"session",name:"Session",category:"other",summary:"Test a scoped key.",
+            capabilities:{{tcp:{{port:{port},raw:true,secret:"key"}}}},
+            discovery:{{targetsField:"devices",every_secs:60}},
+            profiles:{{meter:["power"]}},
+            fields:[{{key:"key",kind:"secret",label:"Key"}},{{key:"devices",kind:"group",label:"Devices",items:[
+                {{key:"name",kind:"text",label:"Name",required:true}},{{key:"host",kind:"host",label:"Address",required:true}}
+            ]}}]
+        }};
+        export async function run(ctx) {{
+            let denied=0;
+            for (const op of ["encrypt","recv"]) {{
+                await ctx.tcp.connect({{host:"127.0.0.1"}});
+                try {{
+                    if(op==="encrypt") await ctx.tcp.crypt({{op,data:new Uint8Array(16)}});
+                    else await ctx.tcp.recv(65537);
+                }} catch (failure) {{ denied++; }}
+            }}
+            await ctx.bus.mount({{id:"test",name:"Test",profile:"meter"}});
+            await ctx.bus.emit("test","power",{{watts:denied}});
+            await ctx.clock.sleep(30000);
+        }}
+    "#
+    );
+    let store = Arc::new(VaultStore::in_memory());
+    store
+        .put(SecretEntry::new(
+            PrincipalId::new("/adapters/session").unwrap(),
+            "key",
+            vec!["192.168.1.2".into()],
+            SecretKind::StaticToken,
+            SecretValue::from_utf8("0123456789abcdef"),
+            None,
+        ))
+        .unwrap();
+    let hub = mount_script(
+        &source,
+        Arc::new(EgressBroker::new(store)),
+        json!({"devices":[{"name":"Test","host":"127.0.0.1"}]}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/session/test", "power@1").await["watts"],
+        2
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
 async fn lan_wled_segments_write_only_the_selected_segment() {
     let source = format!(
         r#"{}

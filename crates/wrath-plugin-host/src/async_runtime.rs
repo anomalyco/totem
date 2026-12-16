@@ -6,6 +6,7 @@
 mod bus;
 mod http;
 mod lan;
+mod session;
 mod tls_pin;
 
 pub(crate) use bus::grant_discovery;
@@ -50,7 +51,14 @@ impl ClockService for ScriptClock {
     }
 }
 
+type TcpInput = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct ScriptAdapter {
+    tcp_input: Option<TcpInput>,
     script: ScriptPackage,
     broker: Arc<EgressBroker>,
     backend: Arc<dyn KvBackend>,
@@ -79,8 +87,20 @@ impl ScriptAdapter {
             backend,
             settings,
             udp_network: None,
+            tcp_input: None,
             clock: Arc::new(SystemClock::default()),
         }
+    }
+
+    /// Replace the TCP socket with a receive-only stream of frames supplied
+    /// by a trusted broker. No connect, send, or key access is exposed.
+    pub fn with_tcp_input<F, Fut>(mut self, receive: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Option<Vec<u8>>> + Send + 'static,
+    {
+        self.tcp_input = Some(Arc::new(move || Box::pin(receive())));
+        self
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
@@ -132,8 +152,26 @@ impl ScriptAdapter {
             ("kv", namespace(&tx, &["get", "set", "delete"])),
         ];
         inbox.bind(&tx, &mut api);
-        if derived.tcp.is_some() {
-            api.push(("tcp", namespace(&tx, &["connect", "send", "recv", "close"])));
+        if let (Some(input), Some(_)) = (&self.tcp_input, &derived.tcp) {
+            let input = input.clone();
+            let recv = HostFunction::new_async(move |_, _| {
+                let input = input.clone();
+                async move {
+                    tokio::time::timeout(Duration::from_secs(30), input())
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|v| v.len() <= crate::tcp::MAX_TCP_FRAME_BYTES)
+                        .map(V::Bytes)
+                        .ok_or_else(|| error("TCP input unavailable"))
+                }
+            });
+            api.push(("tcp", V::object([("recv", V::from(recv))])));
+        } else if derived.tcp.is_some() {
+            api.push((
+                "tcp",
+                namespace(&tx, &["connect", "send", "recv", "close", "crypt"]),
+            ));
         } else if matches!(derived.transport, Transport::Udp { .. }) {
             let mut ops = vec!["send", "recv"];
             if derived.discovery.broadcast {
@@ -220,8 +258,12 @@ impl Adapter for ScriptAdapter {
                 let result = match op {
                     Op::Method(name @ ("get" | "set" | "delete")) => store(&mut kv, name, &args),
                     Op::Method("fetch") => http::fetch(&self.script, &broker, &mut kv, &args).await,
-                    Op::Method(name @ ("send" | "recv" | "connect" | "close" | "broadcast")) => {
-                        sockets.call(&self.script.derived, name, &args).await
+                    Op::Method(
+                        name @ ("send" | "recv" | "connect" | "close" | "broadcast" | "crypt"),
+                    ) => {
+                        sockets
+                            .call(&self.script.derived, &broker, name, &args)
+                            .await
                     }
                     _ => bus.call(op, &args),
                 };
@@ -327,6 +369,7 @@ fn store(kv: &mut KvStore, op: &str, args: &[V]) -> HostResult {
 fn crypto() -> V {
     V::object(
         [
+            "random",
             "sha256",
             "md5",
             "crc32",
@@ -337,6 +380,11 @@ fn crypto() -> V {
         ]
         .map(|op| {
             let f = HostFunction::new(move |args, _| -> HostResult {
+                if op == "random" {
+                    let mut nonce = vec![0; 16];
+                    getrandom::fill(&mut nonce).map_err(|_| error("randomness unavailable"))?;
+                    return Ok(V::Bytes(nonce));
+                }
                 let data = bytes(args.first())?;
                 Ok(match op {
                     "sha256" => hex_of(&sha2::Sha256::digest(data)).into(),

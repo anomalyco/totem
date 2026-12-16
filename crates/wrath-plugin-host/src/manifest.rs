@@ -115,6 +115,9 @@ pub enum TcpFraming {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TcpSection {
+    #[serde(default)]
+    pub raw: bool,
+    pub secret: Option<String>,
     pub port: u16,
     #[serde(default)]
     pub framing: TcpFraming,
@@ -410,6 +413,8 @@ pub struct PollPlan {
 /// Everything [`PluginManifest::derive`] produces.
 #[derive(Debug, Clone)]
 pub struct Derived {
+    /// Script supplies its own framing, with bounded exact reads.
+    pub(crate) raw_tcp: bool,
     pub id: String,
     pub name: String,
     pub category: String,
@@ -815,7 +820,17 @@ impl PluginManifest {
                 )
             }
             (None, Some(tcp), None) => {
-                if tcp.port < crate::tcp::MIN_TCP_LAN_PORT {
+                if tcp
+                    .secret
+                    .as_ref()
+                    .is_some_and(|name| !tcp.raw || !secret_fields.contains(name))
+                {
+                    return problem("a TCP key must name a declared secret of a raw TCP script");
+                }
+                if tcp.raw && script_tls.is_none() {
+                    return problem("raw TCP requires a script");
+                }
+                if tcp.port < crate::tcp::MIN_TCP_LAN_PORT && !(tcp.port == 502 && tcp.raw) {
                     return problem(format!(
                         "[tcp] port {} belongs to the computer's own services; a device port is 1024 or above",
                         tcp.port
@@ -852,6 +867,9 @@ impl PluginManifest {
 
         // Every secret field is sent somewhere.
         for secret in &secret_fields {
+            if self.tcp.as_ref().and_then(|t| t.secret.as_ref()) == Some(secret) {
+                continue;
+            }
             let named = |value: &String| secrets_named(value).iter().any(|s| s == secret);
             let used = http
                 .body_auth
@@ -957,6 +975,7 @@ impl PluginManifest {
             .max(1);
 
         Ok(Derived {
+            raw_tcp: self.tcp.as_ref().is_some_and(|tcp| tcp.raw),
             id: self.id.clone(),
             name: self.name.trim().to_string(),
             category: self.category.clone(),
