@@ -125,17 +125,84 @@ pub enum RoomEffect {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum RoomAssignment {
+    Unlocated,
+    Located {
+        room: String,
+    },
+    Challenging {
+        assigned: String,
+        candidate: String,
+        since_secs: u64,
+    },
+}
+
+impl RoomAssignment {
+    fn room(&self) -> Option<&str> {
+        match self {
+            Self::Unlocated => None,
+            Self::Located { room } => Some(room),
+            Self::Challenging { assigned, .. } => Some(assigned),
+        }
+    }
+
+    fn choose(
+        &self,
+        analysis: &RoomAnalysis,
+        best_room: String,
+        best_distance: f64,
+        margin_m: f64,
+        dwell_secs: u64,
+        at_secs: u64,
+    ) -> Self {
+        let Some((current, report)) = self
+            .room()
+            .and_then(|id| analysis.rooms.get(id).map(|r| (id, r)))
+        else {
+            return Self::Located { room: best_room };
+        };
+        if current == best_room || !math::beats_by_margin(best_distance, report.distance, margin_m)
+        {
+            return Self::Located {
+                room: current.to_owned(),
+            };
+        }
+        let since_secs = match self {
+            Self::Challenging {
+                candidate,
+                since_secs,
+                ..
+            } if *candidate == best_room => *since_secs,
+            _ => at_secs,
+        };
+        if at_secs.saturating_sub(since_secs) >= dwell_secs {
+            Self::Located { room: best_room }
+        } else {
+            Self::Challenging {
+                assigned: current.to_owned(),
+                candidate: best_room,
+                since_secs,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum MountState {
+    Unmounted,
+    Mounted {
+        assignment: RoomAssignment,
+        emitted: Option<PresenceRoomPayload>,
+    },
+}
+
 /// Public, inspectable state of one tracked device.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceState {
     /// Device slug.
     pub id: String,
-    /// Room the device is currently assigned to.
-    pub assigned_room: Option<String>,
-    /// Room currently challenging the assignment.
-    pub candidate_room: Option<String>,
-    /// Adapter second at which the current candidate started leading.
-    pub candidate_since_secs: Option<u64>,
+    mount: MountState,
     /// Distance to the closest scanner in the assigned room.
     pub distance_m: Option<f64>,
     /// Confidence in the assignment.
@@ -144,12 +211,6 @@ pub struct DeviceState {
     pub nearest_scanner: Option<String>,
     /// Last adapter second this device was heard by any scanner.
     pub last_seen_secs: Option<u64>,
-    /// `true` when the device is currently placed in a room.
-    pub located: bool,
-    /// `true` when the device Thing is believed to be mounted.
-    pub mounted: bool,
-    /// Last payload successfully planned for publication.
-    pub emitted: Option<PresenceRoomPayload>,
     /// Optional multilaterated position on the deployment plane.
     pub position_m: Option<Point>,
     distances: BTreeMap<String, f64>,
@@ -158,19 +219,45 @@ pub struct DeviceState {
 }
 
 impl DeviceState {
+    /// The current room, including during a challenge.
+    pub fn assigned_room(&self) -> Option<&str> {
+        match &self.mount {
+            MountState::Unmounted => None,
+            MountState::Mounted { assignment, .. } => assignment.room(),
+        }
+    }
+
+    /// The challenger, if it is still waiting out the dwell time.
+    pub fn candidate_room(&self) -> Option<&str> {
+        match &self.mount {
+            MountState::Mounted {
+                assignment: RoomAssignment::Challenging { candidate, .. },
+                ..
+            } => Some(candidate),
+            _ => None,
+        }
+    }
+
+    /// Whether the device is placed in a room.
+    pub fn located(&self) -> bool {
+        self.assigned_room().is_some()
+    }
+
+    fn clear_fix(&mut self) {
+        self.distance_m = None;
+        self.confidence = 0.0;
+        self.nearest_scanner = None;
+        self.position_m = None;
+    }
+
     fn new(id: String) -> Self {
         Self {
             id,
-            assigned_room: None,
-            candidate_room: None,
-            candidate_since_secs: None,
+            mount: MountState::Unmounted,
             distance_m: None,
             confidence: 0.0,
             nearest_scanner: None,
             last_seen_secs: None,
-            located: false,
-            mounted: false,
-            emitted: None,
             position_m: None,
             distances: BTreeMap::new(),
             seen: BTreeMap::new(),
@@ -318,8 +405,8 @@ impl RoomPresenceReducer {
             }
             RoomInput::Forget { device } => {
                 if let Some(state) = self.state.devices.get_mut(&device) {
-                    state.mounted = false;
-                    state.emitted = None;
+                    state.mount = MountState::Unmounted;
+                    state.clear_fix();
                 }
             }
         }
@@ -338,7 +425,9 @@ impl RoomPresenceReducer {
     /// publishing failed.
     pub fn invalidate_device(&mut self, device: &str) {
         if let Some(state) = self.state.devices.get_mut(device) {
-            state.emitted = None;
+            if let MountState::Mounted { emitted, .. } = &mut state.mount {
+                *emitted = None;
+            }
         }
     }
 
@@ -507,42 +596,33 @@ impl RoomPresenceReducer {
             return;
         };
 
-        match device.assigned_room.as_ref().and_then(|room| {
-            analysis.rooms.get(room).map(|report| (room, report.distance))
-        }) {
-            None => {
-                device.assigned_room = Some(best_room.clone());
-                device.candidate_room = None;
-                device.candidate_since_secs = None;
-            }
-            Some((current, _)) if *current == best_room => {
-                device.candidate_room = None;
-                device.candidate_since_secs = None;
-            }
-            Some((_, current_distance)) => {
-                if math::beats_by_margin(best_distance, current_distance, margin_m) {
-                    let same_candidate =
-                        device.candidate_room.as_deref() == Some(best_room.as_str());
-                    let start = if same_candidate {
-                        device.candidate_since_secs.unwrap_or(at_secs)
-                    } else {
-                        device.candidate_room = Some(best_room.clone());
-                        device.candidate_since_secs = Some(at_secs);
-                        at_secs
-                    };
-                    if dwell_secs == 0 || at_secs.saturating_sub(start) >= dwell_secs {
-                        device.assigned_room = Some(best_room.clone());
-                        device.candidate_room = None;
-                        device.candidate_since_secs = None;
-                    }
-                } else {
-                    device.candidate_room = None;
-                    device.candidate_since_secs = None;
-                }
-            }
+        if matches!(device.mount, MountState::Unmounted) {
+            device.mount = MountState::Mounted {
+                assignment: RoomAssignment::Unlocated,
+                emitted: None,
+            };
+            effects.push(RoomEffect::MountThing {
+                path: path.clone(),
+                schemas: vec![RoomSchema::PresenceRoom],
+                device: Some(device_id.to_string()),
+            });
         }
-
-        let assigned = device.assigned_room.clone();
+        let MountState::Mounted {
+            assignment,
+            emitted,
+        } = &mut device.mount
+        else {
+            return;
+        };
+        *assignment = assignment.choose(
+            &analysis,
+            best_room,
+            best_distance,
+            margin_m,
+            dwell_secs,
+            at_secs,
+        );
+        let assigned = assignment.room().map(str::to_owned);
         let second_best = second_best_distance(&analysis.rooms, assigned.as_deref());
         let (distance_m, nearest_scanner, confidence) = match assigned
             .as_deref()
@@ -562,7 +642,6 @@ impl RoomPresenceReducer {
             None => (None, None, 0.0),
         };
 
-        device.located = assigned.is_some();
         device.distance_m = distance_m;
         device.nearest_scanner = nearest_scanner.clone();
         device.confidence = confidence;
@@ -577,7 +656,7 @@ impl RoomPresenceReducer {
             nearest_scanner,
         };
 
-        let should_emit = match device.emitted.as_ref() {
+        let should_emit = match emitted.as_ref() {
             None => true,
             Some(previous) => {
                 previous.located != payload.located
@@ -596,16 +675,8 @@ impl RoomPresenceReducer {
             }
         };
 
-        if !device.mounted {
-            device.mounted = true;
-            effects.push(RoomEffect::MountThing {
-                path: path.clone(),
-                schemas: vec![RoomSchema::PresenceRoom],
-                device: Some(device_id.to_string()),
-            });
-        }
         if should_emit {
-            device.emitted = Some(payload.clone());
+            *emitted = Some(payload.clone());
             effects.push(RoomEffect::EmitPresence { path, payload });
         }
     }
@@ -615,26 +686,22 @@ impl RoomPresenceReducer {
         let Some(device) = self.state.devices.get_mut(device_id) else {
             return;
         };
-        let should_emit = device.located
-            || device
-                .emitted
-                .as_ref()
-                .is_some_and(|previous| previous.located);
-        device.assigned_room = None;
-        device.candidate_room = None;
-        device.candidate_since_secs = None;
-        device.distance_m = None;
-        device.confidence = 0.0;
-        device.nearest_scanner = None;
-        device.located = false;
-        device.position_m = None;
+        device.clear_fix();
         device.distances.clear();
         device.seen.clear();
         device.filters.clear();
 
-        if !should_emit {
+        let MountState::Mounted {
+            assignment,
+            emitted,
+        } = &mut device.mount
+        else {
+            return;
+        };
+        if matches!(assignment, RoomAssignment::Unlocated) && emitted.is_some() {
             return;
         }
+        *assignment = RoomAssignment::Unlocated;
         let payload = PresenceRoomPayload {
             device: device_id.to_string(),
             located: false,
@@ -643,8 +710,8 @@ impl RoomPresenceReducer {
             confidence: 0.0,
             nearest_scanner: None,
         };
-        if device.emitted.as_ref() != Some(&payload) {
-            device.emitted = Some(payload.clone());
+        if emitted.as_ref() != Some(&payload) {
+            *emitted = Some(payload.clone());
             effects.push(RoomEffect::EmitPresence { path, payload });
         }
     }
@@ -657,8 +724,7 @@ impl RoomPresenceReducer {
                 .devices
                 .values()
                 .filter(|device| {
-                    device.located
-                        && device.assigned_room.as_deref() == Some(room.as_str())
+                    device.assigned_room() == Some(room.as_str())
                         && device.last_seen_secs.is_some_and(|last| {
                             at_secs.saturating_sub(last) <= self.config.stale_after_secs
                         })
@@ -777,11 +843,31 @@ mod tests {
     }
 
     #[test]
+    fn failed_mount_discards_the_fix_and_retries_with_a_fresh_publication() {
+        let mut reducer = reduce(config(), &[("scanner-kitchen", -55, 10)]);
+        reducer.reduce(RoomInput::Forget {
+            device: "phone".into(),
+        });
+        let device = &reducer.state().devices["phone"];
+        assert!(matches!(device.mount, MountState::Unmounted));
+        assert!(!device.located());
+        assert!(device.distance_m.is_none());
+        let effects = reducer.reduce(RoomInput::Tick { at_secs: 11 });
+        assert!(matches!(
+            effects.first(),
+            Some(RoomEffect::MountThing { .. })
+        ));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e,RoomEffect::EmitPresence {payload,..} if payload.located)));
+    }
+
+    #[test]
     fn first_fix_assigns_the_nearest_room_and_emits_occupancy() {
         let reducer = reduce(config(), &[("scanner-kitchen", -55, 10)]);
         let device = reducer.state().devices.get("phone").expect("tracked");
-        assert_eq!(device.assigned_room.as_deref(), Some("kitchen"));
-        assert!(device.located);
+        assert_eq!(device.assigned_room(), Some("kitchen"));
+        assert!(device.located());
         assert!(device.distance_m.is_some());
         let kitchen = reducer.state().rooms.get("kitchen").expect("room exists");
         assert!(kitchen.occupancy.occupied);
@@ -796,7 +882,7 @@ mod tests {
                 .state()
                 .devices
                 .get("phone")
-                .and_then(|d| d.assigned_room.clone()),
+                .and_then(|d| d.assigned_room().map(str::to_owned)),
             Some("kitchen".to_string())
         );
 
@@ -822,7 +908,7 @@ mod tests {
                 .state()
                 .devices
                 .get("phone")
-                .and_then(|d| d.assigned_room.clone()),
+                .and_then(|d| d.assigned_room().map(str::to_owned)),
             Some("kitchen".to_string()),
             "a small advantage must not move the device"
         );
@@ -848,7 +934,7 @@ mod tests {
                 .state()
                 .devices
                 .get("phone")
-                .and_then(|device| device.assigned_room.clone());
+                .and_then(|device| device.assigned_room().map(str::to_owned));
             if room.as_deref() == Some("hall") {
                 moved_at = Some(at_secs);
                 break;
@@ -892,7 +978,7 @@ mod tests {
                 .state()
                 .devices
                 .get("phone")
-                .and_then(|d| d.candidate_room.clone()),
+                .and_then(|d| d.candidate_room().map(str::to_owned)),
             Some("hall".to_string())
         );
         // Kitchen becomes strong again before the dwell elapses.
@@ -907,23 +993,29 @@ mod tests {
             .state()
             .devices
             .get("phone")
-            .and_then(|d| d.candidate_room.clone())
+            .and_then(|d| d.candidate_room().map(str::to_owned))
             .is_none());
         assert_eq!(
             reducer
                 .state()
                 .devices
                 .get("phone")
-                .and_then(|d| d.assigned_room.clone()),
+                .and_then(|d| d.assigned_room().map(str::to_owned)),
             Some("kitchen".to_string())
         );
     }
 
     #[test]
     fn a_stale_room_cannot_hold_a_fresh_challenger() {
-        let mut reducer = reduce(config(), &[("scanner-kitchen", -55, 10), ("scanner-hall", -60, 40)]);
+        let mut reducer = reduce(
+            config(),
+            &[("scanner-kitchen", -55, 10), ("scanner-hall", -60, 40)],
+        );
         reducer.reduce(RoomInput::Tick { at_secs: 41 });
-        assert_eq!(reducer.state().devices["phone"].assigned_room.as_deref(), Some("hall"));
+        assert_eq!(
+            reducer.state().devices["phone"].assigned_room(),
+            Some("hall")
+        );
     }
 
     #[test]
@@ -935,8 +1027,8 @@ mod tests {
             RoomEffect::EmitPresence { payload, .. } if !payload.located
         )));
         let device = reducer.state().devices.get("phone").expect("tracked");
-        assert!(!device.located);
-        assert!(device.assigned_room.is_none());
+        assert!(!device.located());
+        assert!(device.assigned_room().is_none());
         assert!(
             !reducer
                 .state()
@@ -961,14 +1053,12 @@ mod tests {
         assert!(!effects
             .iter()
             .any(|effect| matches!(effect, RoomEffect::MountThing { .. })));
-        assert!(
-            !reducer
-                .state()
-                .devices
-                .get("phone")
-                .expect("tracked")
-                .located
-        );
+        assert!(!reducer
+            .state()
+            .devices
+            .get("phone")
+            .expect("tracked")
+            .located());
     }
 
     #[test]
@@ -988,7 +1078,7 @@ mod tests {
                 .state()
                 .devices
                 .get("phone")
-                .and_then(|d| d.assigned_room.clone()),
+                .and_then(|d| d.assigned_room().map(str::to_owned)),
             Some("kitchen".to_string())
         );
     }

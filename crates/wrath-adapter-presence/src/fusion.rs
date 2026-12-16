@@ -336,10 +336,30 @@ struct StoredReading {
 }
 
 #[derive(Debug, Clone)]
+enum TrackState {
+    Unseen,
+    Home {
+        presence: PresenceState,
+        leaving_since: Option<DateTime<Utc>>,
+    },
+    AwayOrZone {
+        presence: PresenceState,
+    },
+}
+
+impl TrackState {
+    fn presence(&self) -> Option<&PresenceState> {
+        match self {
+            Self::Unseen => None,
+            Self::Home { presence, .. } | Self::AwayOrZone { presence } => Some(presence),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct PersonTrack {
     readings: BTreeMap<String, StoredReading>,
-    state: Option<PresenceState>,
-    pending_away_since: Option<DateTime<Utc>>,
+    state: TrackState,
     provenance: FusionProvenance,
 }
 
@@ -347,8 +367,7 @@ impl PersonTrack {
     fn new() -> Self {
         Self {
             readings: BTreeMap::new(),
-            state: None,
-            pending_away_since: None,
+            state: TrackState::Unseen,
             provenance: FusionProvenance::default(),
         }
     }
@@ -406,14 +425,6 @@ struct Scores {
     provenance: FusionProvenance,
 }
 
-#[derive(Debug)]
-struct Decision {
-    state: String,
-    confidence: f64,
-    pending: Option<DateTime<Utc>>,
-    room: Option<String>,
-}
-
 /// Deterministic multi-source fusion engine over a bounded set of tracked people.
 #[derive(Debug, Clone)]
 pub struct FusionEngine {
@@ -454,7 +465,7 @@ impl FusionEngine {
     pub fn presence(&self, person: &str) -> Option<PresenceState> {
         self.people
             .get(person)
-            .and_then(|track| track.state.clone())
+            .and_then(|track| track.state.presence().cloned())
     }
 
     /// Returns the monotonic evaluation watermark (never rewinds).
@@ -466,11 +477,7 @@ impl FusionEngine {
     pub fn house(&self) -> HouseSnapshot {
         let mut occupants = Vec::new();
         for (person, track) in &self.people {
-            if track
-                .state
-                .as_ref()
-                .is_some_and(|state| state.state == "home")
-            {
+            if matches!(track.state, TrackState::Home { .. }) {
                 occupants.push(person.clone());
             }
         }
@@ -609,26 +616,17 @@ impl FusionEngine {
     fn evaluate_track(&mut self, person: &str, now: DateTime<Utc>) -> Option<FusionUpdate> {
         let config = &self.config;
         let track = self.people.get_mut(person)?;
-        let previous = track.state.clone();
         let scores = compute_scores(config, &track.readings, now);
-        let decision = decide(
-            config,
-            previous.as_ref(),
-            track.pending_away_since,
-            &scores,
-            now,
-        );
-
-        let presence = build_presence(&decision, &scores, now);
-        let changed = previous.as_ref().is_none_or(|prev| {
+        let next = decide(config, &track.state, &scores, now);
+        let presence = next.presence()?.clone();
+        let changed = track.state.presence().is_none_or(|prev| {
             prev.state != presence.state
                 || prev.zone != presence.zone
                 || prev.room != presence.room
                 || (prev.confidence - presence.confidence).abs() > CONFIDENCE_EPSILON
         });
 
-        track.pending_away_since = decision.pending;
-        track.state = Some(presence.clone());
+        track.state = next;
         track.provenance = scores.provenance;
 
         Some(FusionUpdate {
@@ -834,122 +832,65 @@ fn best_zone(scores: &Scores) -> Option<(&str, f64)> {
 
 fn decide(
     config: &FusionConfig,
-    previous: Option<&PresenceState>,
-    pending: Option<DateTime<Utc>>,
+    previous: &TrackState,
     scores: &Scores,
     now: DateTime<Utc>,
-) -> Decision {
+) -> TrackState {
     let total = scores.total_weight;
     let home_score = normalized(scores.home, total);
-    let away_score = normalized(scores.away, total);
-    let zone = best_zone(scores);
-    let current = previous.map(|state| state.state.as_str()).unwrap_or("away");
     let freshness = if scores.raw_weight > 0.0 {
         (total / scores.raw_weight).clamp(0.0, 1.0)
     } else {
         0.0
     };
+    let reading = |state: String, zone, room, score: f64| {
+        PresenceState {
+            state,
+            zone,
+            room,
+            confidence: score * freshness,
+            sources: scores.contributions.clone(),
+            updated_at: now,
+        }
+        .clamped()
+    };
+    let home = |leaving_since| TrackState::Home {
+        presence: reading(
+            "home".into(),
+            Some("home".into()),
+            scores.room.clone(),
+            home_score,
+        ),
+        leaving_since,
+    };
 
-    if current == "home" {
+    if let TrackState::Home { leaving_since, .. } = previous {
         if home_score >= config.leave_home_threshold {
-            return Decision {
-                state: "home".to_string(),
-                confidence: home_score * freshness,
-                pending: None,
-                room: scores.room.clone(),
-            };
+            return home(None);
         }
-
-        // Leaving home — either to `away` or into a named zone — waits out the same
-        // confirmation dwell, so one GPS bounce into another zone cannot flip
-        // `home -> zone:<name>` instantaneously.
-        let dwell_base = if total <= 0.0 {
-            scores.last_expiry.unwrap_or(now).min(now)
-        } else {
-            now
-        };
-        let dwell_start = pending.unwrap_or(dwell_base);
-        let dwell_elapsed = now
-            .signed_duration_since(dwell_start)
-            .num_milliseconds()
-            .max(0) as f64
-            / 1000.0;
-
-        if dwell_elapsed >= config.away_confirm_duration.as_secs_f64().max(0.0) {
-            if let Some((name, score)) = zone {
-                if score >= config.zone_threshold {
-                    return Decision {
-                        state: format!("zone:{name}"),
-                        confidence: score * freshness,
-                        pending: None,
-                        room: None,
-                    };
-                }
+        // Both departure and zone entry must wait out the same confirmation dwell.
+        let start = leaving_since.unwrap_or_else(|| {
+            if total <= 0.0 {
+                scores.last_expiry.unwrap_or(now).min(now)
+            } else {
+                now
             }
-            return Decision {
-                state: "away".to_string(),
-                confidence: away_score * freshness,
-                pending: None,
-                room: None,
-            };
+        });
+        let elapsed = now.signed_duration_since(start).num_milliseconds().max(0) as f64 / 1000.0;
+        if elapsed < config.away_confirm_duration.as_secs_f64() {
+            return home(Some(start));
         }
-
-        return Decision {
-            state: "home".to_string(),
-            confidence: home_score * freshness,
-            pending: Some(dwell_start),
-            room: scores.room.clone(),
-        };
+    } else if home_score >= config.enter_home_threshold {
+        return home(None);
     }
 
-    if home_score >= config.enter_home_threshold {
-        return Decision {
-            state: "home".to_string(),
-            confidence: home_score * freshness,
-            pending: None,
-            room: scores.room.clone(),
-        };
-    }
-
-    if let Some((name, score)) = zone {
-        if score >= config.zone_threshold {
-            return Decision {
-                state: format!("zone:{name}"),
-                confidence: score * freshness,
-                pending: None,
-                room: None,
-            };
+    let presence = match best_zone(scores) {
+        Some((name, score)) if score >= config.zone_threshold => {
+            reading(format!("zone:{name}"), Some(name.to_owned()), None, score)
         }
-    }
-
-    Decision {
-        state: "away".to_string(),
-        confidence: away_score * freshness,
-        pending: None,
-        room: None,
-    }
-}
-
-fn build_presence(decision: &Decision, scores: &Scores, now: DateTime<Utc>) -> PresenceState {
-    let zone = if decision.state == "home" {
-        Some("home".to_string())
-    } else {
-        decision.state.strip_prefix("zone:").map(str::to_string)
+        _ => reading("away".into(), None, None, normalized(scores.away, total)),
     };
-    let room = if decision.state == "home" {
-        decision.room.clone()
-    } else {
-        None
-    };
-    PresenceState {
-        state: decision.state.clone(),
-        zone,
-        room,
-        confidence: decision.confidence,
-        sources: scores.contributions.clone(),
-        updated_at: now,
-    }
-    .clamped()
+    TrackState::AwayOrZone { presence }
 }
 
 /// Returns `true` when `state` is a canonical presence string.
@@ -1012,6 +953,38 @@ mod tests {
         now: DateTime<Utc>,
     ) -> Result<FusionUpdate, IngestRejection> {
         engine.ingest("alice", signal, now, Origin::Adapter, None)
+    }
+
+    #[test]
+    fn returning_home_restarts_the_departure_dwell() {
+        let mut engine = engine();
+        let now = base_time();
+        assert!(matches!(engine.people["alice"].state, TrackState::Unseen));
+        ingest(&mut engine, &wifi(true, now), now).unwrap();
+        let later = now + engine.config.max_age_delta() + TimeDelta::seconds(1);
+        engine.evaluate("alice", later).unwrap();
+        assert!(matches!(
+            engine.people["alice"].state,
+            TrackState::Home {
+                leaving_since: Some(_),
+                ..
+            }
+        ));
+        ingest(&mut engine, &wifi(true, later), later).unwrap();
+        assert!(matches!(
+            engine.people["alice"].state,
+            TrackState::Home {
+                leaving_since: None,
+                ..
+            }
+        ));
+        engine
+            .evaluate("alice", later + TimeDelta::seconds(1100))
+            .unwrap();
+        assert!(matches!(
+            engine.people["alice"].state,
+            TrackState::AwayOrZone { .. }
+        ));
     }
 
     #[test]

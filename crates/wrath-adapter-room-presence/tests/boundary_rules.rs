@@ -587,7 +587,7 @@ fn hysteresis_stops_two_close_rooms_from_ping_ponging() {
             .state()
             .devices
             .get("phone")
-            .and_then(|device| device.assigned_room.clone()),
+            .and_then(|device| device.assigned_room().map(str::to_owned)),
         Some("kitchen".to_string())
     );
 
@@ -608,7 +608,7 @@ fn hysteresis_stops_two_close_rooms_from_ping_ponging() {
             .state()
             .devices
             .get("phone")
-            .and_then(|device| device.assigned_room.clone()),
+            .and_then(|device| device.assigned_room().map(str::to_owned)),
         Some("kitchen".to_string()),
         "alternating near-equal readings must not move the device"
     );
@@ -638,7 +638,7 @@ fn a_clear_challenger_moves_only_after_the_dwell_and_updates_occupancy() {
             .state()
             .devices
             .get("phone")
-            .and_then(|device| device.assigned_room.as_deref())
+            .and_then(|device| device.assigned_room())
             == Some("hall")
         {
             moved_at = Some(at_secs);
@@ -710,13 +710,13 @@ fn a_stale_scanner_reading_never_counts_toward_a_fix() {
             .state()
             .devices
             .get("phone")
-            .and_then(|device| device.assigned_room.as_deref()),
+            .and_then(|device| device.assigned_room()),
         Some("hall")
     );
     // Let everything expire.
     reducer.reduce(RoomInput::Tick { at_secs: 20 });
     let device = reducer.state().devices.get("phone").expect("tracked");
-    assert!(!device.located);
+    assert!(!device.located());
     assert_eq!(device.confidence, 0.0);
 }
 
