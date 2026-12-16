@@ -9,15 +9,15 @@
 //! keeping push and pull sources indistinguishable to downstream Flows.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch};
 use wrath_adapter_sdk::wrath_core::{
     monotonic_utc_now, Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, EgressRule,
     Event, EventId, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
@@ -209,16 +209,30 @@ fn queue_refusal(err: &mpsc::error::TrySendError<TickCommand>) -> CoreError {
 /// demand and await their emission onto the bus.
 #[derive(Clone)]
 pub struct ClockDriver {
-    cmd_tx: mpsc::Sender<TickCommand>,
-    ready_rx: watch::Receiver<bool>,
+    state: watch::Receiver<ClockState>,
+}
+
+enum ClockState {
+    Stopped,
+    Starting,
+    Running(mpsc::Sender<TickCommand>),
+}
+
+// Dropping the run future also drops its receiver and every queued reply.
+struct ClockRun<'a>(&'a watch::Sender<ClockState>);
+
+impl Drop for ClockRun<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(ClockState::Stopped);
+    }
 }
 
 impl ClockDriver {
     /// Waits until the [`ClockAdapter`] has registered its schema and schedule Things.
     pub async fn wait_ready(&self) -> Result<(), CoreError> {
-        let mut rx = self.ready_rx.clone();
+        let mut rx = self.state.clone();
         loop {
-            if *rx.borrow() {
+            if matches!(*rx.borrow(), ClockState::Running(_)) {
                 return Ok(());
             }
             if rx.changed().await.is_err() {
@@ -229,16 +243,21 @@ impl ClockDriver {
         }
     }
 
+    fn send(&self, command: TickCommand) -> Result<(), CoreError> {
+        match &*self.state.borrow() {
+            ClockState::Running(tx) => tx.try_send(command).map_err(|err| queue_refusal(&err)),
+            _ => Err(CoreError::Adapter("clock adapter is not running".into())),
+        }
+    }
+
     /// Deterministically fires a single `clock.tick@1` event for `schedule` and
     /// returns the emitted [`EventId`].
     pub async fn tick(&self, schedule: impl Into<String>) -> Result<EventId, CoreError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .try_send(TickCommand::Manual {
-                schedule: schedule.into(),
-                reply: reply_tx,
-            })
-            .map_err(|err| queue_refusal(&err))?;
+        self.send(TickCommand::Manual {
+            schedule: schedule.into(),
+            reply: reply_tx,
+        })?;
         reply_rx
             .await
             .map_err(|_| CoreError::Adapter("clock adapter dropped tick reply".to_string()))?
@@ -248,9 +267,7 @@ impl ClockDriver {
     /// in sorted schedule-name order.
     pub async fn tick_all(&self) -> Result<Vec<EventId>, CoreError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .try_send(TickCommand::ManualAll { reply: reply_tx })
-            .map_err(|err| queue_refusal(&err))?;
+        self.send(TickCommand::ManualAll { reply: reply_tx })?;
         reply_rx
             .await
             .map_err(|_| CoreError::Adapter("clock adapter dropped tick_all reply".to_string()))?
@@ -265,17 +282,13 @@ struct RegisteredSchedule {
 
 /// Removable built-in Clock Adapter emitting `clock.tick@1` events.
 ///
-/// Cleanly restartable: `run` borrows the command receiver via an async lock rather
-/// than consuming it permanently, and preserves monotonic per-schedule sequence numbers
-/// across restarts.
+/// Each run owns a fresh command queue. Drivers follow restarts while schedule
+/// sequences remain monotonic across runs.
 pub struct ClockAdapter {
     manifest: AdapterManifest,
     config: ClockConfig,
-    cmd_tx: mpsc::Sender<TickCommand>,
-    cmd_rx: AsyncMutex<mpsc::Receiver<TickCommand>>,
-    sequences: SyncMutex<BTreeMap<String, u64>>,
-    ready_tx: watch::Sender<bool>,
-    ready_rx: watch::Receiver<bool>,
+    sequences: BTreeMap<String, AtomicU64>,
+    state: watch::Sender<ClockState>,
 }
 
 impl ClockAdapter {
@@ -302,32 +315,24 @@ impl ClockAdapter {
         }
 
         let manifest = Self::build_manifest(&config)?;
-        let (cmd_tx, cmd_rx) = mpsc::channel(CLOCK_QUEUE_CAPACITY);
-        let (ready_tx, ready_rx) = watch::channel(false);
-
-        let driver = ClockDriver {
-            cmd_tx: cmd_tx.clone(),
-            ready_rx: ready_rx.clone(),
-        };
-
+        let (state, rx) = watch::channel(ClockState::Stopped);
+        let sequences = seen
+            .into_keys()
+            .map(|name| (name, AtomicU64::new(0)))
+            .collect();
         let adapter = Self {
             manifest,
             config,
-            cmd_tx,
-            cmd_rx: AsyncMutex::new(cmd_rx),
-            sequences: SyncMutex::new(BTreeMap::new()),
-            ready_tx,
-            ready_rx,
+            sequences,
+            state,
         };
-
-        Ok((adapter, driver))
+        Ok((adapter, ClockDriver { state: rx }))
     }
 
     /// Returns a cloned [`ClockDriver`] bound to this adapter.
     pub fn driver(&self) -> ClockDriver {
         ClockDriver {
-            cmd_tx: self.cmd_tx.clone(),
-            ready_rx: self.ready_rx.clone(),
+            state: self.state.subscribe(),
         }
     }
 
@@ -387,12 +392,10 @@ impl ClockAdapter {
         ctx: &AdapterContext,
         sched: &RegisteredSchedule,
     ) -> Result<EventId, CoreError> {
-        let sequence = {
-            let mut seqs = self.sequences.lock();
-            let entry = seqs.entry(sched.spec.name.clone()).or_insert(0);
-            *entry = entry.saturating_add(1);
-            *entry
-        };
+        // Only the active run writes the counter.
+        let counter = &self.sequences[&sched.spec.name];
+        let sequence = counter.load(Ordering::Relaxed).saturating_add(1);
+        counter.store(sequence, Ordering::Relaxed);
         let payload = ClockTickPayload {
             schedule: sched.spec.name.clone(),
             interval_ms: sched.spec.interval_ms.unwrap_or(0),
@@ -422,14 +425,21 @@ impl ClockAdapter {
             Ok(tid) => Ok(tid),
             Err(CoreError::PathAlreadyMounted(_)) => {
                 let tok = ctx.mint_stream_token(
-                    GrantTarget::PathGlob(PathGlob::any()),
+                    GrantTarget::ExactPath(path.clone()),
                     SchemaPattern::Any,
                     30,
                 )?;
                 let session = ctx.open_session(&tok)?;
-                session
+                let record = session
                     .resolve_path(path)
-                    .ok_or_else(|| CoreError::PathNotFound(path.to_string()))
+                    .and_then(|id| session.thing_record(id))
+                    .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
+                if record.owner.as_ref() != Some(ctx.principal()) {
+                    return Err(CoreError::Denied(format!(
+                        "clock does not own the schedule Thing at '{path}'"
+                    )));
+                }
+                Ok(record.thing_id)
             }
             Err(err) => Err(err),
         }
@@ -447,24 +457,19 @@ impl Adapter for ClockAdapter {
         ctx: AdapterContext,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
-        // Guard against concurrent runs while remaining cleanly restartable after exit.
-        let mut cmd_rx = self
-            .cmd_rx
-            .try_lock()
-            .map_err(|_| CoreError::Adapter("clock adapter is already running".to_string()))?;
-
-        // Drain any stale queued auto ticks left over from an earlier run.
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            if let TickCommand::Manual { reply, .. } = cmd {
-                let _ = reply.send(Err(CoreError::Adapter(
-                    "clock adapter restarted before tick was processed".to_string(),
-                )));
-            } else if let TickCommand::ManualAll { reply } = cmd {
-                let _ = reply.send(Err(CoreError::Adapter(
-                    "clock adapter restarted before tick_all was processed".to_string(),
-                )));
+        if !self.state.send_if_modified(|state| {
+            if !matches!(state, ClockState::Stopped) {
+                return false;
             }
+            *state = ClockState::Starting;
+            true
+        }) {
+            return Err(CoreError::Adapter(
+                "clock adapter is already running".into(),
+            ));
         }
+        let _run = ClockRun(&self.state);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(CLOCK_QUEUE_CAPACITY);
 
         ctx.register_schema(clock_tick_schema())?;
 
@@ -497,21 +502,21 @@ impl Adapter for ClockAdapter {
         }
 
         // Spawn lightweight interval drivers that forward auto-tick commands into the main loop.
-        let mut timer_tasks = Vec::new();
+        let mut timer_tasks = tokio::task::JoinSet::new();
         for sched in schedules.values() {
             if let Some(interval_dur) = sched.spec.interval() {
-                let tx = self.cmd_tx.clone();
+                let tx = cmd_tx.clone();
                 let name = sched.spec.name.clone();
                 let mut task_shutdown = shutdown.clone();
-                let handle = tokio::spawn(async move {
+                timer_tasks.spawn(async move {
                     let mut ticker = tokio::time::interval(interval_dur);
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     // Consume the immediate first tick so interval schedules wait one full period.
                     ticker.tick().await;
                     loop {
                         tokio::select! {
-                            _ = task_shutdown.changed() => {
-                                if *task_shutdown.borrow() {
+                            changed = task_shutdown.changed() => {
+                                if changed.is_err() || *task_shutdown.borrow() {
                                     break;
                                 }
                             }
@@ -529,11 +534,10 @@ impl Adapter for ClockAdapter {
                         }
                     }
                 });
-                timer_tasks.push(handle);
             }
         }
 
-        let _ = self.ready_tx.send(true);
+        self.state.send_replace(ClockState::Running(cmd_tx));
 
         loop {
             if *shutdown.borrow() {
@@ -591,11 +595,6 @@ impl Adapter for ClockAdapter {
                 }
             }
         }
-
-        for handle in timer_tasks {
-            handle.abort();
-        }
-        let _ = self.ready_tx.send(false);
 
         Ok(())
     }

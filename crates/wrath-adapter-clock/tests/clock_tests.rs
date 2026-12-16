@@ -95,9 +95,16 @@ async fn clock_adapter_is_cleanly_restartable() {
     let first_payload: ClockTickPayload = serde_json::from_value(first.payload).unwrap();
     assert_eq!(first_payload.sequence, 1);
 
-    // Stop and wait briefly for run() to release its command receiver lock.
+    // Stop while keeping the adapter and its driver alive.
     assert!(supervisor.stop_adapter(&clock_p));
     tokio::time::sleep(Duration::from_millis(30)).await;
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert!(driver.tick("step").await.is_err());
+        assert!(driver.tick_all().await.is_err());
+    })
+    .await
+    .expect("stopped clock refuses commands promptly");
 
     // Second run with the SAME Arc<ClockAdapter> instance succeeds cleanly!
     supervisor
@@ -464,18 +471,78 @@ async fn principle_5_poller_driven_by_clock_tick_emits_standard_inbound_events()
 }
 
 #[tokio::test]
-async fn ticks_asked_for_while_the_clock_is_not_running_are_bounded_and_the_rest_refused() {
-    let (_adapter, driver) =
+async fn pending_ticks_are_bounded_and_shutdown_releases_every_reply() {
+    let bus = EventBus::new("clock-queue");
+    let supervisor = Supervisor::new(bus);
+    let (adapter, driver) =
         build_clock_adapter(ClockConfig::new(vec![TickSchedule::manual("minute").unwrap()])).unwrap();
-    // Nothing reads the queue: each tick is queued on its first poll and then waits for an
-    // answer that never comes, so the zero timeout only stops the waiting.
-    for _ in 0..wrath_adapter_clock::CLOCK_QUEUE_CAPACITY {
-        let waited = tokio::time::timeout(Duration::ZERO, driver.tick("minute")).await;
-        assert!(waited.is_err(), "a tick below the bound is queued");
+    supervisor.start_root_adapter(adapter.clone()).unwrap();
+    driver.wait_ready().await.unwrap();
+
+    // Poll once without yielding to the receiver on this current-thread runtime.
+    let mut pending = Vec::new();
+    for _ in 1..wrath_adapter_clock::CLOCK_QUEUE_CAPACITY {
+        let mut tick = Box::pin(driver.tick("minute"));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(tick.as_mut(), cx).is_pending()
+            ))
+            .await
+        );
+        pending.push(tick);
     }
+    let mut all = Box::pin(driver.tick_all());
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(
+            std::future::Future::poll(all.as_mut(), cx).is_pending()
+        ))
+        .await
+    );
     let refused = tokio::time::timeout(Duration::ZERO, driver.tick("minute"))
         .await
         .expect("a tick past the bound is refused at once, not queued");
     let err = refused.expect_err("a tick past the bound is refused");
     assert!(err.to_string().contains("not sent"), "{err}");
+    supervisor.shutdown_all();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert!(all.await.is_err());
+        for tick in pending {
+            let _ = tick.await;
+        }
+    })
+    .await
+    .expect("shutdown releases queued callers");
+}
+
+#[tokio::test]
+async fn clock_refuses_a_foreign_schedule_thing() {
+    let bus = EventBus::new("clock-foreign");
+    bus.paths()
+        .register_owned(
+            p("/adapters/clock/step"),
+            vec![clock_tick_schema_name()],
+            vec![],
+            principal("/adapters/other"),
+        )
+        .unwrap();
+    let supervisor = Supervisor::new(bus);
+    let (adapter, _) =
+        build_clock_adapter(ClockConfig::new(
+            vec![TickSchedule::manual("step").unwrap()],
+        ))
+        .unwrap();
+    let handle = supervisor.start_root_adapter(adapter).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(wrath_core::AdapterStatus::Failed { message }) =
+                supervisor.status(&handle.principal)
+            {
+                assert!(message.contains("does not own"), "{message}");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("foreign schedule refused at startup");
 }
