@@ -5039,6 +5039,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn brightness_settings_round_trip() {
+        for percent in [1, 50, 100] {
+            round_trip("43", schemas::brightness(), &[("8", json!(percent), true)]);
+        }
+    }
+
+    #[test]
     fn safety_and_sensor_settings_round_trip() {
         for code in 0..=3 {
             round_trip(
@@ -5046,7 +5053,14 @@ pub(crate) mod tests {
                 security_system(),
                 &[("66", json!(code), false), ("67", json!(code), true)],
             );
-            round_trip("45", lock(), &[("1D", json!(code), false)]);
+            round_trip(
+                "45",
+                lock(),
+                &[
+                    ("1D", json!(code), false),
+                    ("1E", json!(u8::from(code == 1)), true),
+                ],
+            );
         }
         for (kind, schema) in [("81", door()), ("8B", window())] {
             round_trip(
@@ -5062,6 +5076,8 @@ pub(crate) mod tests {
                 ("B0", json!(1), true),
                 ("D5", json!(3), false),
                 ("D1", json!(2), false),
+                ("D2", json!(1), false),
+                ("D3", json!(180), true),
                 ("D4", json!(97), false),
             ],
         );
