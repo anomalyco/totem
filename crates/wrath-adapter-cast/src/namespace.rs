@@ -57,6 +57,7 @@
 //! ```
 
 use serde_json::{json, Value};
+use wrath_adapter_media::schema::PlaybackState;
 use wrath_adapter_media::schema::{normalize_volume, sanitize_text};
 use wrath_adapter_sdk::pure::AlgebraError;
 
@@ -449,20 +450,26 @@ pub fn load_payload(
     request_id: u64,
     content_id: &str,
     content_type: &str,
+    playback: PlaybackState,
+    current_time: Option<f64>,
 ) -> Result<Value, AlgebraError> {
     validate_request_id(request_id)?;
     validate_content_id(content_id)?;
     validate_content_type(content_type)?;
-    Ok(json!({
+    let mut load = json!({
         "type": TYPE_LOAD,
         "requestId": request_id,
-        "autoplay": true,
+        "autoplay": playback == PlaybackState::Playing,
         "media": {
             "contentId": content_id,
             "contentType": content_type,
             "streamType": STREAM_TYPE_BUFFERED,
         },
-    }))
+    });
+    if let Some(seconds) = current_time.filter(|v| v.is_finite() && *v >= 0.0) {
+        load["currentTime"] = json!(seconds);
+    }
+    Ok(load)
 }
 
 /// The media `PLAY` payload.
@@ -1025,7 +1032,14 @@ mod tests {
         let stop = stop_app_payload(6, "session-1").expect("stop");
         assert_eq!(stop["sessionId"], "session-1");
 
-        let load = load_payload(7, "http://192.168.1.10/a.mp3", "audio/mpeg").expect("load");
+        let load = load_payload(
+            7,
+            "http://192.168.1.10/a.mp3",
+            "audio/mpeg",
+            PlaybackState::Playing,
+            None,
+        )
+        .expect("load");
         assert_eq!(load["type"], "LOAD");
         assert_eq!(load["autoplay"], true);
         assert_eq!(load["media"]["contentId"], "http://192.168.1.10/a.mp3");
@@ -1048,10 +1062,31 @@ mod tests {
         assert!(launch_payload(1, &"a".repeat(MAX_APP_ID_BYTES + 1)).is_err());
         assert!(launch_payload(0, DEFAULT_MEDIA_RECEIVER_APP_ID).is_err());
         assert!(stop_app_payload(1, "bad session").is_err());
-        assert!(load_payload(1, "", "audio/mpeg").is_err());
-        assert!(load_payload(1, "http://192.168.1.10/a b.mp3", "audio/mpeg").is_err());
-        assert!(load_payload(1, "http://192.168.1.10/a.mp3", "nonsense").is_err());
-        assert!(load_payload(1, "http://192.168.1.10/a.mp3", "audio/").is_err());
+        assert!(load_payload(1, "", "audio/mpeg", PlaybackState::Playing, None).is_err());
+        assert!(load_payload(
+            1,
+            "http://192.168.1.10/a b.mp3",
+            "audio/mpeg",
+            PlaybackState::Playing,
+            None
+        )
+        .is_err());
+        assert!(load_payload(
+            1,
+            "http://192.168.1.10/a.mp3",
+            "nonsense",
+            PlaybackState::Playing,
+            None
+        )
+        .is_err());
+        assert!(load_payload(
+            1,
+            "http://192.168.1.10/a.mp3",
+            "audio/",
+            PlaybackState::Playing,
+            None
+        )
+        .is_err());
         assert!(seek_payload(1, -1.0).is_err());
         assert!(seek_payload(1, f64::INFINITY).is_err());
         assert!(seek_payload(0, 1.0).is_err());

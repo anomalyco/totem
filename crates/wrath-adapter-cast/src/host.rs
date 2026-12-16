@@ -856,8 +856,7 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
 
     tokio::time::sleep(Duration::from_millis(plan.announcement.duration_ms)).await;
 
-    let mut restored = failure.is_none();
-    if plan.announcement.restore {
+    let outcome = if plan.announcement.restore {
         let request_id = {
             let state = shell.lock_state();
             codec::next_request_id(&state, &device)
@@ -868,22 +867,25 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
             session.as_ref(),
             request_id,
         );
-        match steps {
-            Ok(steps) => {
-                if send_steps(&shell, &runtime, &device, steps).await.is_err() {
-                    restored = false;
-                }
-            }
-            Err(_) => restored = false,
+        let sent = match steps {
+            Ok(steps) => send_steps(&shell, &runtime, &device, steps).await.is_ok(),
+            Err(_) => false,
+        };
+        if failure.is_none() && sent {
+            codec::RestoreOutcome::Restored
+        } else {
+            codec::RestoreOutcome::Failed
         }
+    } else if failure.is_none() {
+        codec::RestoreOutcome::NotRequested
     } else {
-        restored = false;
-    }
+        codec::RestoreOutcome::Failed
+    };
 
     fold(
         &shell,
         &runtime,
-        vec![codec::announcement_finished_input(&device, restored).map_err(algebra)?],
+        vec![codec::announcement_finished_input(&device, outcome).map_err(algebra)?],
     )?;
 
     if let Some(message) = failure {
@@ -895,7 +897,7 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
         "kind": plan.announcement.kind.as_str(),
         "volume": plan.announcement.volume,
         "duration_ms": plan.announcement.duration_ms,
-        "restored": restored,
+        "restored": outcome == codec::RestoreOutcome::Restored,
     })))
 }
 

@@ -123,10 +123,10 @@ pub use codec::{
     device_ids, device_key, device_payload, device_schemas, next_request_id, primary_session,
     snapshot_of, status_key, status_payload, status_schemas, validate_device_id, AnnounceCommand,
     AnnounceKind, AnnouncePlan, Announcement, CastCodec, CastInput, CastOutput, CastState,
-    CastStep, ControlAction, ControlCommand, DeviceState, PlaybackSnapshot, SessionRef,
-    DEFAULT_ANNOUNCE_MS, DEFAULT_ANNOUNCE_VOLUME, DEFAULT_CONTENT_TYPE, DEVICE_KEY_PREFIX,
-    MAX_ANNOUNCE_MS, MAX_DEVICES, MAX_DEVICE_ID_BYTES, MAX_SEEK_SECS, MAX_SESSIONS,
-    MIN_ANNOUNCE_MS, STATUS_KEY,
+    CastStep, ControlAction, ControlCommand, DeviceState, PlaybackSnapshot, RestoreOutcome,
+    SessionRef, DEFAULT_ANNOUNCE_MS, DEFAULT_ANNOUNCE_VOLUME, DEFAULT_CONTENT_TYPE,
+    DEVICE_KEY_PREFIX, MAX_ANNOUNCE_MS, MAX_DEVICES, MAX_DEVICE_ID_BYTES, MAX_SEEK_SECS,
+    MAX_SESSIONS, MIN_ANNOUNCE_MS, STATUS_KEY,
 };
 pub use discovery::{
     instance_device_id, is_cast_service, parse_txt, CastTxt, DiscoveryFingerprints, FINGERPRINTS,

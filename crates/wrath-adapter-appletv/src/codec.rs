@@ -298,7 +298,15 @@ fn apply_now_playing(entry: &mut DeviceState, update: &NowPlayingUpdate) {
         entry.app = Some(app.clone());
     }
     if let Some(word) = &update.state {
-        entry.playback = PlaybackState::from_vendor_word(word);
+        entry.playback = match word.trim().to_ascii_lowercase().as_str() {
+            "stop" | "stopped" => PlaybackState::Idle,
+            _ => PlaybackState::from_vendor_word(word),
+        };
+        if matches!(entry.playback, PlaybackState::Idle | PlaybackState::Off) {
+            entry.title = None;
+            entry.artist = None;
+            entry.app = None;
+        }
     }
     if let Some(volume) = update.volume {
         entry.volume = normalize_volume(Some(volume));
@@ -1070,6 +1078,28 @@ mod tests {
         assert_eq!(payload["title"], "Example Title");
         assert_eq!(payload["app"], "Example App");
         assert!(payload.get("source").is_none(), "an Apple TV has no input");
+    }
+
+    #[test]
+    fn stopping_clears_now_playing_metadata() {
+        for word in ["idle", "stopped", "off"] {
+            let mut device = DeviceState {
+                playback: PlaybackState::Playing,
+                title: Some("Track".into()),
+                artist: Some("Artist".into()),
+                app: Some("Player".into()),
+                ..Default::default()
+            };
+            apply_now_playing(
+                &mut device,
+                &NowPlayingUpdate {
+                    state: Some(word.into()),
+                    ..Default::default()
+                },
+            );
+            assert!(device.title.is_none() && device.artist.is_none() && device.app.is_none());
+            assert_ne!(device.playback, PlaybackState::Playing);
+        }
     }
 
     #[test]
