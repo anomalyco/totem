@@ -30,6 +30,78 @@ use crate::runtime::IntegrationRuntime;
 /// How long an add or change waits for the plugin's first start attempt.
 const FIRST_STATUS_WAIT: Duration = Duration::from_secs(10);
 
+async fn pin(
+    installed: &Installed,
+    checked: &mut super::Checked,
+    saved: Option<&PluginSettings>,
+    learner: &dyn crate::cert_pin::CertificateLearner,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> AdminResult<()> {
+    if !matches!(installed.program, super::Program::Script(_))
+        || !matches!(installed.id(), "unifi" | "bambu")
+    {
+        return Ok(());
+    }
+    let failed = || {
+        AdminError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "device_unreachable",
+            "The hub could not save the device certificate. Check the address and try again.",
+        )
+    };
+    let ranges = &installed.derived.lan_cidrs;
+    let previous = saved
+        .map(|s| serde_json::Value::Object(s.values.clone()))
+        .unwrap_or_default();
+    let values = serde_json::Value::Object(checked.values.clone());
+    let mut pins = serde_json::json!({});
+    let learn = async {
+        if installed.id() == "unifi" {
+            let host = values["host"].as_str().ok_or_else(failed)?;
+            let port = values["port"].as_u64().unwrap_or(443) as u16;
+            let same = previous["host"] == host && previous["port"] == values["port"];
+            let pem = if let Some(pem) = previous["pins"]["pinned_ca_pem"].as_str().filter(|_| same)
+            {
+                pem.to_owned()
+            } else {
+                learner
+                    .learn_pem(host, port, ranges)
+                    .await
+                    .map_err(|_| failed())?
+            };
+            pins["pinned_ca_pem"] = pem.into();
+        } else {
+            for row in values["devices"].as_array().ok_or_else(failed)? {
+                let key = digest::key(row, "access_code").ok_or_else(failed)?;
+                let host = row["host"].as_str().ok_or_else(failed)?;
+                let port = row["port"].as_u64().unwrap_or(8883) as u16;
+                let same = previous["devices"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|r| {
+                        r["host"] == host
+                            && r["port"] == row["port"]
+                            && r["serial"] == row["serial"]
+                            && digest::key(r, "access_code").as_ref() == Some(&key)
+                    });
+                let pin = if let Some(pin) = previous["pins"][&key]["pinned_cert_sha256"]
+                    .as_str()
+                    .filter(|_| same)
+                {
+                    pin.to_owned()
+                } else {
+                    learner.learn(host,port,&crate::catalog::pinned_cidrs(host,ranges)).await.map_err(|_| AdminError::new(StatusCode::UNPROCESSABLE_ENTITY,"device_unreachable",format!("The hub could not reach the printer at {host} to save its certificate.")))?
+                };
+                pins[key] = serde_json::json!({"pinned_cert_sha256":pin});
+            }
+        }
+        checked.values.insert("pins".into(), pins);
+        Ok(())
+    };
+    tokio::select! {biased; _=stop.changed()=>Err(not_kept("Hub stopping")),r=learn=>r}
+}
+
 fn form_error(problem: FormProblem) -> AdminError {
     AdminError::new(
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -81,6 +153,20 @@ fn principal(installed: &Installed) -> wrath_core::PrincipalId {
     installed.derived.principal()
 }
 
+fn location(installed: &Installed, key: &str) -> (wrath_core::PrincipalId, String) {
+    if matches!(installed.program, super::Program::Script(_))
+        && super::local::supported(installed.id())
+    {
+        let id = installed.id();
+        let principal = super::local::owner(id, &PluginSettings::default(), key);
+        return (
+            wrath_core::PrincipalId::new(principal).expect("validated device name"),
+            super::local::vault_name(id, key),
+        );
+    }
+    (principal(installed), key.to_string())
+}
+
 fn is_oauth_input(installed: &Installed, key: &str) -> bool {
     installed
         .derived
@@ -101,10 +187,11 @@ fn seal(
     if is_oauth_input(installed, key) {
         return Ok(());
     }
+    let (owner, name) = location(installed, key);
     vault
         .put(SecretEntry::new(
-            principal(installed),
-            key,
+            owner,
+            name,
             hosts.to_vec(),
             kind,
             SecretValue::from_utf8(value),
@@ -231,7 +318,8 @@ fn forget_secrets(vault: Option<&Arc<VaultStore>>, installed: &Installed, keys: 
         }
     }
     for key in keys {
-        if let Err(err) = vault.delete(&principal(installed), key) {
+        let (owner, name) = location(installed, key);
+        if let Err(err) = vault.delete(&owner, &name) {
             tracing::warn!(
                 "Could not delete a saved secret of {}: {err}",
                 installed.derived.name
@@ -284,7 +372,15 @@ async fn apply(
         }
     }
     let mut config = (*runtime.config()).clone();
-    let section = settings.section();
+    let mut section = settings.section();
+    if super::local::reservation(installed).is_some() {
+        for key in &settings.secrets {
+            let (_, name) = location(installed, key);
+            section
+                .fields
+                .insert(key.clone(), format!("secret://{name}").into());
+        }
+    }
     let names = books
         .managed
         .get(id)
@@ -346,6 +442,8 @@ pub(crate) async fn add(
     installed: &Arc<Installed>,
     request: AddIntegrationRequest,
     watch: bool,
+    learner: &dyn crate::cert_pin::CertificateLearner,
+    stop: tokio::sync::watch::Receiver<bool>,
 ) -> AdminResult<IntegrationChangeResponse> {
     if runtime.config().integrations.contains_key(installed.id())
         || books.managed.contains_key(installed.id())
@@ -363,7 +461,7 @@ pub(crate) async fn add(
         return Err(watch_only());
     }
     let derived = &installed.derived;
-    let checked = check_form(
+    let mut checked = check_form(
         derived,
         &request.values,
         &serde_json::Map::new(),
@@ -374,6 +472,7 @@ pub(crate) async fn add(
     if !checked.secrets.is_empty() && vault.is_none() {
         return Err(vault_off());
     }
+    pin(installed, &mut checked, None, learner, stop).await?;
     let hosts = secret_hosts(derived, &checked.values);
     let mut sealed = Vec::new();
     for (key, value) in &checked.secrets {
@@ -412,6 +511,8 @@ pub(crate) async fn change(
     installed: &Arc<Installed>,
     request: ChangeIntegrationRequest,
     watch: bool,
+    learner: &dyn crate::cert_pin::CertificateLearner,
+    stop: tokio::sync::watch::Receiver<bool>,
 ) -> AdminResult<IntegrationChangeResponse> {
     let saved = saved_settings(runtime, installed)?;
     let enabled = request.enabled.unwrap_or(saved.enabled);
@@ -435,14 +536,21 @@ pub(crate) async fn change(
         .cloned()
         .collect();
     let submitted = request.values.unwrap_or_default();
-    let checked =
+    let mut checked =
         check_form(&installed.derived, &submitted, &saved.values, &kept).map_err(form_error)?;
     let vault = runtime.vault().cloned();
     if !checked.secrets.is_empty() && vault.is_none() {
         return Err(vault_off());
     }
+    pin(installed, &mut checked, Some(&saved), learner, stop).await?;
     let hosts = secret_hosts(&installed.derived, &checked.values);
     let mut secrets: BTreeSet<String> = kept;
+    let mut retired = Vec::new();
+    if installed.id() == "frigate" {
+        let keys: BTreeSet<_> = digest::keys(&installed.derived, &checked.values).collect();
+        retired = secrets.difference(&keys).cloned().collect();
+        secrets.retain(|k| keys.contains(k));
+    }
     if let Some(store) = vault.as_ref() {
         let unchanged: Vec<String> = secrets
             .iter()
@@ -459,7 +567,16 @@ pub(crate) async fn change(
                 }
             }
         } else {
-            if !matches!(installed.id(), "calendar" | "media") {
+            if installed.id() == "unifi"
+                && !unchanged.is_empty()
+                && saved.values.get("host") != checked.values.get("host")
+            {
+                return Err(form_error(FormProblem {
+                    field: "api_key".into(),
+                    message: "Enter the API key again for this console.".into(),
+                }));
+            }
+            if !matches!(installed.id(), "calendar" | "media" | "unifi") {
                 rebind(store, installed, &unchanged, &hosts)?;
             }
         }
@@ -480,7 +597,8 @@ pub(crate) async fn change(
                 && !is_oauth_input(installed, key)
                 && !saved.legacy_names.contains_key(key)
             {
-                store.delete(&principal(installed), key).map_err(not_kept)?;
+                let (owner, name) = location(installed, key);
+                store.delete(&owner, &name).map_err(not_kept)?;
             }
         }
     }
@@ -494,7 +612,9 @@ pub(crate) async fn change(
             .collect(),
         secrets: secrets.into_iter().collect(),
     };
-    apply(runtime, books, installed, &settings, &checked.secrets).await
+    let response = apply(runtime, books, installed, &settings, &checked.secrets).await?;
+    forget_secrets(vault.as_ref(), installed, &retired);
+    Ok(response)
 }
 
 /// Removes the plugin's settings, secrets and devices. Its folder stays installed.
@@ -556,28 +676,59 @@ pub(crate) fn settings(
     } else {
         installed.derived.secret_fields.clone()
     };
-    let secrets = keys
+    let mut secrets: BTreeMap<String, SecretState> = keys
         .iter()
         .map(|key| {
+            let (mut owner, name) = location(installed, key);
+            if saved.legacy_names.contains_key(key) {
+                owner =
+                    wrath_core::PrincipalId::new(super::local::owner(installed.id(), &saved, key))
+                        .expect("validated principal");
+            }
             let handle = if is_oauth_input(installed, key) {
                 OAUTH_ACCESS
             } else {
-                saved.secret_name(key)
+                saved
+                    .legacy_names
+                    .get(key)
+                    .map_or(name.as_str(), String::as_str)
             };
             let usable = saved.secrets.contains(key)
-                && runtime.vault().is_some_and(|vault| {
-                    vault
-                        .get(&principal(installed), handle)
-                        .is_ok_and(|e| e.is_some())
-                });
+                && runtime
+                    .vault()
+                    .is_some_and(|vault| vault.get(&owner, handle).is_ok_and(|e| e.is_some()));
             (key.clone(), SecretState { saved: usable })
         })
         .collect();
+    if matches!(installed.id(), "frigate" | "ev") {
+        for key in keys {
+            if let Some(prefix) = key.strip_suffix(".password") {
+                let saved = secrets[&key].saved;
+                secrets.insert(format!("{prefix}.username"), SecretState { saved });
+            }
+        }
+    }
+    let mut values = saved.values;
+    if super::local::reservation(installed).is_some() {
+        values.remove("pins");
+        if digest::grouped(&installed.derived) {
+            for row in values
+                .get_mut("devices")
+                .and_then(serde_json::Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(id) = row["name"].as_str().and_then(crate::catalog::slug) {
+                    row["id"] = id.into();
+                }
+            }
+        }
+    }
     Ok(IntegrationSettings {
         id: installed.id().to_string(),
         source,
         enabled: saved.enabled,
-        values: saved.values,
+        values,
         secrets,
     })
 }

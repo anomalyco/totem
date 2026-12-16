@@ -23,7 +23,10 @@ pub const NOT_YET: &[(&str, &str)] = &[];
 
 /// Whether `name` is a retained state trait (`false` for stateless events like `button`).
 pub fn is_retained_trait(name: &str) -> bool {
-    name != "notify.delivery" && !STATELESS_TRAITS.contains(&name)
+    !matches!(
+        name,
+        "notify.delivery" | "detection" | "doorbell.ring" | "sonos.control"
+    ) && !STATELESS_TRAITS.contains(&name)
 }
 
 /// The trait spec called `name` across all supported plugin traits.
@@ -45,7 +48,7 @@ pub fn validate_profile(profile: &DeviceProfile) -> Result<(), CoreError> {
     let mut standard = profile.clone();
     standard
         .traits
-        .retain(|item| service(item.as_str()).is_none());
+        .retain(|item| item.as_str() != "connection_status" && service(item.as_str()).is_none());
     if standard.traits.is_empty() {
         Ok(())
     } else {
@@ -69,6 +72,7 @@ impl StandardProfile for DeviceProfile {
     fn published(&self) -> Vec<SchemaName> {
         self.emits()
             .into_iter()
+            .filter(|schema| schema.family() != "connection_status")
             .map(|schema| match service(schema.family()) {
                 Some((fact, _)) => SchemaName::parse(fact).expect("service schema"),
                 None => schema,
@@ -92,6 +96,10 @@ impl StandardProfile for DeviceProfile {
 
     fn actuates(&self) -> bool {
         self.actuates_in(ALL_TRAITS)
+            || self
+                .traits
+                .iter()
+                .any(|t| matches!(t.as_str(), "printer3d" | "media_announce" | "ev_charger"))
     }
 }
 
@@ -99,6 +107,17 @@ impl StandardProfile for DeviceProfile {
 // versions, retention or the relationship between a command and its answer.
 fn service(name: &str) -> Option<(&'static str, Option<&'static str>)> {
     Some(match name {
+        "camera_snapshot" => ("camera.snapshot@1", None),
+        "camera_status" => ("camera.status@1", None),
+        "detection" => ("detection@1", None),
+        "doorbell_ring" => ("doorbell.ring@1", None),
+        "presence" => ("presence@1", None),
+        "printer3d" => ("printer3d@1", Some("printer3d@1")),
+        "ev_charger" => ("ev_charger@1", Some("ev_charger@1")),
+        "media_announce" => ("media.announce@1", Some("media.announce@1")),
+        "speaker_group" => ("speaker.group@1", None),
+        "sonos_control" => ("sonos.control@1", Some("sonos.control@1")),
+        "sonos_status" => ("sonos.status@1", None),
         "calendar_event" => ("calendar.event@1", None),
         "calendar_feed" => ("calendar.feed@1", None),
         "media_status" => ("media.status@1", None),
@@ -117,6 +136,38 @@ pub fn service_schemas() -> Vec<wrath_core::Schema> {
             .with_safety(SafetyClass::Standard)
     };
     vec![
+        wrath_adapter_sdk::schemas::detection_schema(wrath_adapter_sdk::schemas::CameraEventHistory::LiveOnly),
+        wrath_adapter_sdk::schemas::doorbell_ring_schema(wrath_adapter_sdk::schemas::CameraEventHistory::LiveOnly),
+        schema("presence@1", true, json!({"type":"object","required":["state","confidence","sources","updated_at"],"properties":{
+            "state":{"type":"string"},"confidence":{"type":"number","minimum":0,"maximum":1},"sources":{"type":"array"},"updated_at":{"type":"string"}
+        }})),
+        schema("camera.status@1", true, json!({"type":"object","required":["online","updated_at"],"properties":{
+            "online":{"type":"boolean"},"motion_detected":{"type":"boolean"},"smart_detected":{"type":"boolean"},
+            "last_motion_at":{"type":"string"},"last_ring_at":{"type":"string"},"updated_at":{"type":"string"}
+        }})),
+        schema("camera.snapshot@1", true, json!({"type":"object","required":["camera","path","kind","requires_auth","observed_at"],"properties":{
+            "camera":{"type":"string","maxLength":48},"path":{"type":"string","maxLength":128},"kind":{"enum":["jpeg"]},
+            "query":{"type":"array"},"requires_auth":{"type":"boolean"},"detecting":{"type":"boolean"},"observed_at":{"type":"string"}
+        },"additionalProperties":false})),
+        schema("ev_charger@1", true, json!({"type":"object","required":["state"],"properties":{
+            "state":{"enum":["available","preparing","charging","suspended","finishing","faulted"]},
+            "current_amps":{"type":"number","minimum":0},"max_amps":{"type":"integer","minimum":0},
+            "limit_amps":{"type":"number","minimum":0},"limit_watts":{"type":"number","minimum":0},
+            "session_kwh":{"type":"number","minimum":0},"vehicle_connected":{"type":"boolean"},"transaction_active":{"type":"boolean"}
+        }})),
+        schema("printer3d@1", true, json!({"type":"object","required":["state"],"properties":{
+            "state":{"enum":["idle","preparing","printing","paused","finished","failed"]},
+            "progress_percent":{"type":"number","minimum":0,"maximum":100},"remaining_minutes":{"type":"integer","minimum":0},
+            "layer":{"type":"integer","minimum":0},"total_layers":{"type":"integer","minimum":0},
+            "speed":{"enum":["silent","standard","sport","ludicrous"]},"ams":{"type":"array","maxItems":16},"hms_errors":{"type":"array","maxItems":32}
+        }})).with_safety(SafetyClass::Critical),
+        schema("media.announce@1", true, json!({"type":"object","required":["phase","kind","volume","duration_ms","restored"],"properties":{
+            "phase":{"enum":["started","finished","failed"]},"kind":{"enum":["tts","doorbell","intercom"]},
+            "volume":{"type":"integer","minimum":0,"maximum":100},"restored":{"type":"boolean"}
+        }})).with_safety(SafetyClass::Critical),
+        schema("speaker.group@1", true, json!({"type":"object","required":["group_id","coordinator","members","member_count","multi_room"]})),
+        schema("sonos.control@1", false, json!({"type":"object","required":["action"],"properties":{"action":{"enum":["seek","join_group","leave_group","play_uri"]}}})),
+        schema("sonos.status@1", true, json!({"type":"object","required":["speakers","groups","subscriptions","announcements_in_flight","announcements_started","announcements_finished","consecutive_failures","last_poll_ok","degraded"]})),
         schema("calendar.event@1", true, json!({"type":"object","properties":{
             "uid":{"type":"string"},"summary":{"type":"string"},"start":{"type":"string"},"end":{"type":"string"},
             "start_tzid":{"type":"string"},"end_tzid":{"type":"string"},"location":{"type":"string"},

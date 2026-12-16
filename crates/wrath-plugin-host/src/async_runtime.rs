@@ -57,7 +57,18 @@ type TcpInput = Arc<
         + Sync,
 >;
 
+/// One host-owned connection, created anew on each supervisor start. Only the
+/// embedding application can install a session. Guest code never selects its
+/// address, vault owner, trust roots, listener or transport.
+#[async_trait]
+pub trait LocalSession: Send {
+    async fn exchange(&mut self, operation: &str, request: Value) -> Result<Value, String>;
+}
+
+type SessionFactory = Arc<dyn Fn() -> Box<dyn LocalSession> + Send + Sync>;
+
 pub struct ScriptAdapter {
+    local: Option<SessionFactory>,
     tcp_input: Option<TcpInput>,
     script: ScriptPackage,
     broker: Arc<EgressBroker>,
@@ -88,6 +99,7 @@ impl ScriptAdapter {
             settings,
             udp_network: None,
             tcp_input: None,
+            local: None,
             clock: Arc::new(SystemClock::default()),
         }
     }
@@ -101,6 +113,23 @@ impl ScriptAdapter {
     {
         self.tcp_input = Some(Arc::new(move || Box::pin(receive())));
         self
+    }
+
+    /// Bind a trusted endpoint instead of exposing direct socket access.
+    pub fn with_local_session(
+        mut self,
+        owner: wrath_core::PrincipalId,
+        path: wrath_core::Path,
+        factory: impl Fn() -> Box<dyn LocalSession> + Send + Sync + 'static,
+    ) -> Result<Self, CoreError> {
+        self.script.derived.instance = Some((owner, path));
+        self.script.manifest = self
+            .script
+            .derived
+            .adapter_manifest(env!("CARGO_PKG_VERSION"));
+        self.script.manifest.validate()?;
+        self.local = Some(Arc::new(factory));
+        Ok(self)
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
@@ -152,7 +181,10 @@ impl ScriptAdapter {
             ("kv", namespace(&tx, &["get", "set", "delete"])),
         ];
         inbox.bind(&tx, &mut api);
-        if let (Some(input), Some(_)) = (&self.tcp_input, &derived.tcp) {
+        if self.local.is_some() {
+            api.push(("http", namespace(&tx, &["fetch"])));
+            api.push(("stream", namespace(&tx, &["open", "read", "write"])));
+        } else if let (Some(input), Some(_)) = (&self.tcp_input, &derived.tcp) {
             let input = input.clone();
             let recv = HostFunction::new_async(move |_, _| {
                 let input = input.clone();
@@ -246,9 +278,13 @@ impl Adapter for ScriptAdapter {
             },
         )];
         let epoch = tokio::time::Instant::now();
+        let mut local = self.local.as_ref().map(|make| make());
         let service = async {
             while let Some(Call { op, args, answer }) = rx.recv().await {
-                if matches!(op, Op::Method("fetch" | "send" | "broadcast" | "connect")) {
+                if matches!(
+                    op,
+                    Op::Method("fetch" | "open" | "write" | "send" | "broadcast" | "connect")
+                ) {
                     while let Err(delay) =
                         limiter.check_and_record_all(&budgets, epoch.elapsed().as_nanos() as u64)
                     {
@@ -257,6 +293,15 @@ impl Adapter for ScriptAdapter {
                 }
                 let result = match op {
                     Op::Method(name @ ("get" | "set" | "delete")) => store(&mut kv, name, &args),
+                    Op::Method(name @ ("fetch" | "open" | "read" | "write")) if local.is_some() => {
+                        let request = args.first().and_then(V::to_json).unwrap_or(Value::Null);
+                        let session = local.as_mut().expect("local session");
+                        session
+                            .exchange(name, request)
+                            .await
+                            .map(|value| V::from_json(&value))
+                            .map_err(|_| error("local exchange failed"))
+                    }
                     Op::Method("fetch") => http::fetch(&self.script, &broker, &mut kv, &args).await,
                     Op::Method(
                         name @ ("send" | "recv" | "connect" | "close" | "broadcast" | "crypt"),

@@ -29,10 +29,6 @@ use wrath_adapter_backup::{
     build_backup_app, BackupConfig, BackupError as AdapterBackupError,
     BackupResult as AdapterBackupResult, PassphraseSource,
 };
-use wrath_adapter_bambu::{
-    build_bambu_adapter_with_vault, BambuConfig, BambuMessage, BambuTransport,
-    BambuTransportError,
-};
 use wrath_adapter_ble::{BleAdapter, BleAdapterConfig, BleAdvertisementSource, RawAdvertisement};
 use wrath_adapter_camera::{
     CameraAdapter, CameraAdapterConfig, CameraBackend, OnvifBackend, OnvifConfig,
@@ -52,13 +48,9 @@ use wrath_adapter_esphome::{
     build_esphome_adapter, DiscoveredEsphomeNode, EsphomeConfig, EsphomeMdnsAdvert, NoisePsk,
     TcpEsphomeConnector, TxtRecords,
 };
-use wrath_adapter_ev::{build_ev_adapter_with_vault, EvConfig};
 use wrath_adapter_federation::{
     validate_federation_ws_url, FederationEdgeAdapter, FederationEdgeConfig, FederationHubAdapter,
     FederationHubConfig, PathPrefixMap, PeerMountRule,
-};
-use wrath_adapter_frigate::{
-    CredentialKind, DeviceCredential, FrigateAdapter, FrigateAdapterConfig, VaultSecretResolver,
 };
 use wrath_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, FlowSpec};
 use wrath_adapter_ha_bridge::{BridgeStatus, HaBridgeAdapter, HaBridgeConfig, SecretToken};
@@ -104,19 +96,13 @@ use wrath_adapter_recorder::{
 };
 use wrath_adapter_room_presence::RoomPresenceAdapter;
 use wrath_adapter_scheduler::build_scheduler_adapter;
-use wrath_adapter_sdk::tls_pin::PinnedBridgeCertVerifier;
 use wrath_adapter_sdk::EgressPolicy;
 use wrath_adapter_setup::{SetupAdapter, SetupAdapterConfig};
-use wrath_adapter_sonos::{build_sonos_adapter, SonosConfig, SpeakerEndpoint};
 use wrath_adapter_state::{
     restore_state_into_bus, PrincipalRecord, PrincipalRole, RoleGrants, StartupRestoreReport, StateAdapter,
     StateConfig, StateStorage, StateStore,
 };
 use wrath_adapter_sun::{build_sun_adapter, SolarCoordinates, SunConfig};
-use wrath_adapter_unifi::{
-    UnifiAdapter, UnifiAdapterConfig, UnifiAuthKind, UnifiCredential, UnifiError,
-    UnifiSecretResolver,
-};
 use wrath_adapter_vault::network::ip_in_cidrs;
 use wrath_adapter_vault::{EgressBroker, VaultAdapter, VaultStore};
 use wrath_adapter_voice::{
@@ -658,9 +644,14 @@ impl IntegrationRuntime {
         let new = self.config();
         // UniFi reads the tracked phones at startup. Refresh it only when that list changes.
         fn phones(config: &DaemonConfig) -> Option<&BTreeMap<String, String>> {
-            config.presence.as_ref().filter(|s| s.enabled && !s.wifi_macs.is_empty()).map(|s| &s.wifi_macs)
+            config
+                .presence
+                .as_ref()
+                .filter(|s| s.enabled && !s.wifi_macs.is_empty())
+                .map(|s| &s.wifi_macs)
         }
-        if new.unifi.as_ref().is_some_and(|s| s.enabled) && phones(&old) != phones(&new) {
+        if new.integrations.get("unifi").is_some_and(|s| s.enabled) && phones(&old) != phones(&new)
+        {
             self.stop("unifi").await;
             self.retire_things("unifi");
             self.spawn("unifi");
@@ -964,13 +955,9 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "camera" => on!(camera),
         "voice" => on!(voice),
         "zigbee" => on!(zigbee),
-        "sonos" => on!(sonos),
         "appletv" => on!(appletv),
         "cast" => on!(cast),
-        "unifi" => on!(unifi),
         "ble" => on!(ble),
-        "frigate" => on!(frigate),
-        "ev" => on!(ev),
         "alarm" => on!(alarm),
         "adaptive_lighting" => on!(adaptive_lighting),
         "powercalc" => on!(powercalc),
@@ -978,7 +965,6 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "scheduler" => on!(scheduler),
         "room_presence" => on!(room_presence),
         "nest" => on!(nest),
-        "bambu" => on!(bambu),
         "federation" => config.federation.as_ref().is_some_and(|federation| {
             federation.hub.as_ref().is_some_and(|hub| hub.enabled)
                 || federation.edge.as_ref().is_some_and(|edge| edge.enabled)
@@ -1078,9 +1064,20 @@ async fn start_integration(
         }
         let registry = crate::driver::IntegrationRegistry::new(&ctx.plugins);
         let driver = registry.get(id).ok_or_else(|| DaemonError::Startup(format!("Install {id} again.")))?;
-        let settings = driver.validate(section).map_err(DaemonError::Startup)?;
-        crate::plugins::schemas::register(&ctx.bus)?;
+        let mut settings = driver.validate(section).map_err(DaemonError::Startup)?;
+        if id == "unifi" {
+            crate::plugins::local::add_phones(&mut settings, config.presence.as_ref());
+        }
+        crate::plugins::schemas::register_history(&ctx.bus, config.daemon.camera_event_history())?;
+        let (ready, mut started) = watch::channel(None);
+        let startup_wait = settings
+            .values
+            .get("startup_wait_secs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(10)
+            .clamp(1, 120);
         let context = crate::driver::DriverContext {
+            ready,
             mqtt: config.mqtt.as_ref(),
             data_dir: &config.daemon.data_dir,
             vault,
@@ -1089,6 +1086,16 @@ async fn start_integration(
         };
         for adapter in driver.start(context, settings).await.map_err(DaemonError::Startup)? {
             start_guarded_root_adapter(supervisor, grants, adapter)?;
+        }
+        if id == "unifi"
+            && matches!(
+                tokio::time::timeout(Duration::from_secs(startup_wait), started.changed()).await,
+                Ok(Ok(()))
+            )
+        {
+            if let Some(Err(reason)) = started.borrow().clone() {
+                return Err(DaemonError::Startup(reason));
+            }
         }
         return Ok(());
     }
@@ -1243,19 +1250,9 @@ async fn start_integration(
             }
             start_zigbee_adapter(supervisor, grants, &zigbee, vault).await
         }
-        "sonos" => start_sonos_adapter(supervisor, grants, section!(sonos)).await,
         "appletv" => start_appletv_adapter(supervisor, grants, section!(appletv)).await,
         "cast" => start_cast_adapter(supervisor, grants, section!(cast)).await,
-        "unifi" => {
-            let history = config.daemon.camera_event_history();
-            start_unifi_adapter(supervisor, grants, section!(unifi), config.presence.as_ref(), vault, history).await
-        }
         "ble" => start_ble_adapter(supervisor, grants, section!(ble)).await,
-        "frigate" => {
-            let history = config.daemon.camera_event_history();
-            start_frigate_adapters(supervisor, grants, section!(frigate), vault, history).await
-        }
-        "ev" => start_ev_adapters(supervisor, grants, section!(ev), vault).await,
         "alarm" => start_alarm_adapter(supervisor, grants, section!(alarm), vault).await,
         "adaptive_lighting" => {
             start_adaptive_lighting_adapter(supervisor, grants, section!(adaptive_lighting)).await
@@ -1270,7 +1267,6 @@ async fn start_integration(
             let history = config.daemon.camera_event_history();
             start_nest_adapter(supervisor, grants, section!(nest), vault, history).await
         }
-        "bambu" => start_bambu_adapters(supervisor, &ctx.grants, section!(bambu), vault).await,
         "federation" => {
             let federation = config.federation.as_ref().ok_or_else(not_enabled)?;
             start_federation_adapters(supervisor, grants, federation).map(|_| ())
@@ -1731,13 +1727,13 @@ impl DaemonRuntime {
         let books = admin_view.borrow().books.clone();
         let current = config.clone();
         let plugins = tokio::task::spawn_blocking(move || {
-            let plugins = Arc::new(crate::plugins::Plugins::new(&current.daemon.data_dir, network));
+            let plugins = Arc::new(crate::plugins::Plugins::configured(&current, network));
             books.scan(&plugins, &current);
             plugins
         }).await.map_err(std::io::Error::other)?;
         // The hub's own definition of every trait a plugin may name, before any plugin mounts.
         if !config.integrations.is_empty() || plugins.has_local_packages() {
-            crate::plugins::schemas::register(&bus)?;
+            crate::plugins::schemas::register_history(&bus, config.daemon.camera_event_history())?;
         }
         let homekit_mdns = broadcast::Sender::new(MDNS_OBSERVATION_CHANNEL_CAPACITY);
         let (nodes, esphome_discovered_nodes) = watch::channel(Arc::default());
@@ -1850,6 +1846,7 @@ impl DaemonRuntime {
             .with_integration_admin(admin.clone())
             .with_rooms(hub_rooms)
             .with_snapshots(CameraStills {
+                plugins: integration_runtime.context.plugins.clone(),
                 config: integration_runtime.context.config.subscribe(),
                 vault: vault_store.clone(),
             })
@@ -4092,49 +4089,6 @@ async fn start_zigbee_adapter(
     }
 }
 
-async fn start_sonos_adapter(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::SonosSection,
-) -> Result<(), DaemonError> {
-    let callback_bind: SocketAddr = section.callback_bind.trim().parse().map_err(|err| {
-        adapter_failed("sonos", format!("sonos.callback_bind is unusable: {err}"))
-    })?;
-    let speakers = section.speakers.iter().map(|speaker| {
-        SpeakerEndpoint::new(speaker.id.trim(), speaker.host.trim()).with_port(speaker.port)
-    });
-    let mut config = SonosConfig::new(speakers)
-        .map_err(|err| adapter_failed("sonos", err))?
-        .with_name(section.name.trim())
-        .with_owned_prefix(section.owned_prefix.trim())
-        .with_callback(callback_bind, section.callback_host.trim())
-        .with_events(section.subscribe_events)
-        .with_poll_interval(Duration::from_secs(section.poll_interval_secs.max(1)))
-        .with_request_timeout(Duration::from_secs(section.request_timeout_secs.max(1)))
-        .with_egress_cidrs(
-            section
-                .allowed_cidrs
-                .iter()
-                .map(|cidr| cidr.trim().to_string()),
-        );
-    for host in &section.allowed_uri_hosts {
-        config = config.with_allowed_uri_host(host.trim());
-    }
-
-    let adapter =
-        Arc::new(build_sonos_adapter(config).map_err(|err| adapter_failed("sonos", err))?);
-    let principal =
-        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
-    wait_adapter_ready(
-        supervisor,
-        &principal,
-        async { adapter.wait_ready().await.map_err(CoreError::from) },
-        "sonos",
-    )
-    .await?;
-    Ok(())
-}
-
 async fn start_appletv_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
@@ -4253,156 +4207,6 @@ async fn start_cast_adapter(
         &principal,
         async { adapter.wait_ready().await.map_err(CoreError::from) },
         "cast",
-    )
-    .await?;
-    Ok(())
-}
-
-/// A [`UnifiSecretResolver`] over the Vault the daemon already owns.
-///
-/// The handle is the only thing this ever sees; the sealed value is read per request and never
-/// logged, emitted or handed to the pure core.
-struct VaultUnifiSecretResolver {
-    vault: Arc<VaultStore>,
-    principal: PrincipalId,
-}
-
-impl UnifiSecretResolver for VaultUnifiSecretResolver {
-    fn resolve(&self, handle: &str) -> Result<String, UnifiError> {
-        let name = handle
-            .trim()
-            .strip_prefix("secret://")
-            .unwrap_or_else(|| handle.trim());
-        let entry = self
-            .vault
-            .get(&self.principal, name)
-            .map_err(|_| UnifiError::Credential)?
-            .ok_or(UnifiError::Credential)?;
-        entry
-            .value
-            .as_str()
-            .map(str::to_string)
-            .map_err(|_| UnifiError::Credential)
-    }
-}
-
-async fn start_unifi_adapter(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::UnifiSection,
-    presence: Option<&crate::config::PresenceSection>,
-    vault_store: Option<&Arc<VaultStore>>,
-    event_history: wrath_adapter_sdk::schemas::CameraEventHistory,
-) -> Result<(), DaemonError> {
-    let vault = vault_store.ok_or_else(|| {
-        adapter_failed(
-            "unifi",
-            "unifi.secret_handle requires [vault] enabled = true",
-        )
-    })?;
-    let handle = section
-        .secret_handle
-        .as_deref()
-        .map(str::trim)
-        .filter(|handle| !handle.is_empty())
-        .ok_or_else(|| {
-            adapter_failed(
-                "unifi",
-                "unifi.secret_handle is required when the Adapter is enabled",
-            )
-        })?;
-    let kind = match section.auth_kind.trim() {
-        "api_key" => UnifiAuthKind::ApiKey,
-        "session_cookie" => UnifiAuthKind::SessionCookie,
-        "bearer" => UnifiAuthKind::Bearer,
-        other => {
-            return Err(adapter_failed(
-                "unifi",
-                format!("unsupported unifi auth_kind '{other}'"),
-            ));
-        }
-    };
-    let principal = PrincipalId::new(format!("/adapters/{}", section.name.trim()))
-        .map_err(|err| adapter_failed("unifi", err))?;
-    let credential = UnifiCredential::opaque_handle(
-        handle,
-        kind,
-        Arc::new(VaultUnifiSecretResolver {
-            vault: Arc::clone(vault),
-            principal,
-        }),
-    );
-
-    let mut config = UnifiAdapterConfig::new()
-        .with_name(section.name.trim())
-        .with_owned_prefix(section.owned_prefix.trim())
-        .with_console(section.console_host.trim(), section.console_port)
-        .with_site(section.site.trim())
-        .with_legacy_network_api(section.legacy_network_api)
-        .with_network(section.network)
-        .with_protect(section.protect)
-        .with_hysteresis(
-            Duration::from_millis(section.join_confirm_ms),
-            Duration::from_millis(section.leave_after_ms),
-        )
-        .with_intervals(
-            Duration::from_secs(section.poll_interval_secs.max(1)),
-            Duration::from_secs(section.startup_wait_secs.max(1)),
-        )
-        .with_budgets(
-            Duration::from_secs(section.connect_timeout_secs.max(1)),
-            Duration::from_secs(section.request_timeout_secs.max(1)),
-            section.max_response_bytes.max(1),
-        )
-        .with_allowed_cidrs(
-            section
-                .allowed_cidrs
-                .iter()
-                .map(|cidr| cidr.trim().to_string()),
-        )
-        .with_cleartext_loopback(section.allow_cleartext_loopback)
-        .with_event_history(event_history)
-        .with_subscribe_items(
-            section
-                .subscribe_items
-                .iter()
-                .map(|item| item.trim().to_string()),
-        );
-    config.integration_api = section.integration_api;
-    for client in &section.tracked_clients {
-        config = config.with_tracked_client(client.mac.trim(), client.person.trim());
-    }
-    if let Some(presence) = presence.filter(|s| s.enabled) {
-        for (person, mac) in &presence.wifi_macs {
-            config = config.with_tracked_client(mac.trim(), person);
-        }
-    }
-    if let Some(pem) = section
-        .pinned_ca_pem
-        .as_deref()
-        .filter(|pem| !pem.trim().is_empty())
-    {
-        config = config.with_pinned_ca_pem(pem.as_bytes().to_vec());
-    }
-    if let Some(name) = section
-        .tls_server_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
-        config = config.with_tls_server_name(name);
-    }
-
-    let adapter =
-        UnifiAdapter::build(config, credential).map_err(|err| adapter_failed("unifi", err))?;
-    let app = adapter.app();
-    let principal =
-        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-    wait_adapter_ready(
-        supervisor,
-        &principal,
-        async { app.wait_ready().await.map_err(CoreError::from) },
-        "unifi",
     )
     .await?;
     Ok(())
@@ -5454,269 +5258,22 @@ async fn authorize_request(
     next.run(request).await
 }
 
-/// Both polling and stills use the same source, egress policy and vault owner.
-fn camera_source(
-    source: &crate::config::FrigateSource,
-    vault_store: Option<&Arc<VaultStore>>,
-    event_history: wrath_adapter_sdk::schemas::CameraEventHistory,
-) -> Result<(FrigateAdapterConfig, DeviceCredential), DaemonError> {
-    let reolink = source.backend.trim() == "reolink";
-    let mut config = FrigateAdapterConfig::new()
-        .with_name(source.name.trim())
-        .with_owned_prefix(source.owned_prefix.trim());
-    config = if reolink {
-        config.with_reolink(source.host.trim(), source.channel)
-    } else {
-        config.with_frigate(source.host.trim(), wrath_adapter_frigate::FRIGATE_INTERNAL_PORT)
-    };
-    // Port `0` in configuration means "the backend's default port", which the constructors
-    // above have already applied.
-    if source.port != 0 {
-        config = config.with_host(source.host.trim(), source.port);
-    }
-    config = config
-        .with_camera_allowlist(
-            source
-                .camera_allowlist
-                .iter()
-                .map(|camera| camera.trim().to_string()),
-        )
-        .with_topic_prefix(source.topic_prefix.trim())
-        .with_lookback(Duration::from_secs(source.event_lookback_secs.max(1)))
-        .with_max_events_per_poll(source.max_events_per_poll.max(1))
-        .with_intervals(
-            Duration::from_secs(source.poll_interval_secs.max(1)),
-            Duration::from_secs(source.startup_wait_secs.max(1)),
-        )
-        .with_budgets(
-            Duration::from_secs(source.connect_timeout_secs.max(1)),
-            Duration::from_secs(source.request_timeout_secs.max(1)),
-            source.max_response_bytes.max(1),
-        )
-        .with_allowed_cidrs(
-            source
-                .allowed_cidrs
-                .iter()
-                .map(|cidr| cidr.trim().to_string()),
-        )
-        .with_event_history(event_history);
-
-    let credential = match source
-        .secret_handle
-        .as_deref()
-        .map(str::trim)
-        .filter(|handle| !handle.is_empty())
-    {
-        Some(handle) => {
-            let vault = vault_store.ok_or_else(|| {
-                adapter_failed(
-                    "frigate",
-                    "frigate.sources[].secret_handle requires [vault] enabled = true",
-                )
-            })?;
-            let principal = PrincipalId::new(format!("/adapters/{}", source.name.trim()))
-                .map_err(|err| adapter_failed("frigate", err))?;
-            let kind = if reolink {
-                CredentialKind::UserPassword
-            } else {
-                CredentialKind::BearerToken
-            };
-            DeviceCredential::opaque(
-                handle,
-                kind,
-                Arc::new(VaultSecretResolver::new(Arc::clone(vault), principal)),
-            )
-            .map_err(|err| adapter_failed("frigate", err))?
-        }
-        None => DeviceCredential::none(),
-    };
-    Ok((config, credential))
-}
-
 struct CameraStills {
     config: watch::Receiver<Arc<DaemonConfig>>,
+    plugins: Arc<crate::plugins::Plugins>,
     vault: Option<Arc<VaultStore>>,
-}
-
-/// Reconstruct the adapter's exact request. A fact cannot supply a host, arbitrary path,
-/// extra query parameters or a credential.
-fn still_request(
-    config: &FrigateAdapterConfig,
-    fact: &wrath_core::Event,
-) -> Option<wrath_adapter_frigate::WireRequest> {
-    use wrath_adapter_frigate as camera;
-    let still: camera::CameraSnapshot = serde_json::from_value(fact.payload.clone()).ok()?;
-    still.validate().ok()?;
-    let policy = config.policy(still.requires_auth).ok()?;
-    if still.kind != "jpeg"
-        || fact.emitter.as_str() != format!("/adapters/{}", config.adapter_name)
-        || fact.path.as_str() != format!("{}/{}/{}", policy.owned_prefix, camera::CAMERA_SEGMENT, still.camera)
-    {
-        return None;
-    }
-    match config.backend {
-        camera::Backend::Frigate => {
-            let id = still.path.strip_prefix("/api/")?.strip_suffix("/latest.jpg")?;
-            let path = camera::latest_snapshot_path(id)?;
-            (path == still.path && still.query.is_empty() && policy.camera_allowed(id, &still.camera))
-                .then(|| camera::WireRequest::get(camera::RequestPurpose::FrigateStats, path))
-        }
-        camera::Backend::Reolink => {
-            let channel = config.channel;
-            (still.path == camera::CGI_PATH && still.query == camera::snapshot_query(channel)
-                && policy.camera_allowed(&format!("channel{channel}"), &still.camera))
-                .then(|| camera::snap_request(channel))
-        }
-    }
 }
 
 #[async_trait]
 impl wrath_server::SnapshotFetcher for CameraStills {
     async fn fetch(&self, fact: &wrath_core::Event) -> Option<Vec<u8>> {
-        use wrath_adapter_frigate as camera;
         let current = self.config.borrow().clone();
-        let owner = fact.emitter.as_str().strip_prefix("/adapters/")?;
-        let section = current.frigate.as_ref().filter(|section| section.enabled)?;
-        let source = section.sources.iter().find(|s| s.name.trim() == owner)?;
-        let (mut config, credential) = camera_source(
-            source, self.vault.as_ref(), current.daemon.camera_event_history(),
-        ).ok()?;
-        config.validate().ok()?;
-        let request = still_request(&config, fact)?;
-        config.max_response_bytes = config.max_response_bytes.min(wrath_server::MAX_SNAPSHOT_BYTES);
-        let link = config.link().ok()?;
-        let secret = credential.resolve().ok()?;
-        let frame = match config.backend {
-            camera::Backend::Frigate => camera::frigate_exchange(&link, &secret, &request).await,
-            camera::Backend::Reolink => camera::reolink_exchange(
-                &link, &secret, &request, &mut camera::ReolinkSession::new(),
-                chrono::Utc::now().timestamp_millis(),
-            ).await,
-        }.ok()?;
+        let section = current.integrations.get("frigate").filter(|s| s.enabled)?;
+        let frame =
+            crate::plugins::local::snapshot(&self.plugins, section, self.vault.as_ref(), fact)
+                .await?;
         Arc::ptr_eq(&current, &self.config.borrow()).then_some(frame)
     }
-}
-
-/// Starts one read-only Frigate / Reolink Adapter per declared source.
-///
-/// A source with no declared handle is unauthenticated (Frigate's internal port, or a Reolink unit
-/// without a web password); a declared handle is resolved through the host-owned Vault.
-async fn start_frigate_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::FrigateSection,
-    vault_store: Option<&Arc<VaultStore>>,
-    event_history: wrath_adapter_sdk::schemas::CameraEventHistory,
-) -> Result<(), DaemonError> {
-    let mut started = Vec::new();
-    for source in &section.sources {
-        let (config, credential) = camera_source(source, vault_store, event_history)?;
-        let adapter =
-            FrigateAdapter::build(config, credential).map_err(|err| adapter_failed("frigate", err))?;
-        let app = adapter.app();
-        let principal =
-            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-        started.push((principal, app));
-    }
-    // Every device is started before any is waited for, so each one the person entered is
-    // listed at once, not only after the ones before it have answered or given up.
-    for (principal, app) in started {
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async { app.wait_ready().await.map_err(CoreError::from) },
-            "frigate",
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-/// Starts one EV charger Adapter per declared charger.
-///
-/// The OCPP transport listens for a charge point that dials in, so it needs no Vault credential;
-/// the OpenEVSE transport only needs one when the unit has a web password.
-async fn start_ev_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::EvSection,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    let vault = vault_store
-        .cloned()
-        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
-    let mut started = Vec::new();
-    for charger in &section.chargers {
-        let mut config = match charger.transport.trim() {
-            "ocpp" => EvConfig::ocpp(charger.bind.trim()),
-            "openevse" => EvConfig::openevse(charger.host.trim()),
-            other => {
-                return Err(adapter_failed(
-                    "ev",
-                    format!("unsupported ev transport '{other}'"),
-                ));
-            }
-        }
-        .map_err(|err| adapter_failed("ev", err))?
-        .with_name(charger.name.trim())
-        .with_owned_prefix(charger.owned_prefix.trim())
-        .with_id_tag(charger.id_tag.trim())
-        .with_amp_bounds(charger.min_amps, charger.max_amps)
-        .with_phases(charger.phases)
-        .with_nominal_voltage(charger.nominal_voltage)
-        .with_heartbeat_interval(charger.heartbeat_interval_secs.max(1))
-        .with_stack_level(charger.stack_level)
-        .with_auto_release(charger.auto_release)
-        .with_egress_cidrs(
-            charger
-                .allowed_cidrs
-                .iter()
-                .map(|cidr| cidr.trim().to_string()),
-        )
-        .with_poll_interval(Duration::from_secs(charger.poll_interval_secs.max(1)))
-        .with_request_timeout(Duration::from_secs(charger.request_timeout_secs.max(1)));
-        // Port `0` in configuration means "the transport's default port", which the constructors
-        // above have already applied.
-        if charger.port != 0 {
-            config = config.with_port(charger.port);
-        }
-        if let Some(identity) = charger
-            .charge_point_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|identity| !identity.is_empty())
-        {
-            config = config.with_charge_point_id(identity);
-        }
-        if let Some(handle) = charger
-            .secret_handle
-            .as_deref()
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty())
-        {
-            config = config
-                .with_secret_handle(handle)
-                .map_err(|err| adapter_failed("ev", err))?;
-        }
-
-        let app = build_ev_adapter_with_vault(config, Arc::clone(&vault))
-            .map_err(|err| adapter_failed("ev", err))?;
-        let principal =
-            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-        started.push((principal, app));
-    }
-    // Every device is started before any is waited for, so each one the person entered is
-    // listed at once, not only after the ones before it have answered or given up.
-    for (principal, app) in started {
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async { app.wait_ready().await.map_err(CoreError::from) },
-            "ev",
-        )
-        .await?;
-    }
-    Ok(())
 }
 
 /// Starts the security and alarm panel Adapter.
@@ -5968,258 +5525,6 @@ async fn start_nest_adapter(
     Ok(())
 }
 
-/// Starts one Bambu Lab LAN-mode printer Adapter per declared printer.
-///
-/// The printer's broker speaks MQTT over TLS with the fixed user name `bblp` and the LAN access
-/// code as its password. The daemon owns that connection; the Adapter only sees the message seam.
-/// `printer3d@1` is `SafetyClass::Critical`, so the printer Thing is pinned as soon as it mounts.
-async fn start_bambu_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &Arc<GrantTable>,
-    section: &crate::config::BambuSection,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    let vault = vault_store
-        .cloned()
-        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
-    for printer in &section.printers {
-        let handle = printer
-            .access_code_handle
-            .as_deref()
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty())
-            .ok_or_else(|| {
-                adapter_failed(
-                    "bambu",
-                    "bambu.printers[].access_code_handle is required when the Adapter is enabled",
-                )
-            })?;
-        let access_code = resolve_bambu_access_code(&vault, printer.name.trim(), handle)?;
-        let transport: Arc<dyn BambuTransport> = Arc::new(
-            BambuMqttTransport::connect(BambuMqttOptions {
-                host: printer.host.trim().to_string(),
-                port: printer.port,
-                serial: printer.serial.trim().to_string(),
-                access_code,
-                tls_insecure: printer.tls_insecure,
-                pinned_cert_sha256: printer
-                    .pinned_cert_sha256
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|pin| !pin.is_empty())
-                    .map(str::to_string),
-                pinned_ca_pem_path: printer
-                    .pinned_ca_pem_path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|path| !path.is_empty())
-                    .map(std::path::PathBuf::from),
-                allowed_cidrs: printer
-                    .allowed_cidrs
-                    .iter()
-                    .map(|cidr| cidr.trim().to_string())
-                    .collect(),
-            })
-            .await?,
-        );
-
-        let config = BambuConfig::new(printer.serial.trim())
-            .map_err(|err| adapter_failed("bambu", err))?
-            .with_name(printer.name.trim())
-            .with_owned_prefix(printer.owned_prefix.trim())
-            .with_access_code_handle(handle)
-            .map_err(|err| adapter_failed("bambu", err))?
-            .with_egress_rule(EgressRule::LocalOnly {
-                cidrs: printer
-                    .allowed_cidrs
-                    .iter()
-                    .map(|cidr| cidr.trim().to_string())
-                    .collect(),
-            })
-            .with_publish_timeout(Duration::from_secs(printer.publish_timeout_secs.max(1)));
-
-        let adapter = Arc::new(
-            build_bambu_adapter_with_vault(config, transport, Arc::clone(&vault))
-                .map_err(|err| adapter_failed("bambu", err))?,
-        );
-        let principal = start_guarded_root_adapter(
-            supervisor,
-            grants,
-            Arc::clone(&adapter) as Arc<dyn Adapter>,
-        )?;
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async { adapter.wait_ready().await.map_err(CoreError::from) },
-            "bambu",
-        )
-        .await?;
-
-    }
-    Ok(())
-}
-
-/// Reads the sealed Bambu LAN access code from the Vault under the Adapter's principal.
-fn resolve_bambu_access_code(
-    vault: &VaultStore,
-    adapter_name: &str,
-    handle: &str,
-) -> Result<String, DaemonError> {
-    let name = handle
-        .strip_prefix("secret://")
-        .filter(|name| wrath_adapter_vault::is_valid_secret_name(name))
-        .ok_or_else(|| {
-            adapter_failed(
-                "bambu",
-                "access_code_handle must be a flat secret:// Vault reference",
-            )
-        })?;
-    let principal = PrincipalId::new(format!("/adapters/{adapter_name}"))
-        .map_err(|err| adapter_failed("bambu", err.to_string()))?;
-    let entry = vault
-        .get(&principal, name)
-        .map_err(|err| adapter_failed("bambu", err.to_string()))?
-        .ok_or_else(|| {
-            adapter_failed(
-                "bambu",
-                "the declared access_code_handle holds no sealed access code",
-            )
-        })?;
-    let raw = entry
-        .value
-        .as_str()
-        .map_err(|err| adapter_failed("bambu", err.to_string()))?;
-    Ok(raw.to_string())
-}
-
-/// Connection options for the daemon-owned Bambu MQTT client.
-struct BambuMqttOptions {
-    host: String,
-    port: u16,
-    serial: String,
-    access_code: String,
-    tls_insecure: bool,
-    pinned_cert_sha256: Option<String>,
-    pinned_ca_pem_path: Option<std::path::PathBuf>,
-    allowed_cidrs: Vec<String>,
-}
-
-/// What a printer whose certificate no longer matches the saved one reads as, and how to fix it.
-pub const BAMBU_CERTIFICATE_CHANGED: &str = "The printer showed a different certificate from the one saved when it was added, so the hub will not connect to it. If you reset or replaced the printer, remove it from Bambu Lab printers in the app and add it again.";
-
-/// A [`BambuTransport`] over a real MQTT-over-TLS connection to the printer.
-struct BambuMqttTransport {
-    client: rumqttc::AsyncClient,
-    events:
-        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Result<BambuMessage, BambuTransportError>>>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl BambuMqttTransport {
-    /// Dials the printer's broker and starts its network event loop.
-    ///
-    /// The printer's host is resolved and every answer is checked against the configured local
-    /// CIDRs before the socket is opened. The verified IP is dialled directly, so a DNS rebind
-    /// cannot move the connection to a non-LAN address between resolution and connect.
-    async fn connect(options: BambuMqttOptions) -> Result<Self, DaemonError> {
-        let address =
-            resolve_local_addr("bambu", &options.host, options.port, &options.allowed_cidrs).await?;
-        let (tls, certificate_changed) = bambu_tls_config(
-            options.tls_insecure,
-            options.pinned_ca_pem_path.as_deref(),
-            options.pinned_cert_sha256.as_deref(),
-        )
-        .map_err(|err| adapter_failed("bambu", format!("TLS setup failed: {err}")))?;
-        let mut mqtt = rumqttc::MqttOptions::new(
-            format!("wrath-{}", options.serial),
-            address.ip().to_string(),
-            options.port,
-        );
-        mqtt.set_keep_alive(Duration::from_secs(30));
-        mqtt.set_clean_session(true);
-        mqtt.set_credentials(wrath_adapter_bambu::MQTT_USERNAME, options.access_code);
-        mqtt.set_transport(rumqttc::Transport::Tls(rumqttc::TlsConfiguration::Rustls(
-            tls,
-        )));
-
-        let (client, mut eventloop) = rumqttc::AsyncClient::new(mqtt, 64);
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let task = tokio::spawn(async move {
-            loop {
-                match eventloop.poll().await {
-                    Ok(rumqttc::Event::Incoming(rumqttc::Packet::Publish(publish))) => {
-                        let message = BambuMessage {
-                            topic: publish.topic,
-                            payload: publish.payload.to_vec(),
-                            retained: publish.retain,
-                        };
-                        if tx.send(Ok(message)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        let changed = certificate_changed
-                            .as_ref()
-                            .is_some_and(|seen| seen.load(std::sync::atomic::Ordering::SeqCst));
-                        let message = if changed {
-                            BAMBU_CERTIFICATE_CHANGED.to_string()
-                        } else {
-                            err.to_string()
-                        };
-                        if tx
-                            .send(Err(BambuTransportError::Io(message)))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
-                }
-            }
-        });
-
-        Ok(Self {
-            client,
-            events: tokio::sync::Mutex::new(rx),
-            task,
-        })
-    }
-}
-
-impl Drop for BambuMqttTransport {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-#[async_trait]
-impl BambuTransport for BambuMqttTransport {
-    async fn subscribe(&self, topic_filter: &str) -> Result<(), BambuTransportError> {
-        self.client
-            .subscribe(topic_filter, rumqttc::QoS::AtLeastOnce)
-            .await
-            .map_err(|err| BambuTransportError::Rejected(err.to_string()))
-    }
-
-    async fn next_message(&self) -> Option<Result<BambuMessage, BambuTransportError>> {
-        self.events.lock().await.recv().await
-    }
-
-    async fn publish(
-        &self,
-        topic: &str,
-        payload: &[u8],
-        retain: bool,
-    ) -> Result<(), BambuTransportError> {
-        self.client
-            .publish(topic, rumqttc::QoS::AtLeastOnce, retain, payload.to_vec())
-            .await
-            .map_err(|err| BambuTransportError::Rejected(err.to_string()))
-    }
-}
-
 /// Resolves the broker host and requires every answer to fall inside the local CIDRs.
 ///
 /// Failing closed on *any* out-of-policy answer is what stops a DNS rebind: the broker is dialled
@@ -6256,154 +5561,39 @@ pub(crate) async fn resolve_local_addr(
     }
     Ok(first)
 }
-
-/// Builds the broker TLS configuration from a pinned CA PEM or the explicit insecure opt-out.
-///
-/// A pinned certificate uses [`PinnedBridgeCertVerifier`], which runs standard WebPKI against
-/// the pinned root and falls back only to an exact DER match for the printer's self-signed
-/// certificate. Accepting any certificate is reachable only through `tls_insecure = true`.
-/// The printer's TLS settings, and for a certificate pinned on first use, the flag its
-/// verifier raises when the printer shows any other certificate.
-type BambuTls = (
-    Arc<rustls::ClientConfig>,
-    Option<Arc<std::sync::atomic::AtomicBool>>,
-);
-
-fn bambu_tls_config(
-    insecure: bool,
-    pinned_ca_pem_path: Option<&FsPath>,
-    pinned_cert_sha256: Option<&str>,
-) -> Result<BambuTls, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(|err| err.to_string())?;
-    if let Some(pin) = pinned_cert_sha256 {
-        let verifier =
-            wrath_adapter_sdk::tls_pin::FingerprintPinVerifier::new(pin, Arc::clone(&provider))
-                .map_err(|err| err.to_string())?;
-        let changed = verifier.mismatch_seen();
-        let config = builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_no_client_auth();
-        return Ok((Arc::new(config), Some(changed)));
-    }
-    let config = if let Some(path) = pinned_ca_pem_path {
-        let pem = std::fs::read(path)
-            .map_err(|err| format!("could not read pinned CA PEM '{}': {err}", path.display()))?;
-        let mut cursor = std::io::Cursor::new(pem.as_slice());
-        let pinned_ders: Vec<rustls::pki_types::CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut cursor)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| format!("could not parse pinned CA PEM: {err}"))?;
-        if pinned_ders.is_empty() {
-            return Err("pinned CA PEM contained zero certificates".to_string());
-        }
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in &pinned_ders {
-            roots
-                .add(cert.clone())
-                .map_err(|err| format!("could not add pinned CA certificate: {err}"))?;
-        }
-        let verifier = PinnedBridgeCertVerifier::new(roots, pinned_ders, provider)
-            .map_err(|err| err.to_string())?;
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_no_client_auth()
-    } else if insecure {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCertificate { provider }))
-            .with_no_client_auth()
-    } else {
-        return Err(
-            "TLS requires pinned_ca_pem_path or the explicit opt-out tls_insecure = true"
-                .to_string(),
-        );
-    };
-    Ok((Arc::new(config), None))
-}
-
-/// A certificate verifier that accepts the printer's self-signed certificate.
-#[derive(Debug)]
-struct AcceptAnyServerCertificate {
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCertificate {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn stills_only_use_the_configured_camera_and_canonical_target() {
-        let config = FrigateAdapterConfig::new().with_name("video").with_owned_prefix("/video")
-            .with_frigate("192.0.2.1", 5000).with_camera_allowlist(["porch"]);
+        use crate::plugins::local::still_request;
+        let mut config = serde_json::json!({"name":"video","owned_prefix":"/video","backend":"frigate","camera_allowlist":["porch"]});
         let mut fact = wrath_core::Event::fact(
             wrath_core::ThingId::mint(), WrathPath::new("/video/cameras/porch").unwrap(),
-            wrath_adapter_frigate::camera_snapshot(),
+            wrath_core::SchemaName::parse("camera.snapshot@1").unwrap(),
             serde_json::json!({"camera":"porch","path":"/api/porch/latest.jpg","kind":"jpeg",
                 "requires_auth":false,"observed_at":"2026-01-01T00:00:00Z"}),
             PrincipalId::new("/adapters/video").unwrap(), wrath_core::Origin::Adapter,
         );
-        assert_eq!(still_request(&config, &fact).unwrap().target(), "/api/porch/latest.jpg");
-        for path in ["https://example.invalid/frame", "/api/../latest.jpg", "/api/config"] {
+        assert_eq!(
+            still_request(&config, &fact).unwrap(),
+            "/api/porch/latest.jpg"
+        );
+        for path in [
+            "https://example.invalid/frame",
+            "/api/../latest.jpg",
+            "/api/config",
+        ] {
             fact.payload["path"] = serde_json::json!(path);
             assert!(still_request(&config, &fact).is_none());
         }
-        let config = config.with_reolink("192.0.2.1", 1);
-        fact.payload["path"] = serde_json::json!(wrath_adapter_frigate::CGI_PATH);
-        fact.payload["query"] = serde_json::json!(wrath_adapter_frigate::snapshot_query(0));
+        config["backend"] = "reolink".into();
+        config["channel"] = 1.into();
+        fact.payload["path"] = serde_json::json!("/cgi-bin/api.cgi");
+        fact.payload["query"] = serde_json::json!(["cmd=Snap", "channel=0"]);
         assert!(still_request(&config, &fact).is_none());
-        fact.payload["query"] = serde_json::json!(wrath_adapter_frigate::snapshot_query(1));
+        fact.payload["query"] = serde_json::json!(["cmd=Snap", "channel=1"]);
         assert!(still_request(&config, &fact).is_some());
         fact.emitter = PrincipalId::new("/adapters/other").unwrap();
         assert!(still_request(&config, &fact).is_none());

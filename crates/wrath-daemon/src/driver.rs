@@ -107,6 +107,8 @@ pub struct IntegrationSpec {
 pub type Sightings = BTreeMap<String, Arc<wrath_adapter_discovery::DiscoveryFoundPayload>>;
 
 pub struct DriverContext<'a> {
+    /// Retained only by integrations that check a sign-in during startup.
+    pub ready: watch::Sender<Option<Result<(), String>>>,
     pub mqtt: Option<&'a crate::config::MqttSection>,
     pub sightings: tokio::sync::watch::Receiver<Arc<Sightings>>,
     pub data_dir: &'a Path,
@@ -156,7 +158,7 @@ impl IntegrationRegistry {
         {
             return Self::default();
         }
-        let plugins = Plugins::new(&config.daemon.data_dir, None);
+        let plugins = Plugins::configured(config, None);
         plugins.scan(&|id| crate::managed::has_native_section(config, id));
         Self::new(&plugins)
     }
@@ -286,6 +288,7 @@ impl CriticalPins {
             .chain(&record.schemas_accepted)
             .filter(|name| {
                 wrath_adapter_sdk::schemas::PROTECTED_DEVICE_KINDS.contains(&name.family())
+                    || matches!(name.family(), "printer3d" | "media.announce")
             })
             .filter(|name| {
                 self.bus

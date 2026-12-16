@@ -500,21 +500,26 @@ async fn a_paused_player_at_thirty_five_percent_reads_the_same_from_every_integr
     );
     hub.supervisor.start_root_adapter(Arc::new(player)).unwrap();
 
-    // Sonos: `GetTransportInfo` says PAUSED_PLAYBACK and `GetVolume` says 35 (percent).
-    let mut speaker = wrath_adapter_sonos::SpeakerState::new("RINCON_000E58000001");
-    speaker.playback = wrath_adapter_sonos::playback_from_transport_word("PAUSED_PLAYBACK");
-    speaker.volume = Some(wrath_adapter_sonos::parse_volume_word("35").expect("volume"));
-    speaker.muted = Some(true);
-    hub.report(
-        "/home/sonos/player",
-        "media_player@1",
-        wrath_adapter_sonos::speaker_payload(&speaker),
+    let source = include_str!("../../../integrations/sonos/index.js").to_string()
+        + r#"
+        ctx.http.fetch=async()=>({ok:true,text:"<CurrentTransportState>PAUSED_PLAYBACK</CurrentTransportState><CurrentVolume>35</CurrentVolume><CurrentMute>1</CurrentMute>"});
+    "#;
+    let speaker = wrath_plugin_host::ScriptAdapter::new(
+        wrath_plugin_host::ScriptPackage::compile(&source, None).unwrap(),
+        Arc::new(wrath_adapter_vault::EgressBroker::new(Arc::new(
+            wrath_adapter_vault::VaultStore::in_memory(),
+        ))),
+        Arc::new(wrath_plugin_host::MemoryKv::new()),
+        json!({"devices":[{"host":"192.168.1.51","speaker_id":"RINCON_1"}]}),
     );
+    hub.supervisor
+        .start_root_adapter(Arc::new(speaker))
+        .unwrap();
 
     // Cast: a receiver status carries the level as a fraction.
     let receiver = wrath_adapter_cast::DeviceState {
         id: "cast-1".to_string(),
-        playback: wrath_adapter_sonos::playback_from_transport_word("PAUSED_PLAYBACK"),
+        playback: serde_json::from_value(json!("paused")).unwrap(),
         volume: Some(0.35),
         muted: Some(true),
         ..Default::default()
@@ -528,7 +533,7 @@ async fn a_paused_player_at_thirty_five_percent_reads_the_same_from_every_integr
     // Apple TV: the AirPlay volume is a fraction.
     let apple_tv = wrath_adapter_appletv::DeviceState {
         id: "AABBCCDDEEFF".to_string(),
-        playback: wrath_adapter_sonos::playback_from_transport_word("PAUSED_PLAYBACK"),
+        playback: serde_json::from_value(json!("paused")).unwrap(),
         volume: Some(0.35),
         muted: true,
         ..Default::default()
@@ -559,7 +564,13 @@ async fn a_paused_player_at_thirty_five_percent_reads_the_same_from_every_integr
     let states = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let states = hub.device_states().await;
-            if states.get("/media/players/player").is_some_and(|v| v["state"] == "paused") {
+            if states
+                .get("/sonos/speakers/RINCON_1")
+                .is_some_and(|v| v["state"] == "paused")
+                && states
+                    .get("/media/players/player")
+                    .is_some_and(|v| v["state"] == "paused")
+            {
                 return states;
             }
             tokio::task::yield_now().await;
@@ -569,7 +580,7 @@ async fn a_paused_player_at_thirty_five_percent_reads_the_same_from_every_integr
         &states,
         &[
             "/media/players/player",
-            "/home/sonos/player",
+            "/sonos/speakers/RINCON_1",
             "/home/cast/player",
             "/home/appletv/player",
             "/home/homekit/player",
@@ -589,7 +600,67 @@ struct CameraMoment {
     ring: Option<Value>,
 }
 
-fn camera_moments() -> Vec<CameraMoment> {
+async fn scripted_camera(
+    who: &'static str,
+    source: String,
+    settings: Value,
+    path: &str,
+) -> CameraMoment {
+    let script = wrath_plugin_host::ScriptAdapter::new(
+        wrath_plugin_host::ScriptPackage::compile(&source, None).unwrap(),
+        Arc::new(wrath_adapter_vault::EgressBroker::new(Arc::new(
+            wrath_adapter_vault::VaultStore::in_memory(),
+        ))),
+        Arc::new(wrath_plugin_host::MemoryKv::new()),
+        settings,
+    );
+    let hub = wrath_adapter_sdk::TestHarness::new();
+    for schema in wrath_daemon::plugins::schemas::hub_schemas() {
+        hub.register_schema(schema).unwrap();
+    }
+    hub.mount_adapter(Arc::new(script)).await.unwrap();
+    let read = async |name: &str| {
+        hub.next_fact_matching(
+            path,
+            SchemaName::parse(name).unwrap(),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .payload
+    };
+    let detection = Some(read("detection@1").await);
+    let ring = Some(read("doorbell.ring@1").await);
+    hub.shutdown();
+    CameraMoment {
+        who,
+        detection,
+        ring,
+    }
+}
+
+async fn camera_moments() -> Vec<CameraMoment> {
+    let frigate = scripted_camera(
+        "Frigate",
+        include_str!("../../../integrations/frigate/index.js").to_owned()
+            + r#"
+        ctx.http.fetch=async()=>({ok:true,json:()=>[
+            {cmd:"GetDevInfo",code:0,value:{DevInfo:{name:"Front door"}}},
+            {cmd:"GetEvents",code:0,value:{visitor:{alarm_state:1},ai:{people:{alarm_state:1}}}}
+        ]});
+    "#,
+        json!({"devices":[{"host":"192.168.1.52","backend":"reolink"}]}),
+        "/frigate/cameras/front-door",
+    )
+    .await;
+    let unifi=scripted_camera("UniFi Protect",include_str!("../../../integrations/unifi/index.js").to_owned()+r#"
+        ctx.http.fetch=async()=>({ok:true,json:()=>({cameras:[{id:"front",state:1}],lastUpdateId:"abc"})});
+        const updates=[{type:"smartDetectZone",smartDetectTypes:["person"],score:90},{type:"ring"}];
+        ctx.stream={open:async()=>{},read:async()=>{
+            if(!updates.length){await ctx.clock.sleep(5000);return null;}
+            return [{modelKey:"event",action:"add"},{camera:"front",...updates.shift()}];
+        }};
+    "#,json!({"host":"192.168.1.53","network":false,"integration_api":false}),"/unifi/cameras/front").await;
     use wrath_adapter_camera::{CameraEvent, Detection, DetectionKind, DoorbellRing};
 
     // Cameras: the backend's own event, rendered by the camera integration.
@@ -619,40 +690,6 @@ fn camera_moments() -> Vec<CameraMoment> {
             .expect("camera ring"),
         ),
     };
-
-    // Frigate, polling a Reolink doorbell: AI person alarm and visitor alarm both on.
-    let mut reducer = wrath_adapter_frigate::FrigateReducer::new(
-        wrath_adapter_frigate::FrigatePolicy::reolink("/reolink", 0),
-    );
-    let body = r#"[
-        { "cmd": "GetDevInfo", "code": 0, "value": { "DevInfo": { "name": "Front door" } } },
-        { "cmd": "GetEvents", "code": 0, "value": {
-            "md": { "alarm_state": 1, "support": 1 },
-            "visitor": { "alarm_state": 1, "support": 1 },
-            "ai": { "people": { "alarm_state": 1, "support": 1 } }
-        } }
-    ]"#;
-    let mut frigate = CameraMoment {
-        who: "Frigate",
-        detection: None,
-        ring: None,
-    };
-    for effect in reducer.reduce(wrath_adapter_frigate::FrigateInput::ReolinkBody {
-        body: body.as_bytes().to_vec(),
-        at_ms: 1_767_323_045_000,
-    }) {
-        if let wrath_adapter_frigate::FrigateEffect::EmitFact { fact, .. } = effect {
-            match fact {
-                wrath_adapter_frigate::FrigateFact::Detection(found) => {
-                    frigate.detection = Some(serde_json::to_value(found).expect("payload"));
-                }
-                wrath_adapter_frigate::FrigateFact::DoorbellRing(found) => {
-                    frigate.ring = Some(serde_json::to_value(found).expect("payload"));
-                }
-                _ => {}
-            }
-        }
-    }
 
     // Nest: a Pub/Sub batch with the SDM person and chime events for one doorbell.
     let codec = wrath_adapter_nest::NestCodec::new("example-project").expect("codec");
@@ -710,52 +747,6 @@ fn camera_moments() -> Vec<CameraMoment> {
         }
     }
 
-    // UniFi Protect: a smart detection event, then the doorbell's `lastRing` advancing.
-    use wrath_adapter_unifi::packet::{encode_update_packet, ActionFrame, PayloadFrame};
-    let mut reducer = wrath_adapter_unifi::UnifiReducer::new(wrath_adapter_unifi::UnifiPolicy::new("/unifi"));
-    let mut unifi = CameraMoment {
-        who: "UniFi Protect",
-        detection: None,
-        ring: None,
-    };
-    let packets = [
-        encode_update_packet(
-            &ActionFrame::new("add", "event-1", "event"),
-            &PayloadFrame::Json(json!({
-                "id": "event-1",
-                "type": "smartDetectZone",
-                "camera": "camera-1",
-                "start": 1_767_323_045_000i64,
-                "score": 0.9,
-                "smartDetectTypes": ["person"]
-            })),
-        )
-        .expect("event packet"),
-        encode_update_packet(
-            &ActionFrame::new("update", "camera-1", "camera"),
-            &PayloadFrame::Json(json!({ "lastRing": 1_767_323_045_000i64 })),
-        )
-        .expect("ring packet"),
-    ];
-    for bytes in packets {
-        for effect in reducer.reduce(wrath_adapter_unifi::UnifiInput::ProtectPacket {
-            bytes,
-            at_ms: 1_767_323_045_000,
-        }) {
-            if let wrath_adapter_unifi::UnifiEffect::EmitFact { fact, .. } = effect {
-                match fact {
-                    wrath_adapter_unifi::UnifiFact::Detection(found) => {
-                        unifi.detection = Some(serde_json::to_value(found).expect("payload"));
-                    }
-                    wrath_adapter_unifi::UnifiFact::DoorbellRing(found) => {
-                        unifi.ring = Some(serde_json::to_value(found).expect("payload"));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
     // HomeKit `Doorbell` (121): `ProgrammableSwitchEvent` (73) 0 is a single press.
     let homekit = CameraMoment {
         who: "HomeKit devices",
@@ -799,7 +790,7 @@ fn fits_the_shared_definition(who: &str, name: &str, payload: &Value) {
 async fn a_person_at_the_door_who_rings_reads_the_same_from_every_integration() {
     use wrath_adapter_camera::{Detection, DetectionKind, DoorbellRing};
 
-    let moments = camera_moments();
+    let moments = camera_moments().await;
     let mut detections = Vec::new();
     let mut rings = Vec::new();
     for moment in &moments {
@@ -817,10 +808,19 @@ async fn a_person_at_the_door_who_rings_reads_the_same_from_every_integration() 
             rings.push((moment.who, ring.clone()));
         }
     }
-    assert_eq!(names(&detections), ["Cameras", "Frigate", "Nest", "UniFi Protect"]);
+    assert_eq!(
+        names(&detections),
+        ["Cameras", "Frigate", "Nest", "UniFi Protect"]
+    );
     assert_eq!(
         names(&rings),
-        ["Cameras", "Frigate", "Nest", "UniFi Protect", "HomeKit devices"]
+        [
+            "Cameras",
+            "Frigate",
+            "Nest",
+            "UniFi Protect",
+            "HomeKit devices"
+        ]
     );
 
     // Each is the same kind of device in the list.

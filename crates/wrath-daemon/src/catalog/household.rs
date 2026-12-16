@@ -323,7 +323,7 @@ pub(super) fn check(
                     .at("people", i));
                 }
                 if let Some(mac) = person.get("wifi_macs").and_then(Value::as_str) {
-                    let mac = wrath_adapter_unifi::MacAddress::parse(mac).map_err(|_| {
+                    let mac = crate::config::wifi_mac(mac).map_err(|_| {
                         FieldError::invalid(
                             "wifi_macs",
                             "Enter one Wi-Fi address, like 00:11:22:33:44:55.",

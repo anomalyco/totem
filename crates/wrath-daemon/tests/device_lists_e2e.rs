@@ -517,7 +517,7 @@ async fn a_saved_secret_follows_its_device_through_every_change() {
         walked.push(id);
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-    for id in ["camera", "ev", "frigate"] {
+    for id in ["camera", "alarm", "presence"] {
         assert!(walked.contains(&id), "{id} was not walked: {walked:?}");
     }
 }

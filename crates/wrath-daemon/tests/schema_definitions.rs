@@ -100,11 +100,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             ]
         }),
         source(
-            "wrath-adapter-bambu",
-            "Bambu",
-            wrath_adapter_bambu::schemas::bambu_schemas(),
-        ),
-        source(
             "wrath-adapter-ble",
             "Bluetooth",
             wrath_adapter_ble::schemas::ble_schemas(),
@@ -158,11 +153,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             all.extend(wrath_adapter_esphome::schemas::esphome_schemas());
             all
         }),
-        source(
-            "wrath-adapter-ev",
-            "EV charger",
-            wrath_adapter_ev::adapter::ev_schemas(),
-        ),
         source("wrath-adapter-federation", "federation", Vec::new()),
         source("wrath-adapter-flow", "routines and scenes", {
             let mut all = wrath_adapter_flow::spec::flow_management_schemas();
@@ -170,11 +160,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             all.extend(wrath_adapter_flow::simulate::simulation_schemas());
             all
         }),
-        source(
-            "wrath-adapter-frigate",
-            "Frigate",
-            wrath_adapter_frigate::schemas::frigate_schemas_with_history(history),
-        ),
         source(
             "wrath-adapter-ha-bridge",
             "Home Assistant bridge",
@@ -291,11 +276,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             "guided setup",
             wrath_adapter_setup::schemas::all_setup_schemas(),
         ),
-        source(
-            "wrath-adapter-sonos",
-            "Sonos",
-            ok(wrath_adapter_sonos::sonos_schemas(), "Sonos"),
-        ),
         source("wrath-adapter-state", "state store", Vec::new()),
         source("wrath-adapter-sun", "sunrise and sunset", {
             vec![
@@ -303,11 +283,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
                 wrath_adapter_sun::host::sun_transition_schema(),
             ]
         }),
-        source(
-            "wrath-adapter-unifi",
-            "UniFi Protect",
-            wrath_adapter_unifi::schemas::unifi_schemas_with_history(history),
-        ),
         source("wrath-adapter-vault", "vault", Vec::new()),
         source(
             "wrath-adapter-voice",

@@ -845,20 +845,12 @@ pub struct DaemonConfig {
     pub voice: Option<VoiceSection>,
     /// Optional Zigbee2MQTT Adapter section.
     pub zigbee: Option<ZigbeeSection>,
-    /// Optional Sonos UPnP/SOAP Adapter section.
-    pub sonos: Option<SonosSection>,
     /// Optional Apple TV / AirPlay 2 Adapter section.
     pub appletv: Option<AppleTvSection>,
     /// Optional Google Cast (CastV2) Adapter section.
     pub cast: Option<CastSection>,
-    /// Optional read-only UniFi OS Network & Protect Adapter section.
-    pub unifi: Option<UnifiSection>,
     /// Optional passive Bluetooth Low Energy sensor decoder Adapter section.
     pub ble: Option<BleSection>,
-    /// Optional read-only Frigate NVR / Reolink camera Adapter section.
-    pub frigate: Option<FrigateSection>,
-    /// Optional local EV charger (OCPP 1.6J / OpenEVSE) Adapter section.
-    pub ev: Option<EvSection>,
     /// Optional security and alarm panel Adapter section.
     pub alarm: Option<AlarmSection>,
     /// Optional Circadian Adaptive Lighting Adapter section.
@@ -873,8 +865,6 @@ pub struct DaemonConfig {
     pub room_presence: Option<RoomPresenceSection>,
     /// Optional Google Nest SDM OAuth Adapter section.
     pub nest: Option<NestSection>,
-    /// Optional Bambu Lab LAN-mode printer Adapter section.
-    pub bambu: Option<BambuSection>,
     /// The names each integration's listed devices were given, exactly as typed, by integration
     /// id and then by the id each device is kept by. They come from the settings saved by the
     /// app or the wrath command (`[device_names]`), never from wrath.toml, and each listed
@@ -1720,21 +1710,33 @@ max_active_candidates = 128
                         )));
                     }
                 }
-                let unifi = self.unifi.as_ref().filter(|section| section.enabled);
-                let clients = unifi.map_or(&[][..], |section| section.tracked_clients.as_slice());
+                let clients = self
+                    .integrations
+                    .get("unifi")
+                    .filter(|s| s.enabled)
+                    .and_then(|s| {
+                        s.fields
+                            .get("legacy")
+                            .and_then(|l| l.get("tracked_clients"))
+                            .or_else(|| s.fields.get("tracked_clients"))
+                    })
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
                 let mut macs = HashSet::new();
-                if clients.len() + presence.wifi_macs.len() > wrath_adapter_unifi::MAX_TRACKED_CLIENTS {
+                if clients.len() + presence.wifi_macs.len() > 64 {
                     return Err(ConfigError::Validation("too many tracked Wi-Fi clients".into()));
                 }
                 for (person, raw) in &presence.wifi_macs {
-                    let mac = wrath_adapter_unifi::MacAddress::parse(raw).map_err(|_| {
+                    let mac = wifi_mac(raw).map_err(|_| {
                         ConfigError::Validation("presence.wifi_macs needs a MAC address".into())
                     })?;
                     if !presence.people.contains(person)
                         || !wrath_adapter_presence::is_valid_person_slug(person)
                         || !macs.insert(mac)
                         || clients.iter().any(|client| {
-                            client.person.trim() == person || wrath_adapter_unifi::MacAddress::parse(&client.mac).ok() == Some(mac)
+                            client["person"] == *person
+                                || client["mac"].as_str().and_then(|s| wifi_mac(s).ok())
+                                    == Some(mac)
                         })
                     {
                         return Err(ConfigError::Validation(
@@ -1790,6 +1792,20 @@ max_active_candidates = 128
         // Operator-chosen Adapter names become `/adapters/<name>` principals, so
         // they must be unique across every section and never reuse a built-in one.
         let mut adapter_names: HashSet<String> = HashSet::new();
+        for (id, section) in &self.integrations {
+            if crate::plugins::local::supported(id) {
+                if let Some(old) = section.fields.get("legacy") {
+                    let mut old = old.clone();
+                    if !old.is_object() {
+                        return Err(ConfigError::Validation(format!(
+                            "Check the [{id}] settings."
+                        )));
+                    }
+                    old["enabled"] = section.enabled.into();
+                    crate::plugins::local::legacy(id, &old, &mut adapter_names)?;
+                }
+            }
+        }
 
         if let Some(section) = &self.config {
             validate_config_adapter_section(section, &self.daemon.data_dir)?;
@@ -1824,10 +1840,6 @@ max_active_candidates = 128
             validate_zigbee_section(section, vault_enabled, &mut adapter_names)?;
         }
 
-        if let Some(section) = &self.sonos {
-            validate_sonos_section(section, &mut adapter_names)?;
-        }
-
         if let Some(section) = &self.appletv {
             validate_appletv_section(section, &mut adapter_names)?;
         }
@@ -1836,20 +1848,8 @@ max_active_candidates = 128
             validate_cast_section(section, &mut adapter_names)?;
         }
 
-        if let Some(section) = &self.unifi {
-            validate_unifi_section(section, &mut adapter_names)?;
-        }
-
         if let Some(section) = &self.ble {
             validate_ble_section(section, &mut adapter_names)?;
-        }
-
-        if let Some(section) = &self.frigate {
-            validate_frigate_section(section, &mut adapter_names)?;
-        }
-
-        if let Some(section) = &self.ev {
-            validate_ev_section(section, &mut adapter_names)?;
         }
 
         if let Some(section) = &self.alarm {
@@ -1880,9 +1880,6 @@ max_active_candidates = 128
             validate_nest_section(section, &mut adapter_names)?;
         }
 
-        if let Some(section) = &self.bambu {
-            validate_bambu_section(section, &mut adapter_names)?;
-        }
 
         require_vault_for_secret_handles(self)?;
         require_home_network_cidrs(self)?;
@@ -1906,11 +1903,22 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
     let mut declared: Vec<&'static str> = Vec::new();
     for (id, label) in [
         ("media", "media.secret_handle"),
+        ("unifi", "unifi.secret_handle"),
+        ("frigate", "frigate.sources[].secret_handle"),
+        ("bambu", "bambu.printers[].access_code_handle"),
+        ("ev", "ev.chargers[].secret_handle"),
         ("calendar", "calendar.secret_handle"),
         ("tv", "tv.televisions[].secret_handle"),
     ] {
         if config.integrations.get(id).is_some_and(|s| {
-            s.enabled && s.fields.values().any(|v| v.as_str().is_some_and(is_vault_handle))
+            s.enabled
+                && (s
+                    .fields
+                    .values()
+                    .any(|v| v.as_str().is_some_and(is_vault_handle))
+                    || s.fields
+                        .get("legacy")
+                        .is_some_and(|v| v.to_string().contains("secret://")))
         }) {
             declared.push(label);
         }
@@ -1949,29 +1957,6 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             declared.push("appletv.devices[].secret_handle");
         }
     }
-    if let Some(section) = config.unifi.as_ref().filter(|section| section.enabled) {
-        if secret_handle_of(section.secret_handle.as_deref()).is_some() {
-            declared.push("unifi.secret_handle");
-        }
-    }
-    if let Some(section) = config.frigate.as_ref().filter(|section| section.enabled) {
-        if section
-            .sources
-            .iter()
-            .any(|source| secret_handle_of(source.secret_handle.as_deref()).is_some())
-        {
-            declared.push("frigate.sources[].secret_handle");
-        }
-    }
-    if let Some(section) = config.ev.as_ref().filter(|section| section.enabled) {
-        if section
-            .chargers
-            .iter()
-            .any(|charger| secret_handle_of(charger.secret_handle.as_deref()).is_some())
-        {
-            declared.push("ev.chargers[].secret_handle");
-        }
-    }
     if let Some(section) = config.nest.as_ref().filter(|section| section.enabled) {
         if secret_handle_of(Some(&section.secret_handle)).is_some() {
             declared.push("nest.secret_handle");
@@ -1984,15 +1969,6 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             .any(|user| secret_handle_of(user.pin_secret_handle.as_deref()).is_some())
         {
             declared.push("alarm.users[].pin_secret_handle");
-        }
-    }
-    if let Some(section) = config.bambu.as_ref().filter(|section| section.enabled) {
-        if section
-            .printers
-            .iter()
-            .any(|printer| secret_handle_of(printer.access_code_handle.as_deref()).is_some())
-        {
-            declared.push("bambu.printers[].access_code_handle");
         }
     }
     if declared.is_empty() {
@@ -3154,7 +3130,53 @@ fn validate_zigbee_section(
     Ok(())
 }
 
-fn validate_sonos_section(
+pub(crate) fn wifi_mac(value: &str) -> Result<[u8; 6], ()> {
+    let raw = value.trim();
+    if raw.len() == 17 {
+        let sep = raw.as_bytes()[2];
+        if !matches!(sep, b':' | b'-') || !raw.split(sep as char).all(|s| s.len() == 2) {
+            return Err(());
+        }
+    } else if raw.len() != 12 {
+        return Err(());
+    }
+    let hex = raw.replace([':', '-'], "");
+    if hex.len() != 12 || !hex.is_ascii() {
+        return Err(());
+    }
+    let mut bytes = [0; 6];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| ())?;
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn safe_id(value: &str, max: usize, dots: bool) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && !value.starts_with('.')
+        && !value.ends_with('.')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') || dots && b == b'.')
+}
+
+pub(crate) fn local_host(host: &str) -> Result<(), &'static str> {
+    let valid = match host.parse() {
+        Ok(ip) => is_strictly_local_ip(ip),
+        Err(_) => {
+            safe_id(host, 253, true)
+                && ([".local", ".lan", ".home.arpa", ".localdomain"]
+                    .iter()
+                    .any(|suffix| host.ends_with(suffix))
+                    || !host.contains('.') && host.bytes().any(|b| b.is_ascii_alphabetic()))
+        }
+    };
+    valid.then_some(()).ok_or("expected a local address")
+}
+
+pub(crate) fn validate_sonos_section(
     section: &SonosSection,
     adapter_names: &mut HashSet<String>,
 ) -> Result<(), ConfigError> {
@@ -3174,7 +3196,7 @@ fn validate_sonos_section(
             ))
         })?;
     require_non_empty(&section.callback_host, "sonos.callback_host")?;
-    wrath_adapter_sonos::validate_host(section.callback_host.trim()).map_err(|err| {
+    local_host(section.callback_host.trim()).map_err(|err| {
         ConfigError::Validation(format!(
             "sonos.callback_host must be a local address the speakers can reach: {err}"
         ))
@@ -3207,18 +3229,23 @@ fn validate_sonos_section(
     let mut speaker_ids: HashSet<String> = HashSet::new();
     for (index, speaker) in section.speakers.iter().enumerate() {
         let field = format!("sonos.speakers[{index}]");
-        wrath_adapter_sonos::validate_speaker_id(speaker.id.trim()).map_err(|err| {
-            ConfigError::Validation(format!("{field}.id is not a usable speaker id: {err}"))
-        })?;
+        safe_id(speaker.id.trim(), 64, true)
+            .then_some(())
+            .ok_or("invalid ID")
+            .map_err(|err| {
+                ConfigError::Validation(format!("{field}.id is not a usable speaker id: {err}"))
+            })?;
         if !speaker_ids.insert(speaker.id.trim().to_string()) {
             return Err(ConfigError::Validation(format!(
                 "{field}.id duplicates another declared speaker"
             )));
         }
-        wrath_adapter_sonos::validate_host(speaker.host.trim()).map_err(|err| {
+        local_host(speaker.host.trim()).map_err(|err| {
             ConfigError::Validation(format!("{field}.host must be a local address: {err}"))
         })?;
-        wrath_adapter_sonos::validate_port(speaker.port)
+        (speaker.port != 0)
+            .then_some(())
+            .ok_or("zero port")
             .map_err(|err| ConfigError::Validation(format!("{field}.port is not usable: {err}")))?;
     }
     Ok(())
@@ -3348,7 +3375,7 @@ fn validate_cast_section(
     Ok(())
 }
 
-fn validate_unifi_section(
+pub(crate) fn validate_unifi_section(
     section: &UnifiSection,
     adapter_names: &mut HashSet<String>,
 ) -> Result<(), ConfigError> {
@@ -3359,7 +3386,7 @@ fn validate_unifi_section(
     require_adapter_name(&section.name, "unifi.name", adapter_names)?;
     require_owned_prefix_outside_reserved(&section.owned_prefix, "unifi.owned_prefix")?;
     require_wrath_path(&section.owned_prefix, "unifi.owned_prefix")?;
-    if !wrath_adapter_unifi::is_permitted_console_host(section.console_host.trim()) {
+    if local_host(section.console_host.trim()).is_err() {
         return Err(ConfigError::Validation(
             "unifi.console_host must be a local address literal or a .local name".to_string(),
         ));
@@ -3369,7 +3396,7 @@ fn validate_unifi_section(
             "unifi.console_port must be greater than zero".to_string(),
         ));
     }
-    if !wrath_adapter_unifi::is_valid_site(section.site.trim()) {
+    if !safe_id(section.site.trim(), 64, false) {
         return Err(ConfigError::Validation(
             "unifi.site must be 1 to 64 characters of [A-Za-z0-9_-]".to_string(),
         ));
@@ -3410,7 +3437,7 @@ fn validate_unifi_section(
         let field = format!("unifi.tracked_clients[{index}]");
         require_non_empty(&client.mac, &format!("{field}.mac"))?;
         require_non_empty(&client.person, &format!("{field}.person"))?;
-        if client.person.contains('/') {
+        if !safe_id(client.person.trim(), 64, true) || wifi_mac(&client.mac).is_err() {
             return Err(ConfigError::Validation(format!(
                 "{field}.person must be a single path segment"
             )));
@@ -4035,8 +4062,22 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
 
     // Keep early configuration diagnostics for the migrated write-capable sections.
     // The registry checks every driver's declared capabilities again at startup.
-    for id in ["hvac", "irrigation", "tuya", "vacuum", "media", "tv"] {
-        if config.integrations.get(id).is_some_and(|section| section.enabled) {
+    for id in [
+        "bambu",
+        "ev",
+        "sonos",
+        "hvac",
+        "irrigation",
+        "tuya",
+        "vacuum",
+        "media",
+        "tv",
+    ] {
+        if config
+            .integrations
+            .get(id)
+            .is_some_and(|section| section.enabled)
+        {
             return Some(id);
         }
     }
@@ -4085,13 +4126,11 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
         ("camera", config.camera.as_ref().is_some_and(|s| s.enabled)),
         ("voice", config.voice.as_ref().is_some_and(|s| s.enabled)),
         ("zigbee", config.zigbee.as_ref().is_some_and(|s| s.enabled)),
-        ("sonos", config.sonos.as_ref().is_some_and(|s| s.enabled)),
         (
             "appletv",
             config.appletv.as_ref().is_some_and(|s| s.enabled),
         ),
         ("cast", config.cast.as_ref().is_some_and(|s| s.enabled)),
-        ("ev", config.ev.as_ref().is_some_and(|s| s.enabled)),
         ("alarm", config.alarm.as_ref().is_some_and(|s| s.enabled)),
         (
             "adaptive_lighting",
@@ -4102,7 +4141,6 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
             config.scheduler.as_ref().is_some_and(|s| s.enabled),
         ),
         ("nest", config.nest.as_ref().is_some_and(|s| s.enabled)),
-        ("bambu", config.bambu.as_ref().is_some_and(|s| s.enabled)),
     ];
 
     candidates
@@ -6320,7 +6358,7 @@ impl Default for SonosSpeaker {
         Self {
             id: String::new(),
             host: String::new(),
-            port: wrath_adapter_sonos::DEFAULT_SONOS_PORT,
+            port: 1400,
         }
     }
 }
@@ -6357,8 +6395,8 @@ impl Default for SonosSection {
     fn default() -> Self {
         Self {
             enabled: false,
-            name: wrath_adapter_sonos::DEFAULT_NAME.to_string(),
-            owned_prefix: wrath_adapter_sonos::DEFAULT_OWNED_PREFIX.to_string(),
+            name: "sonos".to_string(),
+            owned_prefix: "/sonos".to_string(),
             speakers: Vec::new(),
             subscribe_events: false,
             callback_bind: "0.0.0.0:0".to_string(),
@@ -6366,7 +6404,7 @@ impl Default for SonosSection {
             poll_interval_secs: 30,
             request_timeout_secs: 5,
             allowed_uri_hosts: Vec::new(),
-            allowed_cidrs: wrath_adapter_sonos::DEFAULT_DEVICE_CIDRS
+            allowed_cidrs: ["192.168.0.0/16"]
                 .iter()
                 .map(|cidr| (*cidr).to_string())
                 .collect(),
@@ -6631,11 +6669,11 @@ impl Default for UnifiSection {
     fn default() -> Self {
         Self {
             enabled: false,
-            name: wrath_adapter_unifi::DEFAULT_ADAPTER_NAME.to_string(),
-            owned_prefix: wrath_adapter_unifi::DEFAULT_OWNED_PREFIX.to_string(),
+            name: "unifi".to_string(),
+            owned_prefix: "/unifi".to_string(),
             console_host: String::new(),
-            console_port: wrath_adapter_unifi::UNIFI_DEFAULT_HTTPS_PORT,
-            site: wrath_adapter_unifi::DEFAULT_SITE.to_string(),
+            console_port: 443,
+            site: "default".to_string(),
             legacy_network_api: false,
             integration_api: false,
             network: true,
@@ -6643,24 +6681,30 @@ impl Default for UnifiSection {
             tracked_clients: Vec::new(),
             auth_kind: "api_key".to_string(),
             secret_handle: None,
-            join_confirm_ms: u64::try_from(wrath_adapter_unifi::DEFAULT_JOIN_CONFIRM_MS.max(0))
-                .unwrap_or(0),
-            leave_after_ms: u64::try_from(wrath_adapter_unifi::DEFAULT_LEAVE_AFTER_MS.max(0))
-                .unwrap_or(0),
-            poll_interval_secs: wrath_adapter_unifi::DEFAULT_POLL_INTERVAL.as_secs(),
-            request_timeout_secs: wrath_adapter_unifi::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-            connect_timeout_secs: wrath_adapter_unifi::DEFAULT_CONNECT_TIMEOUT.as_secs(),
-            startup_wait_secs: wrath_adapter_unifi::DEFAULT_STARTUP_WAIT.as_secs(),
-            max_response_bytes: wrath_adapter_unifi::DEFAULT_MAX_RESPONSE_BYTES,
+            join_confirm_ms: 5000,
+            leave_after_ms: 60000,
+            poll_interval_secs: 15,
+            request_timeout_secs: 15,
+            connect_timeout_secs: 5,
+            startup_wait_secs: 10,
+            max_response_bytes: 4 * 1024 * 1024,
             pinned_ca_pem: None,
             tls_server_name: None,
             allow_cleartext_loopback: false,
             ephemeral_analytics: false,
             subscribe_items: Vec::new(),
-            allowed_cidrs: wrath_adapter_unifi::DEFAULT_LOCAL_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
+            allowed_cidrs: [
+                "127.0.0.0/8",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+                "fd00::/8",
+                "::1/128",
+            ]
+            .iter()
+            .map(|cidr| (*cidr).to_string())
+            .collect(),
         }
     }
 }
@@ -7152,20 +7196,28 @@ impl Default for FrigateSource {
             port: 0,
             channel: 0,
             camera_allowlist: Vec::new(),
-            topic_prefix: wrath_adapter_frigate::DEFAULT_TOPIC_PREFIX.to_string(),
+            topic_prefix: "frigate".to_string(),
             secret_handle: None,
             event_lookback_secs: 60,
-            max_events_per_poll: wrath_adapter_frigate::DEFAULT_MAX_EVENTS_PER_POLL,
-            poll_interval_secs: wrath_adapter_frigate::DEFAULT_POLL_INTERVAL.as_secs(),
-            startup_wait_secs: wrath_adapter_frigate::DEFAULT_STARTUP_WAIT.as_secs(),
-            connect_timeout_secs: wrath_adapter_frigate::DEFAULT_CONNECT_TIMEOUT.as_secs(),
-            request_timeout_secs: wrath_adapter_frigate::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-            max_response_bytes: wrath_adapter_frigate::DEFAULT_MAX_RESPONSE_BYTES,
+            max_events_per_poll: 50,
+            poll_interval_secs: 10,
+            startup_wait_secs: 10,
+            connect_timeout_secs: 5,
+            request_timeout_secs: 10,
+            max_response_bytes: 2 * 1024 * 1024,
             ephemeral_analytics: false,
-            allowed_cidrs: wrath_adapter_frigate::DEFAULT_LOCAL_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
+            allowed_cidrs: [
+                "127.0.0.0/8",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+                "fd00::/8",
+                "::1/128",
+            ]
+            .iter()
+            .map(|cidr| (*cidr).to_string())
+            .collect(),
         }
     }
 }
@@ -7270,20 +7322,25 @@ impl Default for EvCharger {
             port: 0,
             charge_point_id: None,
             id_tag: "wrath".to_string(),
-            min_amps: wrath_adapter_ev::MIN_AMPS,
-            max_amps: wrath_adapter_ev::MAX_AMPS_CEILING,
-            phases: wrath_adapter_ev::DEFAULT_PHASES,
-            nominal_voltage: wrath_adapter_ev::DEFAULT_NOMINAL_VOLTAGE,
-            heartbeat_interval_secs: wrath_adapter_ev::DEFAULT_HEARTBEAT_INTERVAL_S,
-            stack_level: wrath_adapter_ev::DEFAULT_STACK_LEVEL,
+            min_amps: 6,
+            max_amps: 80,
+            phases: 3,
+            nominal_voltage: 230.0,
+            heartbeat_interval_secs: 300,
+            stack_level: 0,
             auto_release: true,
             secret_handle: None,
-            poll_interval_secs: wrath_adapter_ev::DEFAULT_POLL_INTERVAL.as_secs(),
-            request_timeout_secs: wrath_adapter_ev::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-            allowed_cidrs: wrath_adapter_ev::DEFAULT_DEVICE_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
+            poll_interval_secs: 15,
+            request_timeout_secs: 10,
+            allowed_cidrs: [
+                "127.0.0.0/8",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+            ]
+            .iter()
+            .map(|cidr| (*cidr).to_string())
+            .collect(),
         }
     }
 }
@@ -8497,20 +8554,25 @@ pub struct BambuPrinter {
 impl Default for BambuPrinter {
     fn default() -> Self {
         Self {
-            name: wrath_adapter_bambu::DEFAULT_ADAPTER_NAME.to_string(),
-            owned_prefix: wrath_adapter_bambu::DEFAULT_OWNED_PREFIX.to_string(),
+            name: "bambu".to_string(),
+            owned_prefix: "/bambu".to_string(),
             host: String::new(),
-            port: wrath_adapter_bambu::DEFAULT_MQTT_TLS_PORT,
+            port: 8883,
             serial: String::new(),
             access_code_handle: None,
             pinned_ca_pem_path: None,
             pinned_cert_sha256: None,
             tls_insecure: false,
-            publish_timeout_secs: wrath_adapter_bambu::DEFAULT_PUBLISH_TIMEOUT.as_secs(),
-            allowed_cidrs: wrath_adapter_bambu::DEFAULT_LOCAL_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
+            publish_timeout_secs: 5,
+            allowed_cidrs: [
+                "127.0.0.0/8",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+            ]
+            .iter()
+            .map(|cidr| (*cidr).to_string())
+            .collect(),
         }
     }
 }
@@ -8592,7 +8654,7 @@ fn validate_nest_section(
     Ok(())
 }
 
-fn validate_bambu_section(
+pub(crate) fn validate_bambu_section(
     section: &BambuSection,
     adapter_names: &mut HashSet<String>,
 ) -> Result<(), ConfigError> {
@@ -8625,7 +8687,7 @@ fn validate_bambu_section(
                 "{field}.owned_prefix duplicates another Bambu printer prefix"
             )));
         }
-        wrath_adapter_ev::net_policy::validate_host(printer.host.trim()).map_err(|err| {
+        local_host(printer.host.trim()).map_err(|err| {
             ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
         })?;
         if printer.port == 0 {
@@ -8633,7 +8695,7 @@ fn validate_bambu_section(
                 "{field}.port must be greater than zero"
             )));
         }
-        if !wrath_adapter_bambu::is_safe_serial(printer.serial.trim()) {
+        if !safe_id(printer.serial.trim(), 64, false) {
             return Err(ConfigError::Validation(format!(
                 "{field}.serial is not a usable printer serial"
             )));
@@ -8692,7 +8754,7 @@ fn validate_bambu_section(
     Ok(())
 }
 
-fn validate_frigate_section(
+pub(crate) fn validate_frigate_section(
     section: &FrigateSection,
     adapter_names: &mut HashSet<String>,
 ) -> Result<(), ConfigError> {
@@ -8722,26 +8784,20 @@ fn validate_frigate_section(
             &["frigate", "reolink"],
             &format!("{field}.backend"),
         )?;
-        if !wrath_adapter_frigate::is_local_host(source.host.trim()) {
+        if local_host(source.host.trim()).is_err() {
             return Err(ConfigError::Validation(format!(
                 "{field}.host must be a local address literal or a .local name"
             )));
         }
-        // Port `0` means the backend's default port, which the shell applies.
-        if source.port != 0 {
-            wrath_adapter_frigate::validate_port(source.port).map_err(|err| {
-                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
-            })?;
-        }
-        if !wrath_adapter_frigate::is_valid_topic_prefix(source.topic_prefix.trim()) {
+        if !safe_id(source.topic_prefix.trim(), 32, false) {
             return Err(ConfigError::Validation(format!(
                 "{field}.topic_prefix must be 1 to 32 characters of [A-Za-z0-9_-]"
             )));
         }
-        if source.camera_allowlist.len() > wrath_adapter_frigate::MAX_CAMERA_ALLOWLIST {
+        if source.camera_allowlist.len() > 32 {
             return Err(ConfigError::Validation(format!(
                 "{field}.camera_allowlist must name at most {} cameras",
-                wrath_adapter_frigate::MAX_CAMERA_ALLOWLIST
+                32
             )));
         }
         for camera in &source.camera_allowlist {
@@ -8782,7 +8838,7 @@ fn validate_frigate_section(
     Ok(())
 }
 
-fn validate_ev_section(
+pub(crate) fn validate_ev_section(
     section: &EvSection,
     adapter_names: &mut HashSet<String>,
 ) -> Result<(), ConfigError> {
@@ -8815,18 +8871,19 @@ fn validate_ev_section(
         // The OCPP transport listens, so only the OpenEVSE transport dials a host; the bind
         // address is validated the other way round.
         if charger.transport.trim() == "ocpp" {
-            wrath_adapter_ev::net_policy::validate_bind(charger.bind.trim()).map_err(|err| {
-                ConfigError::Validation(format!("{field}.bind must be a local literal: {err}"))
-            })?;
+            charger
+                .bind
+                .trim()
+                .parse::<std::net::Ipv4Addr>()
+                .ok()
+                .filter(|v| v.is_unspecified() || is_strictly_local_ip((*v).into()))
+                .ok_or("invalid bind address")
+                .map_err(|err| {
+                    ConfigError::Validation(format!("{field}.bind must be a local literal: {err}"))
+                })?;
         } else {
-            wrath_adapter_ev::net_policy::validate_host(charger.host.trim()).map_err(|err| {
+            local_host(charger.host.trim()).map_err(|err| {
                 ConfigError::Validation(format!("{field}.host must be a local device host: {err}"))
-            })?;
-        }
-        // Port `0` means the transport's default port, which the shell applies.
-        if charger.port != 0 {
-            wrath_adapter_ev::net_policy::validate_port(charger.port).map_err(|err| {
-                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
             })?;
         }
         if let Some(identity) = charger
@@ -8835,13 +8892,16 @@ fn validate_ev_section(
             .map(str::trim)
             .filter(|identity| !identity.is_empty())
         {
-            wrath_adapter_ev::net_policy::validate_identity(identity).map_err(|err| {
-                ConfigError::Validation(format!(
-                    "{field}.charge_point_id is not a safe identifier: {err}"
-                ))
-            })?;
+            safe_id(identity, 64, true)
+                .then_some(())
+                .ok_or("invalid ID")
+                .map_err(|err| {
+                    ConfigError::Validation(format!(
+                        "{field}.charge_point_id is not a safe identifier: {err}"
+                    ))
+                })?;
         }
-        if !wrath_adapter_ev::is_valid_id_tag(charger.id_tag.trim()) {
+        if !safe_id(charger.id_tag.trim(), 20, true) {
             return Err(ConfigError::Validation(format!(
                 "{field}.id_tag must be 1..=20 characters of letters, digits, '-', '_' or '.'"
             )));
@@ -8849,11 +8909,11 @@ fn validate_ev_section(
         if charger.min_amps == 0
             || charger.max_amps == 0
             || charger.min_amps > charger.max_amps
-            || charger.max_amps > wrath_adapter_ev::MAX_AMPS_CEILING
+            || charger.max_amps > 80
         {
             return Err(ConfigError::Validation(format!(
                 "{field} min_amps and max_amps must satisfy 1 <= min_amps <= max_amps <= {}",
-                wrath_adapter_ev::MAX_AMPS_CEILING
+                80
             )));
         }
         if charger.phases == 0 || charger.phases > 3 {
@@ -8863,11 +8923,11 @@ fn validate_ev_section(
         }
         if !charger.nominal_voltage.is_finite()
             || charger.nominal_voltage <= 0.0
-            || charger.nominal_voltage > wrath_adapter_ev::MAX_VOLTS
+            || charger.nominal_voltage > 1000.0
         {
             return Err(ConfigError::Validation(format!(
                 "{field}.nominal_voltage must be a finite value in (0, {}]",
-                wrath_adapter_ev::MAX_VOLTS
+                1000.0
             )));
         }
         if charger.heartbeat_interval_secs == 0 {
@@ -9892,7 +9952,10 @@ owned_prefix = "/adapters/ha-bridge"
                     assert!(!cast.receivers[0].plaintext);
                 }
                 "unifi" => {
-                    let unifi = config.unifi.expect("unifi section");
+                    let unifi: UnifiSection = serde_json::from_value(
+                        config.integrations["unifi"].fields["legacy"].clone(),
+                    )
+                    .unwrap();
                     assert_eq!(unifi.auth_kind, "api_key");
                     assert_eq!(unifi.tracked_clients.len(), 1);
                     // A redacting Debug must never print the handle itself.
@@ -10226,9 +10289,9 @@ address = "AA:BB:CC:DD:EE:01"
         );
         assert!(config.ha_bridge.as_ref().is_some_and(|b| b.read_only));
         assert!(config.setup.as_ref().is_some_and(|s| s.enabled));
-        assert!(config.unifi.as_ref().is_some_and(|s| s.enabled));
+        assert!(config.integrations["unifi"].enabled);
         assert!(config.ble.as_ref().is_some_and(|s| s.enabled));
-        assert!(config.frigate.as_ref().is_some_and(|s| s.enabled));
+        assert!(config.integrations["frigate"].enabled);
         assert!(config.integrations["solar"].enabled);
         assert!(config.integrations["ups"].enabled);
         assert!(config.powercalc.as_ref().is_some_and(|s| s.enabled));
@@ -11433,7 +11496,10 @@ owned_prefix = "/homekit/three"
                     assert_eq!(settings.fields["devices"][0]["version"], "3.4");
                 }
                 "frigate" => {
-                    let frigate = config.frigate.expect("frigate section");
+                    let frigate: FrigateSection = serde_json::from_value(
+                        config.integrations["frigate"].fields["legacy"].clone(),
+                    )
+                    .unwrap();
                     assert!(frigate.enabled);
                     assert_eq!(frigate.sources.len(), 1);
                     assert_eq!(frigate.sources[0].backend, "reolink");
@@ -11446,7 +11512,9 @@ owned_prefix = "/homekit/three"
                     assert_eq!(settings.fields["devices"][0]["dialect"], "envoy");
                 }
                 "ev" => {
-                    let ev = config.ev.expect("ev section");
+                    let ev: EvSection =
+                        serde_json::from_value(config.integrations["ev"].fields["legacy"].clone())
+                            .unwrap();
                     assert!(ev.enabled);
                     assert_eq!(ev.chargers.len(), 1);
                     assert_eq!(ev.chargers[0].transport, "ocpp");
@@ -11592,7 +11660,10 @@ owned_prefix = "/homekit/three"
                     assert!(!format!("{nest:?}").contains("secret://nest-unit"));
                 }
                 "bambu" => {
-                    let bambu = config.bambu.expect("bambu section");
+                    let bambu: BambuSection = serde_json::from_value(
+                        config.integrations["bambu"].fields["legacy"].clone(),
+                    )
+                    .unwrap();
                     assert!(bambu.enabled);
                     assert_eq!(bambu.printers.len(), 1);
                     assert_eq!(bambu.printers[0].port, 8883);
@@ -11709,7 +11780,11 @@ owned_prefix = "/homekit/three"
         )
         .expect("a pinned CA path must validate cleanly");
         assert_eq!(
-            pinned.bambu.expect("bambu section").printers[0]
+            serde_json::from_value::<BambuSection>(
+                pinned.integrations["bambu"].fields["legacy"].clone()
+            )
+            .unwrap()
+            .printers[0]
                 .pinned_ca_pem_path
                 .as_deref(),
             Some("/etc/wrath/bambu-ca.pem")
@@ -11720,7 +11795,14 @@ owned_prefix = "/homekit/three"
             secret_env_lookup,
         )
         .expect("an explicit insecure opt-out must validate");
-        assert!(insecure.bambu.expect("bambu section").printers[0].tls_insecure);
+        assert!(
+            serde_json::from_value::<BambuSection>(
+                insecure.integrations["bambu"].fields["legacy"].clone()
+            )
+            .unwrap()
+            .printers[0]
+                .tls_insecure
+        );
 
         let conflicting = DaemonConfig::from_toml_str_with_env(
             &wave_five_bambu(
@@ -11739,7 +11821,11 @@ owned_prefix = "/homekit/three"
         )
         .expect("a saved certificate pin must validate");
         assert_eq!(
-            pinned.bambu.expect("bambu section").printers[0]
+            serde_json::from_value::<BambuSection>(
+                pinned.integrations["bambu"].fields["legacy"].clone()
+            )
+            .unwrap()
+            .printers[0]
                 .pinned_cert_sha256
                 .as_deref(),
             Some(pin.as_str())

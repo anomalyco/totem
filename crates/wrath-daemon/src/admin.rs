@@ -1056,94 +1056,6 @@ impl AdminActor {
         step_snapshot(spec, step).inspect_err(|_| self.cancel_flow(flow_id))
     }
 
-    /// Keep an existing device pin, or learn it before saving settings and credentials.
-    async fn pin_certificates(
-        &self,
-        id: &str,
-        mut section: toml::Table,
-        current: &DaemonConfig,
-    ) -> AdminResult<toml::Table> {
-        let cidrs = |table: &toml::Table| -> Vec<String> {
-            table.get("allowed_cidrs").and_then(toml::Value::as_array)
-                .map(|list| list.iter().filter_map(|cidr| cidr.as_str().map(str::to_string)).collect())
-                .unwrap_or_default()
-        };
-        let mut stop = self.stop.clone();
-        if id == "unifi" {
-            let host = section.get("console_host").and_then(toml::Value::as_str)
-                .filter(|host| wrath_adapter_unifi::is_permitted_console_host(host))
-                .ok_or_else(|| err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field", "Use the console's local IP address or .local name."))?;
-            let port = section.get("console_port").and_then(toml::Value::as_integer)
-                .and_then(|v| u16::try_from(v).ok()).ok_or_else(|| internal("missing console port"))?;
-            let saved = current.unifi.as_ref()
-                .filter(|old| old.console_host == host && old.console_port == port)
-                .and_then(|old| old.pinned_ca_pem.clone());
-            let pem = if let Some(saved) = saved {
-                saved
-            } else {
-                let allowed = cidrs(&section);
-                tokio::select! {
-                    biased;
-                    _ = stop.changed() => return Err(internal("hub stopping")),
-                    result = self.certificates.learn_pem(host, port, &allowed) => result,
-                }.map_err(|_| err(
-                    StatusCode::UNPROCESSABLE_ENTITY, "device_unreachable",
-                    "The hub could not save the UniFi console's certificate. Check its local address and HTTPS port, then try again.",
-                ))?
-            };
-            section.insert("pinned_ca_pem".into(), toml::Value::String(pem));
-            return Ok(section);
-        }
-        if id != "bambu" {
-            return Ok(section);
-        }
-        let saved: Vec<crate::cert_pin::SavedPin> = current
-            .bambu
-            .iter()
-            .flat_map(|section| section.printers.iter())
-            .filter_map(|printer| {
-                let pin = printer.pinned_cert_sha256.as_deref()?.trim();
-                (!pin.is_empty()).then(|| (printer.host.clone(), printer.serial.clone(), pin.to_string()))
-            })
-            .collect();
-        let Some(toml::Value::Array(printers)) = section.get_mut("printers") else {
-            return Ok(section);
-        };
-        for printer in printers.iter_mut() {
-            let Some(table) = printer.as_table_mut() else {
-                continue;
-            };
-            let field = |key: &str| table.get(key).and_then(toml::Value::as_str).unwrap_or_default().to_string();
-            let (host, serial) = (field("host"), field("serial"));
-            let port = table
-                .get("port")
-                .and_then(toml::Value::as_integer)
-                .and_then(|port| u16::try_from(port).ok())
-                .unwrap_or(wrath_adapter_bambu::DEFAULT_MQTT_TLS_PORT);
-            let cidrs = cidrs(table);
-            let pin = match crate::cert_pin::saved_pin(&saved, &host, &serial) {
-                Some(pin) => pin.to_string(),
-                None => tokio::select! {
-                    biased;
-                    _ = stop.changed() => return Err(internal("hub stopping")),
-                    result = self.certificates.learn(&host, port, &cidrs) => result,
-                }.map_err(|problem| {
-                    tracing::debug!(host = %host, error = %problem, "could not learn the printer's certificate");
-                    err(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "device_unreachable",
-                        format!(
-                            "The hub could not reach the printer at {host} to save its certificate. Check that it is on, in LAN mode and on this network, then try again."
-                        ),
-                    )
-                })?,
-            };
-            table.remove("tls_insecure");
-            table.insert("pinned_cert_sha256".into(), toml::Value::String(pin));
-        }
-        Ok(section)
-    }
-
     async fn apply(
         &mut self,
         spec: &Spec,
@@ -1157,7 +1069,6 @@ impl AdminActor {
         let ctx = Self::section_context(&current, &cidrs);
         let section = catalog::build_section(id, values, handles, enabled, &ctx)
             .ok_or_else(|| internal("missing value for the section"))?;
-        let section = self.pin_certificates(id, section, &current).await?;
         let contents = catalog::render_managed_file(id, section, &values.names);
         let fragment = managed::parse_managed(id, &contents, |_| None).map_err(internal)?;
         let candidate = managed::with_section(&managed::without_section(&current, id), id, fragment)
@@ -1340,7 +1251,27 @@ impl AdminActor {
     async fn form_add(&mut self, id: &str, request: AddIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
         let watch = Self::watch_only(&self.runtime.config());
         if let Some(plugin) = self.plugin(id) {
-            let result = crate::plugins::manage::add(&self.runtime, Arc::make_mut(&mut self.books), &plugin, request, watch).await;
+            let reserved = crate::plugins::local::reservation(&plugin);
+            if let Some(name) = reserved {
+                if !self.runtime.plugins().claim_builtin(name) {
+                    return Err(plugin_conflict());
+                }
+            }
+            let result = crate::plugins::manage::add(
+                &self.runtime,
+                Arc::make_mut(&mut self.books),
+                &plugin,
+                request,
+                watch,
+                self.certificates.as_ref(),
+                self.stop.clone(),
+            )
+            .await;
+            if result.is_err() {
+                if let Some(name) = reserved {
+                    self.runtime.plugins().release_builtin(name);
+                }
+            }
             self.publish();
             return result;
         }
@@ -1391,7 +1322,16 @@ impl AdminActor {
             if self.books.base.integrations.contains_key(id) {
                 return Err(managed_by_config_file());
             }
-            let result = crate::plugins::manage::change(&self.runtime, Arc::make_mut(&mut self.books), &plugin, request, watch).await;
+            let result = crate::plugins::manage::change(
+                &self.runtime,
+                Arc::make_mut(&mut self.books),
+                &plugin,
+                request,
+                watch,
+                self.certificates.as_ref(),
+                self.stop.clone(),
+            )
+            .await;
             self.publish();
             return result;
         }
@@ -1467,7 +1407,16 @@ impl AdminActor {
             if self.books.base.integrations.contains_key(id) {
                 return Err(managed_by_config_file());
             }
-            let result = crate::plugins::manage::remove(&self.runtime, Arc::make_mut(&mut self.books), &plugin, self.rooms.as_deref()).await;
+            let result = crate::plugins::manage::remove(
+                &self.runtime,
+                Arc::make_mut(&mut self.books),
+                &plugin,
+                self.rooms.as_deref(),
+            )
+            .await;
+            if result.is_ok() {
+                self.runtime.plugins().release_builtin(id);
+            }
             self.publish();
             return result;
         }
@@ -2291,7 +2240,7 @@ mod tests {
             admin.continue_pairing(&id, Default::default()).await.unwrap();
             let (reply, add) = oneshot::channel();
             admin.commands.send(AdminCmd::Add("bambu".into(), request(json!({"devices":[{
-                "name":"X1","host":"127.0.0.1","serial":"01S00A000000001","access_code":"test1234"
+                "name":"X1","host":"192.168.1.42","serial":"01S00A000000001","access_code":"test1234"
             }]})), reply)).await.unwrap();
             gate.learning.notified().await;
             let (reply, cancel) = oneshot::channel();

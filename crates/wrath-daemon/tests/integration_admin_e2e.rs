@@ -922,7 +922,7 @@ async fn unifi_add_pins_before_credentials_and_refuses_a_replacement_certificate
             .with_single_cert(vec![pair.cert.der().clone()], key.into()).unwrap();
         (tokio_rustls::TlsAcceptor::from(Arc::new(tls)), pair.cert.pem())
     };
-    let (tls, pem) = console();
+    let (tls, _) = console();
     let sites = ("/proxy/network/integration/v1/sites?offset=0&limit=200", r#"{"count":1,"offset":0,"limit":200,"totalCount":1,"data":[{"id":"00000000-0000-0000-0000-000000000001","internalReference":"default","name":"Site"}]}"#);
     let clients = ("/proxy/network/integration/v1/sites/00000000-0000-0000-0000-000000000001/clients?offset=0&limit=200", r#"{"count":0,"offset":0,"limit":200,"totalCount":0,"data":[]}"#);
     let respond = async |(route, body): (&str, &str)| {
@@ -945,7 +945,11 @@ async fn unifi_add_pins_before_credentials_and_refuses_a_replacement_certificate
         }
     };
     let dir = tempfile::tempdir().unwrap();
-    let daemon = DaemonRuntime::start(load(dir.path())).await.unwrap();
+    let daemon = DaemonRuntime::start_with_options(load(dir.path()),DaemonOptions{plugin_network: Some(wrath_daemon::plugins::PluginNetwork {
+                lan_ranges: vec!["127.0.0.0/8".into()],
+                bind: std::net::Ipv4Addr::LOCALHOST,
+                broadcast: std::net::Ipv4Addr::LOCALHOST,
+            }), ..Default::default()}).await.unwrap();
     let api = Api::new(&daemon, ROOT_TOKEN);
     let path = "/v1/integrations/unifi";
     let add = || api.post(path, json!({"values":{"host":"127.0.0.1","port":port,"api_key":"fixture-key"}}));
@@ -972,31 +976,6 @@ async fn unifi_add_pins_before_credentials_and_refuses_a_replacement_certificate
     assert_eq!(saved(), original);
     daemon.shutdown().await.unwrap();
 
-    // A configured person mounts immediately, before the first TLS handshake.
-    use wrath_adapter_unifi::{UnifiAdapter, UnifiAdapterConfig, UnifiAuthKind, UnifiCredential};
-    for (replacement, reason) in [(true, "certificate was rejected"), (false, "refused the credential")] {
-        let mut config = UnifiAdapterConfig::new().with_console("127.0.0.1", port)
-            .with_pinned_ca_pem(pem.as_bytes()).with_protect(false)
-            .with_tracked_client("aa:bb:cc:dd:ee:ff", "ada");
-        config.integration_api = true;
-        let key = UnifiCredential::from_token("secret://unifi/api-key", UnifiAuthKind::ApiKey, "fixture-key");
-        let adapter = UnifiAdapter::build(config, key).unwrap();
-        let harness = wrath_adapter_sdk::TestHarness::new();
-        let reject = async {
-            if replacement {
-                replaced().await;
-            } else {
-                respond(sites).await;
-                respond((clients.0, "")).await;
-            }
-        };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
-            tokio::join!(harness.mount_app(adapter.app()), reject)
-        }).await.unwrap();
-        let error = result.expect_err("startup must reject the primary failure");
-        assert!(error.to_string().contains(reason), "{error}");
-        harness.shutdown();
-    }
 }
 
 /// Stands in for one connection to each printer: answers with a fixed certificate fingerprint
@@ -1012,7 +991,7 @@ const PRINTER_PIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef01234
 #[async_trait]
 impl wrath_daemon::cert_pin::CertificateLearner for FixedCertificates {
     async fn learn(&self, host: &str, port: u16, allowed_cidrs: &[String]) -> Result<String, String> {
-        assert_eq!(port, wrath_adapter_bambu::DEFAULT_MQTT_TLS_PORT);
+        assert_eq!(port, 8883);
         self.asked.fetch_add(1, Ordering::Relaxed);
         assert_eq!(allowed_cidrs, [format!("{host}/32")], "learning stays on the printer's address");
         self.entered.notify_one();
@@ -1032,6 +1011,11 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
     let daemon = DaemonRuntime::start_with_options(
         load(dir.path()),
         DaemonOptions {
+            plugin_network: Some(wrath_daemon::plugins::PluginNetwork {
+                lan_ranges: vec!["127.0.0.0/8".into()],
+                bind: std::net::Ipv4Addr::LOCALHOST,
+                broadcast: std::net::Ipv4Addr::LOCALHOST,
+            }),
             certificate_learner: Some(Arc::clone(&learner) as Arc<dyn wrath_daemon::cert_pin::CertificateLearner>),
             ..DaemonOptions::default()
         },

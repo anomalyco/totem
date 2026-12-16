@@ -130,7 +130,7 @@ fn every_crate_forbids_unsafe_code_through_its_manifest() {
     let root = workspace_root();
     let manifests = tracked_manifests(&root);
     assert!(
-        manifests.len() >= 68,
+        manifests.len() >= 63,
         "the audit sees only {} manifests",
         manifests.len()
     );

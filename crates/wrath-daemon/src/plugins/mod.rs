@@ -3,6 +3,7 @@
 
 pub mod bundled;
 mod digest;
+pub(crate) mod local;
 mod discovery;
 mod fixed_replies;
 pub(crate) mod legacy;
@@ -137,6 +138,26 @@ impl Plugins {
             network,
             snapshot: watch::Sender::new(Arc::default()),
         }
+    }
+
+    pub(crate) fn configured(
+        config: &crate::config::DaemonConfig,
+        network: Option<PluginNetwork>,
+    ) -> Self {
+        let mut plugins = Self::new(&config.daemon.data_dir, network);
+        if plugins.network.is_none() {
+            let ranges = crate::admin::local_cidrs(config);
+            for (id, plugin) in &mut plugins.bundled {
+                if local::supported(id) {
+                    Arc::get_mut(plugin)
+                        .expect("unshared bundle")
+                        .derived
+                        .lan_cidrs
+                        .clone_from(&ranges);
+                }
+            }
+        }
+        plugins
     }
 
     /// The folder plugins are installed in.
@@ -299,6 +320,9 @@ impl Plugins {
 
     /// The plugin `id`, when it is loaded.
     pub fn get(&self, id: &str) -> Option<Arc<Installed>> {
+        if self.snapshot.borrow().builtins.contains(id) && local::supported(id) {
+            return self.bundled.get(id).cloned();
+        }
         if let Some(local) = self.snapshot.borrow().entries.get(id) {
             return local.as_ref().ok().cloned();
         }
@@ -521,6 +545,11 @@ fn check_value(
                 if matches!(
                     derived.id.as_str(),
                     "tv" | "calendar"
+                        | "sonos"
+                        | "unifi"
+                        | "bambu"
+                        | "ev"
+                        | "frigate"
                         | "media"
                         | "tuya"
                         | "vacuum"
@@ -651,6 +680,9 @@ pub fn check_form(
         }
     }
     digest::check_service(derived, &mut checked, saved, sealed)?;
+    if local::supported(&derived.id) {
+        local::check(&derived.id, &checked, sealed)?;
+    }
     digest::check_devices(derived, &checked, sealed)?;
     if derived.id == "kasa"
         && checked.values.get("tcp") == Some(&Value::Bool(true))
@@ -673,7 +705,7 @@ pub fn check_form(
 
 /// The addresses a secret may be sent to: the declared API hosts or the addresses entered on the form.
 pub fn secret_hosts(derived: &Derived, values: &Map<String, Value>) -> Vec<String> {
-    if matches!(derived.id.as_str(), "media" | "calendar") {
+    if matches!(derived.id.as_str(), "media" | "calendar" | "unifi") {
         return values
             .get("host")
             .and_then(Value::as_str)
@@ -756,6 +788,13 @@ impl IntegrationDriver for Installed {
             return Err(format!("{} includes a service that the bundled integration cannot connect to. Review its settings.", self.derived.name));
         }
         let mut fields = settings.fields.clone();
+        let local = local::supported(self.id()) && matches!(self.program, Program::Script(_));
+        if local {
+            if let Some(raw) = fields.get("legacy") {
+                return local::from_legacy(self.id(), raw, settings.enabled);
+            }
+        }
+        let pins = if local { fields.remove("pins") } else { None };
         if let Some(value) = fields.remove("field-enabled") {
             fields.insert("enabled".into(), value);
         }
@@ -768,7 +807,12 @@ impl IntegrationDriver for Installed {
         };
         for key in &keys {
             if let Some(value) = fields.remove(key) {
-                let handle = format!("secret://{key}");
+                let name = if local {
+                    local::vault_name(self.id(), key)
+                } else {
+                    key.clone()
+                };
+                let handle = format!("secret://{name}");
                 if value != handle {
                     if matches!(self.id(), "tv" | "notify" | "calendar" | "media") {
                         if let Some(name) = value
@@ -788,10 +832,13 @@ impl IntegrationDriver for Installed {
                 secrets.insert(key.clone());
             }
         }
-        let checked = check_form(&self.derived, &fields, &Map::new(), &secrets)
+        let mut checked = check_form(&self.derived, &fields, &Map::new(), &secrets)
             .map_err(|problem| problem.message)?;
         if !checked.secrets.is_empty() {
             return Err("Save device passwords in the vault from Settings > Integrations.".into());
+        }
+        if let Some(pins) = pins {
+            checked.values.insert("pins".into(), pins);
         }
         Ok(PluginSettings {
             enabled: settings.enabled,
@@ -817,9 +864,20 @@ impl IntegrationDriver for Installed {
             .map(|key| SecretUse {
                 section: self.id().to_owned(),
                 setting: key.to_string(),
-                owner: self.derived.principal().to_string(),
-                name: settings.secret_name(key).to_string(),
-                handle: format!("secret://{}", settings.secret_name(key)),
+                owner: local::owner(self.id(), settings, key),
+                name: settings
+                    .legacy_names
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| local::vault_name(self.id(), key)),
+                handle: format!(
+                    "secret://{}",
+                    settings
+                        .legacy_names
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_else(|| local::vault_name(self.id(), key))
+                ),
                 host: if digest::grouped(&self.derived) {
                     digest::host(&settings.values, key)
                 } else {
@@ -859,6 +917,11 @@ impl IntegrationDriver for Installed {
         let vault = ctx.vault;
         if !settings.secrets.is_empty() && vault.is_none() {
             return Err(format!("{} keeps a secret, and the hub's vault is turned off; turn on [vault] in wrath.toml", derived.name));
+        }
+        if let Program::Script(script) = &self.program {
+            if local::supported(self.id()) {
+                return local::start(script, &settings, vault, ctx.ready, &self.derived.lan_cidrs);
+            }
         }
         if digest::grouped(derived)
             || (derived.id == "vacuum" && matches!(self.program, Program::Script(_)))
@@ -1024,11 +1087,13 @@ mod tests {
             .unwrap()
             .contains("part of the hub"));
         assert_eq!(
-            id_problem("ev", false),
+            id_problem("cast", false),
             None,
             "a device integration not set up yields its id"
         );
-        assert!(id_problem("ev", true).unwrap().contains("remove it before"));
+        assert!(id_problem("cast", true)
+            .unwrap()
+            .contains("remove it before"));
         assert_eq!(id_problem("nuki", false), None);
     }
 
@@ -1071,6 +1136,7 @@ mod tests {
         assert_eq!(secret_hosts(&tesla.derived, &settings.values).len(), 3);
         let dir = tempfile::tempdir().unwrap();
         let ctx = DriverContext {
+            ready: watch::channel(None).0,
             mqtt: None,
             sightings: watch::channel(Arc::default()).1,
             data_dir: dir.path(),

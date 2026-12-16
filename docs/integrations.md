@@ -4,8 +4,8 @@ What each integration connects and how to add it. In the `wrath.toml` examples, 
 like `192.168.1.11` are placeholders for your own network.
 
 Open **Settings > Integrations > Add an integration** and search by name. The hub includes
-the [29 integrations below](#bundled-integrations) and the integrations in the
-[configuration reference](#all-integrations). Of those with a `wrath.toml` section, 25 are
+the [34 integrations below](#bundled-integrations) and the integrations in the
+[configuration reference](#all-integrations). Of those with a `wrath.toml` section, 20 are
 added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 8
 need settings in `wrath.toml`, such as rules or a cloud sign-in (see
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file)).
@@ -23,10 +23,13 @@ the hub's vault first if the form asks for a password, key or token.
 | Choose | Connection | What you need |
 | --- | --- | --- |
 | [August and Yale Access](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | US August access token and API key |
+| [Bambu Lab printers](#bambu-lab-printers) | Home network | Printer serial number and LAN access code |
 | [Battery backup (UPS)](#battery-backup-ups) | Home network | Network UPS Tools server address |
 | [Calendar](#calendar) | Home network | iCalendar feed address |
 | [CAME Connect](#came-connect) | Cloud | Client ID, client secret, username and password |
 | [Ecobee](#ecobee) | Cloud | Existing developer API key and refresh token |
+| [EV chargers](#ev-chargers) | Home network | OpenEVSE address or OCPP settings |
+| [Frigate cameras](#frigate-cameras) | Home network | Recorder or Reolink camera address |
 | Govee Cloud | Cloud | API key from Govee Home under **Profile > Settings > Apply for API Key** |
 | [Govee LAN](#govee) | Home network | Lights with LAN Control on |
 | [Heating and cooling](#heating-and-cooling) | Home network | Venstar or Midea controller address |
@@ -45,9 +48,11 @@ the hub's vault first if the form asks for a password, key or token.
 | [Solar and smart meters](#solar-and-smart-meters) | Home network | Gateway or meter address |
 | Somfy TaHoma | Home network | Hub address and local API token from Developer Mode |
 | [Sonoff](#sonoff) | Home network | Address, device ID and optional key |
+| [Sonos](#sonos) | Home network | Speaker addresses and IDs |
 | [Tesla](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | North American Fleet API client ID and refresh token |
 | [TP-Link Kasa](#tp-link-kasa-and-tapo) | Home network | Bulb, plug or power strip on your network. Its address is optional. |
 | [Tuya](#tuya) | Home network | Address, device ID, protocol version and local key |
+| [UniFi](#unifi) | Home network | Console address and API key |
 | [WiZ](#wiz) | Home network | Lights and plugs on your network |
 | [WLED](#wled) | Home network | Controller address |
 | Yeelight | Home network | Name and address of each bulb or strip |
@@ -60,7 +65,8 @@ the hub keeps its files and uses its form.
 
 The hub reads old `[shelly]`, `[wiz]`, `[govee]`, `[tplink]`, `[wled]`, `[lifx]`,
 `[meross]`, `[sonoff]`, `[ups]`, `[tuya]`, `[irrigation]`, `[solar]`, `[hvac]`,
-`[vacuum]`, `[tv]`, `[calendar]`, `[media]` and `[notify]` tables at startup.
+`[vacuum]`, `[tv]`, `[calendar]`, `[media]`, `[notify]`, `[bambu]`, `[ev]`, `[frigate]`,
+`[sonos]` and `[unifi]` tables at startup.
 Review their devices in **Settings > Integrations**. The hub leaves `wrath.toml`
 alone. When you edit that file, use `[integrations.<id>]` as shown below.
 The new table takes precedence. Use `kasa` for `tplink`. Use private IPv4 addresses.
@@ -405,13 +411,10 @@ checks this table against the hub's own list.
 | [Zigbee](#zigbee) | `zigbee` | Bridges and hubs | Form | Simulated devices |
 | [Google Nest](#google-nest) | `nest` | Climate | Config file | Simulated devices |
 | [Energy](#energy) | `energy` | Energy | Form | Simulated devices |
-| [EV chargers](#ev-chargers) | `ev` | Energy | Form | Simulated devices |
 | [Power estimates](#power-estimates) | `powercalc` | Energy | Config file | Simulated devices |
 | [Alarm panel](#alarm-panel) | `alarm` | Security | Form | Simulated devices |
 | [Cameras](#cameras) | `camera` | Security | Form | Simulated devices |
-| [Frigate cameras](#frigate-cameras) | `frigate` | Security | Form | Simulated devices |
 | [Genie Aladdin Connect](#genie-aladdin-connect) | `aladdin` | Security | Config file | Simulated devices |
-| [UniFi](#unifi) | `unifi` | Security | Form | Simulated devices |
 | [Bluetooth sensors](#bluetooth-sensors) | `ble` | Sensors | Form | Simulated devices |
 | [ESPHome](#esphome) | `esphome` | Sensors | Form | Simulated devices |
 | [Presence](#presence) | `presence` | Sensors | Form | Simulated devices |
@@ -419,8 +422,6 @@ checks this table against the hub's own list.
 | [Weather](#weather) | `weather` | Sensors | Form | Real equipment |
 | [Apple TV](#apple-tv) | `appletv` | Media | Form | Simulated devices |
 | [Google Cast](#google-cast) | `cast` | Media | Form | Simulated devices |
-| [Sonos](#sonos) | `sonos` | Media | Form | Simulated devices |
-| [Bambu Lab printers](#bambu-lab-printers) | `bambu` | Other | Form | Simulated devices |
 | [Helpers](#helpers) | `helpers` | Other | Form | Simulated devices |
 | [Schedules](#schedules) | `scheduler` | Other | Config file | Simulated devices |
 | [Sunrise and sunset](#sunrise-and-sunset) | `sun` | Other | Form | Real equipment |
@@ -1071,6 +1072,8 @@ wrathd vault seal-oauth --adapter /adapters/nest --name nest-oauth --token-url h
 
 ### EV chargers
 
+The hub includes this integration as a PsychoScript plugin. For OCPP, choose the hub address and port that the charger should connect to.
+
 `[ev]`. Controls electric car chargers on your home network: OpenEVSE chargers, and chargers that
 speak OCPP 1.6, which connect to the hub. One entry per charger.
 
@@ -1294,6 +1297,8 @@ allowed_cidrs = ["127.0.0.1/32", "192.168.1.81/32"]
 
 ### Frigate cameras
 
+The hub includes this integration as a PsychoScript plugin. The hub fetches images on demand for snapshots and live views.
+
 `[frigate]`. Reads motion, people, cars and doorbell presses from a Frigate video recorder or from
 Reolink cameras on your home network. One entry per recorder or camera. It only reads.
 
@@ -1330,6 +1335,8 @@ allowed_cidrs = ["192.168.1.96/32"]
 | `secret_handle` | none | The sign-in from the vault. |
 
 ### UniFi
+
+The hub includes this integration as a PsychoScript plugin. The hub keeps the console certificate and API key outside the script.
 
 `[unifi]`. Reads a UniFi console on your home network: who is home from the Wi-Fi client list, and
 motion, people and doorbell presses from UniFi Protect cameras. It only reads.
@@ -1368,6 +1375,8 @@ wrathd vault seal-secret --adapter /adapters/unifi --name unifi_key --kind api-k
 ## Media
 
 ### Sonos
+
+The hub includes this integration as a PsychoScript plugin. Speakers can send updates to the hub when `subscribe_events` is on.
 
 `[sonos]`. Controls Sonos speakers on your home network.
 
@@ -1542,6 +1551,8 @@ enabled = true
 ## Outdoors and appliances
 
 ### Bambu Lab printers
+
+The hub includes this integration as a PsychoScript plugin. The hub checks the printer certificate before sending its access code.
 
 `[bambu]`. Reads and controls Bambu Lab 3D printers in LAN mode. One entry per printer.
 

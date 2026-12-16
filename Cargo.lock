@@ -4332,18 +4332,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wrath-adapter-bambu"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde_json",
- "tokio",
- "tracing",
- "wrath-adapter-sdk",
- "wrath-adapter-vault",
-]
-
-[[package]]
 name = "wrath-adapter-ble"
 version = "0.1.0"
 dependencies = [
@@ -4506,19 +4494,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wrath-adapter-ev"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "parking_lot",
- "serde_json",
- "tokio",
- "tracing",
- "wrath-adapter-sdk",
- "wrath-adapter-vault",
-]
-
-[[package]]
 name = "wrath-adapter-federation"
 version = "0.1.0"
 dependencies = [
@@ -4558,24 +4533,6 @@ dependencies = [
  "uuid",
  "wrath-adapter-clock",
  "wrath-adapter-sdk",
- "wrath-core",
-]
-
-[[package]]
-name = "wrath-adapter-frigate"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "parking_lot",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
- "wrath-adapter-camera",
- "wrath-adapter-sdk",
- "wrath-adapter-vault",
  "wrath-core",
 ]
 
@@ -4982,20 +4939,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wrath-adapter-sonos"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "wrath-adapter-media",
- "wrath-adapter-sdk",
-]
-
-[[package]]
 name = "wrath-adapter-state"
 version = "0.1.0"
 dependencies = [
@@ -5032,28 +4975,6 @@ dependencies = [
  "wrath-adapter-flow",
  "wrath-adapter-sdk",
  "wrath-adapter-vault",
-]
-
-[[package]]
-name = "wrath-adapter-unifi"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "futures-util",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "uuid",
- "wrath-adapter-camera",
- "wrath-adapter-presence",
- "wrath-adapter-sdk",
- "wrath-adapter-vault",
- "wrath-core",
 ]
 
 [[package]]
@@ -5261,6 +5182,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "flate2",
  "futures-util",
  "getrandom 0.4.3",
  "md-5",
@@ -5280,6 +5202,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "toml",
  "tower",
  "tracing",
@@ -5291,7 +5214,6 @@ dependencies = [
  "wrath-adapter-alarm",
  "wrath-adapter-appletv",
  "wrath-adapter-backup",
- "wrath-adapter-bambu",
  "wrath-adapter-ble",
  "wrath-adapter-camera",
  "wrath-adapter-cast",
@@ -5301,10 +5223,8 @@ dependencies = [
  "wrath-adapter-discovery",
  "wrath-adapter-energy",
  "wrath-adapter-esphome",
- "wrath-adapter-ev",
  "wrath-adapter-federation",
  "wrath-adapter-flow",
- "wrath-adapter-frigate",
  "wrath-adapter-ha-bridge",
  "wrath-adapter-health",
  "wrath-adapter-helpers",
@@ -5324,10 +5244,8 @@ dependencies = [
  "wrath-adapter-scheduler",
  "wrath-adapter-sdk",
  "wrath-adapter-setup",
- "wrath-adapter-sonos",
  "wrath-adapter-state",
  "wrath-adapter-sun",
- "wrath-adapter-unifi",
  "wrath-adapter-vault",
  "wrath-adapter-voice",
  "wrath-adapter-weather",

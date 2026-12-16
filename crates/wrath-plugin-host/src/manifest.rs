@@ -415,6 +415,7 @@ pub struct PollPlan {
 /// Everything [`PluginManifest::derive`] produces.
 #[derive(Debug, Clone)]
 pub struct Derived {
+    pub(crate) instance: Option<(PrincipalId, Path)>,
     /// Script supplies its own framing, with bounded exact reads.
     pub(crate) raw_tcp: bool,
     pub id: String,
@@ -444,11 +445,17 @@ pub struct Derived {
 impl Derived {
     /// `/adapters/<id>`.
     pub fn principal(&self) -> PrincipalId {
+        if let Some((owner, _)) = &self.instance {
+            return owner.clone();
+        }
         PrincipalId::new(format!("/adapters/{}", self.id)).expect("a checked id is a path segment")
     }
 
     /// `/<id>`.
     pub fn owned_prefix(&self) -> Path {
+        if let Some((_, path)) = &self.instance {
+            return path.clone();
+        }
         Path::new(format!("/{}", self.id)).expect("a checked id is a path segment")
     }
 
@@ -479,6 +486,9 @@ impl Derived {
             .values()
             .flat_map(DeviceProfile::published)
             .collect();
+        if self.instance.is_some() && matches!(self.id.as_str(), "ev" | "bambu") {
+            set.insert(wrath_adapter_sdk::adapter_ack_name());
+        }
         set.insert(SchemaName::parse(ADAPTER_ERROR_SCHEMA).expect("static schema is valid"));
         set.into_iter().collect()
     }
@@ -529,7 +539,11 @@ impl Derived {
         let mut emitted = emitted;
         emitted.push(health);
         AdapterManifest {
-            name: self.id.clone(),
+            name: self
+                .principal()
+                .as_str()
+                .trim_start_matches("/adapters/")
+                .to_owned(),
             version: version.to_string(),
             principal,
             principal_kind: PrincipalKind::Adapter,
@@ -977,6 +991,7 @@ impl PluginManifest {
             .max(1);
 
         Ok(Derived {
+            instance: None,
             raw_tcp: self.tcp.as_ref().is_some_and(|tcp| tcp.raw),
             id: self.id.clone(),
             name: self.name.trim().to_string(),

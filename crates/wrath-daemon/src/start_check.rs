@@ -53,7 +53,6 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
                 s::backup_status_schema(),
             ]
         }
-        "bambu" => wrath_adapter_bambu::schemas::bambu_schemas(),
         "ble" => wrath_adapter_ble::schemas::ble_schemas(),
         "camera" => {
             let mut all = wrath_adapter_camera::schemas::camera_schemas_with_history(history);
@@ -86,9 +85,7 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
             all.extend(wrath_adapter_esphome::schemas::esphome_schemas());
             all
         }
-        "ev" => wrath_adapter_ev::adapter::ev_schemas(),
         "federation" => Vec::new(),
-        "frigate" => wrath_adapter_frigate::schemas::frigate_schemas_with_history(history),
         "ha_bridge" => wrath_adapter_ha_bridge::schemas::standard_schemas(),
         "health" => wrath_adapter_health::schemas::all_schemas(),
         "helpers" => {
@@ -173,9 +170,10 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
         "room_presence" => wrath_adapter_room_presence::schemas::room_presence_schemas(),
         "scheduler" => wrath_adapter_scheduler::schemas::all_schemas(),
         "setup" => wrath_adapter_setup::schemas::all_setup_schemas(),
-        "sonos" => ok(wrath_adapter_sonos::sonos_schemas()),
-        "sun" => vec![sdk::sun_schema(), wrath_adapter_sun::host::sun_transition_schema()],
-        "unifi" => wrath_adapter_unifi::schemas::unifi_schemas_with_history(history),
+        "sun" => vec![
+            sdk::sun_schema(),
+            wrath_adapter_sun::host::sun_transition_schema(),
+        ],
         "voice" => wrath_adapter_voice::schemas::voice_schemas(),
         "weather" => vec![wrath_adapter_weather::host::weather_schema()],
         "zigbee" => match config.zigbee.as_ref().map(|zigbee| zigbee.mode) {

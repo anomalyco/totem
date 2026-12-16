@@ -9,7 +9,7 @@ pub(super) fn grouped(d: &Derived) -> bool {
     (d.id == "notify" && d.secret_fields == ["secret"])
         || (matches!(
             d.id.as_str(),
-            "tv" | "tuya" | "hvac" | "solar" | "irrigation"
+            "tv" | "tuya" | "hvac" | "solar" | "irrigation" | "bambu" | "ev" | "frigate"
         ) && d.discovery.targets.as_deref() == Some("devices")
             && d.secret_fields == [credential_name(&d.id)])
         || (d.id == "shelly"
@@ -27,7 +27,9 @@ pub(super) fn grouped(d: &Derived) -> bool {
 
 pub(super) fn credential_name(id: &str) -> &'static str {
     match id {
-        "shelly" | "irrigation" => "password",
+        "shelly" | "irrigation" | "ev" => "password",
+        "bambu" => "access_code",
+        "frigate" => "token",
         "tuya" => "local_key",
         "solar" => "token",
         "notify" => "secret",
@@ -72,9 +74,30 @@ pub(super) fn fields(d: &Derived) -> Vec<FormField> {
                         .to_string();
                     }
                 }
+                if d.id == "frigate" {
+                    items.retain(|item| item.key != "authenticated");
+                    let mut password = credential.clone();
+                    password.key = "password".into();
+                    password.label = "Password".into();
+                    password.required = true;
+                    items.push(password);
+                }
                 items.push(credential);
                 for item in items {
                     let (field, value) = match (d.id.as_str(), item.key.as_str()) {
+                        ("frigate", "token") => ("backend", "frigate"),
+                        ("frigate", "username" | "password" | "channel") => ("backend", "reolink"),
+                        (
+                            "ev",
+                            "bind"
+                            | "id_tag"
+                            | "heartbeat_interval_secs"
+                            | "stack_level"
+                            | "charge_point_id",
+                        ) => ("transport", "ocpp"),
+                        ("ev", "username" | "password" | "host" | "auto_release") => {
+                            ("transport", "openevse")
+                        }
                         ("tv", "key") => ("brand", "bravia"),
                         ("notify", "topic") => {
                             item.required = true;
@@ -111,6 +134,11 @@ pub(super) fn fields(d: &Derived) -> Vec<FormField> {
 
 pub(super) fn key(device: &Value, field: &str) -> Option<String> {
     let slug = slug(device["name"].as_str()?)?;
+    let field = if field == "token" && device["backend"] == "reolink" {
+        "password"
+    } else {
+        field
+    };
     Some(format!("{}.{slug}.{field}", group(field)))
 }
 
@@ -185,12 +213,57 @@ pub(super) fn extract(
                 "Choose a different device name.",
             );
         }
+        if super::local::supported(&derived.id)
+            && device["id"].as_str().is_some_and(|given| {
+                Some(given) == slug(device["name"].as_str().unwrap_or_default()).as_deref()
+            })
+        {
+            device.as_object_mut().expect("device").remove("id");
+        }
+        let field = if derived.id == "frigate" && device["backend"] == "reolink" {
+            "password"
+        } else {
+            field
+        };
+        let user = if matches!(derived.id.as_str(), "ev" | "frigate") {
+            device
+                .as_object_mut()
+                .and_then(|row| row.remove("username"))
+        } else {
+            None
+        };
+        if user.is_some() && !device[field].is_string() {
+            return problem(
+                &format!("{group}.{i}.username"),
+                "The user name is kept sealed with the password. Enter both together.",
+            );
+        }
         if let Some(credential) = device.as_object_mut().and_then(|d| d.remove(field)) {
             let path = format!("{group}.{i}.{field}");
             if let Some(Value::String(credential)) =
                 super::check_value(derived, spec, &path, &credential)?
             {
                 let credential = match derived.id.as_str() {
+                    "ev" | "frigate" if field == "password" => {
+                        let Some(name) = user
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains(':'))
+                        else {
+                            return problem(&path, "Enter the user name with the password.");
+                        };
+                        serde_json::json!({"username":name,"password":credential}).to_string()
+                    }
+                    "bambu"
+                        if credential.len() != 8
+                            || !credential.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+                    {
+                        return problem(
+                            &path,
+                            "Enter the 8 letters and numbers shown on the printer.",
+                        )
+                    }
                     "irrigation" => {
                         use md5::{Digest, Md5};
                         format!("{:x}", Md5::digest(credential.as_bytes()))

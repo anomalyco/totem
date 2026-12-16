@@ -821,47 +821,6 @@
    "steps": []
   },
   {
-   "id": "sonos",
-   "name": "Sonos",
-   "category": "media",
-   "summary": "Sonos speakers.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per speaker.",
-     "default": null,
-     "fields": [
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The speaker's address, for example 192.168.1.90.",
-       "default": null
-      },
-      {
-       "key": "speaker_id",
-       "label": "Speaker ID",
-       "kind": "text",
-       "required": true,
-       "help": "Starts with RINCON_. The Sonos app shows it under the speaker's details.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
    "id": "appletv",
    "name": "Apple TV",
    "category": "media",
@@ -944,43 +903,6 @@
    "steps": []
   },
   {
-   "id": "unifi",
-   "name": "UniFi",
-   "category": "security",
-   "summary": "UniFi network and camera status.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "host",
-     "label": "Console address",
-     "kind": "host",
-     "required": true,
-     "help": "The UniFi console's address, for example 192.168.1.1.",
-     "default": null
-    },
-    {
-     "key": "port",
-     "label": "Port",
-     "kind": "number",
-     "required": false,
-     "help": "It is usually 443.",
-     "default": 443
-    },
-    {
-     "key": "api_key",
-     "label": "API key",
-     "kind": "secret",
-     "required": true,
-     "help": "Create one on the console under Settings, Control Plane, Integrations. Saved in the hub's vault.",
-     "default": null
-    }
-   ],
-   "steps": []
-  },
-  {
    "id": "ble",
    "name": "Bluetooth sensors",
    "category": "sensors",
@@ -990,158 +912,6 @@
    "state": "not_added",
    "allowed": true,
    "fields": [],
-   "steps": []
-  },
-  {
-   "id": "frigate",
-   "name": "Frigate cameras",
-   "category": "security",
-   "summary": "Motion and person alerts from Frigate.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per recorder or camera.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The Frigate server's or camera's address.",
-       "default": null
-      },
-      {
-       "key": "backend",
-       "label": "Type",
-       "kind": "select",
-       "required": true,
-       "help": "A Frigate video recorder, or a Reolink camera.",
-       "default": "frigate",
-       "options": [
-        {
-         "value": "frigate",
-         "label": "Frigate"
-        },
-        {
-         "value": "reolink",
-         "label": "Reolink camera"
-        }
-       ]
-      },
-      {
-       "key": "token",
-       "label": "Access token",
-       "kind": "secret",
-       "required": false,
-       "help": "Only for a Frigate server that asks for one. Saved in the hub's vault.",
-       "default": null,
-       "only_when": {
-        "field": "backend",
-        "value": "frigate"
-       }
-      },
-      {
-       "key": "username",
-       "label": "User name",
-       "kind": "text",
-       "required": false,
-       "help": "Only for Reolink cameras.",
-       "default": null,
-       "only_when": {
-        "field": "backend",
-        "value": "reolink"
-       }
-      },
-      {
-       "key": "password",
-       "label": "Password",
-       "kind": "secret",
-       "required": true,
-       "help": "Only for Reolink cameras. Saved in the hub's vault.",
-       "default": null,
-       "only_when": {
-        "field": "backend",
-        "value": "reolink"
-       }
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
-   "id": "ev",
-   "name": "EV chargers",
-   "category": "energy",
-   "summary": "EV chargers.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per OpenEVSE charger.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The charger's address, for example 192.168.1.75.",
-       "default": null
-      },
-      {
-       "key": "username",
-       "label": "User name",
-       "kind": "text",
-       "required": false,
-       "help": "Only if the charger's web page asks you to sign in. It is usually admin.",
-       "default": null
-      },
-      {
-       "key": "password",
-       "label": "Password",
-       "kind": "secret",
-       "required": false,
-       "help": "Only if the charger's web page asks you to sign in. Saved in the hub's vault.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
    "steps": []
   },
   {
@@ -1443,63 +1213,6 @@
    "steps": []
   },
   {
-   "id": "bambu",
-   "name": "Bambu Lab printers",
-   "category": "other",
-   "summary": "Bambu Lab 3D printers.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per printer, with LAN mode turned on. When you add a printer, the hub saves the certificate it shows and from then on connects only to a printer showing that certificate.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The printer's address, shown on its screen under Network.",
-       "default": null
-      },
-      {
-       "key": "serial",
-       "label": "Serial number",
-       "kind": "text",
-       "required": true,
-       "help": "Shown on the printer's screen under Device.",
-       "default": null
-      },
-      {
-       "key": "access_code",
-       "label": "Access code",
-       "kind": "secret",
-       "required": true,
-       "help": "Shown on the printer's screen under Network. Saved in the hub's vault.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
    "id": "federation",
    "name": "Linked hubs",
    "category": "hubs",
@@ -1537,6 +1250,71 @@
      "required": true,
      "help": "",
      "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "bambu",
+   "name": "Bambu Lab printers",
+   "category": "other",
+   "summary": "Follow print jobs and control printers in LAN mode.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Printers",
+     "kind": "group",
+     "required": true,
+     "help": "Turn on LAN mode. The hub saves the certificate each printer shows when you add it.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "serial",
+       "label": "Serial number",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "access_code",
+       "label": "LAN access code",
+       "kind": "secret",
+       "required": true,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
     }
    ],
    "steps": []
@@ -1674,6 +1452,360 @@
      "required": true,
      "help": "Use the refresh token from authorizing your Ecobee application.",
      "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "ev",
+   "name": "EV chargers",
+   "category": "energy",
+   "summary": "Control charging and track energy use.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Chargers",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Charger address",
+       "kind": "host",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "openevse"
+       }
+      },
+      {
+       "key": "bind",
+       "label": "Hub address to listen on",
+       "kind": "host",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "ocpp"
+       }
+      },
+      {
+       "key": "charge_point_id",
+       "label": "Charge point ID",
+       "kind": "text",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "ocpp"
+       }
+      },
+      {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "transport",
+       "label": "Protocol",
+       "kind": "select",
+       "required": false,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "openevse",
+         "label": "openevse"
+        },
+        {
+         "value": "ocpp",
+         "label": "ocpp"
+        }
+       ]
+      },
+      {
+       "key": "id_tag",
+       "label": "Charging tag",
+       "kind": "text",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "ocpp"
+       }
+      },
+      {
+       "key": "heartbeat_interval_secs",
+       "label": "Heartbeat interval in seconds",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "ocpp"
+       }
+      },
+      {
+       "key": "stack_level",
+       "label": "Charging profile priority",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "ocpp"
+       }
+      },
+      {
+       "key": "username",
+       "label": "User name",
+       "kind": "text",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "openevse"
+       }
+      },
+      {
+       "key": "min_amps",
+       "label": "Minimum current in amps",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "max_amps",
+       "label": "Maximum current in amps",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "phases",
+       "label": "Phases",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "nominal_voltage",
+       "label": "Nominal voltage",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "auto_release",
+       "label": "Release override when unplugged",
+       "kind": "toggle",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "openevse"
+       }
+      },
+      {
+       "key": "poll_interval_secs",
+       "label": "Update interval in seconds",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "password",
+       "label": "Password",
+       "kind": "secret",
+       "required": false,
+       "help": "Password crosses your network unencrypted.",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "openevse"
+       }
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "frigate",
+   "name": "Frigate cameras",
+   "category": "security",
+   "summary": "See snapshots and motion alerts from Frigate and Reolink.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Recorders and cameras",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "backend",
+       "label": "Type",
+       "kind": "select",
+       "required": true,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "frigate",
+         "label": "frigate"
+        },
+        {
+         "value": "reolink",
+         "label": "reolink"
+        }
+       ]
+      },
+      {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "channel",
+       "label": "Channel",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "backend",
+        "value": "reolink"
+       }
+      },
+      {
+       "key": "username",
+       "label": "Reolink user name",
+       "kind": "text",
+       "required": false,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "backend",
+        "value": "reolink"
+       }
+      },
+      {
+       "key": "camera_allowlist",
+       "label": "Camera IDs, separated by commas",
+       "kind": "text",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "poll_interval_secs",
+       "label": "Update interval in seconds",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "event_lookback_secs",
+       "label": "Event history in seconds",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "max_events_per_poll",
+       "label": "Events per update",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "password",
+       "label": "Password",
+       "kind": "secret",
+       "required": true,
+       "help": "Access token crosses your network unencrypted.",
+       "default": null,
+       "only_when": {
+        "field": "backend",
+        "value": "reolink"
+       }
+      },
+      {
+       "key": "token",
+       "label": "Access token",
+       "kind": "secret",
+       "required": false,
+       "help": "Access token crosses your network unencrypted.",
+       "default": null,
+       "only_when": {
+        "field": "backend",
+        "value": "frigate"
+       }
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
     }
    ],
    "steps": []
@@ -2798,6 +2930,87 @@
    "steps": []
   },
   {
+   "id": "sonos",
+   "name": "Sonos",
+   "category": "media",
+   "summary": "Play music, group speakers and make announcements.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Speakers",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "speaker_id",
+       "label": "Speaker ID",
+       "kind": "text",
+       "required": true,
+       "help": "Find the ID starting with RINCON_ in the speaker details.",
+       "default": null
+      },
+      {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    },
+    {
+     "key": "poll_interval_secs",
+     "label": "Update interval in seconds",
+     "kind": "number",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "allowed_uri_hosts",
+     "label": "Media servers, separated by commas",
+     "kind": "text",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "callback_host",
+     "label": "Hub address for speaker updates",
+     "kind": "host",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "subscribe_events",
+     "label": "Listen for changes",
+     "kind": "toggle",
+     "required": false,
+     "help": "",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "tesla",
    "name": "Tesla",
    "category": "energy",
@@ -3034,6 +3247,135 @@
      ],
      "max_items": 32,
      "add_label": "Add another device"
+    },
+    {
+     "key": "poll_interval_secs",
+     "label": "Update interval in seconds",
+     "kind": "number",
+     "required": false,
+     "help": "",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "unifi",
+   "name": "UniFi",
+   "category": "security",
+   "summary": "Track phones and see camera events from your console.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Console address",
+     "kind": "host",
+     "required": true,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "HTTPS port",
+     "kind": "number",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "api_key",
+     "label": "API key",
+     "kind": "secret",
+     "required": true,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "site",
+     "label": "Network site",
+     "kind": "text",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "network",
+     "label": "Track network clients",
+     "kind": "toggle",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "protect",
+     "label": "Read cameras",
+     "kind": "toggle",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "integration_api",
+     "label": "Use the integration API",
+     "kind": "toggle",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "legacy_network_api",
+     "label": "Use a self-hosted Network server",
+     "kind": "toggle",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "tracked_clients",
+     "label": "Phones",
+     "kind": "group",
+     "required": false,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "person",
+       "label": "Person",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "mac",
+       "label": "Wi-Fi address",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    },
+    {
+     "key": "join_confirm_ms",
+     "label": "Arrival delay in milliseconds",
+     "kind": "number",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "leave_after_ms",
+     "label": "Departure delay in milliseconds",
+     "kind": "number",
+     "required": false,
+     "help": "",
+     "default": null
     },
     {
      "key": "poll_interval_secs",

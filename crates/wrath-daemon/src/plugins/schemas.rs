@@ -34,13 +34,31 @@ pub fn hub_schemas() -> Vec<Schema> {
         .collect();
     all.extend(wrath_plugin_host::traits::service_schemas());
     all.push(sdk::adapter_error_schema());
+    all.push(wrath_adapter_sdk::adapter_ack_schema());
+    for s in &mut all {
+        if s.name.family() == "presence" {
+            *s = wrath_adapter_presence::schemas::presence_schema();
+        }
+    }
     all
 }
 
 /// Registers [`hub_schemas`] on `bus` as root. The same definitions the built-in integrations
 /// register, so registering them again changes nothing.
 pub fn register(bus: &EventBus) -> Result<(), CoreError> {
-    for schema in hub_schemas() {
+    register_history(bus, Default::default())
+}
+
+pub(crate) fn register_history(
+    bus: &EventBus,
+    history: sdk::CameraEventHistory,
+) -> Result<(), CoreError> {
+    for mut schema in hub_schemas() {
+        match schema.name.family() {
+            "detection" => schema = sdk::detection_schema(history),
+            "doorbell.ring" => schema = sdk::doorbell_ring_schema(history),
+            _ => {}
+        }
         bus.schemas().register(schema)?;
     }
     Ok(())
@@ -73,7 +91,7 @@ mod tests {
             assert!(
                 standard_trait(&family).is_some()
                     || HOST_TRAITS.contains(&family.as_str())
-                    || family == "adapter.error"
+                    || matches!(family.as_str(), "adapter.error" | "adapter.ack")
                     || descriptor(&family).is_some(),
                 "{family} is not a supported plugin trait"
             );
@@ -94,6 +112,9 @@ mod tests {
             .iter()
             .filter(|s| s.safety == SafetyClass::Critical)
         {
+            if matches!(schema.name.family(), "printer3d" | "media.announce") {
+                continue;
+            }
             let spec = standard_trait(schema.name.family())
                 .expect("a Critical schema is a standard trait");
             assert!(

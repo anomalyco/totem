@@ -76,13 +76,9 @@ wrath-adapter-helpers = { path = "../wrath-adapter-helpers" }
 wrath-adapter-camera = { path = "../wrath-adapter-camera" }
 wrath-adapter-voice = { path = "../wrath-adapter-voice" }
 wrath-adapter-zigbee = { path = "../wrath-adapter-zigbee" }
-wrath-adapter-sonos = { path = "../wrath-adapter-sonos" }
 wrath-adapter-appletv = { path = "../wrath-adapter-appletv" }
 wrath-adapter-cast = { path = "../wrath-adapter-cast" }
-wrath-adapter-unifi = { path = "../wrath-adapter-unifi" }
 wrath-adapter-ble = { path = "../wrath-adapter-ble" }
-wrath-adapter-frigate = { path = "../wrath-adapter-frigate" }
-wrath-adapter-ev = { path = "../wrath-adapter-ev" }
 wrath-adapter-alarm = { path = "../wrath-adapter-alarm" }
 wrath-adapter-adaptive-lighting = { path = "../wrath-adapter-adaptive-lighting" }
 wrath-adapter-powercalc = { path = "../wrath-adapter-powercalc" }
@@ -90,8 +86,10 @@ wrath-adapter-health = { path = "../wrath-adapter-health" }
 wrath-adapter-scheduler = { path = "../wrath-adapter-scheduler" }
 wrath-adapter-room-presence = { path = "../wrath-adapter-room-presence" }
 wrath-adapter-nest = { path = "../wrath-adapter-nest" }
-wrath-adapter-bambu = { path = "../wrath-adapter-bambu" }
 wrath-plugin-host = { path = "../wrath-plugin-host" }
+tokio-tungstenite.workspace = true
+flate2 = "1"
+reqwest = { workspace = true, features = ["json"] }
 rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
 rustls.workspace = true
 rustls-pemfile = "2"
@@ -102,7 +100,6 @@ rcgen = "0.13"
 tokio-rustls.workspace = true
 tempfile = "3"
 regex.workspace = true
-reqwest = { workspace = true, features = ["json"] }
 simulated-home = { path = "../../examples/simulated-home" }
 tokio = { workspace = true, features = ["test-util"] }
 

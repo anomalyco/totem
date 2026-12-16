@@ -29,7 +29,6 @@ const TABLE: &[(&str, Reports)] = &[
     ("alarm", Reports::NoConnection("it is built from sensors other integrations reach")),
     ("appletv", Reports::RuntimeHelper),
     ("backup", Reports::NoConnection("a hub part that writes backups")),
-    ("bambu", Reports::RuntimeHelper),
     ("ble", Reports::RuntimeHelper),
     ("camera", Reports::RuntimeHelper),
     ("cast", Reports::RuntimeHelper),
@@ -39,10 +38,11 @@ const TABLE: &[(&str, Reports)] = &[
     ("discovery", Reports::NoConnection("a hub part that listens for announcements")),
     ("energy", Reports::NoConnection("it adds up readings other integrations reach")),
     ("esphome", Reports::RuntimeHelper),
-    ("ev", Reports::RuntimeHelper),
-    ("federation", Reports::NoConnection("a link to another hub, which reports its own integrations")),
+    (
+        "federation",
+        Reports::NoConnection("a link to another hub, which reports its own integrations"),
+    ),
     ("flow", Reports::NoConnection("the routine engine")),
-    ("frigate", Reports::RuntimeHelper),
     ("ha-bridge", Reports::SharedTracker),
     ("health", Reports::NoConnection("a hub part that checks batteries and quiet devices")),
     ("helpers", Reports::NoConnection("values defined for routines")),
@@ -56,19 +56,50 @@ const TABLE: &[(&str, Reports)] = &[
     ("media", Reports::NoConnection("shared player vocabulary only")),
     ("mqtt", Reports::OwnHealthFact),
     ("nest", Reports::RuntimeHelper),
-    ("powercalc", Reports::NoConnection("it estimates from devices other integrations reach")),
-    ("presence", Reports::NoConnection("it is worked out from other integrations")),
-    ("recorder", Reports::NoConnection("a hub part that keeps activity history")),
-    ("room-presence", Reports::NoConnection("it is worked out from scanner readings on the hub")),
-    ("scheduler", Reports::NoConnection("schedules made of your own times")),
-    ("sdk", Reports::NoConnection("the kit integrations are built with")),
-    ("setup", Reports::NoConnection("a hub part that guides pairing")),
-    ("sonos", Reports::RuntimeHelper),
-    ("state", Reports::NoConnection("a hub part that keeps state")),
-    ("sun", Reports::NoConnection("it works sunrise and sunset out from your location")),
-    ("unifi", Reports::RuntimeHelper),
-    ("vault", Reports::NoConnection("a hub part that keeps secrets")),
-    ("voice", Reports::NoConnection("speech services are reached per request, and a failure answers it")),
+    (
+        "powercalc",
+        Reports::NoConnection("it estimates from devices other integrations reach"),
+    ),
+    (
+        "presence",
+        Reports::NoConnection("it is worked out from other integrations"),
+    ),
+    (
+        "recorder",
+        Reports::NoConnection("a hub part that keeps activity history"),
+    ),
+    (
+        "room-presence",
+        Reports::NoConnection("it is worked out from scanner readings on the hub"),
+    ),
+    (
+        "scheduler",
+        Reports::NoConnection("schedules made of your own times"),
+    ),
+    (
+        "sdk",
+        Reports::NoConnection("the kit integrations are built with"),
+    ),
+    (
+        "setup",
+        Reports::NoConnection("a hub part that guides pairing"),
+    ),
+    (
+        "state",
+        Reports::NoConnection("a hub part that keeps state"),
+    ),
+    (
+        "sun",
+        Reports::NoConnection("it works sunrise and sunset out from your location"),
+    ),
+    (
+        "vault",
+        Reports::NoConnection("a hub part that keeps secrets"),
+    ),
+    (
+        "voice",
+        Reports::NoConnection("speech services are reached per request, and a failure answers it"),
+    ),
     ("weather", Reports::PollInterpreter),
     ("zigbee", Reports::RuntimeHelper),
     ("zwave", Reports::RuntimeHelper),
@@ -153,9 +184,16 @@ fn every_integration_is_placed_and_every_device_integration_reports_its_connecti
 
 #[test]
 fn the_named_integrations_that_kept_looping_quietly_now_report() {
-    for name in ["ev", "sonos"] {
-        let (_, how) = TABLE.iter().find(|(n, _)| *n == name).expect("listed");
-        assert!(matches!(how, Reports::RuntimeHelper), "{name}");
+    for name in ["ev", "sonos", "bambu", "frigate", "unifi"] {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../integrations/{name}/index.js")),
+        )
+        .unwrap();
+        assert!(
+            source.contains("\"availability\"") && source.contains("\"down\""),
+            "{name}"
+        );
     }
 }
 

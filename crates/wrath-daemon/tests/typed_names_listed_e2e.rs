@@ -333,7 +333,7 @@ async fn every_list_integration_lists_its_devices_by_the_names_given() {
     assert!(unlisted.is_empty(), "devices entered but not listed until they answer:\n{}", unlisted.join("\n"));
     assert!(unnamed.is_empty(), "integrations that do not name the devices that do not answer:\n{}", unnamed.join("\n"));
     // Not vacuous: the integrations that list devices before they reach them were walked.
-    for id in ["helpers", "camera", "frigate", "ev"] {
+    for id in ["helpers", "camera"] {
         assert!(checked.contains(&id), "{id} listed nothing; walked {checked:?}");
     }
 }

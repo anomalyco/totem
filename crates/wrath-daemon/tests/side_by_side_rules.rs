@@ -53,8 +53,8 @@ fn owned_prefixes() -> Vec<(String, String)> {
         ("cast", wrath_adapter_cast::DEFAULT_OWNED_PREFIX.to_string()),
         ("room_presence", wrath_adapter_room_presence::adapter::DEFAULT_OWNED_PREFIX.to_string()),
         ("scheduler", wrath_adapter_scheduler::config::DEFAULT_OWNED_PREFIX.to_string()),
-        ("sonos", wrath_adapter_sonos::DEFAULT_OWNED_PREFIX.to_string()),
-        ("unifi", wrath_adapter_unifi::adapter::DEFAULT_OWNED_PREFIX.to_string()),
+        ("sonos", config::SonosSection::default().owned_prefix),
+        ("unifi", config::UnifiSection::default().owned_prefix),
         ("zigbee", wrath_adapter_zigbee::adapter::DEFAULT_OWNED_PREFIX.to_string()),
     ]
     .into_iter()
@@ -127,6 +127,7 @@ fn listening_ports() -> Vec<(&'static str, &'static str, u16)> {
         ("govee", "udp", 4002),
         ("govee", "udp", 4003),
         ("sonos", "tcp", addr(&config::SonosSection::default().callback_bind)),
+        ("ev", "tcp", 8000),
     ]
 }
 

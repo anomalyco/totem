@@ -30,7 +30,7 @@ const OTHER_LISTENERS: &[(&str, &str)] = &[
         "the presence integration's own webhook for phone location apps",
     ),
     (
-        "crates/wrath-adapter-sonos/src/host.rs",
+        "crates/wrath-daemon/src/plugins/local/events.rs",
         "the UPnP event callback Sonos speakers call, a protocol Sonos defines",
     ),
 ];

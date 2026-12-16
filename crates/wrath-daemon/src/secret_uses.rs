@@ -242,27 +242,6 @@ pub(crate) fn inspect(config: &DaemonConfig) -> (Vec<SecretUse>, Vec<(String, St
             c.flat("camera", format!("{label} secret_handle"), camera.secret_handle.as_deref(), adapter, None);
         }
     }
-    macro_rules! per_device {
-        ($section:ident, $list:ident, $label:literal, $field:ident) => {
-            if let Some(s) = on!($section) {
-                for device in &s.$list {
-                    c.flat(
-                        stringify!($section),
-                        format!("{} {}", quoted($label, &device.name), stringify!($field)),
-                        device.$field.as_deref(),
-                        &device.name,
-                        Some(device.host.trim()),
-                    );
-                }
-            }
-        };
-    }
-    per_device!(frigate, sources, "sources", secret_handle);
-    per_device!(ev, chargers, "chargers", secret_handle);
-    per_device!(bambu, printers, "printers", access_code_handle);
-    if let Some(s) = on!(unifi) {
-        c.flat("unifi", "secret_handle".into(), s.secret_handle.as_deref(), &s.name, None);
-    }
     if let Some(s) = on!(nest) {
         c.flat_as("nest", "secret_handle".into(), Some(&s.secret_handle), &s.name, None, SavedAs::OAuth);
     }

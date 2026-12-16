@@ -3,7 +3,12 @@ use crate::config::{require_strictly_local_cidrs, ConfigError};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-pub(crate) const IDS: [(&str, &str); 18] = [
+pub(crate) const IDS: [(&str, &str); 23] = [
+    ("bambu", "bambu"),
+    ("ev", "ev"),
+    ("frigate", "frigate"),
+    ("sonos", "sonos"),
+    ("unifi", "unifi"),
     ("calendar", "calendar"),
     ("media", "media"),
     ("tv", "tv"),
@@ -419,7 +424,9 @@ pub(crate) fn translate(root: &mut toml::Value) -> Result<(), ConfigError> {
             }
         }
         let mut section = json!({"enabled": old["enabled"] == true});
-        if matches!(key, "tv" | "media" | "calendar" | "notify") {
+        if super::local::supported(key) {
+            section["legacy"] = old.clone();
+        } else if matches!(key, "tv" | "media" | "calendar" | "notify") {
             service_settings(key, &old, &mut section, &mut names)?;
         } else if matches!(key, "tuya" | "hvac" | "solar" | "irrigation" | "vacuum") {
             device_settings(key, &old, &mut section)?;
@@ -569,6 +576,16 @@ pub(crate) fn migrate_saved(
             let Some(section) = parsed.integrations.get_mut(id) else {
                 return Ok(());
             };
+            if super::local::supported(id) {
+                let Some(form) = section
+                    .fields
+                    .get("legacy")
+                    .and_then(|raw| super::local::upgrade_form(id, raw, &names))
+                else {
+                    return Ok(());
+                };
+                *section = form;
+            }
             let group = if matches!(old, "wiz" | "lifx") {
                 "lights"
             } else {

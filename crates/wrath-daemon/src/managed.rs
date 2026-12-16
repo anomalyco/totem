@@ -128,14 +128,9 @@ single_sections! {
     "hue" => hue,
     "lutron" => lutron,
     "homekit" => homekit,
-    "sonos" => sonos,
-    "bambu" => bambu,
     "camera" => camera,
     "appletv" => appletv,
     "cast" => cast,
-    "frigate" => frigate,
-    "ev" => ev,
-    "unifi" => unifi,
     "helpers" => helpers,
 }
 

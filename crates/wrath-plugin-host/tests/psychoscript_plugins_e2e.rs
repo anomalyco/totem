@@ -79,6 +79,11 @@ fn first_party_specs_have_valid_authority_and_profiles() {
                 | "tv"
                 | "calendar"
                 | "notify"
+                | "ev"
+                | "bambu"
+                | "frigate"
+                | "sonos"
+                | "unifi"
         ) {
             let legacy = load_plugin(&example(id), None).unwrap().derived;
             assert_eq!(derived.secret_fields, legacy.secret_fields, "{id}");
@@ -110,7 +115,7 @@ fn first_party_specs_have_valid_authority_and_profiles() {
         count += 1;
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
-    assert_eq!(count, 29);
+    assert_eq!(count, 34);
 }
 
 fn script_source(id: &str) -> String {
@@ -4001,5 +4006,217 @@ async fn sony_tv_reports_speaker_volume_and_refuses_ambiguous_writes() {
         .await
         .unwrap();
     assert_eq!(reply.payload["level"], 0.58);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_frigate_publishes_only_the_camera_locator() {
+    let source = script_source("frigate")
+        + r#"
+    ctx.http.fetch = async r => {
+        if (r.path === "/api/config") return {ok:true,json:()=>({cameras:{porch:{friendly_name:"Front Door"}}})};
+        if (r.path === "/api/stats") return {ok:true,json:()=>({cameras:{porch:{detection_fps:2}}})};
+        if (!r.path.startsWith("/api/events?after=")) throw Error("bad path");
+        return {ok:true,json:()=>[]};
+    };"#;
+    let hub = mount_script(
+        &source,
+        vault_broker("frigate", &[]),
+        json!({"devices":[{"host":"127.0.0.1","backend":"frigate"}]}),
+    )
+    .await;
+    let fact = first_fact(&hub, "/frigate/cameras/front-door", "camera.snapshot@1").await;
+    assert_eq!(fact["path"], "/api/porch/latest.jpg");
+    assert_eq!(fact["detecting"], true);
+    assert_eq!(
+        first_fact(&hub, "/frigate/source", "availability@1").await["status"],
+        "up"
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_unifi_reads_clients_and_protect() {
+    let source = script_source("unifi")
+        + r#"
+    ctx.http.fetch=async r=>{
+        if (r.path==="/proxy/network/api/s/default/stat/sta") return {ok:true,json:()=>({meta:{rc:"ok"},data:[{mac:"AA-BB-CC-DD-EE-FF"}]})};
+        if (r.path!=="/proxy/protect/api/bootstrap") throw Error("unexpected request");
+        return {ok:true,json:()=>({cameras:[{id:"abc",name:"Path",state:1,isMotionDetected:true}]})};
+    };"#;
+    let hub=mount_script(&source,vault_broker("unifi",&[]),json!({"host":"127.0.0.1","integration_api":false,"join_confirm_ms":0,"tracked_clients":[{"person":"resident","mac":"aa:bb:cc:dd:ee:ff"}]})).await;
+    assert_eq!(
+        first_fact(&hub, "/unifi/presence/resident", "presence@1").await["state"],
+        "home"
+    );
+    assert_eq!(
+        first_fact(&hub, "/unifi/cameras/path", "camera.status@1").await["online"],
+        true
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_sonos_encodes_soap_and_reads_back_volume() {
+    let source = script_source("sonos")
+        + r#"
+    let volume=35;
+    ctx.http.fetch=async r=>{
+        if(r.method!=="POST" || !r.body.includes("<InstanceID>0</InstanceID>")) throw Error("bad SOAP");
+        if(r.headers.SOAPACTION.endsWith('#SetVolume"') && r.path==="/MediaRenderer/RenderingControl/Control" &&
+          r.body.includes("<DesiredVolume>48</DesiredVolume>")) volume=48;
+        return {ok:true,text:"<CurrentTransportState>PAUSED_PLAYBACK</CurrentTransportState><CurrentVolume>"+volume+"</CurrentVolume><CurrentMute>0</CurrentMute>"};
+    };"#;
+    let hub = mount_script(
+        &source,
+        vault_broker("sonos", &[]),
+        json!({"devices":[{"host":"127.0.0.1","speaker_id":"RINCON_1"}]}),
+    )
+    .await;
+    let path = "/sonos/speakers/RINCON_1";
+    assert_eq!(
+        first_fact(&hub, path, "media_player@1").await,
+        json!({"state":"paused","volume":0.35,"muted":false})
+    );
+    let reply = hub
+        .request(
+            path,
+            hub::schema("media_player@1"),
+            json!({"action":"set_volume","volume":0.48}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.payload["volume"], 0.48);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_bambu_requests_full_report_and_merges_deltas() {
+    let source = script_source("bambu")
+        + r#"
+    let step=0;
+    ctx.stream={ open:async()=>{},write:async p=>{if(p.pushing.command==="pushall" && p.pushing.sequence_id==="1") step=1;},
+      read:async()=>{if(step===1){step++;return {print:{gcode_state:"RUNNING",mc_percent:12}};}
+        if(step===2){step++;return {print:{bed_temper:41,layer_num:7}};}
+        await ctx.clock.sleep(1000);return null;}};
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("bambu", &[]),
+        json!({"devices":[{"host":"127.0.0.1","serial":"01SN","name":"Printer"}]}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/bambu/01sn/bed-temperature", "temperature@1").await["celsius"],
+        41
+    );
+    let job = first_fact(&hub, "/bambu/01sn/printer", "printer3d@1").await;
+    assert_eq!(job["state"], "printing");
+    assert_eq!(job["progress_percent"], 12);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_ev_checks_limits_and_normalizes_meter_units() {
+    let source = script_source("ev")
+        + r#"
+    ctx.http.fetch=async r=>{
+        if(r.path!=="/status") throw Error("unexpected path");
+        return {ok:true,json:()=>({state:3,amp:12500,voltage:230,session_energy:1530,total_energy:70})};
+    };
+    const limit=amps=>command({trait:"ev_charger",payload:{max_amps:amps}},{max_amps:32});
+    let refused=false;
+    try{limit(33);}catch{refused=true;}
+    if(!refused || limit(16).amps!==16) throw Error("limit");
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("ev", &[]),
+        json!({"devices":[{"host":"127.0.0.1","name":"Charger"}]}),
+    )
+    .await;
+    let state = first_fact(&hub, "/ev/charger/1", "ev_charger@1").await;
+    assert_eq!(state["session_kwh"], 1.53);
+    assert_eq!(state["current_amps"], 12.5);
+    assert_eq!(
+        first_fact(&hub, "/ev/charger/1/power", "power@1").await["watts"],
+        2875
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_ocpp_replies_to_calls_and_keeps_connector_state() {
+    let source = script_source("ev")
+        + r#"
+        const frames=[
+           [2,"boot","BootNotification",{}],
+           [2,"tx","StartTransaction",{connectorId:2}],
+           [2,"meter","MeterValues",{connectorId:2,meterValue:[{sampledValue:[
+                {measurand:"Power.Active.Import",value:"7.2",unit:"kW"},
+                {value:"12500",unit:"Wh"}
+           ]}]}]
+        ];
+        let index=0;
+        ctx.stream={open:async()=>{}, read:async()=>{
+            if(index<frames.length)return frames[index];
+            await ctx.clock.sleep(2000);
+        }, write:async msg=>{
+            if(msg[0]!==3 || msg[1]!==frames[index][1])throw Error("invalid response");
+            if(index===0 && msg[2].interval!==45)throw Error("heartbeat");
+            if(index===1 && msg[2].transactionId!==1)throw Error("transaction");
+            index++;
+        }};
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("ev", &[]),
+        json!({"devices":[{"transport":"ocpp","heartbeat_interval_secs":45}]}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/ev/charger/2", "ev_charger@1").await["transaction_active"],
+        true
+    );
+    assert_eq!(
+        first_fact(&hub, "/ev/charger/2/power", "power@1").await["watts"],
+        7200
+    );
+    assert_eq!(
+        first_fact(&hub, "/ev/charger/2/energy", "energy@1").await["kwh"],
+        12.5
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_reolink_binds_stills_to_the_configured_channel() {
+    let source = script_source("frigate")
+        + r#"
+        ctx.http.fetch=async r=>{
+            if(r.method!=="POST" || r.path!=="/cgi-bin/api.cgi?cmd=GetDevInfo&channel=2" ||
+                r.body[1].param.channel!==2)throw Error("unexpected poll");
+            return {ok:true,json:()=>[
+                {cmd:"GetDevInfo",code:0,value:{DevInfo:{name:"Porch"}}},
+                {cmd:"GetEvents",code:0,value:{visitor:{alarm_state:1},ai:{people:{alarm_state:1}}}}
+            ]};
+        };
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("frigate", &[]),
+        json!({"devices":[{"backend":"reolink","channel":2,"authenticated":true}]}),
+    )
+    .await;
+    let path = "/frigate/cameras/porch";
+    let ring = first_fact(&hub, path, "doorbell.ring@1").await;
+    assert!(ring["ring_id"].is_string());
+    assert_eq!(
+        first_fact(&hub, path, "detection@1").await["kind"],
+        "person"
+    );
+    let still = first_fact(&hub, path, "camera.snapshot@1").await;
+    assert_eq!(still["requires_auth"], true);
+    assert_eq!(still["query"], json!(["cmd=Snap", "channel=2"]));
     hub.shutdown();
 }
