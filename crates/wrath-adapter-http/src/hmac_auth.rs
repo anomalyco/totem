@@ -1,7 +1,8 @@
 //! Clean-room constant-time HMAC-SHA256 webhook signature signing, verification,
 //! and timestamp + replay-window protection.
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -35,6 +36,8 @@ pub enum HmacError {
     TimestampOutOfWindow,
     #[error("duplicate webhook signature replayed within active window")]
     ReplayDetected,
+    #[error("webhook replay cache at capacity")]
+    CacheFull,
     #[error("malformed webhook signature header: expected hex or 'sha256=<hex>'")]
     InvalidFormat,
     #[error("webhook HMAC-SHA256 signature mismatch")]
@@ -77,10 +80,7 @@ pub fn verify_hmac_sha256_timestamped(
         .trim()
         .parse()
         .map_err(|_| HmacError::InvalidTimestamp)?;
-    let skew = now_secs.saturating_sub(ts).abs();
-    if skew > max_skew_secs.max(0) {
-        return Err(HmacError::TimestampOutOfWindow);
-    }
+    ReplayExpiry::checked(ts, now_secs, max_skew_secs)?;
 
     let provided = parse_signature_hex(signature_header)?;
     let prefix = format!("{ts}.");
@@ -89,50 +89,53 @@ pub fn verify_hmac_sha256_timestamped(
     Ok(ts)
 }
 
-/// Bounded in-memory replay cache rejecting duplicate `(route_id, timestamp, signature)` deliveries
-/// within the configured replay window.
+/// Last second in which this timestamp is accepted, inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ReplayExpiry(i64);
+
+impl ReplayExpiry {
+    fn checked(ts: i64, now: i64, window: i64) -> Result<Self, HmacError> {
+        let window = window.max(0);
+        if now.abs_diff(ts) > window.unsigned_abs() {
+            return Err(HmacError::TimestampOutOfWindow);
+        }
+        Ok(Self(ts.saturating_add(window)))
+    }
+}
+
+/// Bounded replay cache shared by routes with independent signing windows.
 #[derive(Debug, Default)]
 pub struct ReplayCache {
-    seen: HashMap<String, i64>,
-    order: VecDeque<String>,
+    seen: HashSet<String>,
+    expiries: BinaryHeap<Reverse<(ReplayExpiry, String)>>,
 }
 
 impl ReplayCache {
+    /// Record a verified delivery. Never displace a live signature to admit a new one.
     pub fn check_and_record(
         &mut self,
         key: String,
+        timestamp_secs: i64,
         now_secs: i64,
         window_secs: i64,
     ) -> Result<(), HmacError> {
-        let cutoff = now_secs.saturating_sub(window_secs.max(1));
-        while let Some(front_key) = self.order.front() {
-            let expired = self
-                .seen
-                .get(front_key)
-                .is_none_or(|&recorded_at| recorded_at < cutoff);
-            if expired {
-                if let Some(k) = self.order.pop_front() {
-                    self.seen.remove(&k);
-                }
-            } else {
+        let expires_at = ReplayExpiry::checked(timestamp_secs, now_secs, window_secs)?;
+        while let Some(Reverse((expiry, _))) = self.expiries.peek() {
+            if expiry.0 >= now_secs {
                 break;
             }
+            if let Some(Reverse((_, expired))) = self.expiries.pop() {
+                self.seen.remove(&expired);
+            }
         }
-
-        if self.seen.contains_key(&key) {
+        if self.seen.contains(&key) {
             return Err(HmacError::ReplayDetected);
         }
-
-        while self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
-            if let Some(oldest) = self.order.pop_front() {
-                self.seen.remove(&oldest);
-            } else {
-                break;
-            }
+        if self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
+            return Err(HmacError::CacheFull);
         }
-
-        self.seen.insert(key.clone(), now_secs);
-        self.order.push_back(key);
+        self.seen.insert(key.clone());
+        self.expiries.push(Reverse((expires_at, key)));
         Ok(())
     }
 }
@@ -240,9 +243,46 @@ mod tests {
         );
 
         let mut cache = ReplayCache::default();
-        assert!(cache.check_and_record(sig.clone(), now, 300).is_ok());
+        assert!(cache.check_and_record(sig.clone(), now, now, 300).is_ok());
         assert_eq!(
-            cache.check_and_record(sig, now + 10, 300),
+            cache.check_and_record(sig, now, now + 10, 300),
+            Err(HmacError::ReplayDetected)
+        );
+    }
+    #[test]
+    fn mixed_routes_keep_future_signatures_through_the_inclusive_deadline() {
+        let mut cache = ReplayCache::default();
+        cache
+            .check_and_record("long".into(), 1300, 1000, 300)
+            .unwrap();
+        cache
+            .check_and_record("short".into(), 1100, 1100, 5)
+            .unwrap();
+        for now in [1101, 1301, 1600] {
+            assert_eq!(
+                cache.check_and_record("long".into(), 1300, now, 300),
+                Err(HmacError::ReplayDetected)
+            );
+        }
+        assert!(!cache.seen.contains("short"));
+        cache
+            .check_and_record("next".into(), 1601, 1601, 5)
+            .unwrap();
+        assert!(!cache.seen.contains("long"));
+    }
+
+    #[test]
+    fn full_cache_refuses_new_signatures_without_losing_active_ones() {
+        let mut cache = ReplayCache::default();
+        for i in 0..MAX_REPLAY_CACHE_ENTRIES {
+            cache.check_and_record(i.to_string(), 100, 100, 10).unwrap();
+        }
+        assert_eq!(
+            cache.check_and_record("extra".into(), 100, 100, 10),
+            Err(HmacError::CacheFull)
+        );
+        assert_eq!(
+            cache.check_and_record("0".into(), 100, 100, 10),
             Err(HmacError::ReplayDetected)
         );
     }

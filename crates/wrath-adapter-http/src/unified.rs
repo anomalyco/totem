@@ -17,8 +17,8 @@ use crate::poller::{
 };
 use crate::schemas;
 use crate::webhook::{
-    build_webhook_router, collect_webhook_secret_capabilities,
-    register_webhook_endpoints, WebhookEndpointConfig, DEFAULT_MAX_WEBHOOK_BODY_BYTES,
+    collect_webhook_secret_capabilities, register_webhook_endpoints, serve_webhooks,
+    WebhookEndpointConfig, DEFAULT_MAX_WEBHOOK_BODY_BYTES,
 };
 
 /// Configuration for the unified [`HttpAdapter`].
@@ -204,23 +204,12 @@ impl Adapter for HttpAdapter {
         let webhook_endpoints = register_webhook_endpoints(&ctx, &self.config.webhooks)?;
         let poll_targets = register_poll_targets(&ctx, &self.config.poll_targets)?;
 
-        let poller_handle = if !poll_targets.is_empty() {
-            let poller_ctx = ctx.clone();
-            // Subscribed here, before the poller's task is spawned and before the listener is
-            // bound: once the adapter says it is listening, a clock tick reaches the poller.
-            let clock_sub = subscribe_clock(&ctx, self.config.clock_path_glob.clone());
-            let egress = self.config.egress.clone();
-            let poller_shutdown = shutdown.clone();
-            Some(tokio::spawn(async move {
-                run_poller_loop(poller_ctx, clock_sub, egress, poll_targets, poller_shutdown).await
-            }))
-        } else {
+        let listener = if webhook_endpoints.is_empty() {
             None
-        };
-
-        let server_result = if !webhook_endpoints.is_empty() {
-            let listener = match self.prebound_listener.lock().await.take() {
-                Some(l) => l,
+        } else {
+            let prebound = self.prebound_listener.lock().await.take();
+            Some(match prebound {
+                Some(listener) => listener,
                 None => {
                     let addr = self
                         .config
@@ -230,39 +219,49 @@ impl Adapter for HttpAdapter {
                         .await
                         .map_err(|e| CoreError::Adapter(format!("failed to bind {addr}: {e}")))?
                 }
-            };
-            if let Ok(addr) = listener.local_addr() {
-                let _ = self.bound_addr_tx.send(Some(addr));
-            }
-            let app = build_webhook_router(ctx, webhook_endpoints, self.config.max_webhook_body_bytes);
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    loop {
-                        if *shutdown.borrow() {
-                            break;
-                        }
-                        if shutdown.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                })
-                .await
-                .map_err(|e| CoreError::Adapter(format!("webhook server terminated: {e}")))
-        } else {
-            loop {
-                if *shutdown.borrow() {
-                    break;
-                }
-                if shutdown.changed().await.is_err() {
-                    break;
-                }
-            }
-            Ok(())
+            })
         };
 
-        if let Some(handle) = poller_handle {
-            let _ = handle.await;
+        // Subscribe before announcing readiness. The poller is a local future, so
+        // a server failure or cancellation of this run drops even an in-flight poll.
+        let clock = (!poll_targets.is_empty())
+            .then(|| subscribe_clock(&ctx, self.config.clock_path_glob.clone()));
+        let poller_ctx = ctx.clone();
+        let poller_shutdown = shutdown.clone();
+        let poller = async move {
+            if let Some(clock) = clock {
+                run_poller_loop(
+                    poller_ctx,
+                    clock,
+                    self.config.egress.clone(),
+                    poll_targets,
+                    poller_shutdown,
+                )
+                .await?;
+            }
+            std::future::pending::<Result<(), CoreError>>().await
+        };
+        let server = async move {
+            if let Some(listener) = listener {
+                if let Ok(addr) = listener.local_addr() {
+                    self.bound_addr_tx.send_replace(Some(addr));
+                }
+                serve_webhooks(
+                    listener,
+                    shutdown,
+                    ctx,
+                    webhook_endpoints,
+                    self.config.max_webhook_body_bytes,
+                )
+                .await
+            } else {
+                let _ = shutdown.wait_for(|stop| *stop).await;
+                Ok(())
+            }
+        };
+        tokio::select! {
+            result = server => result,
+            result = poller => result,
         }
-        server_result
     }
 }

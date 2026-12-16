@@ -13,11 +13,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use wrath_adapter_sdk::wrath_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, EgressRule, Grant, GrantEffect,
     GrantTarget, Path, PathGlob, PrincipalId, PrincipalKind, SandboxCapability, Schema, SchemaName,
@@ -26,8 +25,8 @@ use wrath_adapter_sdk::wrath_core::{
 
 use crate::extract::PayloadMapping;
 use crate::hmac_auth::{
-    verify_hmac_sha256, verify_hmac_sha256_timestamped, ReplayCache, DEFAULT_REPLAY_WINDOW_SECS,
-    DEFAULT_SIGNATURE_HEADER, DEFAULT_TIMESTAMP_HEADER,
+    verify_hmac_sha256, verify_hmac_sha256_timestamped, HmacError, ReplayCache,
+    DEFAULT_REPLAY_WINDOW_SECS, DEFAULT_SIGNATURE_HEADER, DEFAULT_TIMESTAMP_HEADER,
 };
 use crate::schemas;
 
@@ -138,7 +137,14 @@ pub(crate) struct RegisteredWebhookEndpoint {
 struct WebhookAppState {
     ctx: AdapterContext,
     endpoints: Arc<HashMap<String, RegisteredWebhookEndpoint>>,
-    replay_cache: Arc<SyncMutex<ReplayCache>>,
+    replay: mpsc::Sender<ReplayCheck>,
+}
+
+struct ReplayCheck {
+    key: String,
+    timestamp: i64,
+    window: i64,
+    reply: oneshot::Sender<Result<(), HmacError>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,22 +158,44 @@ struct WebhookErrorResponse {
     message: String,
 }
 
-/// Builds the Axum router serving `GET /health` and `POST /webhooks/{route_id}`.
-pub(crate) fn build_webhook_router(
+/// Own the replay cache for exactly the lifetime of the server.
+pub(crate) async fn serve_webhooks(
+    listener: TcpListener,
+    mut shutdown: watch::Receiver<bool>,
     ctx: AdapterContext,
     endpoints: HashMap<String, RegisteredWebhookEndpoint>,
     max_body_bytes: usize,
-) -> Router {
+) -> Result<(), CoreError> {
+    let (replay, mut checks) = mpsc::channel(128);
     let state = WebhookAppState {
         ctx,
         endpoints: Arc::new(endpoints),
-        replay_cache: Arc::new(SyncMutex::new(ReplayCache::default())),
+        replay,
     };
-    Router::new()
+    let app = Router::new()
         .route("/health", get(handle_health))
         .route("/webhooks/{route_id}", post(handle_webhook))
         .layer(DefaultBodyLimit::max(max_body_bytes.max(1024)))
-        .with_state(state)
+        .with_state(state);
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = shutdown.wait_for(|stop| *stop).await;
+        }),
+    );
+    tokio::pin!(server);
+    let mut cache = ReplayCache::default();
+    loop {
+        tokio::select! {
+            result = &mut server => return result.map_err(|e|
+                CoreError::Adapter(format!("webhook server terminated: {e}"))),
+            Some(check) = checks.recv() => {
+                let result = cache.check_and_record(
+                    check.key, check.timestamp, Utc::now().timestamp(), check.window,
+                );
+                let _ = check.reply.send(result);
+            }
+        }
+    }
 }
 
 async fn handle_health() -> Json<serde_json::Value> {
@@ -235,17 +263,37 @@ async fn handle_webhook(
                     );
                 }
             };
-            let replay_key = format!("{route_id}:{ts}:{}", sig_header.trim());
-            if let Err(err) = state
-                .replay_cache
-                .lock()
-                .check_and_record(replay_key, now_secs, window_secs)
-            {
-                return error_response(
-                    StatusCode::UNAUTHORIZED,
-                    "replay_detected",
-                    err.to_string(),
-                );
+            // All accepted header spellings of the same tag share a replay key.
+            let signature = sig_header
+                .trim()
+                .rsplit('=')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let (reply, result) = oneshot::channel();
+            let check = ReplayCheck {
+                key: format!("{route_id}:{ts}:{signature}"),
+                timestamp: ts,
+                window: window_secs,
+                reply,
+            };
+            let _ = state.replay.send(check).await;
+            match result.await {
+                Ok(Ok(())) => {}
+                Ok(Err(HmacError::CacheFull)) | Err(_) => {
+                    return error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "replay_unavailable",
+                        "replay protection unavailable".into(),
+                    )
+                }
+                Ok(Err(err)) => {
+                    return error_response(
+                        StatusCode::UNAUTHORIZED,
+                        "replay_detected",
+                        err.to_string(),
+                    )
+                }
             }
         } else if let Err(err) = verify_hmac_sha256(secret, &body, sig_header) {
             return error_response(
@@ -489,7 +537,7 @@ impl Adapter for HttpWebhookAdapter {
     async fn run(
         &self,
         ctx: AdapterContext,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
         // Its own definitions must be the ones in place: one refused or defined differently
         // stops it with a reason naming it.
@@ -497,7 +545,8 @@ impl Adapter for HttpWebhookAdapter {
 
         let registered = register_webhook_endpoints(&ctx, &self.config.endpoints)?;
 
-        let listener = match self.prebound_listener.lock().await.take() {
+        let prebound = self.prebound_listener.lock().await.take();
+        let listener = match prebound {
             Some(l) => l,
             None => TcpListener::bind(self.config.bind_addr)
                 .await
@@ -509,19 +558,13 @@ impl Adapter for HttpWebhookAdapter {
             let _ = self.bound_addr_tx.send(Some(addr));
         }
 
-        let app = build_webhook_router(ctx, registered, self.config.max_body_bytes);
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                loop {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                    if shutdown.changed().await.is_err() {
-                        break;
-                    }
-                }
-            })
-            .await
-            .map_err(|e| CoreError::Adapter(format!("webhook server terminated: {e}")))
+        serve_webhooks(
+            listener,
+            shutdown,
+            ctx,
+            registered,
+            self.config.max_body_bytes,
+        )
+        .await
     }
 }

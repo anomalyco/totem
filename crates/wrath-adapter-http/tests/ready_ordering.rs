@@ -116,3 +116,44 @@ async fn a_clock_tick_sent_as_soon_as_it_listens_is_polled() {
         one_tick_as_soon_as_listening().await;
     }
 }
+
+#[tokio::test]
+async fn bind_failure_leaves_no_poller_subscription() {
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bus = EventBus::new("http-bind-failure");
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    let baseline = bus.route_count();
+    let mapping = PayloadMapping::new(SchemaName::parse("metric.sample@1").unwrap());
+    let config = UnifiedHttpConfig::new(
+        Some(occupied.local_addr().unwrap()),
+        vec![WebhookEndpointConfig::new(
+            "push",
+            Path::new("/adapters/http/push").unwrap(),
+            mapping.clone(),
+        )],
+        vec![PollTargetConfig::new(
+            "pull",
+            "http://127.0.0.1:9/reading".to_owned(),
+            Path::new("/adapters/http/pull").unwrap(),
+            mapping,
+        )],
+    );
+    let handle = supervisor
+        .start_root_adapter(Arc::new(HttpAdapter::new(config)))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(wrath_core::AdapterStatus::Failed { message }) =
+                supervisor.status(&handle.principal)
+            {
+                assert!(message.contains("failed to bind"), "{message}");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(bus.route_count(), baseline);
+    supervisor.shutdown_all();
+}
