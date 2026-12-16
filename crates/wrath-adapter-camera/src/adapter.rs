@@ -82,7 +82,7 @@
 //! connection health says it is not connected, nothing it has not seen is published (no
 //! `camera.info@1`, no media source, no stream offer), and every poll tick tries to bring it up
 //! again until it answers. The
-//! `availability_down` flag is only flipped **after** the corresponding event was emitted
+//! published availability is only changed **after** the corresponding event was emitted
 //! successfully, so a failed emit leaves the flag and the retained state agreeing and the next
 //! tick retries.
 //!
@@ -105,7 +105,7 @@
 //! tick and nothing else.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -585,6 +585,90 @@ impl CameraAdapterConfig {
     }
 }
 
+#[derive(Default)]
+enum CameraLifecycle {
+    #[default]
+    Unprobed,
+    Up {
+        capabilities: CameraCapabilities,
+        stream_source: BackendStreamSource,
+    },
+    Degraded {
+        capabilities: CameraCapabilities,
+        stream_source: BackendStreamSource,
+        failures: NonZeroU32,
+    },
+}
+
+impl CameraLifecycle {
+    fn probe(&self) -> Option<(&CameraCapabilities, &BackendStreamSource)> {
+        match self {
+            Self::Unprobed => None,
+            Self::Up {
+                capabilities,
+                stream_source,
+            }
+            | Self::Degraded {
+                capabilities,
+                stream_source,
+                ..
+            } => Some((capabilities, stream_source)),
+        }
+    }
+
+    fn failures(&self) -> u32 {
+        match self {
+            Self::Degraded { failures, .. } => failures.get(),
+            _ => 0,
+        }
+    }
+
+    // Derive the threshold crossing. Bus acknowledgement is independent: an emit can fail.
+    fn availability_down(&self) -> bool {
+        self.failures() >= AVAILABILITY_FAILURE_THRESHOLD
+    }
+
+    fn failed(&mut self) {
+        *self = match std::mem::take(self) {
+            Self::Unprobed => Self::Unprobed,
+            Self::Up {
+                capabilities,
+                stream_source,
+            } => Self::Degraded {
+                capabilities,
+                stream_source,
+                failures: NonZeroU32::MIN,
+            },
+            Self::Degraded {
+                capabilities,
+                stream_source,
+                failures,
+            } => Self::Degraded {
+                capabilities,
+                stream_source,
+                failures: failures.saturating_add(1),
+            },
+        };
+    }
+
+    fn recovered(&mut self) {
+        *self = match std::mem::take(self) {
+            Self::Degraded { capabilities, stream_source, .. } => Self::Up {
+                capabilities,
+                stream_source,
+            },
+            unchanged => unchanged,
+        };
+    }
+}
+
+#[derive(Default)]
+struct CameraSnapshot {
+    lifecycle: CameraLifecycle,
+    // The last acknowledged bus fact, including outages before the first successful probe.
+    published_down: bool,
+}
+
 /// Shared state handed to every hook and request handler of one camera adapter.
 ///
 /// It never crosses the bus and holds no serializable payload, so it derives nothing beyond a
@@ -602,31 +686,23 @@ pub struct CameraState {
     pub camera_path: String,
     /// `wrath-media-proxy` source id this camera's upstream is registered under.
     pub source_id: String,
-    /// Capabilities observed by the startup probe; `None` until `on_init` has succeeded.
-    pub capabilities: RwLock<Option<CameraCapabilities>>,
-    /// Upstream source obtained by the startup hook and refreshed only by the poll loop, so a
-    /// `camera.stream.request@1` never costs an authenticated camera round trip. A request that
-    /// finds it empty is refused rather than dialling the camera from a request handler.
-    pub stream_source: RwLock<Option<BackendStreamSource>>,
+    // LOCK-JUSTIFICATION: synchronous SDK request hooks read the poll owner's cached probe.
+    snapshot: RwLock<CameraSnapshot>,
     /// Poll interval, clamped again at the loop so the bound holds whatever the config said.
     pub poll_interval: Duration,
     /// Bound on the startup probe and startup stream-source fetch.
     pub startup_timeout: Duration,
-    /// Consecutive failed polls (backend error or adapter-side timeout) since the last success.
-    pub consecutive_poll_failures: AtomicU32,
-    /// Whether the last **successfully emitted** `availability@1` reported `down`.
-    pub availability_down: AtomicBool,
 }
 
 impl fmt::Debug for CameraState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let probed = {
-            let guard = self.capabilities.read();
-            guard.is_some()
-        };
-        let source_cached = {
-            let guard = self.stream_source.read();
-            guard.is_some()
+        let (probed, failures, published_down) = {
+            let snapshot = self.snapshot.read();
+            (
+                snapshot.lifecycle.probe().is_some(),
+                snapshot.lifecycle.failures(),
+                snapshot.published_down,
+            )
         };
         f.debug_struct("CameraState")
             .field("backend", &self.backend.name())
@@ -638,15 +714,9 @@ impl fmt::Debug for CameraState {
             .field("camera_path", &self.camera_path)
             .field("source_id", &self.source_id)
             .field("capabilities_probed", &probed)
-            .field("stream_source_cached", &source_cached)
-            .field(
-                "consecutive_poll_failures",
-                &self.consecutive_poll_failures.load(Ordering::Relaxed),
-            )
-            .field(
-                "availability_down",
-                &self.availability_down.load(Ordering::Relaxed),
-            )
+            .field("stream_source_cached", &probed)
+            .field("consecutive_poll_failures", &failures)
+            .field("availability_down", &published_down)
             .field("poll_interval", &self.poll_interval)
             .field("startup_timeout", &self.startup_timeout)
             .finish()
@@ -786,12 +856,9 @@ impl CameraAdapter {
             registry: self.config.registry.clone(),
             camera_path: owned_prefix.clone(),
             source_id: self.config.source_id.clone(),
-            capabilities: RwLock::new(None),
-            stream_source: RwLock::new(None),
+            snapshot: RwLock::default(),
             poll_interval: self.config.poll_interval,
             startup_timeout: self.config.startup_timeout,
-            consecutive_poll_failures: AtomicU32::new(0),
-            availability_down: AtomicBool::new(false),
         };
 
         let principal = self.config.principal()?;
@@ -894,16 +961,7 @@ async fn initialize(
 
     // A restarted adapter must not report a previous generation's availability or serve a
     // previous generation's upstream.
-    state.consecutive_poll_failures.store(0, Ordering::Relaxed);
-    state.availability_down.store(false, Ordering::Relaxed);
-    {
-        let mut guard = state.capabilities.write();
-        *guard = None;
-    }
-    {
-        let mut guard = state.stream_source.write();
-        *guard = None;
-    }
+    *state.snapshot.write() = CameraSnapshot::default();
 
     try_bring_up(&rt, path.as_str(), source_id.as_str()).await;
     Ok(())
@@ -983,14 +1041,6 @@ async fn bring_up(
     }
 
     let info = capabilities.to_info(state.backend.name(), monotonic_utc_now())?;
-    {
-        let mut guard = state.capabilities.write();
-        *guard = Some(capabilities);
-    }
-    {
-        let mut guard = state.stream_source.write();
-        *guard = Some(upstream);
-    }
 
     let payload = serde_json::to_value(&info)
         .map_err(|err| CameraError::InvalidPayload(err.to_string()))?;
@@ -998,8 +1048,13 @@ async fn bring_up(
 
     // The camera answered, so it is up. The flag is cleared only once the event is on the bus.
     emit_availability(&thing, &Availability::up())?;
-    state.consecutive_poll_failures.store(0, Ordering::Relaxed);
-    state.availability_down.store(false, Ordering::Relaxed);
+    *state.snapshot.write() = CameraSnapshot {
+        lifecycle: CameraLifecycle::Up {
+            capabilities,
+            stream_source: upstream,
+        },
+        published_down: false,
+    };
     Ok(BringUp::Up)
 }
 
@@ -1032,14 +1087,14 @@ where
 
 /// Says the camera is down, with `reason`, unless that was already said.
 fn report_down(state: &CameraState, rt: &AdapterRuntime<CameraState>, path: &str, reason: String) {
-    if state.availability_down.load(Ordering::Relaxed) {
+    if state.snapshot.read().published_down {
         return;
     }
     let Some(thing) = rt.thing(path) else {
         return;
     };
     match emit_availability(&thing, &Availability::down(reason)) {
-        Ok(()) => state.availability_down.store(true, Ordering::Relaxed),
+        Ok(()) => state.snapshot.write().published_down = true,
         Err(err) => tracing::warn!(error = %err, "Could not say that the camera stopped answering"),
     }
 }
@@ -1129,10 +1184,12 @@ async fn handle_stream_request(req: RequestContext<CameraState>) -> SdkResult<Ha
     // The kind comes from the backend, never from the caller: a client may not choose how the
     // proxy will frame the upstream body. The source is cached by the startup hook and refreshed
     // by the poll loop only, so a request handler never dials the camera.
-    let cached = {
-        let guard = state.stream_source.read();
-        guard.clone()
-    };
+    let cached = state
+        .snapshot
+        .read()
+        .lifecycle
+        .probe()
+        .map(|(_, source)| source.clone());
     let Some(upstream) = cached else {
         return Err(SdkError::handler(
             "stream_source_unavailable",
@@ -1173,10 +1230,12 @@ async fn handle_ptz_request(req: RequestContext<CameraState>) -> SdkResult<Handl
 
     let state = req.state();
 
-    let ptz_supported = {
-        let guard = state.capabilities.read();
-        guard.as_ref().map(|capabilities| capabilities.ptz)
-    };
+    let ptz_supported = state
+        .snapshot
+        .read()
+        .lifecycle
+        .probe()
+        .map(|(cap, _)| cap.ptz);
     let Some(ptz_supported) = ptz_supported else {
         return Err(SdkError::handler(
             "ptz_unavailable",
@@ -1254,7 +1313,7 @@ async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String, source_id: Str
             tracing::debug!(pruned, "pruned expired camera stream offers");
         }
 
-        let reached = state.capabilities.read().is_some();
+        let reached = state.snapshot.read().lifecycle.probe().is_some();
         if !reached {
             try_bring_up(&rt, path.as_str(), source_id.as_str()).await;
             continue;
@@ -1291,14 +1350,14 @@ async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String, source_id: Str
             }
         };
 
-        state.consecutive_poll_failures.store(0, Ordering::Relaxed);
+        state.snapshot.write().lifecycle.recovered();
         rt.connected();
         // The flag is only cleared once the `up` event is on the bus, so a failed emit leaves
         // the flag and the retained state agreeing and the next tick retries.
-        if state.availability_down.load(Ordering::Relaxed) {
+        if state.snapshot.read().published_down {
             if let Some(thing) = rt.thing(path.as_str()) {
                 match emit_availability(&thing, &Availability::up()) {
-                    Ok(()) => state.availability_down.store(false, Ordering::Relaxed),
+                    Ok(()) => state.snapshot.write().published_down = false,
                     Err(err) => {
                         tracing::warn!(error = %err, "Could not say that the camera answers again")
                     }
@@ -1379,13 +1438,12 @@ async fn refresh_stream_source(
         None => return,
     };
 
-    let cached = {
-        let guard = state.stream_source.read();
-        guard.clone()
-    };
-    let unchanged = cached
-        .as_ref()
-        .is_some_and(|current| sources_match(current, &refreshed));
+    let unchanged = state
+        .snapshot
+        .read()
+        .lifecycle
+        .probe()
+        .is_some_and(|(_, current)| sources_match(current, &refreshed));
     if unchanged {
         return;
     }
@@ -1414,8 +1472,11 @@ async fn refresh_stream_source(
         }
     }
 
-    let mut guard = state.stream_source.write();
-    *guard = Some(refreshed);
+    match &mut state.snapshot.write().lifecycle {
+        CameraLifecycle::Unprobed => (),
+        CameraLifecycle::Up { stream_source, .. }
+        | CameraLifecycle::Degraded { stream_source, .. } => *stream_source = refreshed,
+    }
 }
 
 /// Returns `true` when two upstream sources describe the same origin, path, kind and headers.
@@ -1437,13 +1498,14 @@ fn record_poll_failure(
     path: &str,
     reason: String,
 ) {
-    let failures = state
-        .consecutive_poll_failures
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1);
-    if failures < AVAILABILITY_FAILURE_THRESHOLD {
-        return;
-    }
+    let failures = {
+        let mut snapshot = state.snapshot.write();
+        snapshot.lifecycle.failed();
+        if !snapshot.lifecycle.availability_down() {
+            return;
+        }
+        snapshot.lifecycle.failures()
+    };
     report_down(
         state,
         rt,
@@ -1678,6 +1740,33 @@ mod tests {
             )
             .expect("the mock backend validates"),
         )
+    }
+
+    #[tokio::test]
+    async fn probe_and_source_survive_exactly_one_outage_together() {
+        let mut lifecycle = CameraLifecycle::Unprobed;
+        lifecycle.failed();
+        assert!(lifecycle.probe().is_none());
+        let camera = backend();
+        let capabilities = camera.probe().await.unwrap();
+        let stream_source = camera.stream_source().await.unwrap();
+        lifecycle = CameraLifecycle::Up {
+            capabilities,
+            stream_source,
+        };
+        for count in 1..=AVAILABILITY_FAILURE_THRESHOLD + 1 {
+            lifecycle.failed();
+            assert!(lifecycle.probe().is_some());
+            assert_eq!(lifecycle.failures(), count);
+            assert_eq!(
+                lifecycle.availability_down(),
+                count >= AVAILABILITY_FAILURE_THRESHOLD
+            );
+        }
+        lifecycle.recovered();
+        assert!(lifecycle.probe().is_some());
+        assert_eq!(lifecycle.failures(), 0);
+        assert!(!lifecycle.availability_down());
     }
 
     /// A backend that claims a wider egress than the manifest declares and holds a credential.
