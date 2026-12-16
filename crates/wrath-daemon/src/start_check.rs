@@ -98,7 +98,6 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
         "ev" => wrath_adapter_ev::adapter::ev_schemas(),
         "federation" => Vec::new(),
         "frigate" => wrath_adapter_frigate::schemas::frigate_schemas_with_history(history),
-        "govee" => wrath_adapter_govee::schemas::govee_schemas(),
         "ha_bridge" => wrath_adapter_ha_bridge::schemas::standard_schemas(),
         "health" => wrath_adapter_health::schemas::all_schemas(),
         "helpers" => {
@@ -196,18 +195,10 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
         "room_presence" => wrath_adapter_room_presence::schemas::room_presence_schemas(),
         "scheduler" => wrath_adapter_scheduler::schemas::all_schemas(),
         "setup" => wrath_adapter_setup::schemas::all_setup_schemas(),
-        "shelly" => {
-            use wrath_adapter_shelly::{shelly_schemas, ShellyFamily};
-            let mut all = shelly_schemas(ShellyFamily::Switch);
-            all.extend(shelly_schemas(ShellyFamily::Light));
-            all.extend(shelly_schemas(ShellyFamily::Cover));
-            all
-        }
         "solar" => wrath_adapter_solar::adapter::solar_schemas(),
         "sonoff" => wrath_adapter_sonoff::adapter::sonoff_schemas(),
         "sonos" => ok(wrath_adapter_sonos::sonos_schemas()),
         "sun" => vec![sdk::sun_schema(), wrath_adapter_sun::host::sun_transition_schema()],
-        "tplink" => wrath_adapter_tplink::adapter::tplink_schemas(),
         "tuya" => wrath_adapter_tuya::adapter::tuya_schemas(),
         "tv" => ok(wrath_adapter_tv::host_tv_schemas()),
         "unifi" => wrath_adapter_unifi::schemas::unifi_schemas_with_history(history),
@@ -215,7 +206,6 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
         "vacuum" => wrath_adapter_vacuum::schemas::vacuum_schemas(),
         "voice" => wrath_adapter_voice::schemas::voice_schemas(),
         "weather" => vec![wrath_adapter_weather::host::weather_schema()],
-        "wiz" => wrath_adapter_wiz::schemas::wiz_schemas(),
         "wled" => wrath_adapter_wled::schemas::wled_schemas(),
         "zigbee" => match config.zigbee.as_ref().map(|zigbee| zigbee.mode) {
             Some(crate::config::ZigbeeMode::Native) => {

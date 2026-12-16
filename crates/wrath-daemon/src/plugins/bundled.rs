@@ -20,31 +20,50 @@ macro_rules! bundle {
     };
 }
 
-// Shelly and WiZ have built-in forms with the same ids.
 const BUNDLES: &[Bundle] = &[
     bundle!("august-yale"),
     bundle!("came-connect"),
     bundle!("ecobee"),
+    bundle!("govee"),
     bundle!("govee-cloud"),
     bundle!("kasa"),
     bundle!("nuki"),
     bundle!("rachio"),
     bundle!("ring"),
     bundle!("schlage"),
+    bundle!("shelly"),
     bundle!("somfy-tahoma"),
     bundle!("tesla"),
+    bundle!("wiz"),
     bundle!("yeelight"),
 ];
 
 impl Bundle {
     fn load(&self, ranges: Option<&[&str]>) -> Result<Installed, String> {
+        let fixed_replies = self.id == "govee" && ranges.is_none();
+        let local;
+        let ranges = if fixed_replies {
+            local = [
+                wrath_plugin_host::manifest::DEFAULT_LAN_CIDRS,
+                &["127.0.0.1/32"],
+            ]
+            .concat();
+            Some(local.as_slice())
+        } else {
+            ranges
+        };
         let script = ScriptPackage::compile(self.source, ranges).map_err(|err| err.to_string())?;
         let derived = script.derived();
         if derived.id != self.id || crate::integrations::static_id(self.id).is_some() {
             return Err("the plugin id does not match its folder or is already in use".into());
         }
+        let mut derived = derived.clone();
+        // Loopback is reserved for the local reply socket, never a form target.
+        if fixed_replies {
+            derived.lan_cidrs.retain(|cidr| cidr != "127.0.0.1/32");
+        }
         Ok(Installed {
-            derived: derived.clone(),
+            derived,
             program: Program::Script(Box::new(script)),
         })
     }
@@ -69,15 +88,7 @@ mod tests {
     use std::{fs, path::Path};
 
     #[test]
-    fn every_first_party_plugin_is_bundled_or_has_a_builtin_form() {
-        const BUILT_IN_ADAPTER_IDS: &[&str] = &["shelly", "wiz"];
-        for id in BUILT_IN_ADAPTER_IDS {
-            assert!(
-                crate::catalog::spec(id).is_some_and(|spec| spec.addable()),
-                "{id}"
-            );
-        }
-
+    fn every_first_party_plugin_is_bundled() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations");
         let mut folders = Vec::new();
         for entry in fs::read_dir(root).unwrap() {
@@ -88,10 +99,8 @@ mod tests {
         }
         folders.sort();
 
-        let mut offered: Vec<_> = catalog(None).into_keys().collect();
+        let offered: Vec<_> = catalog(None).into_keys().collect();
         assert_eq!(offered.len(), BUNDLES.len(), "invalid or duplicate bundle");
-        offered.extend_from_slice(BUILT_IN_ADAPTER_IDS);
-        offered.sort_unstable();
         assert_eq!(
             folders, offered,
             "add missing first-party plugins to BUNDLES"

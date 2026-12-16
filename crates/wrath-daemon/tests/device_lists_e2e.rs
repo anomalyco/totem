@@ -334,7 +334,7 @@ async fn no_integration_leaves_a_removed_or_turned_off_device_listed() {
     }
     assert!(ghosts.is_empty(), "devices left behind:\n{}", ghosts.join("\n"));
     // Not vacuous: the integrations that mount before they reach a device were walked.
-    for id in ["helpers", "shelly", "camera"] {
+    for id in ["helpers", "camera"] {
         assert!(checked.contains(&id), "{id} mounted nothing; walked {checked:?}");
     }
 }
@@ -517,7 +517,7 @@ async fn a_saved_secret_follows_its_device_through_every_change() {
         walked.push(id);
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-    for id in ["shelly", "camera", "tuya", "irrigation", "tplink", "frigate", "tv", "solar"] {
+    for id in ["camera", "tuya", "irrigation", "frigate", "tv", "solar"] {
         assert!(walked.contains(&id), "{id} was not walked: {walked:?}");
     }
 }

@@ -2,7 +2,10 @@
 //! Both use the same manifest, sandbox, managed settings and vault.
 
 pub mod bundled;
+mod digest;
 mod discovery;
+mod fixed_replies;
+pub(crate) mod legacy;
 pub mod manage;
 pub mod schemas;
 
@@ -312,6 +315,18 @@ impl Plugins {
         }
     }
 
+    // Only embedded code may claim a pre-migration channel path.
+    pub(crate) fn channel_settings(
+        &self,
+        id: &str,
+        config: &crate::config::DaemonConfig,
+    ) -> Option<DriverSettings> {
+        if matches!(id, "shelly" | "kasa") && matches!(self.get(id)?.program, Program::Script(_)) {
+            return config.integrations.get(id).cloned();
+        }
+        None
+    }
+
     pub(crate) fn has_local_packages(&self) -> bool {
         self.snapshot.borrow().entries.values().any(Result::is_ok)
     }
@@ -409,7 +424,7 @@ fn manifest_entry(derived: &Derived) -> CatalogEntry {
         state: CatalogState::NotAdded,
         allowed: true,
         blocked_reason: None,
-        fields: derived.fields.iter().map(form_field).collect(),
+        fields: digest::fields(derived),
         steps: Vec::new(),
     }
 }
@@ -551,6 +566,14 @@ pub fn check_form(
         values: saved.clone(),
         secrets: BTreeMap::new(),
     };
+    let mut grouped;
+    let submitted = if digest::grouped(derived) {
+        grouped = submitted.clone();
+        digest::extract(derived, &mut grouped, &mut checked)?;
+        &grouped
+    } else {
+        submitted
+    };
     for (key, value) in submitted {
         let Some(spec) = derived.fields.iter().find(|f| &f.key == key) else {
             return problem(key, format!("{key} is not a setting of {}.", derived.name));
@@ -579,6 +602,16 @@ pub fn check_form(
         if !present {
             return problem(&spec.key, format!("{} needs {}.", derived.name, spec.label));
         }
+    }
+    if digest::grouped(derived)
+        && sealed
+            .iter()
+            .any(|key| digest::host(&checked.values, key).is_none())
+    {
+        return problem(
+            "devices",
+            "Forget the saved password before removing or renaming this device.",
+        );
     }
     Ok(checked)
 }
@@ -661,7 +694,12 @@ impl IntegrationDriver for Installed {
             fields.insert("enabled".into(), value);
         }
         let mut secrets = BTreeSet::new();
-        for key in &self.derived.secret_fields {
+        let keys = if digest::grouped(&self.derived) {
+            digest::keys(&fields).collect()
+        } else {
+            self.derived.secret_fields.clone()
+        };
+        for key in &keys {
             if let Some(value) = fields.remove(key) {
                 let handle = format!("secret://{key}");
                 if value != handle {
@@ -674,6 +712,9 @@ impl IntegrationDriver for Installed {
         }
         let checked = check_form(&self.derived, &fields, &Map::new(), &secrets)
             .map_err(|problem| problem.message)?;
+        if !checked.secrets.is_empty() {
+            return Err("Save device passwords in the vault from Settings > Integrations.".into());
+        }
         Ok(PluginSettings {
             enabled: settings.enabled,
             values: checked.values,
@@ -700,7 +741,11 @@ impl IntegrationDriver for Installed {
                 owner: self.derived.principal().to_string(),
                 name: key.to_string(),
                 handle: format!("secret://{key}"),
-                host: hosts.first().cloned(),
+                host: if digest::grouped(&self.derived) {
+                    digest::host(&settings.values, key)
+                } else {
+                    hosts.first().cloned()
+                },
                 saved_as: if key == OAUTH_ACCESS {
                     SavedAs::OAuth
                 } else {
@@ -733,8 +778,14 @@ impl IntegrationDriver for Installed {
     ) -> Result<Vec<Arc<dyn Adapter>>, String> {
         let derived = &self.derived;
         let vault = ctx.vault;
-        if !derived.secret_fields.is_empty() && vault.is_none() {
+        if !settings.secrets.is_empty() && vault.is_none() {
             return Err(format!("{} keeps a secret, and the hub's vault is turned off; turn on [vault] in wrath.toml", derived.name));
+        }
+        if digest::grouped(derived) {
+            let Program::Script(script) = &self.program else {
+                return Err("Device passwords require the bundled integration.".into());
+            };
+            return Ok(vec![digest::adapter(script, &settings, vault)?]);
         }
         let broker = Arc::new(match vault {
             Some(store) => EgressBroker::with_http_oauth(Arc::clone(store)),
@@ -780,6 +831,11 @@ impl IntegrationDriver for Installed {
                 let mut adapter = ScriptAdapter::new((**script).clone(), broker, store, values);
                 if let Some(network) = ctx.network {
                     adapter = adapter.with_udp_network(network.bind, network.broadcast);
+                }
+                if self.id() == "govee" && ctx.network.is_none() {
+                    return Ok(vec![Arc::new(fixed_replies::FixedReplies(
+                        adapter.with_udp_network(Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST),
+                    ))]);
                 }
                 return Ok(vec![Arc::new(adapter)]);
             }
@@ -855,11 +911,11 @@ mod tests {
             .unwrap()
             .contains("part of the hub"));
         assert_eq!(
-            id_problem("wiz", false),
+            id_problem("wled", false),
             None,
             "a device integration not set up yields its id"
         );
-        assert!(id_problem("wiz", true)
+        assert!(id_problem("wled", true)
             .unwrap()
             .contains("remove it before"));
         assert_eq!(id_problem("nuki", false), None);

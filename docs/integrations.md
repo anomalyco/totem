@@ -4,15 +4,15 @@ What each integration connects and how to add it. In the `wrath.toml` examples, 
 like `192.168.1.11` are placeholders for your own network.
 
 Open **Settings > Integrations > Add an integration** and search by name. The hub includes
-the [12 integrations below](#bundled-integrations) and the integrations in the
-[configuration reference](#all-integrations). Of those with a `wrath.toml` section, 43 are
+the [15 integrations below](#bundled-integrations) and the integrations in the
+[configuration reference](#all-integrations). Of those with a `wrath.toml` section, 39 are
 added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 8
 need settings in `wrath.toml`, such as rules or a cloud sign-in (see
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file)).
 
 Editing an integration (**Change settings** or `wrath integrations change <id>`) updates only
-the fields you pass; renaming a device or changing its IP keeps its room, routines, scenes,
-history, and saved credentials.
+the fields you pass. If you change the name of a device whose path comes from that name,
+check the room, routines and scenes that use it.
 
 ## Bundled integrations
 
@@ -25,19 +25,88 @@ the hub's vault first if the form asks for a password, key or token.
 | [August and Yale Access](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | US August access token and API key |
 | [CAME Connect](#came-connect) | Cloud | Client ID, client secret, username and password |
 | [Ecobee](#ecobee) | Cloud | Existing developer API key and refresh token |
-| Govee (lights and plugs) | Cloud | API key from Govee Home under **Profile > Settings > Apply for API Key** |
+| Govee Cloud | Cloud | API key from Govee Home under **Profile > Settings > Apply for API Key** |
+| [Govee LAN](#govee) | Home network | Lights with LAN Control on |
 | Nuki | Home network | Bridge address and token from **Manage Bridge > HTTP API** in the Nuki app |
 | [Rachio](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | API key from **Profile** in the Rachio app |
 | [Ring](#ring) | Cloud | Refresh token and matching hardware ID |
 | [Schlage Encode](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | Allegion access token and API key |
+| [Shelly](#shelly) | Home network | Address of each relay, dimmer or shutter and its password if set |
 | Somfy TaHoma | Home network | Hub address and local API token from Developer Mode |
 | [Tesla](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | North American Fleet API client ID and refresh token |
-| TP-Link Kasa | Home network | Plug or power strip on your network. Its address is optional. |
+| [TP-Link Kasa](#tp-link-kasa-and-tapo) | Home network | Bulb, plug or power strip on your network. Its address is optional. |
+| [WiZ](#wiz) | Home network | Lights and plugs on your network |
 | Yeelight | Home network | Name and address of each bulb or strip |
 
 Nuki and Somfy TaHoma send their tokens unencrypted over your home network. Use them
 only on a trusted network. If you already installed a plugin for an integration above,
 the hub keeps its files and uses its form.
+
+### Moving from the old device settings
+
+The hub reads old `[shelly]`, `[wiz]`, `[govee]` and `[tplink]` tables at startup.
+Review their devices in **Settings > Integrations**. The hub leaves `wrath.toml`
+alone. When you edit that file, use `[integrations.shelly]`, `[integrations.wiz]`,
+`[integrations.govee]` or `[integrations.kasa]`. The new table takes precedence.
+These integrations use the standard device ports and polling intervals.
+When the hub upgrades settings saved from the app, it keeps a copy of the old file
+beside the new one. If both `tplink.toml` and `kasa.toml` exist, review the old
+file and add any missing devices to TP-Link Kasa.
+
+The hub keeps the old channel paths as aliases for named Shelly and Kasa devices.
+For commands, use the current device path in the app. For example,
+`/shelly/kitchen-relay/switch/0` becomes `/shelly/kitchen-relay-switch0`.
+
+### Shelly
+
+For Gen2 and Gen3 relays, dimmers and shutters, enter the device name and IPv4
+address. The hub asks the device which channels it has. It answers Digest
+authentication challenges with a password saved in the vault. The hub copies each
+app-saved password to a separate vault entry for its device. Enter the password
+again if you change that device's address or previously set up credentials in
+`wrath.toml`. The connection uses HTTP on port 80. Use a trusted network.
+
+```toml
+[integrations.shelly]
+devices = [{ name = "Kitchen relay", host = "192.168.1.21", family = "switch" }]
+```
+
+### TP-Link Kasa and Tapo
+
+Choose **TP-Link Kasa** for Kasa devices that answer on UDP port 9999. Bulbs,
+dimmers, plugs and individual outlets on power strips appear automatically. Enter an address
+if discovery misses one. Tapo and newer Kasa devices that require a TP-Link
+account and KLAP, and models that only answer over TCP, cannot connect through this integration. The hub skips these
+devices and leaves their credentials in the vault.
+
+```toml
+[integrations.kasa]
+devices = [{ name = "Desk plug", host = "192.168.1.23" }]
+```
+
+### Govee
+
+For **Govee LAN**, turn on **LAN Control** for each light in Govee Home. Allow
+UDP ports 4001, 4002 and 4003 on your home network. The hub discovers lights
+and controls power, brightness, colour and white temperature. For devices
+without LAN Control, choose **Govee Cloud** and enter your API key instead.
+Adding both can list a light twice.
+
+```toml
+[integrations.govee]
+enabled = true
+```
+
+### WiZ
+
+The hub finds WiZ lights and plugs on your network over UDP port 38899. To
+reach a device directly, enter its name and address. Lights offer dimming,
+white temperature and colour according to the model.
+
+```toml
+[integrations.wiz]
+lights = [{ name = "Porch", host = "192.168.1.60" }]
+```
 
 ## All integrations
 
@@ -52,17 +121,13 @@ checks this table against the hub's own list.
 | Integration | Id | Category | How it is added | Tested on |
 | --- | --- | --- | --- | --- |
 | [Adaptive lighting](#adaptive-lighting) | `adaptive_lighting` | Lights | Form | Simulated devices |
-| [Govee](#govee) | `govee` | Lights | Form | Simulated devices |
 | [Insteon](#insteon) | `insteon` | Lights | Form | Real equipment |
 | [LIFX](#lifx) | `lifx` | Lights | Form | Simulated devices |
 | [Lutron Caseta](#lutron-caseta) | `lutron` | Lights | Button press | Real equipment |
 | [Meross](#meross) | `meross` | Lights | Form | Simulated devices |
 | [Philips Hue](#philips-hue) | `hue` | Lights | Button press | Real equipment |
-| [Shelly](#shelly) | `shelly` | Lights | Form | Simulated devices |
 | [Sonoff](#sonoff) | `sonoff` | Lights | Form | Simulated devices |
-| [TP-Link Kasa and Tapo](#tp-link-kasa-and-tapo) | `tplink` | Lights | Form | Simulated devices |
 | [Tuya](#tuya) | `tuya` | Lights | Form | Simulated devices |
-| [WiZ](#wiz) | `wiz` | Lights | Form | Simulated devices |
 | [WLED](#wled) | `wled` | Lights | Form | Simulated devices |
 | [Apple Home](#apple-home) | `homekit` | Bridges and hubs | Form | Simulated devices |
 | [Home Assistant](#home-assistant) | `ha_bridge` | Bridges and hubs | Form | Real equipment |
@@ -127,7 +192,7 @@ The command finds the integration that uses that name in `wrath.toml` and saves 
 where the hub reads it. Each section below shows the full command for its example. A saved
 value belongs to one reader, written `--adapter /adapters/<reader>`:
 
-- an integration with one entry per device (Tuya, Meross, Shelly, TP-Link, Sonoff, Solar,
+- an integration with one entry per device (Tuya, Meross, Sonoff, Solar,
   EV chargers, Irrigation, Bambu, HVAC, Frigate and Cameras) reads each device's value as that
   device: `/adapters/<the device's name>`;
 - any other integration reads it as itself: `/adapters/<its name setting>`, or the section name
@@ -275,84 +340,6 @@ serial_port = "/dev/ttyUSB0"
 | `hide_unresponsive` | `false` | Check devices before listing them. A device that does not answer stays hidden until the next discovery. This can slow startup. |
 | `poll_initial_status` | `true` | Ask every device for its state when the hub starts. |
 
-### Shelly
-
-`[shelly]`. Connects to Shelly Gen2 and Gen3 relays, dimmers and roller shutters over your home
-network. One entry per device.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Shelly**. It asks
-for each device's name, address, type and password (if you set one). Select **Add another device**
-for each one after the first. The configuration file below is the alternative.
-
-**You need:** each device's address, and its password if you set one.
-
-**Devices that appear:** switches, lights with brightness, covers (shutters and blinds), power
-and energy readings, and temperature.
-
-```toml
-[shelly]
-enabled = true
-
-[[shelly.devices]]
-name = "kitchen-relay"
-family = "switch"
-device_base_url = "http://192.168.1.21"
-owned_prefix = "/shelly/kitchen-relay"
-initial_channels = [0]
-allowed_cidrs = ["192.168.1.21/32"]
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `name` | none | A short name for the device. |
-| `family` | `"switch"` | `"switch"`, `"light"` or `"cover"`. |
-| `device_base_url` | none | The device's address, `http://` or `https://`. With a password, use `https://`. |
-| `initial_channels` | none | The device's channel numbers, starting at 0. Needed for covers. |
-| `secret_handle` | none | The device password from the vault. |
-| `request_timeout_secs` | `5` | How long to wait for the device. |
-
-### TP-Link Kasa and Tapo
-
-`[tplink]`. Connects to TP-Link Kasa and Tapo plugs, power strips, switches and bulbs on your home
-network, with no cloud account. One entry per device.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **TP-Link Kasa and
-Tapo**. It asks for each device's name, address, model and type (plug or switch, dimmer, bulb
-or power strip). Tapo devices also need your TP-Link
-account email and password. Select **Add another device** for each one after the first. The
-configuration file below is the alternative.
-
-**You need:** each device's address. Tapo devices also need your TP-Link account email and
-password, saved in the vault.
-
-**Devices that appear:** plugs and outlets, dimmers, bulbs with brightness, color and color
-temperature, and power readings. Each device is listed as the type you chose from the moment it
-is added, so it can be named, put in a room and used in a routine while it is switched off; a
-power strip shows its first outlet until it answers, then all of them. A device that answers as
-another type says so on the integration's status line.
-
-```toml
-[tplink]
-enabled = true
-
-[[tplink.devices]]
-name = "desk-plug"
-transport = "kasa"
-kind = "plug"
-host = "192.168.1.22"
-owned_prefix = "/tplink/desk-plug"
-allowed_cidrs = ["192.168.1.22/32"]
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `transport` | `"kasa"` | `"kasa"` for older Kasa devices, `"klap"` for Tapo and newer Kasa. |
-| `host` | none | The device's address. |
-| `kind` | none | What the device is: `"plug"`, `"dimmer"`, `"bulb"` or `"strip"`. It is listed as that before it answers. |
-| `family` | detected | Force `"plug"`, `"outlet"`, `"dimmer"` or `"bulb"`. |
-| `secret_handle` | none | Sign-in for `"klap"` devices, from the vault. |
-| `poll_interval_secs` | `15` | How often to read the device. |
-
 ### WLED
 
 `[wled]`. Connects to LED strips running WLED on your home network. One entry per controller.
@@ -410,60 +397,6 @@ enabled = true
 | `transition_ms` | built in | How long a change of color or brightness takes. |
 | `discovery_interval_secs` | `30` | How often to look for new bulbs. |
 | `poll_interval_secs` | `15` | How often to read each bulb. |
-
-### Govee
-
-`[govee]`. Finds and controls Govee lights on your home network, with no cloud account.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Govee**. It asks
-for nothing; lights are found on their own. You can list lights to ask directly by address. The
-configuration file below is the alternative.
-
-**You need:** "LAN Control" turned on for each light in the Govee app.
-
-**Devices that appear:** every Govee light with local control, with on and off, brightness,
-color and color temperature.
-
-```toml
-[govee]
-enabled = true
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `static_targets` | none | Light addresses to ask directly if they are not found on their own. |
-| `discovery_interval_secs` | built in | How often to look for new lights. |
-| `poll_interval_secs` | built in | How often to read each light. |
-
-### WiZ
-
-`[wiz]`. Finds and controls WiZ lights and plugs on your home network, with no cloud account.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **WiZ**. It asks
-for nothing; lights and plugs are found on their own. You can list lights to ask directly, each
-with a name and its address. The configuration file below is the alternative.
-
-**You need:** the lights and plugs set up in the WiZ app and on the same network as the hub.
-
-**Devices that appear:** every WiZ device, with what it can do: a plug turns on and off, a
-dimmable white light also has brightness, a tunable white light also has color temperature, and
-a color light has color too. A light you list is there from the moment it is added, under the
-name you gave it, before it answers, so it can be put in a room and used in a routine while it
-is switched off.
-
-```toml
-[wiz]
-enabled = true
-lights = [{ id = "porch", target = "192.168.1.60:38899" }]
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `static_targets` | none | Addresses to ask directly, like `"192.168.1.60:38899"`, if a device is not found on its own. |
-| `lights` | none | Lights listed from the start, each `{ id = "porch", target = "192.168.1.60:38899" }`: shown at `/wiz/<id>` before it answers, and asked directly. |
-| `broadcast_addr` | `255.255.255.255:38899` | Where the hub asks who is on the network. |
-| `discovery_interval_secs` | `30` | How often to look for new devices. |
-| `poll_interval_secs` | `15` | How often to read each device. |
 
 ### Sonoff
 

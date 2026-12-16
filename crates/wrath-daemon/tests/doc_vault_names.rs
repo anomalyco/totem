@@ -1,7 +1,7 @@
 //! Every vault name the docs give is one the hub reads.
 //!
 //! A saved password or key is read by one owner, `/adapters/<owner>`: the device's own name for
-//! an integration with one entry per device (Tuya, Meross, Shelly and the others), the
+//! an integration with one entry per device (Tuya, Meross and the others), the
 //! integration's name otherwise. Before, the docs said to save every key under the
 //! integration's name, so a Tuya or Meross key saved as documented was never found and the
 //! integration retried forever.

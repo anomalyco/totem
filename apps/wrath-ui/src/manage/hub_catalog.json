@@ -785,77 +785,6 @@
    "steps": []
   },
   {
-   "id": "shelly",
-   "name": "Shelly",
-   "category": "lights",
-   "summary": "Shelly switches, plugs and meters.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per Shelly device.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The device's address, for example 192.168.1.21.",
-       "default": null
-      },
-      {
-       "key": "family",
-       "label": "Type",
-       "kind": "select",
-       "required": true,
-       "help": "What the device switches.",
-       "default": "switch",
-       "options": [
-        {
-         "value": "switch",
-         "label": "Switch or plug"
-        },
-        {
-         "value": "light",
-         "label": "Dimmer"
-        },
-        {
-         "value": "cover",
-         "label": "Shutter or blind"
-        }
-       ]
-      },
-      {
-       "key": "password",
-       "label": "Password",
-       "kind": "secret",
-       "required": false,
-       "help": "Only if you set a password on the device. Saved in the hub's vault.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
    "id": "media",
    "name": "Media players",
    "category": "media",
@@ -1093,115 +1022,6 @@
        "required": true,
        "help": "Starts with RINCON_. The Sonos app shows it under the speaker's details.",
        "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
-   "id": "tplink",
-   "name": "TP-Link Kasa and Tapo",
-   "category": "lights",
-   "summary": "TP-Link Kasa and Tapo plugs, switches and bulbs.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per plug, switch or bulb.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The device's address, for example 192.168.1.22.",
-       "default": null
-      },
-      {
-       "key": "transport",
-       "label": "Model",
-       "kind": "select",
-       "required": true,
-       "help": "Older Kasa devices, or Tapo and newer Kasa devices.",
-       "default": "kasa",
-       "options": [
-        {
-         "value": "kasa",
-         "label": "Older Kasa"
-        },
-        {
-         "value": "klap",
-         "label": "Tapo or newer Kasa"
-        }
-       ]
-      },
-      {
-       "key": "kind",
-       "label": "Type",
-       "kind": "select",
-       "required": true,
-       "help": "What the device is. It is listed as this until it answers.",
-       "default": "plug",
-       "options": [
-        {
-         "value": "plug",
-         "label": "Plug or switch"
-        },
-        {
-         "value": "dimmer",
-         "label": "Dimmer"
-        },
-        {
-         "value": "bulb",
-         "label": "Bulb"
-        },
-        {
-         "value": "strip",
-         "label": "Power strip"
-        }
-       ]
-      },
-      {
-       "key": "email",
-       "label": "TP-Link account email",
-       "kind": "text",
-       "required": false,
-       "help": "Only for Tapo and newer Kasa devices. Kept in the hub's vault with the password.",
-       "default": null,
-       "only_when": {
-        "field": "transport",
-        "value": "klap"
-       }
-      },
-      {
-       "key": "password",
-       "label": "TP-Link account password",
-       "kind": "secret",
-       "required": true,
-       "help": "Only for Tapo and newer Kasa devices. Saved in the hub's vault.",
-       "default": null,
-       "only_when": {
-        "field": "transport",
-        "value": "klap"
-       }
       }
      ],
      "max_items": 32,
@@ -2444,80 +2264,6 @@
    "steps": []
   },
   {
-   "id": "govee",
-   "name": "Govee",
-   "category": "lights",
-   "summary": "Govee lights on your network. They are found on their own.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "lights",
-     "label": "Lights to ask directly",
-     "kind": "group",
-     "required": false,
-     "help": "Lights with LAN Control turned on are found on their own. Add one here only if it is not.",
-     "default": null,
-     "fields": [
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "A light's address, for example 192.168.1.97. Only needed when a light is not found on its own.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
-   "id": "wiz",
-   "name": "WiZ",
-   "category": "lights",
-   "summary": "WiZ lights on your network. They are found on their own.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "lights",
-     "label": "Lights to ask directly",
-     "kind": "group",
-     "required": false,
-     "help": "Lights and plugs are found on their own. Add one here only if it is not.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "A light's address, for example 192.168.1.60. Only needed when a light is not found on its own.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
    "id": "bambu",
    "name": "Bambu Lab printers",
    "category": "other",
@@ -2750,6 +2496,47 @@
    "steps": []
   },
   {
+   "id": "govee",
+   "name": "Govee LAN",
+   "category": "lights",
+   "summary": "Lights with LAN Control turned on in the Govee Home app.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "lights",
+     "label": "Lights",
+     "kind": "group",
+     "required": false,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "govee-cloud",
    "name": "Govee Cloud",
    "category": "lights",
@@ -2774,7 +2561,7 @@
    "id": "kasa",
    "name": "TP-Link Kasa",
    "category": "energy",
-   "summary": "Kasa smart plugs and power strips that answer on your own network.",
+   "summary": "Kasa lights, smart plugs and power strips that answer on your own network.",
    "connection": "local",
    "add": "form",
    "state": "not_added",
@@ -2940,6 +2727,77 @@
    "steps": []
   },
   {
+   "id": "shelly",
+   "name": "Shelly",
+   "category": "energy",
+   "summary": "Shelly Plus and Pro relays, dimmers and shutters, with power metering, on your own network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Devices",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "family",
+       "label": "Type",
+       "kind": "select",
+       "required": false,
+       "help": "",
+       "default": "switch",
+       "options": [
+        {
+         "value": "switch",
+         "label": "Switch or plug"
+        },
+        {
+         "value": "light",
+         "label": "Dimmer"
+        },
+        {
+         "value": "cover",
+         "label": "Shutter or blind"
+        }
+       ]
+      },
+      {
+       "key": "password",
+       "label": "Password",
+       "kind": "secret",
+       "required": false,
+       "help": "Enter it if you enabled authentication in the Shelly app.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "somfy-tahoma",
    "name": "Somfy TaHoma",
    "category": "hubs",
@@ -3035,6 +2893,47 @@
        "label": "apac"
       }
      ]
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "wiz",
+   "name": "WiZ",
+   "category": "lights",
+   "summary": "Wi-Fi bulbs and plugs that answer on your own network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "lights",
+     "label": "Lights",
+     "kind": "group",
+     "required": false,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
     }
    ],
    "steps": []

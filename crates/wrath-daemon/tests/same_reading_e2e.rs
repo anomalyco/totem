@@ -420,47 +420,6 @@ async fn a_blue_light_reads_the_same_from_every_integration() {
     let hub = Hub::start(vec![wrath_adapter_sdk::schemas::color_schema()]).await;
     let (r, g, b) = BLUE_RGB;
 
-    // Govee: a `devStatus` reply carries the colour as RGB.
-    let govee = format!(
-        r#"{{"msg":{{"cmd":"devStatus","data":{{"onOff":1,"brightness":100,
-            "color":{{"r":{r},"g":{g},"b":{b}}},"colorTemInKelvin":0}}}}}}"#
-    );
-    let wrath_adapter_govee::GoveeDatagram::Status(status) =
-        wrath_adapter_govee::decode_datagram(govee.as_bytes()).expect("datagram")
-    else {
-        panic!("a status reply");
-    };
-    hub.report(
-        "/home/govee/light",
-        "color@1",
-        first_fact(wrath_adapter_govee::facts(&status), |fact| match fact {
-            wrath_adapter_govee::GoveeFact::Color(color) => Some(color),
-            _ => None,
-        }),
-    );
-
-    // WiZ: a `getPilot` reply carries the colour as RGB.
-    let wiz = format!(
-        r#"{{"method":"getPilot","env":"pro","result":{{"mac":"a8bb5006033d","state":true,
-            "sceneId":0,"dimming":100,"r":{r},"g":{g},"b":{b},"c":0,"w":0}}}}"#
-    );
-    let wrath_adapter_wiz::WizDatagram::Pilot { pilot, .. } =
-        wrath_adapter_wiz::decode_datagram(wiz.as_bytes()).expect("datagram")
-    else {
-        panic!("a state reply");
-    };
-    hub.report(
-        "/home/wiz/light",
-        "color@1",
-        first_fact(
-            wrath_adapter_wiz::facts(wrath_adapter_wiz::WizKind::Color, &pilot),
-            |fact| match fact {
-                wrath_adapter_wiz::WizFact::Color(color) => Some(color),
-                _ => None,
-            },
-        ),
-    );
-
     // LIFX: HSBK with hue and saturation in sixteen bits.
     let hsbk = wrath_adapter_lifx::Hsbk {
         hue: wrath_adapter_lifx::hue_degrees_to_raw(230.0),
@@ -501,28 +460,6 @@ async fn a_blue_light_reads_the_same_from_every_integration() {
         })
         .expect("Meross reports a colour");
     hub.report("/home/meross/light", "color@1", meross);
-
-    // TP-Link Kasa: hue in degrees, saturation in percent.
-    let kasa = r#"{"system":{"get_sysinfo":{"model":"LB130","type":"IOT.SMARTBULB",
-        "relay_state":1,"brightness":100,"hue":230,"saturation":80,"color_temp":0,
-        "err_code":0}}}"#;
-    let (_, effects) = wrath_adapter_tplink::TplinkCodec::kasa().reduce(
-        &wrath_adapter_tplink::TplinkState::default(),
-        wrath_adapter_tplink::TplinkInput::Poll {
-            purpose: wrath_adapter_tplink::RequestPurpose::Status,
-            body: kasa.as_bytes().to_vec(),
-        },
-    );
-    let tplink = effects
-        .into_iter()
-        .find_map(|effect| match effect {
-            wrath_adapter_tplink::TplinkEffect::EmitFact {
-                schema, payload, ..
-            } if schema.as_str() == "color@1" => Some(payload),
-            _ => None,
-        })
-        .expect("TP-Link reports a colour");
-    hub.report("/home/tplink/light", "color@1", tplink);
 
     // Tuya: the colour data point is an RGB hex string.
     hub.report(
@@ -596,11 +533,8 @@ async fn a_blue_light_reads_the_same_from_every_integration() {
     same_reading(
         &states,
         &[
-            "/home/govee/light",
-            "/home/wiz/light",
             "/home/lifx/light",
             "/home/meross/light",
-            "/home/tplink/light",
             "/home/tuya/light",
             "/home/zigbee/light",
             "/home/homekit/light",

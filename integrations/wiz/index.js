@@ -67,7 +67,11 @@ export const run = wrath.definePollingIntegration({
   pollEveryMs: 5000,
   discoverAll: ctx => wrath.discoverUdp(ctx, spec.discovery.probe, reply => {
     const r = decode(reply).result;
-    return r?.mac && r.moduleName ? [{ id: r.mac, profile: profileFor(r.moduleName) }] : [];
+    if (!r?.mac || !r.moduleName) return [];
+    const profile = profileFor(r.moduleName);
+    const named = ctx.targets.find(t => t.host === reply.host && t.name !== t.host);
+    const id = named ? named.name : (profile === "plug" ? "plug-" : "light-") + r.mac;
+    return [{ id, profile }];
   }),
   poll: (device, ctx) => wrath.udpRequest(ctx, device.host, '{"method":"getPilot","params":{}}', reply => {
     const message = decode(reply);

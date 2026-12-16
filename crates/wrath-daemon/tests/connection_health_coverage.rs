@@ -46,7 +46,6 @@ const TABLE: &[(&str, Reports)] = &[
     ("federation", Reports::NoConnection("a link to another hub, which reports its own integrations")),
     ("flow", Reports::NoConnection("the routine engine")),
     ("frigate", Reports::RuntimeHelper),
-    ("govee", Reports::RuntimeHelper),
     ("ha-bridge", Reports::SharedTracker),
     ("health", Reports::NoConnection("a hub part that checks batteries and quiet devices")),
     ("helpers", Reports::NoConnection("values defined for routines")),
@@ -72,13 +71,11 @@ const TABLE: &[(&str, Reports)] = &[
     ("scheduler", Reports::NoConnection("schedules made of your own times")),
     ("sdk", Reports::NoConnection("the kit integrations are built with")),
     ("setup", Reports::NoConnection("a hub part that guides pairing")),
-    ("shelly", Reports::PollInterpreter),
     ("solar", Reports::RuntimeHelper),
     ("sonoff", Reports::RuntimeHelper),
     ("sonos", Reports::RuntimeHelper),
     ("state", Reports::NoConnection("a hub part that keeps state")),
     ("sun", Reports::NoConnection("it works sunrise and sunset out from your location")),
-    ("tplink", Reports::RuntimeHelper),
     ("tuya", Reports::RuntimeHelper),
     ("tv", Reports::RuntimeHelper),
     ("unifi", Reports::RuntimeHelper),
@@ -87,7 +84,6 @@ const TABLE: &[(&str, Reports)] = &[
     ("vault", Reports::NoConnection("a hub part that keeps secrets")),
     ("voice", Reports::NoConnection("speech services are reached per request, and a failure answers it")),
     ("weather", Reports::PollInterpreter),
-    ("wiz", Reports::RuntimeHelper),
     ("wled", Reports::RuntimeHelper),
     ("zigbee", Reports::RuntimeHelper),
     ("zwave", Reports::RuntimeHelper),
@@ -173,7 +169,7 @@ fn every_integration_is_placed_and_every_device_integration_reports_its_connecti
 
 #[test]
 fn the_named_integrations_that_kept_looping_quietly_now_report() {
-    for name in ["wled", "tplink", "sonos"] {
+    for name in ["wled", "sonos"] {
         let (_, how) = TABLE.iter().find(|(n, _)| *n == name).expect("listed");
         assert!(matches!(how, Reports::RuntimeHelper), "{name}");
     }

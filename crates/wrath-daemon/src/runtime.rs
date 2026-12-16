@@ -62,7 +62,6 @@ use wrath_adapter_frigate::{
     CredentialKind, DeviceCredential, FrigateAdapter, FrigateAdapterConfig, VaultSecretResolver,
 };
 use wrath_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, FlowSpec};
-use wrath_adapter_govee::{GoveeAdapter, GoveeAdapterConfig};
 use wrath_adapter_ha_bridge::{BridgeStatus, HaBridgeAdapter, HaBridgeConfig, SecretToken};
 use wrath_adapter_health::build_health_app;
 use wrath_adapter_helpers::aggregate_sensor::{AggregateSensorConfig, AggregateSource};
@@ -122,7 +121,6 @@ use wrath_adapter_scheduler::build_scheduler_adapter;
 use wrath_adapter_sdk::tls_pin::PinnedBridgeCertVerifier;
 use wrath_adapter_sdk::{AdapterApp, EgressPolicy, HttpClient, HttpClientConfig, SdkError, SdkResult};
 use wrath_adapter_setup::{SetupAdapter, SetupAdapterConfig};
-use wrath_adapter_shelly::{build_shelly_adapter_with_broker, ShellyConfig, ShellyFamily};
 use wrath_adapter_solar::{
     build_solar_adapter_with_vault, dsmr, MeterRole, SolarConfig, SolarDialect, SolarInput, SolarState,
 };
@@ -133,9 +131,6 @@ use wrath_adapter_state::{
     StateConfig, StateStorage, StateStore,
 };
 use wrath_adapter_sun::{build_sun_adapter, SolarCoordinates, SunConfig};
-use wrath_adapter_tplink::{
-    build_tplink_adapter_with_vault, PowerUnit, TplinkConfig, TplinkFamily, TplinkTransport,
-};
 use wrath_adapter_tv::{build_tv_adapter, TvConfig, TvDialect, TvEndpoint};
 use wrath_adapter_tuya::{build_tuya_adapter_with_vault, DpMap, TuyaConfig, TuyaVersion};
 use wrath_adapter_unifi::{
@@ -145,7 +140,7 @@ use wrath_adapter_unifi::{
 use wrath_adapter_ups::{build_ups_adapter, UpsAdapterConfig};
 use wrath_adapter_vacuum::{build_vacuum_adapter, VacuumConfig};
 use wrath_adapter_vault::network::ip_in_cidrs;
-use wrath_adapter_vault::{DnsResolver, EgressBroker, VaultAdapter, VaultStore};
+use wrath_adapter_vault::{EgressBroker, VaultAdapter, VaultStore};
 use wrath_adapter_voice::{
     CriticalVoicePolicy, IntentAdapter, IntentConfig, IntentTarget, PiperHttpBackend,
     ScriptedWakeSource, SttAdapter, SttBackend, SttConfig, TargetKind, TtsAdapter, TtsBackend,
@@ -421,7 +416,7 @@ impl RunningDaemon {
                     .to_string(),
             ));
         }
-        CRITICAL_PINS.sync_scope(self.integration_runtime.context.pins.hook(), || {
+        CRITICAL_PINS.sync_scope(self.integration_runtime.context.pins.hook(None), || {
             start_guarded_root_adapter(&self.supervisor, self.bus.grants().as_ref(), adapter)
         })
     }
@@ -563,7 +558,6 @@ tokio::task_local! {
 /// The configuration is swappable: integrations added or changed from the app replace it,
 /// and every start attempt reads the latest one.
 struct IntegrationContext {
-    shelly_resolver: Option<Arc<dyn DnsResolver>>,
     supervisor: Arc<Supervisor>,
     /// The bus whose path tree remembers each device's identity.
     bus: Arc<EventBus>,
@@ -868,8 +862,6 @@ impl IntegrationRuntime {
 /// Test and embedding hooks for [`DaemonRuntime::start_with_options`].
 #[derive(Default)]
 pub struct DaemonOptions {
-    /// Routes Shelly polls to a test rig through the broker's usual address checks.
-    pub shelly_resolver: Option<Arc<dyn DnsResolver>>,
     /// Replaces the Philips Hue link-button pairing (tests use a simulated bridge).
     pub hue_pairer: Option<Arc<dyn wrath_adapter_setup::HuePairer>>,
     /// Replaces the Lutron Caseta pairing (tests use a simulated Smart Bridge).
@@ -993,14 +985,12 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "backup" => on!(backup),
         "diagnostics" => on!(diagnostics),
         "helpers" => on!(helpers),
-        "shelly" => on!(shelly),
         "media" => on!(media),
         "calendar" => on!(calendar),
         "camera" => on!(camera),
         "voice" => on!(voice),
         "zigbee" => on!(zigbee),
         "sonos" => on!(sonos),
-        "tplink" => on!(tplink),
         "wled" => on!(wled),
         "lifx" => on!(lifx),
         "appletv" => on!(appletv),
@@ -1024,8 +1014,6 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "nest" => on!(nest),
         "sonoff" => on!(sonoff),
         "meross" => on!(meross),
-        "govee" => on!(govee),
-        "wiz" => on!(wiz),
         "bambu" => on!(bambu),
         "hvac" => on!(hvac),
         "federation" => config.federation.as_ref().is_some_and(|federation| {
@@ -1267,9 +1255,6 @@ async fn start_integration(
             start_helpers_adapter(supervisor, grants, section!(helpers), &config.daemon.data_dir)
                 .await
         }
-        "shelly" => {
-            start_shelly_adapters(supervisor, grants, section!(shelly), vault, ctx.shelly_resolver.clone()).await
-        }
         "media" => start_media_adapter(supervisor, grants, section!(media), vault).await,
         "calendar" => start_calendar_adapter(supervisor, grants, section!(calendar), vault).await,
         "camera" => {
@@ -1298,7 +1283,6 @@ async fn start_integration(
             start_zigbee_adapter(supervisor, grants, &zigbee, vault).await
         }
         "sonos" => start_sonos_adapter(supervisor, grants, section!(sonos)).await,
-        "tplink" => start_tplink_adapters(supervisor, grants, section!(tplink), vault).await,
         "wled" => start_wled_adapters(supervisor, grants, section!(wled)).await,
         "lifx" => start_lifx_adapter(supervisor, grants, section!(lifx)).await,
         "appletv" => start_appletv_adapter(supervisor, grants, section!(appletv)).await,
@@ -1337,8 +1321,6 @@ async fn start_integration(
         }
         "sonoff" => start_sonoff_adapters(supervisor, grants, section!(sonoff), vault).await,
         "meross" => start_meross_adapters(supervisor, &ctx.grants, section!(meross), vault).await,
-        "govee" => start_govee_adapter(supervisor, grants, section!(govee)).await,
-        "wiz" => start_wiz_adapter(supervisor, grants, section!(wiz)).await,
         "bambu" => start_bambu_adapters(supervisor, &ctx.grants, section!(bambu), vault).await,
         "hvac" => start_hvac_adapters(supervisor, grants, section!(hvac), vault).await,
         "federation" => {
@@ -1448,12 +1430,6 @@ impl DaemonRuntime {
             )
         })?;
         let hub_lock = acquire_hub_lock(&config.daemon.data_dir)?;
-        let (base_config, merge) = tokio::task::spawn_blocking(move || {
-            crate::managed::migrate_settings(&config.daemon.data_dir);
-            let merge = crate::managed::merge_managed(&config);
-            (config, merge)
-        }).await.map_err(std::io::Error::other)?;
-        let config = merge.config.clone();
         if let Some(parent) = config
             .daemon
             .state_db
@@ -1581,6 +1557,15 @@ impl DaemonRuntime {
                 vault_key_in_use = Some((crate::access::vault_key_file(&config), passphrase));
             }
         }
+
+        let vault = vault_store.clone();
+        let (base_config, merge) = tokio::task::spawn_blocking(move || {
+            crate::managed::migrate_settings(&config.daemon.data_dir);
+            crate::plugins::legacy::migrate_saved(&config, vault.as_deref());
+            let merge = crate::managed::merge_managed(&config);
+            (config, merge)
+        }).await.map_err(std::io::Error::other)?;
+        let config = merge.config.clone();
 
         // Activity history, routines and the clock are the hub's own parts, but none of them
         // is needed to reach the app: when one cannot start, the hub stays up and says so on
@@ -1811,7 +1796,6 @@ impl DaemonRuntime {
         let (observations, sightings) = watch::channel(Arc::default());
         let mdns_bridge = AbortOnDrop::new(spawn_discovery_bridge(&bus, homekit_mdns.clone(), nodes, observations));
         let context = Arc::new(IntegrationContext {
-            shelly_resolver: options.shelly_resolver.clone(),
             plugins,
             supervisor: Arc::clone(&supervisor),
             bus: Arc::clone(&bus),
@@ -1851,7 +1835,7 @@ impl DaemonRuntime {
                         .scope(
                             Arc::clone(&collected),
                             CRITICAL_PINS.scope(
-                                context.pins.hook(),
+                                context.pins.hook(context.plugins.channel_settings(id, &config)),
                                 TYPED_NAMES.scope(Arc::clone(&names), start_integration(id, &context, &config)),
                             ),
                         )
@@ -2390,7 +2374,7 @@ fn start_guarded_root_adapter(
     // One hook handles both pins and names. Installing a second one would replace the first.
     let names = TYPED_NAMES.try_with(Arc::clone).ok().filter(|names| !names.is_empty());
     let pins = CRITICAL_PINS.try_with(Arc::clone)
-        .unwrap_or_else(|_| crate::driver::CriticalPins::new(Arc::clone(supervisor.bus())).hook());
+        .unwrap_or_else(|_| crate::driver::CriticalPins::new(Arc::clone(supervisor.bus())).hook(None));
     let adapter = crate::typed_names::publishing(adapter, names, pins);
     // A panic in its task stops it as failed, so it is never left marked running.
     supervisor.start_root_adapter(crate::supervise::catch_panics(Arc::clone(&adapter)))?;
@@ -4138,85 +4122,6 @@ async fn start_helpers_adapter(
     Ok(())
 }
 
-async fn start_shelly_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::ShellySection,
-    vault_store: Option<&Arc<VaultStore>>,
-    resolver: Option<Arc<dyn DnsResolver>>,
-) -> Result<(), DaemonError> {
-    let mut broker = egress_broker(vault_store);
-    if let Some(resolver) = resolver {
-        broker = Arc::new(EgressBroker::with_components(
-            Arc::clone(broker.store()),
-            Arc::clone(broker.oauth()),
-            resolver,
-            broker.config().clone(),
-        ));
-    }
-    for device in &section.devices {
-        let family = match device.family.trim() {
-            "switch" => ShellyFamily::Switch,
-            "light" => ShellyFamily::Light,
-            "cover" => ShellyFamily::Cover,
-            other => {
-                return Err(adapter_failed(
-                    "shelly",
-                    format!("unsupported shelly family '{other}'"),
-                ));
-            }
-        };
-        let mut config = ShellyConfig::new(
-            family,
-            device.device_base_url.trim(),
-            EgressRule::LocalOnly {
-                cidrs: device.allowed_cidrs.clone(),
-            },
-        )
-        .map_err(|err| adapter_failed("shelly", err))?
-        .with_name(device.name.trim())
-        .with_owned_prefix(device.owned_prefix.trim())
-        .with_clock_glob(device.clock_glob.trim())
-        .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)));
-        if !device.initial_channels.is_empty() {
-            config = config
-                .with_initial_channels(device.initial_channels.iter().copied())
-                .map_err(|err| adapter_failed("shelly", err))?;
-        }
-        if let Some(handle) = device
-            .secret_handle
-            .as_deref()
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty())
-        {
-            config = config
-                .with_authorization_secret(handle)
-                .map_err(|err| adapter_failed("shelly", err))?;
-        }
-        let interpreter = build_shelly_adapter_with_broker(config, Arc::clone(&broker))
-            .map_err(|err| adapter_failed("shelly", err))?;
-        let adapter = Arc::new(interpreter);
-        let principal = start_guarded_root_adapter(
-            supervisor,
-            grants,
-            Arc::clone(&adapter) as Arc<dyn Adapter>,
-        )?;
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async {
-                adapter
-                    .wait_ready()
-                    .await
-                    .map_err(|err| CoreError::Adapter(err.to_string()))
-            },
-            "shelly",
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 async fn start_media_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
@@ -4558,124 +4463,6 @@ async fn start_sonos_adapter(
         "sonos",
     )
     .await?;
-    Ok(())
-}
-
-async fn start_tplink_adapters(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::TplinkSection,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    // A KLAP credential is resolved from the Vault, so the shared store is handed
-    // to every device. Without a configured Vault this is an empty in-memory
-    // store and a KLAP device fails closed with `credentials_unavailable`.
-    let vault = vault_store
-        .cloned()
-        .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
-    let mut started = Vec::new();
-    for device in &section.devices {
-        let transport = match device.transport.trim() {
-            "kasa" => TplinkTransport::Kasa,
-            "klap" => TplinkTransport::Klap,
-            other => {
-                return Err(adapter_failed(
-                    "tplink",
-                    format!("unsupported tplink transport '{other}'"),
-                ));
-            }
-        };
-        let mut config = TplinkConfig::new(transport, device.host.trim())
-            .map_err(|err| adapter_failed("tplink", err))?
-            .with_name(device.name.trim())
-            .with_owned_prefix(device.owned_prefix.trim())
-            .with_egress_cidrs(
-                device
-                    .allowed_cidrs
-                    .iter()
-                    .map(|cidr| cidr.trim().to_string()),
-            )
-            .with_poll_interval(Duration::from_secs(device.poll_interval_secs.max(1)))
-            .with_request_timeout(Duration::from_secs(device.request_timeout_secs.max(1)));
-        // Port `0` in configuration means "the transport's default port", which
-        // `TplinkConfig::new` has already applied.
-        if device.port != 0 {
-            config = config.with_port(device.port);
-        }
-        if device.kasa_udp {
-            config = config.with_kasa_udp();
-        }
-        if device.transition_ms > 0 {
-            config = config.with_transition_ms(device.transition_ms);
-        }
-        if let Some(family) = device.family.as_deref() {
-            config = config.with_family(match family.trim() {
-                "plug" => TplinkFamily::Plug,
-                "outlet" => TplinkFamily::Outlet,
-                "dimmer" => TplinkFamily::Dimmer,
-                "bulb" => TplinkFamily::Bulb,
-                other => {
-                    return Err(adapter_failed(
-                        "tplink",
-                        format!("unsupported tplink family '{other}'"),
-                    ));
-                }
-            });
-        }
-        if let Some(kind) = device.kind.as_deref() {
-            config = config.with_entered(match kind.trim() {
-                "plug" => TplinkFamily::Plug,
-                "dimmer" => TplinkFamily::Dimmer,
-                "bulb" => TplinkFamily::Bulb,
-                "strip" => TplinkFamily::Outlet,
-                other => {
-                    return Err(adapter_failed(
-                        "tplink",
-                        format!("unsupported tplink kind '{other}'"),
-                    ));
-                }
-            });
-        }
-        if let Some(unit) = device.power_unit.as_deref() {
-            config = config.with_power_unit(match unit.trim() {
-                "milliwatts" => PowerUnit::Milliwatts,
-                "watts" => PowerUnit::Watts,
-                other => {
-                    return Err(adapter_failed(
-                        "tplink",
-                        format!("unsupported tplink power_unit '{other}'"),
-                    ));
-                }
-            });
-        }
-        if let Some(handle) = device
-            .secret_handle
-            .as_deref()
-            .map(str::trim)
-            .filter(|handle| !handle.is_empty())
-        {
-            config = config
-                .with_secret_handle(handle)
-                .map_err(|err| adapter_failed("tplink", err))?;
-        }
-
-        let app = build_tplink_adapter_with_vault(config, Arc::clone(&vault))
-            .map_err(|err| adapter_failed("tplink", err))?;
-        let principal =
-            start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-        started.push((principal, app));
-    }
-    // Every device is started before any is waited for, so each one the person entered is
-    // listed at once, not only after the ones before it have answered or given up.
-    for (principal, app) in started {
-        wait_adapter_ready(
-            supervisor,
-            &principal,
-            async { app.wait_ready().await.map_err(CoreError::from) },
-            "tplink",
-        )
-        .await?;
-    }
     Ok(())
 }
 
@@ -7298,106 +7085,6 @@ async fn start_meross_adapters(
         .await?;
 
     }
-    Ok(())
-}
-
-/// Starts the Govee LAN (UDP multicast) light Adapter.
-async fn start_govee_adapter(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::GoveeSection,
-) -> Result<(), DaemonError> {
-    let config = GoveeAdapterConfig::new()
-        .with_name(section.name.trim())
-        .with_owned_prefix(section.owned_prefix.trim())
-        .with_bind_addr(section.bind_addr.trim())
-        .with_multicast_addr(section.multicast_addr.trim())
-        .with_command_port(section.command_port)
-        .with_static_targets(
-            section
-                .static_targets
-                .iter()
-                .map(|target| target.trim().to_string()),
-        )
-        .with_intervals(
-            Duration::from_secs(section.discovery_interval_secs.max(1)),
-            Duration::from_secs(section.poll_interval_secs.max(1)),
-        )
-        .with_request_budget(
-            Duration::from_millis(section.request_timeout_ms.max(1)),
-            section.max_retries,
-        )
-        .with_discovery_wait(Duration::from_secs(section.discovery_wait_secs.max(1)))
-        .with_allowed_cidrs(
-            section
-                .allowed_cidrs
-                .iter()
-                .map(|cidr| cidr.trim().to_string()),
-        );
-    let adapter = GoveeAdapter::build(config).map_err(|err| adapter_failed("govee", err))?;
-    let app = adapter.app();
-    let principal =
-        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-    wait_adapter_ready(
-        supervisor,
-        &principal,
-        async { app.wait_ready().await.map_err(CoreError::from) },
-        "govee",
-    )
-    .await?;
-    Ok(())
-}
-
-/// Starts the WiZ LAN (UDP) light and plug Adapter.
-async fn start_wiz_adapter(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::WizSection,
-) -> Result<(), DaemonError> {
-    use wrath_adapter_wiz::{WizAdapter, WizAdapterConfig};
-    let config = WizAdapterConfig::new()
-        .with_name(section.name.trim())
-        .with_owned_prefix(section.owned_prefix.trim())
-        .with_bind_addr(section.bind_addr.trim())
-        .with_broadcast_addr(section.broadcast_addr.trim())
-        .with_static_targets(
-            section
-                .static_targets
-                .iter()
-                .map(|target| target.trim().to_string()),
-        )
-        .with_entered_lights(
-            section
-                .lights
-                .iter()
-                .map(|light| (light.id.trim().to_string(), light.target.trim().to_string())),
-        )
-        .with_intervals(
-            Duration::from_secs(section.discovery_interval_secs.max(1)),
-            Duration::from_secs(section.poll_interval_secs.max(1)),
-        )
-        .with_request_budget(
-            Duration::from_millis(section.request_timeout_ms.max(1)),
-            section.max_retries,
-        )
-        .with_discovery_wait(Duration::from_secs(section.discovery_wait_secs.max(1)))
-        .with_allowed_cidrs(
-            section
-                .allowed_cidrs
-                .iter()
-                .map(|cidr| cidr.trim().to_string()),
-        );
-    let adapter = WizAdapter::build(config).map_err(|err| adapter_failed("wiz", err))?;
-    let app = adapter.app();
-    let principal =
-        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
-    wait_adapter_ready(
-        supervisor,
-        &principal,
-        async { app.wait_ready().await.map_err(CoreError::from) },
-        "wiz",
-    )
-    .await?;
     Ok(())
 }
 

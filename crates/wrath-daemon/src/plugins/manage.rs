@@ -21,7 +21,7 @@ use wrath_protocol::{
 };
 use wrath_server::{AdminError, AdminResult};
 
-use super::{check_form, secret_hosts, FormProblem, Installed, PluginSettings};
+use super::{check_form, digest, secret_hosts, FormProblem, Installed, PluginSettings};
 use crate::admin::Books;
 use crate::driver::{IntegrationDriver, IntegrationRegistry};
 use crate::integrations::{IntegrationState, IntegrationStatus};
@@ -377,7 +377,14 @@ pub(crate) async fn add(
     let mut sealed = Vec::new();
     for (key, value) in &checked.secrets {
         let store = vault.as_ref().ok_or_else(vault_off)?;
-        if let Err(problem) = seal(store, installed, key, value, &hosts) {
+        let bound = digest::host(&checked.values, key).map(|host| vec![host]);
+        if let Err(problem) = seal(
+            store,
+            installed,
+            key,
+            value,
+            bound.as_deref().unwrap_or(&hosts),
+        ) {
             forget_secrets(vault.as_ref(), installed, &sealed);
             return Err(problem);
         }
@@ -439,9 +446,27 @@ pub(crate) async fn change(
             .filter(|k| !checked.secrets.contains_key(*k))
             .cloned()
             .collect();
-        rebind(store, installed, &unchanged, &hosts)?;
+        if digest::grouped(&installed.derived) {
+            for key in unchanged {
+                if digest::host(&saved.values, &key) != digest::host(&checked.values, &key) {
+                    return Err(form_error(FormProblem {
+                        field: key,
+                        message: "Enter the password again for the new address.".into(),
+                    }));
+                }
+            }
+        } else {
+            rebind(store, installed, &unchanged, &hosts)?;
+        }
         for (key, value) in &checked.secrets {
-            seal(store, installed, key, value, &hosts)?;
+            let bound = digest::host(&checked.values, key).map(|host| vec![host]);
+            seal(
+                store,
+                installed,
+                key,
+                value,
+                bound.as_deref().unwrap_or(&hosts),
+            )?;
             secrets.insert(key.clone());
         }
         for key in &request.clear_secrets {
@@ -507,9 +532,12 @@ pub(crate) fn settings(
     source: SettingsSource,
 ) -> AdminResult<IntegrationSettings> {
     let saved = saved_settings(runtime, installed)?;
-    let secrets = installed
-        .derived
-        .secret_fields
+    let keys = if digest::grouped(&installed.derived) {
+        digest::keys(&saved.values).collect()
+    } else {
+        installed.derived.secret_fields.clone()
+    };
+    let secrets = keys
         .iter()
         .map(|key| {
             let handle = if is_oauth_input(installed, key) {

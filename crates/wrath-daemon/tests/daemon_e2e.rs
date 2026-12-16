@@ -26,8 +26,8 @@
 //! 11. `side_by_side_readonly` accepts the passive `diagnostics` and `calendar`
 //!     sections and boots with them.
 //! 12. `side_by_side_readonly` refuses every write-capable newer section
-//!     (`config`, `backup`, `helpers`, `shelly`, `media`, `camera`, `voice`,
-//!     `zigbee`, `sonos`, `tplink`, `wled`, `lifx`),
+//!     (`config`, `backup`, `helpers`, `media`, `camera`, `voice`,
+//!     `zigbee`, `sonos`, `wled`, `lifx`),
 //!     each document otherwise valid under the `standard` profile.
 //! 13. Configuration hygiene for the newer secret fields: a literal
 //!     `backup.passphrase` or `camera.cameras[].password` is rejected before
@@ -2773,19 +2773,6 @@ name = "E2E door cycles"
 "#,
     ),
     (
-        "shelly",
-        r#"[shelly]
-enabled = true
-
-[[shelly.devices]]
-name = "e2e-relay"
-family = "switch"
-device_base_url = "http://192.168.0.20"
-owned_prefix = "/shelly/e2e-relay"
-allowed_cidrs = ["192.168.0.0/16"]
-"#,
-    ),
-    (
         "media",
         r#"[media]
 enabled = true
@@ -2855,19 +2842,6 @@ allowed_cidrs = ["192.168.0.0/16"]
 [[sonos.speakers]]
 id = "RINCON_0000000000001400"
 host = "192.168.0.70"
-"#,
-    ),
-    (
-        "tplink",
-        r#"[tplink]
-enabled = true
-
-[[tplink.devices]]
-name = "e2e-plug"
-transport = "kasa"
-host = "192.168.0.71"
-owned_prefix = "/tplink/e2e-plug"
-allowed_cidrs = ["192.168.0.0/16"]
 "#,
     ),
     (
@@ -2944,15 +2918,6 @@ allowed_cidrs = ["192.168.0.0/16"]
 "#,
     ),
     (
-        "govee",
-        r#"[govee]
-enabled = true
-name = "e2e-govee"
-owned_prefix = "/govee/e2e"
-allowed_cidrs = ["192.168.0.0/16"]
-"#,
-    ),
-    (
         "bambu",
         r#"[vault]
 enabled = true
@@ -2970,16 +2935,6 @@ serial = "01S00C123456789"
 access_code_handle = "secret://e2e-bambu"
 tls_insecure = true
 allowed_cidrs = ["192.168.0.0/16"]
-"#,
-    ),
-    (
-        "wiz",
-        r#"[wiz]
-enabled = true
-name = "e2e-wiz"
-owned_prefix = "/wiz/e2e"
-allowed_cidrs = ["192.168.0.0/16"]
-lights = [{ id = "porch", target = "192.168.0.99:38899" }]
 "#,
     ),
     (
@@ -3159,7 +3114,7 @@ fn newer_secret_fields_reject_literals_and_require_secret_references() {
     }
 
     // ---- Non-`secret://` Vault handles ------------------------------------
-    let handle_cases: [(&str, &str, &str); 4] = [
+    let handle_cases = [
         (
             "media.secret_handle",
             "[media]\nenabled = false\nsecret_handle = \"{handle}\"\n",
@@ -3169,11 +3124,6 @@ fn newer_secret_fields_reject_literals_and_require_secret_references() {
             "calendar.secret_handle",
             "[calendar]\nenabled = false\nsecret_handle = \"{handle}\"\n",
             "vault:calendar-token",
-        ),
-        (
-            "shelly.devices[0].secret_handle",
-            "[shelly]\nenabled = false\n\n[[shelly.devices]]\nname = \"e2e-relay\"\nsecret_handle = \"{handle}\"\n",
-            "vault:shelly-token",
         ),
         (
             "camera.cameras[0].secret_handle",
@@ -3204,7 +3154,7 @@ fn newer_secret_fields_reject_literals_and_require_secret_references() {
         // Control: the same section with a `secret://` reference is accepted.
         let accepted = format!(
             "[daemon]\nbus_id = \"wrath-e2e-handle-hygiene\"\nlog_level = \"warn\"\n\n{}",
-            // The Shelly, media and calendar Adapters resolve the handle through the
+            // The media and calendar Adapters resolve the handle through the
             // Vault, which only accepts a flat secret name.
             template.replace("{handle}", "secret://e2e_fixture_handle")
         );

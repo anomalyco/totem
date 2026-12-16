@@ -18,9 +18,9 @@
 //!   dedicated passes with the same rule.
 //! - The dedicated handle fields `aladdin.secret_handle`,
 //!   `notify.channels[].secret_handle`,
-//!   `notify.channels[].user_secret_handle`, `shelly.devices[].secret_handle`,
+//!   `notify.channels[].user_secret_handle`,
 //!   `media.secret_handle`, `calendar.secret_handle`,
-//!   `camera.cameras[].secret_handle`, `tplink.devices[].secret_handle`,
+//!   `camera.cameras[].secret_handle`,
 //!   `appletv.devices[].secret_handle`, `unifi.secret_handle`,
 //!   `tv.televisions[].secret_handle`, `tuya.devices[].secret_handle`,
 //!   `frigate.sources[].secret_handle`, `solar.devices[].secret_handle`,
@@ -342,11 +342,11 @@ pub enum LogFormat {
 /// Everything that can write to, or actuate, the house is refused: `flows`,
 /// `hue`, `lutron`, `insteon`, `homekit`, `homekit_controller`, `mqtt`,
 /// `esphome`, `zwave`, `matter`, `aladdin`, `federation.hub`,
-/// `federation.edge`, `config`, `backup`, `helpers`, `shelly`, `media`,
-/// `camera`, `voice`, `zigbee`, `sonos`, `tplink`, `wled`, `lifx`, `appletv`,
+/// `federation.edge`, `config`, `backup`, `helpers`, `media`,
+/// `camera`, `voice`, `zigbee`, `sonos`, `wled`, `lifx`, `appletv`,
 /// `cast`, `tv`, `tuya`, `ev`, `irrigation`, `vacuum`, `alarm`,
 /// `adaptive_lighting`, `powercalc`, `health`, `scheduler`, `room_presence`,
-/// `nest`, `sonoff`, `meross`, `govee`, `wiz`, `bambu` and `hvac`.
+/// `nest`, `sonoff`, `meross`, `bambu` and `hvac`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyProfile {
@@ -843,8 +843,6 @@ pub struct DaemonConfig {
     pub diagnostics: Option<DiagnosticsSection>,
     /// Optional helpers Adapter section (input helpers, groups, meters, aggregates).
     pub helpers: Option<HelpersSection>,
-    /// Optional Shelly Gen2/3 Adapter section.
-    pub shelly: Option<ShellySection>,
     /// Optional HTTP/JSON media-player Adapter section.
     pub media: Option<MediaSection>,
     /// Optional read-only calendar Adapter section.
@@ -857,8 +855,6 @@ pub struct DaemonConfig {
     pub zigbee: Option<ZigbeeSection>,
     /// Optional Sonos UPnP/SOAP Adapter section.
     pub sonos: Option<SonosSection>,
-    /// Optional TP-Link Kasa / Tapo Adapter section.
-    pub tplink: Option<TplinkSection>,
     /// Optional WLED Adapter section.
     pub wled: Option<WledSection>,
     /// Optional LIFX LAN UDP Adapter section.
@@ -905,10 +901,6 @@ pub struct DaemonConfig {
     pub sonoff: Option<SonoffSection>,
     /// Optional Meross LAN Adapter section.
     pub meross: Option<MerossSection>,
-    /// Optional Govee LAN light Adapter section.
-    pub govee: Option<GoveeSection>,
-    /// Optional WiZ LAN light and plug Adapter section.
-    pub wiz: Option<WizSection>,
     /// Optional Bambu Lab LAN-mode printer Adapter section.
     pub bambu: Option<BambuSection>,
     /// Optional local HVAC and thermal-comfort Adapter section.
@@ -1097,6 +1089,7 @@ impl DaemonConfig {
         refuse_newer_file(&value, raw)?;
         reject_plaintext_secrets(&value)?;
         expand_value(&mut value, &lookup)?;
+        crate::plugins::legacy::translate(&mut value);
         let named = NamedFiles::read(&value);
         let mut config: Self = value.try_into()?;
         config.place_unnamed_files(&named);
@@ -1925,10 +1918,6 @@ max_active_candidates = 128
             validate_helpers_section(section, &mut adapter_names)?;
         }
 
-        if let Some(section) = &self.shelly {
-            validate_shelly_section(section, &mut adapter_names)?;
-        }
-
         if let Some(section) = &self.media {
             validate_media_section(section, &mut adapter_names)?;
         }
@@ -1956,10 +1945,6 @@ max_active_candidates = 128
 
         if let Some(section) = &self.sonos {
             validate_sonos_section(section, &mut adapter_names)?;
-        }
-
-        if let Some(section) = &self.tplink {
-            validate_tplink_section(section, &mut adapter_names)?;
         }
 
         if let Some(section) = &self.wled {
@@ -2054,14 +2039,6 @@ max_active_candidates = 128
             validate_meross_section(section, &mut adapter_names)?;
         }
 
-        if let Some(section) = &self.govee {
-            validate_govee_section(section, &mut adapter_names)?;
-        }
-
-        if let Some(section) = &self.wiz {
-            validate_wiz_section(section, &mut adapter_names)?;
-        }
-
         if let Some(section) = &self.bambu {
             validate_bambu_section(section, &mut adapter_names)?;
         }
@@ -2090,15 +2067,6 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
         return Ok(());
     }
     let mut declared: Vec<&'static str> = Vec::new();
-    if let Some(section) = config.shelly.as_ref().filter(|section| section.enabled) {
-        if section
-            .devices
-            .iter()
-            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
-        {
-            declared.push("shelly.devices[].secret_handle");
-        }
-    }
     if let Some(section) = config.media.as_ref().filter(|section| section.enabled) {
         if secret_handle_of(section.secret_handle.as_deref()).is_some() {
             declared.push("media.secret_handle");
@@ -2116,15 +2084,6 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
             .any(|camera| secret_handle_of(camera.secret_handle.as_deref()).is_some())
         {
             declared.push("camera.cameras[].secret_handle");
-        }
-    }
-    if let Some(section) = config.tplink.as_ref().filter(|section| section.enabled) {
-        if section
-            .devices
-            .iter()
-            .any(|device| secret_handle_of(device.secret_handle.as_deref()).is_some())
-        {
-            declared.push("tplink.devices[].secret_handle");
         }
     }
     if let Some(section) = config.http.as_ref().filter(|section| section.enabled) {
@@ -3156,87 +3115,6 @@ fn validate_helpers_proxy_cycles(section: &HelpersSection) -> Result<(), ConfigE
         .map_err(|err| ConfigError::Validation(format!("helpers.proxies: {err}")))
 }
 
-fn validate_shelly_section(
-    section: &ShellySection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    let mut prefixes: HashSet<String> = HashSet::new();
-    for (index, device) in section.devices.iter().enumerate() {
-        let field = format!("shelly.devices[{index}]");
-        require_flat_secret_handle(
-            device.secret_handle.as_deref(),
-            &format!("{field}.secret_handle"),
-        )?;
-        require_url_hygiene(
-            Some(device.device_base_url.as_str()),
-            &format!("{field}.device_base_url"),
-        )?;
-        if !section.enabled {
-            continue;
-        }
-        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
-        require_one_of(
-            &device.family,
-            &["switch", "light", "cover"],
-            &format!("{field}.family"),
-        )?;
-        require_endpoint_url(&device.device_base_url, &format!("{field}.device_base_url"))?;
-        require_owned_prefix_outside_reserved(
-            &device.owned_prefix,
-            &format!("{field}.owned_prefix"),
-        )?;
-        require_wrath_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
-        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.owned_prefix duplicates another Shelly device prefix"
-            )));
-        }
-        if secret_handle_of(device.secret_handle.as_deref()).is_some()
-            && device.device_base_url.trim().starts_with("http://")
-        {
-            return Err(ConfigError::Validation(format!(
-                "{field}.secret_handle must not be combined with a plaintext http:// device origin"
-            )));
-        }
-        if device.allowed_cidrs.is_empty() {
-            return Err(ConfigError::Validation(format!(
-                "{field}.allowed_cidrs must not be empty: a Shelly device is only reachable on a strictly local network"
-            )));
-        }
-        for cidr in &device.allowed_cidrs {
-            if !is_strictly_local_cidr(cidr) {
-                return Err(ConfigError::Validation(format!(
-                    "{field}.allowed_cidrs entry '{cidr}' is not a strictly local CIDR"
-                )));
-            }
-        }
-        if device.request_timeout_secs == 0 {
-            return Err(ConfigError::Validation(format!(
-                "{field}.request_timeout_secs must be greater than zero"
-            )));
-        }
-        require_glob(&device.clock_glob, &format!("{field}.clock_glob"))?;
-        for channel in &device.initial_channels {
-            if *channel > wrath_adapter_shelly::MAX_CHANNEL_INDEX {
-                return Err(ConfigError::Validation(format!(
-                    "{field}.initial_channels entry {channel} exceeds the maximum channel index"
-                )));
-            }
-        }
-    }
-    if section.enabled && section.devices.is_empty() {
-        return Err(ConfigError::Validation(
-            "shelly.devices must not be empty when the Shelly Adapter is enabled".to_string(),
-        ));
-    }
-    if section.devices.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "shelly.devices must declare at most {MAX_DECLARED_DEVICES} devices"
-        )));
-    }
-    Ok(())
-}
-
 fn validate_media_section(
     section: &MediaSection,
     adapter_names: &mut HashSet<String>,
@@ -3507,76 +3385,6 @@ fn validate_sonos_section(
         })?;
         wrath_adapter_sonos::validate_port(speaker.port)
             .map_err(|err| ConfigError::Validation(format!("{field}.port is not usable: {err}")))?;
-    }
-    Ok(())
-}
-
-fn validate_tplink_section(
-    section: &TplinkSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    let mut prefixes: HashSet<String> = HashSet::new();
-    for (index, device) in section.devices.iter().enumerate() {
-        let field = format!("tplink.devices[{index}]");
-        require_flat_secret_handle(
-            device.secret_handle.as_deref(),
-            &format!("{field}.secret_handle"),
-        )?;
-        if !section.enabled {
-            continue;
-        }
-        require_adapter_name(&device.name, &format!("{field}.name"), adapter_names)?;
-        require_one_of(
-            &device.transport,
-            &["kasa", "klap"],
-            &format!("{field}.transport"),
-        )?;
-        require_non_empty(&device.host, &format!("{field}.host"))?;
-        require_owned_prefix_outside_reserved(
-            &device.owned_prefix,
-            &format!("{field}.owned_prefix"),
-        )?;
-        require_wrath_path(&device.owned_prefix, &format!("{field}.owned_prefix"))?;
-        if !prefixes.insert(device.owned_prefix.trim().to_string()) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.owned_prefix duplicates another TP-Link device prefix"
-            )));
-        }
-        if let Some(family) = device.family.as_deref() {
-            require_one_of(
-                family,
-                &["plug", "outlet", "dimmer", "bulb"],
-                &format!("{field}.family"),
-            )?;
-        }
-        if let Some(unit) = device.power_unit.as_deref() {
-            require_one_of(
-                unit,
-                &["milliwatts", "watts"],
-                &format!("{field}.power_unit"),
-            )?;
-        }
-        if device.poll_interval_secs == 0 {
-            return Err(ConfigError::Validation(format!(
-                "{field}.poll_interval_secs must be greater than zero"
-            )));
-        }
-        if device.request_timeout_secs == 0 {
-            return Err(ConfigError::Validation(format!(
-                "{field}.request_timeout_secs must be greater than zero"
-            )));
-        }
-        require_strictly_local_cidrs(&format!("{field}.allowed_cidrs"), &device.allowed_cidrs)?;
-    }
-    if section.enabled && section.devices.is_empty() {
-        return Err(ConfigError::Validation(
-            "tplink.devices must not be empty when the TP-Link Adapter is enabled".to_string(),
-        ));
-    }
-    if section.devices.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "tplink.devices must declare at most {MAX_DECLARED_DEVICES} devices"
-        )));
     }
     Ok(())
 }
@@ -4595,7 +4403,7 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
         .and_then(|federation| federation.edge.as_ref())
         .is_some_and(|edge| edge.enabled);
 
-    let candidates: [(&'static str, bool); 42] = [
+    let candidates = [
         ("flows", config.flows.enabled),
         ("hue", config.hue.as_ref().is_some_and(|s| s.enabled)),
         ("lutron", config.lutron.as_ref().is_some_and(|s| s.enabled)),
@@ -4637,13 +4445,11 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
             "helpers",
             config.helpers.as_ref().is_some_and(|s| s.enabled),
         ),
-        ("shelly", config.shelly.as_ref().is_some_and(|s| s.enabled)),
         ("media", config.media.as_ref().is_some_and(|s| s.enabled)),
         ("camera", config.camera.as_ref().is_some_and(|s| s.enabled)),
         ("voice", config.voice.as_ref().is_some_and(|s| s.enabled)),
         ("zigbee", config.zigbee.as_ref().is_some_and(|s| s.enabled)),
         ("sonos", config.sonos.as_ref().is_some_and(|s| s.enabled)),
-        ("tplink", config.tplink.as_ref().is_some_and(|s| s.enabled)),
         ("wled", config.wled.as_ref().is_some_and(|s| s.enabled)),
         ("lifx", config.lifx.as_ref().is_some_and(|s| s.enabled)),
         (
@@ -4671,8 +4477,6 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
         ("nest", config.nest.as_ref().is_some_and(|s| s.enabled)),
         ("sonoff", config.sonoff.as_ref().is_some_and(|s| s.enabled)),
         ("meross", config.meross.as_ref().is_some_and(|s| s.enabled)),
-        ("govee", config.govee.as_ref().is_some_and(|s| s.enabled)),
-        ("wiz", config.wiz.as_ref().is_some_and(|s| s.enabled)),
         ("bambu", config.bambu.as_ref().is_some_and(|s| s.enabled)),
         ("hvac", config.hvac.as_ref().is_some_and(|s| s.enabled)),
     ];
@@ -4814,7 +4618,7 @@ fn require_non_empty_option(value: Option<&str>, field: &str) -> Result<(), Conf
 /// Requires an opaque `secret://` reference whose remainder is a flat Vault
 /// secret name.
 ///
-/// The Shelly, media and calendar Adapters resolve the handle through the Vault,
+/// The media and calendar Adapters resolve the handle through the Vault,
 /// which only accepts `[A-Za-z0-9._-]{1,128}` — no path separators. Checking it
 /// here keeps a plausible-looking `secret://adapters/media/token` from passing
 /// validation and then aborting the boot at Adapter build time.
@@ -6729,56 +6533,6 @@ impl Default for HelpersSection {
     }
 }
 
-/// One Shelly Gen2/3 device.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct ShellyDevice {
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Device family: `"switch"`, `"light"` or `"cover"`.
-    pub family: String,
-    /// Local JSON-RPC origin of the device (`http://` or `https://`, no userinfo, no query).
-    pub device_base_url: String,
-    /// Path prefix this device owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// Channel indices declared up front (needed for `cover@1`, which is Critical).
-    pub initial_channels: Vec<u32>,
-    /// Optional opaque `secret://` handle for a device credential.
-    pub secret_handle: Option<String>,
-    /// Clock Event glob that drives polling.
-    pub clock_glob: String,
-    /// Per-request timeout in seconds.
-    pub request_timeout_secs: u64,
-    /// Strictly local CIDRs the device may be reached on.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for ShellyDevice {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            family: "switch".to_string(),
-            device_base_url: String::new(),
-            owned_prefix: String::new(),
-            initial_channels: Vec::new(),
-            secret_handle: None,
-            clock_glob: "/adapters/clock/**".to_string(),
-            request_timeout_secs: 5,
-            allowed_cidrs: Vec::new(),
-        }
-    }
-}
-
-/// Shelly Adapter settings: one Adapter per declared device.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct ShellySection {
-    /// Whether the Adapters are started.
-    pub enabled: bool,
-    /// Declared devices.
-    pub devices: Vec<ShellyDevice>,
-}
-
 /// HTTP/JSON media-player Adapter settings.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -6994,72 +6748,6 @@ impl Default for SonosSection {
                 .collect(),
         }
     }
-}
-
-/// One TP-Link Kasa or Tapo device.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct TplinkDevice {
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Local protocol: `"kasa"` (XOR-framed JSON on 9999) or `"klap"` (HTTP on 80).
-    pub transport: String,
-    /// Device host: a private IPv4 literal or a hostname the shell resolves and re-checks.
-    pub host: String,
-    /// Device port; `0` means the transport's default port.
-    pub port: u16,
-    /// Path prefix this device owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// Optional family override: `"plug"`, `"outlet"`, `"dimmer"` or `"bulb"`.
-    pub family: Option<String>,
-    /// What the person entered the device as: `"plug"`, `"dimmer"`, `"bulb"` or `"strip"`. It
-    /// is listed as that before it answers, and says so when it answers as something else.
-    pub kind: Option<String>,
-    /// Optional unit a KLAP energy reading arrives in: `"milliwatts"` or `"watts"`.
-    pub power_unit: Option<String>,
-    /// Whether the legacy Kasa transport uses headerless UDP datagrams instead of TCP frames.
-    pub kasa_udp: bool,
-    /// Transition duration sent with dimming and colour commands, in milliseconds.
-    pub transition_ms: u32,
-    /// Optional opaque `secret://` handle holding the KLAP credential.
-    pub secret_handle: Option<String>,
-    /// Interval between polls in seconds.
-    pub poll_interval_secs: u64,
-    /// Per-exchange timeout in seconds.
-    pub request_timeout_secs: u64,
-    /// Strictly local CIDRs the device may be reached on.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for TplinkDevice {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            transport: "kasa".to_string(),
-            host: String::new(),
-            port: 0,
-            owned_prefix: String::new(),
-            family: None,
-            kind: None,
-            power_unit: None,
-            kasa_udp: false,
-            transition_ms: 0,
-            secret_handle: None,
-            poll_interval_secs: 15,
-            request_timeout_secs: 5,
-            allowed_cidrs: Vec::new(),
-        }
-    }
-}
-
-/// TP-Link Kasa / Tapo Adapter settings: one Adapter per declared device.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct TplinkSection {
-    /// Whether the Adapters are started.
-    pub enabled: bool,
-    /// Declared devices.
-    pub devices: Vec<TplinkDevice>,
 }
 
 /// One WLED controller.
@@ -9906,141 +9594,6 @@ pub struct MerossSection {
     pub devices: Vec<MerossDevice>,
 }
 
-/// Govee LAN (UDP multicast) light Adapter settings.
-///
-/// The Adapter accepts Requests, so it is refused under
-/// [`SafetyProfile::SideBySideReadonly`]. The LAN protocol is unauthenticated, so no credential
-/// exists to configure.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct GoveeSection {
-    /// Whether the Adapter is started.
-    pub enabled: bool,
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Path prefix this Adapter owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// Address the UDP socket binds to.
-    pub bind_addr: String,
-    /// Destination of the multicast discovery scan.
-    pub multicast_addr: String,
-    /// UDP port a device accepts commands on.
-    pub command_port: u16,
-    /// Extra unicast scan destinations probed in addition to the multicast group.
-    pub static_targets: Vec<String>,
-    /// Interval between discovery scans in seconds.
-    pub discovery_interval_secs: u64,
-    /// Interval between state refreshes in seconds.
-    pub poll_interval_secs: u64,
-    /// How long a command waits for its status reply, in milliseconds.
-    pub request_timeout_ms: u64,
-    /// Extra status queries of a command before it is declared failed.
-    pub max_retries: u8,
-    /// How long startup waits for the first device, in seconds.
-    pub discovery_wait_secs: u64,
-    /// Strictly local CIDRs declared as the Adapter's only permitted egress.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for GoveeSection {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            name: "govee".to_string(),
-            owned_prefix: "/govee".to_string(),
-            bind_addr: wrath_adapter_govee::DEFAULT_BIND_ADDR.to_string(),
-            multicast_addr: wrath_adapter_govee::DEFAULT_MULTICAST_ADDR.to_string(),
-            command_port: wrath_adapter_govee::GOVEE_COMMAND_PORT,
-            static_targets: Vec::new(),
-            discovery_interval_secs: wrath_adapter_govee::DEFAULT_DISCOVERY_INTERVAL.as_secs(),
-            poll_interval_secs: wrath_adapter_govee::DEFAULT_POLL_INTERVAL.as_secs(),
-            request_timeout_ms: u64::try_from(
-                wrath_adapter_govee::DEFAULT_REQUEST_TIMEOUT.as_millis(),
-            )
-            .unwrap_or(u64::MAX),
-            max_retries: wrath_adapter_govee::DEFAULT_MAX_RETRIES,
-            discovery_wait_secs: wrath_adapter_govee::DEFAULT_DISCOVERY_WAIT.as_secs(),
-            allowed_cidrs: wrath_adapter_govee::DEFAULT_LOCAL_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
-        }
-    }
-}
-
-/// WiZ LAN (UDP) light and plug Adapter settings.
-///
-/// WiZ needs no account and no credential: a device answers any host on the same link, so this
-/// section declares no secret field at all. The Adapter accepts Requests, so it is refused under
-/// [`SafetyProfile::SideBySideReadonly`].
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct WizSection {
-    /// Whether the Adapter is started.
-    pub enabled: bool,
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Path prefix this Adapter owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// `host:port` the UDP socket binds to; port `0` picks a free port.
-    pub bind_addr: String,
-    /// `host:port` destination of the discovery question.
-    pub broadcast_addr: String,
-    /// Extra unicast `host:port` destinations asked in addition to the broadcast.
-    pub static_targets: Vec<String>,
-    /// Lights the person entered, each listed from the start under `<owned_prefix>/<id>`,
-    /// before it answers, and asked directly at its address.
-    pub lights: Vec<WizLight>,
-    /// Interval between discovery questions in seconds.
-    pub discovery_interval_secs: u64,
-    /// Interval between state refreshes in seconds.
-    pub poll_interval_secs: u64,
-    /// How long a command waits for its reply before it is retried, in milliseconds.
-    pub request_timeout_ms: u64,
-    /// How long startup waits for the first device, in seconds.
-    pub discovery_wait_secs: u64,
-    /// Extra attempts of a command before it is declared failed.
-    pub max_retries: u8,
-    /// Strictly local CIDRs declared as the Adapter's only permitted egress.
-    pub allowed_cidrs: Vec<String>,
-}
-
-/// One WiZ light the person entered.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct WizLight {
-    /// The id the light is kept by: the last segment of its path.
-    pub id: String,
-    /// Its `address:port`, a local address literal.
-    pub target: String,
-}
-
-impl Default for WizSection {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            name: "wiz".to_string(),
-            owned_prefix: "/wiz".to_string(),
-            bind_addr: wrath_adapter_wiz::DEFAULT_BIND_ADDR.to_string(),
-            broadcast_addr: wrath_adapter_wiz::DEFAULT_BROADCAST_ADDR.to_string(),
-            static_targets: Vec::new(),
-            lights: Vec::new(),
-            discovery_interval_secs: wrath_adapter_wiz::DEFAULT_DISCOVERY_INTERVAL.as_secs(),
-            poll_interval_secs: wrath_adapter_wiz::DEFAULT_POLL_INTERVAL.as_secs(),
-            request_timeout_ms: u64::try_from(
-                wrath_adapter_wiz::DEFAULT_REQUEST_TIMEOUT.as_millis(),
-            )
-            .unwrap_or(u64::MAX),
-            discovery_wait_secs: wrath_adapter_wiz::DEFAULT_DISCOVERY_WAIT.as_secs(),
-            max_retries: wrath_adapter_wiz::DEFAULT_MAX_RETRIES,
-            allowed_cidrs: wrath_adapter_wiz::DEFAULT_LOCAL_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
-        }
-    }
-}
-
 /// One Bambu Lab LAN-mode printer.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -10400,111 +9953,6 @@ fn validate_meross_section(
             "meross.devices must declare at most {MAX_DECLARED_DEVICES} devices"
         )));
     }
-    Ok(())
-}
-
-fn validate_govee_section(
-    section: &GoveeSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    if !section.enabled {
-        return Ok(());
-    }
-    require_adapter_name(&section.name, "govee.name", adapter_names)?;
-    require_owned_prefix_outside_reserved(&section.owned_prefix, "govee.owned_prefix")?;
-    require_wrath_path(&section.owned_prefix, "govee.owned_prefix")?;
-    section
-        .bind_addr
-        .trim()
-        .parse::<SocketAddr>()
-        .map_err(|err| {
-            ConfigError::Validation(format!("govee.bind_addr is not a socket address: {err}"))
-        })?;
-    section
-        .multicast_addr
-        .trim()
-        .parse::<SocketAddr>()
-        .map_err(|err| {
-            ConfigError::Validation(format!(
-                "govee.multicast_addr is not a socket address: {err}"
-            ))
-        })?;
-    if section.command_port == 0 {
-        return Err(ConfigError::Validation(
-            "govee.command_port must be greater than zero".to_string(),
-        ));
-    }
-    if section.max_retries > wrath_adapter_govee::MAX_RETRY_LIMIT {
-        return Err(ConfigError::Validation(format!(
-            "govee.max_retries must be at most {}",
-            wrath_adapter_govee::MAX_RETRY_LIMIT
-        )));
-    }
-    for (index, target) in section.static_targets.iter().enumerate() {
-        target.trim().parse::<SocketAddr>().map_err(|err| {
-            ConfigError::Validation(format!(
-                "govee.static_targets[{index}] is not a socket address: {err}"
-            ))
-        })?;
-    }
-    if section.discovery_interval_secs == 0
-        || section.poll_interval_secs == 0
-        || section.request_timeout_ms == 0
-    {
-        return Err(ConfigError::Validation(
-            "govee discovery_interval_secs, poll_interval_secs and request_timeout_ms must all be greater than zero"
-                .to_string(),
-        ));
-    }
-    require_strictly_local_cidrs("govee.allowed_cidrs", &section.allowed_cidrs)?;
-    Ok(())
-}
-
-fn validate_wiz_section(
-    section: &WizSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    if !section.enabled {
-        return Ok(());
-    }
-    require_adapter_name(&section.name, "wiz.name", adapter_names)?;
-    require_owned_prefix_outside_reserved(&section.owned_prefix, "wiz.owned_prefix")?;
-    require_wrath_path(&section.owned_prefix, "wiz.owned_prefix")?;
-    for (field, value) in [
-        ("wiz.bind_addr", section.bind_addr.as_str()),
-        ("wiz.broadcast_addr", section.broadcast_addr.as_str()),
-    ] {
-        value.trim().parse::<SocketAddr>().map_err(|err| {
-            ConfigError::Validation(format!("{field} must be a host:port socket address: {err}"))
-        })?;
-    }
-    for target in &section.static_targets {
-        require_local_socket_addr(target, "wiz.static_targets[]")?;
-    }
-    for light in &section.lights {
-        if light.id.trim().is_empty() {
-            return Err(ConfigError::Validation(
-                "wiz.lights[].id must not be empty".to_string(),
-            ));
-        }
-        require_local_socket_addr(&light.target, "wiz.lights[].target")?;
-    }
-    if section.discovery_interval_secs == 0
-        || section.poll_interval_secs == 0
-        || section.request_timeout_ms == 0
-        || section.discovery_wait_secs == 0
-    {
-        return Err(ConfigError::Validation(
-            "wiz discovery_interval_secs, poll_interval_secs, request_timeout_ms and discovery_wait_secs must all be greater than zero".to_string(),
-        ));
-    }
-    if section.max_retries > wrath_adapter_wiz::MAX_RETRY_LIMIT {
-        return Err(ConfigError::Validation(format!(
-            "wiz.max_retries must not exceed {}",
-            wrath_adapter_wiz::MAX_RETRY_LIMIT
-        )));
-    }
-    require_strictly_local_cidrs("wiz.allowed_cidrs", &section.allowed_cidrs)?;
     Ok(())
 }
 
@@ -12194,10 +11642,6 @@ owned_prefix = "/adapters/ha-bridge"
             "[helpers]\nenabled = true\nowned_prefix = \"/helpers\"\n\n[[helpers.input_booleans]]\npath = \"/helpers/inputs/unit\"\nname = \"Unit\"\n",
         ),
         (
-            "shelly",
-            "[shelly]\nenabled = true\n\n[[shelly.devices]]\nname = \"unit-relay\"\nfamily = \"switch\"\ndevice_base_url = \"http://192.168.0.20\"\nowned_prefix = \"/shelly/unit-relay\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
-        ),
-        (
             "media",
             "[media]\nenabled = true\nbase_url = \"https://media.example.com\"\nallowed_hosts = [\"media.example.com\"]\n",
         ),
@@ -12216,10 +11660,6 @@ owned_prefix = "/adapters/ha-bridge"
         (
             "sonos",
             "[sonos]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n\n[[sonos.speakers]]\nid = \"RINCON_0000000000001400\"\nhost = \"192.168.0.70\"\n",
-        ),
-        (
-            "tplink",
-            "[tplink]\nenabled = true\n\n[[tplink.devices]]\nname = \"unit-plug\"\ntransport = \"kasa\"\nhost = \"192.168.0.71\"\nowned_prefix = \"/tplink/unit-plug\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
         ),
         (
             "wled",
@@ -12875,10 +12315,6 @@ secret_handle = "secret://camera_unit"
             (
                 "calendar",
                 "[calendar]\nenabled = true\napi_base_url = \"http://192.168.0.41\"\nsecret_handle = \"secret://calendar_unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
-            ),
-            (
-                "shelly",
-                "[shelly]\nenabled = true\n\n[[shelly.devices]]\nname = \"unit-relay\"\nfamily = \"switch\"\ndevice_base_url = \"http://192.168.0.20\"\nowned_prefix = \"/shelly/unit-relay\"\nsecret_handle = \"secret://shelly_unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
             ),
         ] {
             let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), secret_env_lookup)
@@ -14017,14 +13453,6 @@ owned_prefix = "/homekit/three"
             "[meross]\nenabled = true\n\n[[meross.devices]]\nname = \"unit-meross\"\nowned_prefix = \"/meross/unit\"\nhost = \"192.168.0.96\"\ngarage_channels = 1\nsecret_handle = \"secret://meross-unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
         ),
         (
-            "govee",
-            "[govee]\nenabled = true\nname = \"unit-govee\"\nowned_prefix = \"/govee/unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
-        ),
-        (
-            "wiz",
-            "[wiz]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\nlights = [{ id = \"porch\", target = \"192.168.1.40:38899\" }]\n",
-        ),
-        (
             "bambu",
             "[bambu]\nenabled = true\n\n[[bambu.printers]]\nname = \"unit-bambu\"\nowned_prefix = \"/bambu/unit\"\nhost = \"192.168.0.97\"\nserial = \"01S00C123456789\"\naccess_code_handle = \"secret://bambu-unit\"\ntls_insecure = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
         ),
@@ -14061,18 +13489,6 @@ owned_prefix = "/homekit/three"
                     assert_eq!(meross.devices.len(), 1);
                     assert_eq!(meross.devices[0].garage_channels, 1);
                     assert!(!format!("{meross:?}").contains("secret://meross-unit"));
-                }
-                "govee" => {
-                    let govee = config.govee.expect("govee section");
-                    assert!(govee.enabled);
-                    assert_eq!(govee.command_port, wrath_adapter_govee::GOVEE_COMMAND_PORT);
-                }
-                "wiz" => {
-                    let wiz = config.wiz.expect("wiz section");
-                    assert!(wiz.enabled);
-                    assert_eq!(wiz.bind_addr, "0.0.0.0:0");
-                    assert_eq!(wiz.lights.len(), 1);
-                    assert_eq!(wiz.lights[0].target, "192.168.1.40:38899");
                 }
                 "bambu" => {
                     let bambu = config.bambu.expect("bambu section");

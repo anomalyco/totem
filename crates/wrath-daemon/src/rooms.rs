@@ -394,6 +394,8 @@ mod tests {
             .map(|(id, _)| *id)
             .collect();
         let mut catalog: Vec<&str> = crate::catalog::catalog_ids().collect();
+        // Room assignments still refer to the original integration ids after migration.
+        catalog.extend(crate::plugins::legacy::IDS.map(|(old, _)| old));
         catalog.sort_unstable();
         assert_eq!(
             decided, catalog,

@@ -651,7 +651,7 @@ mod tests {
 
     #[test]
     fn named_devices_report_failures_and_recover_in_either_order() {
-        let ids = ["shelly-kitchen", "shelly-porch-light"];
+        let ids = ["sonoff-kitchen", "sonoff-porch-light"];
         let principals = ids.map(|id| PrincipalId::new(format!("/adapters/{id}")).unwrap());
         let labels = ["Kitchen", "Porch light"];
         let names = wrath_adapter_sdk::names::TypedNames::new([
@@ -666,7 +666,7 @@ mod tests {
                         Arc::make_mut(reports).insert(principals[i].clone(), report);
                     });
                     integration_health_named(
-                        "shelly", &reports_for(&inbox, &principals), 2, Duration::ZERO, &names,
+                        "sonoff", &reports_for(&inbox, &principals), 2, Duration::ZERO, &names,
                     )
                 };
                 let down = |i: usize| HealthReport::disconnected(ids[i], "Connection refused").with_retry_at_ms(42);

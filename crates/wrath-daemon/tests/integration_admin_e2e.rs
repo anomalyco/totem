@@ -264,18 +264,18 @@ impl Api {
         body["found"].as_array().unwrap().clone()
     }
 
-    async fn one_shelly(&self) -> Value {
+    async fn one_wled(&self) -> Value {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let devices = self.devices().await;
                 let mut plugs = devices.into_iter().filter(|d| {
-                    d["path"].as_str().is_some_and(|path| path.starts_with("/shelly/"))
+                    d["path"].as_str().is_some_and(|path| path.starts_with("/wled/"))
                 });
                 if let (Some(only), None) = (plugs.next(), plugs.next()) {
                     return only;
                 }
             }
-        }).await.expect("one Shelly device")
+        }).await.expect("one WLED device")
     }
 
     /// Polls a pairing the way the app does, until it leaves `pairing`.
@@ -817,60 +817,35 @@ async fn a_lutron_bridge_pairs_from_the_app_and_its_certificates_stay_in_the_vau
     daemon.shutdown().await.expect("clean shutdown");
 }
 
-/// Keep the two loopback destinations, but use a port this test owns. The
-/// machine running the test may have a service answering on port 80 or 443.
-struct SilentShellyPort(tokio::net::TcpSocket);
-
-#[async_trait]
-impl wrath_adapter_vault::DnsResolver for SilentShellyPort {
-    async fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Result<Vec<std::net::SocketAddr>, wrath_adapter_vault::VaultError> {
-        assert!(matches!((host, port), ("127.0.0.1", 80) | ("127.0.0.2", 443)));
-        let port = self.0.local_addr().unwrap().port();
-        Ok(vec![std::net::SocketAddr::new(host.parse().unwrap(), port)])
-    }
-}
-
 #[tokio::test]
 async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave_with_it() {
     let dir = tempfile::tempdir().unwrap();
-    // Bind without listening so nothing else can take the port during the test.
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("0.0.0.0:0".parse().unwrap()).unwrap();
-    let daemon = DaemonRuntime::start_with_options(
-        load(dir.path()),
-        DaemonOptions { shelly_resolver: Some(Arc::new(SilentShellyPort(socket))), ..Default::default() },
-    )
-    .await
-    .expect("hub starts");
+    let daemon = DaemonRuntime::start(load(dir.path())).await.unwrap();
     let api = Api::new(&daemon, ROOT_TOKEN);
 
     let (_, catalog) = api.get("/v1/integrations/catalog").await;
-    let shelly = catalog_entry(&catalog, "shelly");
-    assert_eq!((shelly["add"].as_str(), shelly["fields"][0]["kind"].as_str()), (Some("form"), Some("group")));
-    assert_eq!(shelly["fields"][0]["add_label"], "Add another device");
+    let sonoff = catalog_entry(&catalog, "sonoff");
+    assert_eq!((sonoff["add"].as_str(), sonoff["fields"][0]["kind"].as_str()), (Some("form"), Some("group")));
+    assert_eq!(sonoff["fields"][0]["add_label"], "Add another device");
 
     // Two devices on loopback addresses where nothing answers.
     let (status, added) = api
         .post(
-            "/v1/integrations/shelly",
+            "/v1/integrations/sonoff",
             json!({"values":{"devices":[
-                {"name":"Kitchen","host":"127.0.0.1","family":"switch"},
-                {"name":"Porch light","host":"127.0.0.2","family":"light","password":"e2e-shelly-secret"}]}}),
+                {"name":"Kitchen","host":"127.0.0.1","device_id":"1000000001"},
+                {"name":"Porch light","host":"127.0.0.2","device_id":"1000000002","key":"e2e-sonoff-key01"}]}}),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{added}");
 
     let fact = tokio::time::timeout(Duration::from_secs(20), async {
         let mut board = daemon.integration_watcher();
-        board.wait_for(|statuses| statuses.get("shelly").is_some_and(|status| {
+        board.wait_for(|statuses| statuses.get("sonoff").is_some_and(|status| {
             status.state == wrath_daemon::integrations::IntegrationState::Retrying
         })).await.unwrap();
         loop {
-            let fact = api.status_of("shelly").await.expect("status fact");
+            let fact = api.status_of("sonoff").await.expect("status fact");
             if fact["state"] == "retrying" {
                 break fact;
             }
@@ -881,14 +856,14 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
         "Kitchen and Porch light are not answering: check that they are switched on and connected to the network, and that their addresses in the integration's settings are right"
     );
 
-    let (_, settings) = api.get("/v1/integrations/shelly/settings").await;
+    let (_, settings) = api.get("/v1/integrations/sonoff/settings").await;
     assert_eq!(settings["values"]["devices"][1]["name"], "Porch light", "the name as typed");
     assert_eq!(settings["values"]["devices"][1]["id"], "porch-light");
-    assert_eq!(settings["secrets"], json!({"devices.kitchen.password":{"saved":false},"devices.porch-light.password":{"saved":true}}));
-    let saved = std::fs::read_to_string(dir.path().join("integrations/shelly.toml")).expect("saved file");
-    assert!(!saved.contains("e2e-shelly-secret"));
+    assert_eq!(settings["secrets"], json!({"devices.kitchen.key":{"saved":false},"devices.porch-light.key":{"saved":true}}));
+    let saved = std::fs::read_to_string(dir.path().join("integrations/sonoff.toml")).expect("saved file");
+    assert!(!saved.contains("e2e-sonoff-key01"));
     let vault = daemon.vault_store().expect("vault");
-    let porch = PrincipalId::new("/adapters/shelly-porch-light").unwrap();
+    let porch = PrincipalId::new("/adapters/sonoff-porch-light").unwrap();
     assert_eq!(vault.list_metadata(Some(&porch)).expect("list").len(), 1);
 
     // Each device is listed under the integration's id with the name it was added with.
@@ -896,7 +871,7 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
         .devices()
         .await
         .into_iter()
-        .filter(|device| device["path"].as_str().is_some_and(|p| p.starts_with("/shelly/")))
+        .filter(|device| device["path"].as_str().is_some_and(|p| p.starts_with("/sonoff/")))
         .map(|device| {
             (
                 device["name"].as_str().unwrap_or_default().to_string(),
@@ -908,23 +883,23 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
     assert_eq!(
         listed,
         vec![
-            ("Kitchen".to_string(), "shelly".to_string()),
+            ("Kitchen".to_string(), "sonoff".to_string()),
             // Listed by the name it was given, as typed.
-            ("Porch light".to_string(), "shelly".to_string()),
+            ("Porch light".to_string(), "sonoff".to_string()),
         ]
     );
 
-    let (status, removed) = api.call(reqwest::Method::DELETE, "/v1/integrations/shelly", None).await;
+    let (status, removed) = api.call(reqwest::Method::DELETE, "/v1/integrations/sonoff", None).await;
     assert_eq!(status, StatusCode::OK, "{removed}");
-    assert!(api.status_of("shelly").await.is_none());
+    assert!(api.status_of("sonoff").await.is_none());
     let left: Vec<Value> = api
         .devices()
         .await
         .into_iter()
-        .filter(|device| device["integration"].as_str().is_some_and(|i| i.starts_with("shelly")))
+        .filter(|device| device["integration"].as_str().is_some_and(|i| i.starts_with("sonoff")))
         .collect();
     assert!(left.is_empty(), "{left:?}");
-    assert!(daemon.bus().paths().match_glob(&wrath_core::PathGlob::new("/shelly/**").unwrap()).is_empty());
+    assert!(daemon.bus().paths().match_glob(&wrath_core::PathGlob::new("/sonoff/**").unwrap()).is_empty());
     assert!(vault.list_metadata(Some(&porch)).expect("list").is_empty());
     daemon.shutdown().await.expect("clean shutdown");
 }
@@ -1272,15 +1247,15 @@ async fn removing_an_integration_forgets_the_names_and_rooms_given_to_its_device
             let (status, body) = api
                 .call(
                     reqwest::Method::POST,
-                    "/v1/integrations/shelly",
-                    Some(json!({"values": {"devices": [{"name": name, "host": "127.0.0.1", "family": "switch"}]}})),
+                    "/v1/integrations/wled",
+                    Some(json!({"values": {"devices": [{"name": name, "host": "127.0.0.1"}]}})),
                 )
                 .await;
             assert_eq!(status, StatusCode::CREATED, "{body}");
         }
     };
     add("Kitchen plug").await;
-    let device = api.one_shelly().await;
+    let device = api.one_wled().await;
     let id = device["id"].as_str().expect("id").to_owned();
 
     let (status, room) = api.call(reqwest::Method::POST, "/v1/rooms", Some(json!({"name": "Office"}))).await;
@@ -1294,13 +1269,13 @@ async fn removing_an_integration_forgets_the_names_and_rooms_given_to_its_device
         .call(reqwest::Method::PATCH, &format!("/v1/devices/{id}"), Some(json!({"name": "Desk lamp"})))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(api.one_shelly().await["name"], "Desk lamp");
+    assert_eq!(api.one_wled().await["name"], "Desk lamp");
 
-    let (status, body) = api.call(reqwest::Method::DELETE, "/v1/integrations/shelly", None).await;
+    let (status, body) = api.call(reqwest::Method::DELETE, "/v1/integrations/wled", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // The same device typed in again: it is called what was just typed.
     add("Kitchen plug").await;
-    let again = api.one_shelly().await;
+    let again = api.one_wled().await;
     assert_eq!(again["name"], "Kitchen plug", "the old name came back: {again}");
     assert!(again["room"].is_null(), "the old room came back: {again}");
 

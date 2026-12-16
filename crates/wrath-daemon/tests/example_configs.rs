@@ -306,6 +306,14 @@ const SET_UP_BY_THE_STEPS: &[&str] = &["Sunrise and sunset", "Weather"];
 #[test]
 fn readme_popular_integrations_are_in_the_catalog_and_added_as_it_says() {
     let catalog = catalog_by_name();
+    // The README counts the original config sections, including ones now
+    // read by bundled drivers under their old names.
+    let migrated = [("shelly", "Shelly"), ("wiz", "WiZ"), ("govee", "Govee"), ("kasa", "TP-Link Kasa and Tapo")];
+    let dir = tempfile::tempdir().unwrap();
+    let plugins = wrath_daemon::plugins::Plugins::new(dir.path(), None);
+    for (id, _) in migrated {
+        assert!(plugins.get(id).is_some(), "missing bundled integration: {id}");
+    }
     let readme = read(&workspace_root().join("README.md"));
     let rows = table_rows(&readme, "Popular integrations");
     assert!(
@@ -319,7 +327,7 @@ fn readme_popular_integrations_are_in_the_catalog_and_added_as_it_says() {
             panic!("README popular row should have three cells: {row:?}");
         };
         assert!(
-            catalog.contains_key(name.as_str()),
+            catalog.contains_key(name.as_str()) || migrated.iter().any(|(_, old)| name == old),
             "README names {name:?}, which is not an integration the hub has"
         );
         assert!(!connects.is_empty() && !needs.is_empty(), "README row for {name} is missing a cell");
@@ -330,7 +338,7 @@ fn readme_popular_integrations_are_in_the_catalog_and_added_as_it_says() {
         );
     }
     let flat = readme.split_whitespace().collect::<Vec<_>>().join(" ");
-    let all = format!("All {} integrations", catalog.len());
+    let all = format!("All {} integrations", catalog.len() + migrated.len());
     assert!(flat.contains(&all), "the README should say {all:?}, to match the catalog");
 }
 

@@ -288,7 +288,7 @@ fn running_health_named(
 /// Integrations that start one part per device in their list, where every part says on its
 /// first attempt whether its device answered.
 pub const DEVICE_LIST_INTEGRATIONS: &[&str] = &[
-    "camera", "tplink", "wled", "tuya", "frigate", "solar", "ev", "irrigation", "sonoff",
+    "camera", "wled", "tuya", "frigate", "solar", "ev", "irrigation", "sonoff",
     "meross", "bambu", "hvac",
 ];
 
@@ -303,9 +303,9 @@ pub const DEVICE_LIST_INTEGRATIONS: &[&str] = &[
 pub fn first_answer_within(id: &str) -> Option<Duration> {
     let seconds = match id {
         // A round of UDP polls: a light that is there answers the first one.
-        "lifx" | "govee" | "wiz" | "ble" => 15,
+        "lifx" | "ble" => 15,
         // Local devices asked over HTTP or a short TCP connection.
-        "shelly" | "tplink" | "wled" | "tuya" | "sonoff" | "meross" | "camera" | "tv" | "appletv"
+        "wled" | "tuya" | "sonoff" | "meross" | "camera" | "tv" | "appletv"
         | "cast" | "sonos" | "media" | "esphome" | "ups" | "vacuum" | "irrigation" | "ev" | "solar"
         | "hvac" | "bambu" | "frigate" | "hue" | "lutron" | "homekit_controller" | "insteon" => 20,
         // Brokers, bridges and services that take a connection and a first sync.
@@ -468,14 +468,12 @@ pub const INTEGRATION_IDS: &[&str] = &[
     "backup",
     "diagnostics",
     "helpers",
-    "shelly",
     "media",
     "calendar",
     "camera",
     "voice",
     "zigbee",
     "sonos",
-    "tplink",
     "wled",
     "lifx",
     "appletv",
@@ -499,8 +497,6 @@ pub const INTEGRATION_IDS: &[&str] = &[
     "nest",
     "sonoff",
     "meross",
-    "govee",
-    "wiz",
     "bambu",
     "hvac",
     "federation",
@@ -539,14 +535,12 @@ pub fn display_name(id: &str) -> &str {
         "backup" => "Backups",
         "diagnostics" => "Diagnostics",
         "helpers" => "Helpers",
-        "shelly" => "Shelly",
         "media" => "Media players",
         "calendar" => "Calendar",
         "camera" => "Cameras",
         "voice" => "Voice control",
         "zigbee" => "Zigbee",
         "sonos" => "Sonos",
-        "tplink" => "TP-Link Kasa and Tapo",
         "wled" => "WLED",
         "lifx" => "LIFX",
         "appletv" => "Apple TV",
@@ -570,8 +564,6 @@ pub fn display_name(id: &str) -> &str {
         "nest" => "Google Nest",
         "sonoff" => "Sonoff",
         "meross" => "Meross",
-        "govee" => "Govee",
-        "wiz" => "WiZ",
         "bambu" => "Bambu Lab printers",
         "hvac" => "Heating and cooling",
         "federation" => "Linked hubs",
@@ -1236,8 +1228,8 @@ mod tests {
         }
         // One of two devices answered and the other never did: says so once the time is up.
         let up = HealthReport::running("a");
-        let within = first_answer_within("tplink").expect("tplink reaches devices");
-        let (state, message, _) = integration_health("tplink", std::slice::from_ref(&up), 2, within);
+        let within = first_answer_within("wled").expect("wled reaches devices");
+        let (state, message, _) = integration_health("wled", std::slice::from_ref(&up), 2, within);
         assert_eq!(state, IntegrationState::Running);
         assert!(message.is_some_and(|m| m.starts_with("1 of 2 devices is not answering")));
     }

@@ -1,11 +1,11 @@
-// Shelly Plus and Pro (Gen2 and Gen3) relays and shutters over local HTTP RPC.
+// Shelly Plus and Pro (Gen2 and Gen3) relays, dimmers and shutters over local HTTP RPC.
 // The host answers the RFC 7616 digest challenge from the vault; this file never sees the password.
 
 export const spec = {
   id: "shelly",
   name: "Shelly",
   category: "energy",
-  summary: "Shelly Plus and Pro relays and shutters, with power metering, on your own network.",
+  summary: "Shelly Plus and Pro relays, dimmers and shutters, with power metering, on your own network.",
   capabilities: {
     lanHttp: {
       port: 80,
@@ -20,14 +20,23 @@ export const spec = {
   profiles: {
     metered: ["switch", "power", "energy"],
     relay: ["switch"],
+    dimmer: ["switch", "brightness", "power", "energy"],
     shutter: ["cover", "power", "energy"],
   },
   fields: [
     {
+      key: "devices", label: "Devices", kind: "group", required: true,
+      items: [
+        { key: "name", label: "Name", kind: "text", required: true },
+        { key: "host", label: "Address", kind: "host", required: true },
+        { key: "family", label: "Type", kind: "select", options: ["switch", "light", "cover"] },
+      ],
+    },
+    {
       key: "password",
       label: "Password",
       kind: "secret",
-      help: "Only if you turned on authentication in the Shelly app.",
+      help: "Enter it if you enabled authentication in the Shelly app.",
     },
   ],
 };
@@ -45,7 +54,7 @@ async function readStatus(ctx, host) {
   return reply;
 }
 
-function identify(reply, baseName) {
+function identify(reply, baseName, configured) {
   const v = reply.json();
   const mac = v.sys && v.sys.mac;
   if (!mac) throw new Error("Shelly.GetStatus has no sys.mac");
@@ -55,9 +64,10 @@ function identify(reply, baseName) {
     const [kind, n] = key.split(":");
     if (n === undefined || String(Number.parseInt(n, 10)) !== n) continue;
     const profile = kind === "cover" ? "shutter"
+      : kind === "light" ? "dimmer"
       : kind === "switch" ? (status.apower !== undefined ? "metered" : "relay") : null;
     if (!profile) continue;
-    const id = wrath.deviceId(mac + "-" + kind + n);
+    const id = wrath.deviceId((configured ? baseName : mac) + "-" + kind + n);
     const name = found.length === 0 ? baseName : baseName + " " + (found.length + 1);
     found.push({ id, profile, name, data: { component: kind, id: Number(n) } });
   }
@@ -71,6 +81,7 @@ function decodeState(device, reply) {
   if (!s) return {};
   const facts = {};
   if (s.output !== undefined) facts.switch = { on: s.output };
+  if (s.brightness !== undefined) facts.brightness = { level: s.brightness / 100 };
   if (s.apower !== undefined) facts.power = { watts: s.apower };
   if (s.aenergy && s.aenergy.total !== undefined) facts.energy = { kwh: s.aenergy.total / 1000 };
   if (s.state !== undefined) {
@@ -81,12 +92,13 @@ function decodeState(device, reply) {
   return facts;
 }
 
-export const run = wrath.definePollingIntegration({
+const pollDevices = wrath.definePollingIntegration({
   pollEveryMs: 10000,
   discover: async (ctx, target) => {
     const reply = await readStatus(ctx, target.host);
     const baseName = target.name || target.host;
-    return identify(reply, baseName);
+    const configured = ctx.settings.devices?.find(d => d.host === target.host)?.family;
+    return identify(reply, baseName, configured);
   },
   poll: async (device, ctx) => await readStatus(ctx, device.host),
   decode: (device, reply) => decodeState(device, reply),
@@ -94,7 +106,11 @@ export const run = wrath.definePollingIntegration({
     const p = cmd.payload || {};
     const data = device.data || {};
     let request;
-    if (cmd.trait === "switch") {
+    if (data.component === "light" && (cmd.trait === "brightness" || cmd.trait === "switch")) {
+      const query = { id: String(data.id), on: p.on === false ? "false" : "true" };
+      if (p.level !== undefined) query.brightness = String(Math.round(p.level * 100));
+      request = { host: device.host, path: "/rpc/Light.Set", query };
+    } else if (cmd.trait === "switch") {
       request = {
         host: device.host,
         path: "/rpc/Switch.Set",
@@ -121,3 +137,18 @@ export const run = wrath.definePollingIntegration({
     statusCache.delete(device.host);
   },
 });
+
+// Each credential has a separate host context under the same integration.
+// The host rejects requests for channels mounted by another context.
+export async function run(ctx) {
+  const next = ctx.bus.nextCommand;
+  ctx.bus.nextCommand = async (wait, both) => {
+    try {
+      return await next(wait, both);
+    } catch (failure) {
+      if (failure.message !== "unknown device") throw failure;
+      return null;
+    }
+  };
+  await pollDevices(ctx);
+}

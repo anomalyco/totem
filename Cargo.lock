@@ -4517,19 +4517,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wrath-adapter-govee"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "wrath-adapter-sdk",
- "wrath-core",
-]
-
-[[package]]
 name = "wrath-adapter-ha-bridge"
 version = "0.1.0"
 dependencies = [
@@ -5009,18 +4996,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wrath-adapter-shelly"
-version = "0.1.0"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "tokio",
- "wrath-adapter-sdk",
- "wrath-adapter-vault",
-]
-
-[[package]]
 name = "wrath-adapter-solar"
 version = "0.1.0"
 dependencies = [
@@ -5097,22 +5072,6 @@ dependencies = [
  "wrath-adapter-aladdin",
  "wrath-adapter-clock",
  "wrath-adapter-flow",
- "wrath-adapter-sdk",
- "wrath-adapter-vault",
-]
-
-[[package]]
-name = "wrath-adapter-tplink"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "getrandom 0.4.3",
- "parking_lot",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tokio",
- "tracing",
  "wrath-adapter-sdk",
  "wrath-adapter-vault",
 ]
@@ -5278,19 +5237,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wrath-adapter-wiz"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "wrath-adapter-sdk",
- "wrath-core",
-]
-
-[[package]]
 name = "wrath-adapter-wled"
 version = "0.1.0"
 dependencies = [
@@ -5441,6 +5387,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "futures-util",
  "getrandom 0.4.3",
  "rcgen",
  "regex",
@@ -5484,7 +5431,6 @@ dependencies = [
  "wrath-adapter-federation",
  "wrath-adapter-flow",
  "wrath-adapter-frigate",
- "wrath-adapter-govee",
  "wrath-adapter-ha-bridge",
  "wrath-adapter-health",
  "wrath-adapter-helpers",
@@ -5510,13 +5456,11 @@ dependencies = [
  "wrath-adapter-scheduler",
  "wrath-adapter-sdk",
  "wrath-adapter-setup",
- "wrath-adapter-shelly",
  "wrath-adapter-solar",
  "wrath-adapter-sonoff",
  "wrath-adapter-sonos",
  "wrath-adapter-state",
  "wrath-adapter-sun",
- "wrath-adapter-tplink",
  "wrath-adapter-tuya",
  "wrath-adapter-tv",
  "wrath-adapter-unifi",
@@ -5525,7 +5469,6 @@ dependencies = [
  "wrath-adapter-vault",
  "wrath-adapter-voice",
  "wrath-adapter-weather",
- "wrath-adapter-wiz",
  "wrath-adapter-wled",
  "wrath-adapter-zigbee",
  "wrath-adapter-zwave",

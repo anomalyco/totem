@@ -274,14 +274,17 @@ async fn bundled_plugins_are_offered_before_install_and_start_on_add() {
         ("august-yale", "cloud"),
         ("came-connect", "cloud"),
         ("ecobee", "cloud"),
+        ("govee", "local"),
         ("govee-cloud", "cloud"),
         ("kasa", "local"),
         ("nuki", "local"),
         ("rachio", "cloud"),
         ("ring", "cloud"),
         ("schlage", "cloud"),
+        ("shelly", "local"),
         ("somfy-tahoma", "local"),
         ("tesla", "cloud"),
+        ("wiz", "local"),
         ("yeelight", "local"),
     ] {
         let offered = entry(&catalog, id);
@@ -609,18 +612,19 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
 #[test]
 fn overlapping_scan_cannot_refuse_an_already_loaded_plugin() {
     let dir = tempfile::tempdir().unwrap();
-    install(dir.path(), "wiz", "port = 38899", "port = 38899");
+    install(dir.path(), "wiz", "id = \"wiz\"", "id = \"wled\"");
+    std::fs::rename(dir.path().join("plugins/wiz"), dir.path().join("plugins/wled")).unwrap();
     let plugins = wrath_daemon::plugins::Plugins::new(dir.path(), None);
     plugins.scan(&|_| true);
-    assert!(plugins.refused().contains_key("wiz"));
+    assert!(plugins.refused().contains_key("wled"));
 
     // Finish a successful scan while the older scan is still checking for a conflict.
     plugins.scan(&|_| {
         plugins.scan(&|_| false);
         true
     });
-    assert!(plugins.get("wiz").is_some());
-    assert!(!plugins.refused().contains_key("wiz"));
+    assert!(plugins.get("wled").is_some());
+    assert!(!plugins.refused().contains_key("wled"));
 }
 
 #[cfg(unix)]
@@ -1179,7 +1183,7 @@ fn missing_folder_for_saved_plugin_logs_plain_warning_and_records_problem() {
         let plugins = wrath_daemon::plugins::Plugins::new(dir.path(), None);
         let saved = PluginSettings { enabled: true, ..Default::default() };
         std::fs::create_dir(dir.path().join("plugin-settings")).unwrap();
-        std::fs::write(dir.path().join("plugin-settings/wiz.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+        std::fs::write(dir.path().join("plugin-settings/missing-light.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
         let log = dir.path().join("warnings");
         let subscriber = tracing_subscriber::fmt()
             .without_time()
@@ -1192,9 +1196,9 @@ fn missing_folder_for_saved_plugin_logs_plain_warning_and_records_problem() {
             plugins.scan(&|_| false);
             plugins.scan(&|_| false);
         });
-        assert!(plugins.refused()["wiz"].contains("missing"));
+        assert!(plugins.refused()["missing-light"].contains("missing"));
         let logs = std::fs::read_to_string(log).unwrap();
-        let warning = "the saved plugin wiz was not loaded because its folder is missing";
+        let warning = "the saved plugin missing-light was not loaded because its folder is missing";
         assert_eq!(logs.matches(warning).count(), 1, "{logs}");
     }
 }
@@ -1794,4 +1798,106 @@ async fn a_ring_refresh_answered_after_its_token_was_replaced_keeps_the_new_one(
     assert_eq!(cloud.second_sign_ins.load(SeqCst), 1);
     assert_eq!(cloud.retired_offered.load(SeqCst), 0);
     daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn saved_lan_devices_keep_their_names_and_scoped_passwords_across_restarts() {
+    use wrath_adapter_vault::{SecretEntry, SecretKind, SecretValue};
+    let dir = tempfile::tempdir().unwrap();
+    let config = hub_config(dir.path());
+    let hub = DaemonRuntime::start(config.clone()).await.unwrap();
+    let files = dir.path().join("integrations");
+    std::fs::create_dir_all(&files).unwrap();
+    for (name, ip) in [("porch-light", "192.168.2.2"), ("desk", "192.168.2.3")] {
+        hub.vault_store().unwrap().put(SecretEntry::new(
+            PrincipalId::new(format!("/adapters/shelly-{name}")).unwrap(),
+            format!("shelly-{name}-password"),
+            vec![ip.to_owned()], SecretKind::StaticToken,
+            SecretValue::from_utf8(format!("fixture-{name}")), None,
+        )).unwrap();
+    }
+    hub.shutdown().await.unwrap();
+    std::fs::write(files.join("shelly.toml"), r#"
+        [shelly]
+        enabled = false
+        [[shelly.devices]]
+        name = "shelly-porch-light"
+        owned_prefix = "/shelly/porch-light"
+        family = "light"
+        device_base_url = "https://192.168.2.2"
+        secret_handle = "secret://shelly-porch-light-password"
+        [[shelly.devices]]
+        name = "shelly-desk"
+        owned_prefix = "/shelly/desk"
+        device_base_url = "https://192.168.2.3"
+        secret_handle = "secret://shelly-desk-password"
+        [device_names]
+        "devices.porch-light" = "Porch light"
+        "devices.desk" = "Desk"
+    "#).unwrap();
+    std::fs::write(files.join("tplink.toml"), r#"
+        [tplink]
+        enabled = false
+        [[tplink.devices]]
+        name = "tplink-kettle"
+        owned_prefix = "/tplink/kettle"
+        host = "192.168.2.4"
+        transport = "kasa"
+        [device_names]
+        "devices.kettle" = "Kettle"
+    "#).unwrap();
+    for _ in 0..2 {
+        let hub = DaemonRuntime::start(config.clone()).await.unwrap();
+        let api = Api { client: reqwest::Client::new(), addr: hub.http_addr() };
+        let settings = api.get("/v1/integrations/shelly/settings").await;
+        assert_eq!(settings["values"]["devices"][0]["name"], "Porch light", "{settings}");
+        assert_eq!(settings["enabled"], false);
+        assert!(!settings.to_string().contains("fixture-"));
+        let owner = PrincipalId::new("/adapters/shelly").unwrap();
+        for (name, ip) in [("porch-light", "192.168.2.2"), ("desk", "192.168.2.3")] {
+            let slot = format!("devices.{name}.password");
+            assert_eq!(settings["secrets"][&slot]["saved"], true, "{settings}");
+            let entry = hub.vault_store().unwrap().get(&owner, &slot).unwrap().unwrap();
+            assert_eq!(entry.metadata.allowed_hosts, [ip]);
+            assert_eq!(entry.value.as_bytes(), format!("fixture-{name}").as_bytes());
+        }
+        let saved = std::fs::read_to_string(files.join("shelly.toml")).unwrap();
+        assert!(!saved.contains("fixture-") && saved.contains("secret://devices.desk.password"));
+        let mut values = settings["values"].clone();
+        values["devices"][0]["host"] = json!("192.168.2.7");
+        let (status, _) = api.call(ROOT_TOKEN, reqwest::Method::PATCH, "/v1/integrations/shelly",
+            Some(json!({"values":values}))).await;
+        assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let kasa = api.get("/v1/integrations/kasa/settings").await;
+        assert_eq!(kasa["values"]["devices"][0]["name"], "Kettle");
+        assert!(!files.join("tplink.toml").exists());
+        assert_eq!(wrath_daemon::managed::kept_copies(dir.path()).len(), 2);
+        hub.shutdown().await.unwrap();
+    }
+}
+
+#[test]
+fn old_lan_tables_translate_without_overwriting_new_settings() {
+    let parsed = DaemonConfig::from_toml_str(r#"
+        [shelly]
+        enabled = true
+        devices = [{ owned_prefix = "/shelly/hall", device_base_url = "http://192.168.1.7" }]
+        [wiz]
+        enabled = true
+        static_targets = ["192.168.1.8:38899"]
+        lights = [{id = "porch", target = "192.168.1.8:38899"}]
+        [govee]
+        enabled = true
+        [integrations.govee]
+        enabled = false
+        [tplink]
+        enabled = true
+        devices = [{transport = "klap", host = "192.168.1.9", secret_handle = "secret://old"}]
+    "#).unwrap();
+    let settings = parsed.integrations;
+    assert_eq!(settings["shelly"].fields["devices"][0]["host"], "192.168.1.7");
+    assert_eq!(settings["wiz"].fields["lights"], json!([{"name":"porch","host":"192.168.1.8"}]));
+    assert!(!settings["govee"].enabled);
+    assert!(!settings["kasa"].enabled);
+    assert!(!Value::Object(settings["kasa"].fields.clone()).to_string().contains("secret://"));
 }

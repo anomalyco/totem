@@ -94,7 +94,7 @@ passphrase = "${{WRATH_VAULT_KEY}}"
 #[derive(Clone, Copy)]
 enum Integration {
     Wled,
-    Tplink,
+    Kasa,
     Zigbee,
     Cameras,
     Frigate,
@@ -104,7 +104,7 @@ impl Integration {
     fn id(self) -> &'static str {
         match self {
             Self::Wled => "wled",
-            Self::Tplink => "tplink",
+            Self::Kasa => "kasa",
             Self::Zigbee => "zigbee",
             Self::Cameras => "camera",
             Self::Frigate => "frigate",
@@ -114,8 +114,8 @@ impl Integration {
     fn values(self) -> Value {
         match self {
             Self::Wled => json!({ "devices": [{ "name": "Shelf", "host": "127.0.0.1" }] }),
-            Self::Tplink => json!({
-                "devices": [{ "name": "Desk lamp", "host": "127.0.0.1", "kind": "plug", "transport": "kasa" }]
+            Self::Kasa => json!({
+                "devices": []
             }),
             Self::Zigbee => json!({ "host": "127.0.0.1", "port": 1 }),
             Self::Cameras => json!({ "devices": [{ "name": "Porch", "host": "127.0.0.1", "port": 1 }] }),
@@ -306,13 +306,13 @@ async fn both_start(first: Integration, second: Integration) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn wled_then_tplink_both_start_on_one_hub() {
-    both_start(Integration::Wled, Integration::Tplink).await;
+async fn wled_then_kasa_both_start_on_one_hub() {
+    both_start(Integration::Wled, Integration::Kasa).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tplink_then_wled_both_start_on_one_hub() {
-    both_start(Integration::Tplink, Integration::Wled).await;
+async fn kasa_then_wled_both_start_on_one_hub() {
+    both_start(Integration::Kasa, Integration::Wled).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -326,13 +326,13 @@ async fn zigbee_then_wled_both_start_on_one_hub() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tplink_then_zigbee_both_start_on_one_hub() {
-    both_start(Integration::Tplink, Integration::Zigbee).await;
+async fn kasa_then_zigbee_both_start_on_one_hub() {
+    both_start(Integration::Kasa, Integration::Zigbee).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn zigbee_then_tplink_both_start_on_one_hub() {
-    both_start(Integration::Zigbee, Integration::Tplink).await;
+async fn zigbee_then_kasa_both_start_on_one_hub() {
+    both_start(Integration::Zigbee, Integration::Kasa).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

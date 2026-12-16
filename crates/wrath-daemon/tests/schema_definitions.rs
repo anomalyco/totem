@@ -185,11 +185,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             wrath_adapter_frigate::schemas::frigate_schemas_with_history(history),
         ),
         source(
-            "wrath-adapter-govee",
-            "Govee",
-            wrath_adapter_govee::schemas::govee_schemas(),
-        ),
-        source(
             "wrath-adapter-ha-bridge",
             "Home Assistant bridge",
             wrath_adapter_ha_bridge::schemas::standard_schemas(),
@@ -335,13 +330,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             "guided setup",
             wrath_adapter_setup::schemas::all_setup_schemas(),
         ),
-        source("wrath-adapter-shelly", "Shelly", {
-            use wrath_adapter_shelly::{shelly_schemas, ShellyFamily};
-            let mut all = shelly_schemas(ShellyFamily::Switch);
-            all.extend(shelly_schemas(ShellyFamily::Light));
-            all.extend(shelly_schemas(ShellyFamily::Cover));
-            all
-        }),
         source(
             "wrath-adapter-solar",
             "solar",
@@ -364,11 +352,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
                 wrath_adapter_sun::host::sun_transition_schema(),
             ]
         }),
-        source(
-            "wrath-adapter-tplink",
-            "TP-Link",
-            wrath_adapter_tplink::adapter::tplink_schemas(),
-        ),
         source(
             "wrath-adapter-tuya",
             "Tuya",
@@ -404,11 +387,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             "wrath-adapter-weather",
             "weather",
             vec![wrath_adapter_weather::host::weather_schema()],
-        ),
-        source(
-            "wrath-adapter-wiz",
-            "WiZ",
-            wrath_adapter_wiz::schemas::wiz_schemas(),
         ),
         source(
             "wrath-adapter-wled",

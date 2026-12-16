@@ -1062,7 +1062,8 @@ fn every_integration_holds_the_shared_boundary() {
         failures.extend(found);
     }
     assert!(
-        split >= 25,
+        // The four split LAN adapters now run as scripts outside the Rust workspace.
+        split >= 24,
         "only {split} crates split a pure core from a host shell"
     );
     for (path, _) in CORE_VALUES_IN_PURE_CORE {

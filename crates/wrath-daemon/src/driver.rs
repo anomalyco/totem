@@ -228,13 +228,20 @@ impl CriticalPins {
         });
     }
 
-    pub(crate) fn hook(&self) -> MountHook {
+    pub(crate) fn hook(&self, settings: Option<DriverSettings>) -> MountHook {
         let pins = self.clone();
         Arc::new(move |ctx, thing, _| {
             let Some(record) = pins.bus.paths().get(thing) else {
                 return;
             };
             if record.owner.as_ref() == Some(ctx.principal()) {
+                if let Some(alias) = settings.as_ref().and_then(|section| {
+                    crate::plugins::legacy::channel_alias(record.primary_path.as_str(), section)
+                }) {
+                    if let Err(error) = pins.bus.paths().mount_alias(thing, alias) {
+                        tracing::warn!(%error, "Could not keep the old channel path");
+                    }
+                }
                 pins.pin(
                     &record,
                     pins.bridge.borrow().as_ref(),

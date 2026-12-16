@@ -62,15 +62,29 @@ fn first_party_specs_have_valid_authority_and_profiles() {
         let derived = package.derived();
         assert_eq!(id, derived.id);
         // A port must keep the installed device contract and vault bindings.
-        let legacy = load_plugin(&example(id), None).unwrap().derived;
-        assert_eq!(derived.secret_fields, legacy.secret_fields, "{id}");
-        assert_eq!(derived.accepted_schemas(), legacy.accepted_schemas(), "{id}");
-        assert_eq!(derived.emitted_schemas(), legacy.emitted_schemas(), "{id}");
-        assert_eq!(derived.transport, legacy.transport, "{id}");
-        assert_eq!(derived.http.cleartext, id == "nuki", "{id}");
-        assert_eq!(derived.http.headers, legacy.http.headers, "{id}");
-        assert_eq!(derived.http.query, legacy.http.query, "{id}");
-        assert_eq!(derived.http.oauth, legacy.http.oauth, "{id}");
+        if id != "govee" {
+            let legacy = load_plugin(&example(id), None).unwrap().derived;
+            assert_eq!(derived.secret_fields, legacy.secret_fields, "{id}");
+            if !matches!(id, "kasa" | "shelly") {
+                assert_eq!(
+                    derived.accepted_schemas(),
+                    legacy.accepted_schemas(),
+                    "{id}"
+                );
+                assert_eq!(derived.emitted_schemas(), legacy.emitted_schemas(), "{id}");
+            }
+            for name in legacy.accepted_schemas() {
+                assert!(derived.accepted_schemas().contains(&name), "{id}: {name}");
+            }
+            for name in legacy.emitted_schemas() {
+                assert!(derived.emitted_schemas().contains(&name), "{id}: {name}");
+            }
+            assert_eq!(derived.transport, legacy.transport, "{id}");
+            assert_eq!(derived.http.cleartext, id == "nuki", "{id}");
+            assert_eq!(derived.http.headers, legacy.http.headers, "{id}");
+            assert_eq!(derived.http.query, legacy.http.query, "{id}");
+            assert_eq!(derived.http.oauth, legacy.http.oauth, "{id}");
+        }
         wrath_core::validate_sandbox_capabilities(&derived.capabilities).unwrap();
         derived.adapter_manifest("1").validate().unwrap();
         for profile in derived.profiles.values() {
@@ -79,7 +93,7 @@ fn first_party_specs_have_valid_authority_and_profiles() {
         count += 1;
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
-    assert_eq!(count, 14);
+    assert_eq!(count, 15);
 }
 
 fn script_source(id: &str) -> String {
@@ -515,11 +529,49 @@ async fn first_party_local_scripts_read_udp_and_framed_tcp_devices() {
     };
     let mut bulb = FakeWiz::new("lamp", "ESP01_SHRGB_03");
     let kasa = serve_udp(move |d| plug.answer(d).into_iter().collect()).await;
+    let mut light_on = false;
+    let kasa_light = serve_udp(move |bytes| {
+        let request: Value = serde_json::from_slice(&kasa_decrypt(bytes)).unwrap();
+        let service = "smartlife.iot.smartbulb.lightingservice";
+        let response = if let Some(state) = request[service]["transition_light_state"].as_object() {
+            light_on = state["on_off"] == 1;
+            json!({(service):{"transition_light_state":{"err_code":0}}})
+        } else {
+            json!({"system":{"get_sysinfo":{"deviceId":"bulb","type":"IOT.SMARTBULB",
+                "light_state":{"on_off":u8::from(light_on),"brightness":100,
+                    "hue":230,"saturation":80,"color_temp":0}}}})
+        };
+        vec![kasa_encrypt(response.to_string().as_bytes())]
+    })
+    .await;
+    bulb.rgb = Some([51, 85, 255]);
     let wiz = serve_udp(move |d| bulb.answer(d).into_iter().collect()).await;
+    let mut on = false;
+    let govee = serve_udp(move |bytes| {
+        let request: Value = serde_json::from_slice(bytes).unwrap();
+        let msg = &request["msg"];
+        let data = match msg["cmd"].as_str().unwrap() {
+            "scan" => {
+                assert_eq!(msg["data"]["account_topic"], "reserve");
+                json!({"device":"AB:CD","sku":"H6008"})
+            }
+            "turn" => {
+                on = msg["data"]["value"] == 1;
+                return vec![];
+            }
+            "devStatus" => json!({"onOff":u8::from(on), "brightness":100, "color":{"r":51,"g":85,"b":255},"colorTemInKelvin":0}),
+            other => panic!("unexpected request: {other}"),
+        };
+        let mut reply = Ipv4Addr::LOCALHOST.octets().to_vec();
+        reply.extend(json!({"msg":{"cmd":msg["cmd"],"data":data}}).to_string().as_bytes());
+        vec![reply]
+    }).await;
     let (yeelight, server) = serve_yeelight(&["Desk"]).await;
     for (id, original, port, path) in [
+        ("govee", 4003, govee, "/govee/h6008-ab-cd"),
         ("kasa", 9999, kasa, "/kasa/plug"),
-        ("wiz", 38899, wiz, "/wiz/lamp"),
+        ("kasa", 9999, kasa_light, "/kasa/desk-bulb0"),
+        ("wiz", 38899, wiz, "/wiz/light-lamp"),
         ("yeelight", 55443, yeelight, "/yeelight/yeelight-desk"),
     ] {
         let source =
@@ -528,7 +580,9 @@ async fn first_party_local_scripts_read_udp_and_framed_tcp_devices() {
         let harness = mount_script(
             &source,
             vault_broker(id, &[]),
-            if id == "yeelight" {
+            if port == kasa_light && id == "kasa" {
+                json!({"devices":target})
+            } else if id == "yeelight" {
                 json!({"lights":target})
             } else {
                 json!({})
@@ -539,6 +593,12 @@ async fn first_party_local_scripts_read_udp_and_framed_tcp_devices() {
             first_fact(&harness, path, "switch@1").await,
             json!({"on":false})
         );
+        if id == "govee" || id == "wiz" || (id == "kasa" && port == kasa_light) {
+            assert_eq!(
+                first_fact(&harness, path, "color@1").await,
+                json!({"hue":230, "saturation":0.8})
+            );
+        }
         if id != "yeelight" {
             let answer = tokio::time::timeout(
                 WAIT,

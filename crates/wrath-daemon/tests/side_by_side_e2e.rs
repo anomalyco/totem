@@ -1,14 +1,14 @@
 //! Two integrations that report the same kind of reading run side by side on one real hub.
 //!
-//! Shelly reports a switch's energy and power as `energy.kwh@1` and `power.watts@1`; Helpers
-//! registers the same two names for its utility meters. The hub refuses a second, different
+//! WLED reports a light's state as `switch@1`; Helpers
+//! registers the same schema for its switches. The hub refuses a second, different
 //! definition of a name, so when each integration shipped its own, whichever started second
-//! never started. Here a hub with no integrations adds Shelly (at a loopback address where
+//! never started. Here a hub with no integrations adds WLED (at a loopback address where
 //! nothing answers) and then Helpers, and another hub adds them the other way round; both
 //! integrations must start every time.
 //!
 //! "Started" is read from what each integration does after registering its definitions:
-//! Shelly polls and reports that nothing answers, and Helpers mounts its switch and publishes
+//! WLED polls and reports that nothing answers, and Helpers mounts its switch and publishes
 //! its state. Both are waited for as events (the hub's status watcher and a subscription), so
 //! nothing here polls or sleeps.
 
@@ -185,14 +185,14 @@ impl Hub {
         assert_eq!(status, StatusCode::CREATED, "adding {id}: {body}");
     }
 
-    /// Adds Shelly with one switch where nothing answers, and waits for it to say so: it only
+    /// Adds WLED with one switch where nothing answers, and waits for it to say so: it only
     /// polls once every definition it needs is registered.
-    async fn add_shelly(&self) {
+    async fn add_wled(&self) {
         let mut board = self.daemon.integration_watcher();
-        self.add("shelly", json!({"devices": [{"name": "Kitchen", "host": "127.0.0.1", "family": "switch"}]}))
+        self.add("wled", json!({"devices": [{"name": "Kitchen", "host": "127.0.0.1"}]}))
             .await;
-        let said = wait_for_message(&mut board, "shelly").await;
-        assert_eq!(said, NOTHING_ANSWERS, "Shelly did not start: {said}");
+        let said = wait_for_message(&mut board, "wled").await;
+        assert_eq!(said, NOTHING_ANSWERS, "WLED did not start: {said}");
     }
 
     /// Adds Helpers with one switch and waits for the switch's state, which Helpers publishes
@@ -232,20 +232,20 @@ async fn wait_for_message(board: &mut watch::Receiver<StatusBoard>, id: &str) ->
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shelly_then_helpers_both_start_on_one_hub() {
+async fn wled_then_helpers_both_start_on_one_hub() {
     let mut hub = Hub::start().await;
-    hub.add_shelly().await;
+    hub.add_wled().await;
     hub.add_helpers().await;
-    assert_eq!(hub.state_of("shelly"), (IntegrationState::Retrying, Some(NOTHING_ANSWERS.to_string())));
+    assert_eq!(hub.state_of("wled"), (IntegrationState::Retrying, Some(NOTHING_ANSWERS.to_string())));
     assert_eq!(hub.state_of("helpers").0, IntegrationState::Running);
     hub.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn helpers_then_shelly_both_start_on_one_hub() {
+async fn helpers_then_wled_both_start_on_one_hub() {
     let mut hub = Hub::start().await;
     hub.add_helpers().await;
-    hub.add_shelly().await;
+    hub.add_wled().await;
     assert_eq!(hub.state_of("helpers").0, IntegrationState::Running);
     hub.stop().await;
 }

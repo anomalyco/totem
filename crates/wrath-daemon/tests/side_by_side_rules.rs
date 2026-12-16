@@ -51,8 +51,6 @@ fn owned_prefixes() -> Vec<(String, String)> {
         ("powercalc", config::PowerCalcSection::default().owned_prefix),
         ("health", config::HealthSection::default().owned_prefix),
         ("nest", config::NestSection::default().owned_prefix),
-        ("govee", config::GoveeSection::default().owned_prefix),
-        ("wiz", config::WizSection::default().owned_prefix),
         ("adaptive_lighting", wrath_adapter_adaptive_lighting::config::DEFAULT_OWNED_PREFIX.to_string()),
         ("appletv", wrath_adapter_appletv::DEFAULT_OWNED_PREFIX.to_string()),
         ("ble", wrath_adapter_ble::adapter::DEFAULT_OWNED_PREFIX.to_string()),
@@ -68,6 +66,10 @@ fn owned_prefixes() -> Vec<(String, String)> {
     .into_iter()
     .map(|(id, prefix)| (id.to_string(), prefix))
     .collect();
+    let dir = tempfile::tempdir().unwrap();
+    for plugin in wrath_daemon::plugins::Plugins::new(dir.path(), None).all() {
+        out.push((plugin.derived.id.clone(), plugin.derived.owned_prefix().to_string()));
+    }
     // An integration added one device at a time keeps each device under `/<id>/<name>`.
     for id in catalog::catalog_ids() {
         let per_device = catalog::spec(id)
@@ -128,9 +130,9 @@ fn listening_ports() -> Vec<(&'static str, &'static str, u16)> {
         ("homekit", "tcp", config::HomeKitSection::default().bind_addr.port()),
         ("homekit", "tcp", addr(catalog::APPLE_HOME_BIND_ADDR)),
         ("federation", "tcp", config::FederationHubSection::default().bind_addr.port()),
-        ("govee", "udp", addr(wrath_adapter_govee::adapter::DEFAULT_BIND_ADDR)),
+        ("govee", "udp", 4002),
+        ("govee", "udp", 4003),
         ("lifx", "udp", addr(wrath_adapter_lifx::adapter::DEFAULT_BIND_ADDR)),
-        ("wiz", "udp", addr(wrath_adapter_wiz::adapter::DEFAULT_BIND_ADDR)),
         ("sonos", "tcp", addr(&config::SonosSection::default().callback_bind)),
     ]
 }

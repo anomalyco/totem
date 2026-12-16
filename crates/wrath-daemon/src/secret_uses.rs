@@ -4,7 +4,7 @@
 //! A secret in the vault is saved for one integration: `wrathd vault seal-secret --adapter
 //! /adapters/<owner> --name <name>`. Which owner an integration reads depends on how it runs:
 //!
-//! - an integration with one part per device (Tuya, Meross, Shelly, TP-Link and the others)
+//! - an integration with one part per device (Tuya, Meross and the others)
 //!   reads each device's key as that device: `/adapters/<the device's name>`;
 //! - an integration that runs once reads its keys as itself: `/adapters/<its name setting>`;
 //! - the fields the hub resolves before an integration starts (Hue's key, the MQTT password and
@@ -291,12 +291,6 @@ pub(crate) fn inspect(config: &DaemonConfig) -> (Vec<SecretUse>, Vec<(String, St
             }
         };
     }
-    if let Some(s) = on!(shelly) {
-        for device in &s.devices {
-            c.flat("shelly", format!("{} secret_handle", quoted("devices", &device.name)), device.secret_handle.as_deref(), &device.name, None);
-        }
-    }
-    per_device!(tplink, devices, "devices", secret_handle);
     per_device!(tuya, devices, "devices", secret_handle);
     per_device!(frigate, sources, "sources", secret_handle);
     per_device!(solar, devices, "devices", secret_handle);
