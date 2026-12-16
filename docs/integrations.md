@@ -151,13 +151,18 @@ lights = [{ name = "Desk", host = "192.168.1.40" }]
 
 For each LAN or DIY device, enter its IPv4 address and eWeLink device ID.
 Enter a device key for encrypted LAN mode. Leave the key empty only for plain
-DIY mode. In a hand-written file use the same key format as Meross below,
-with `/adapters/sonoff` as the owner. The hub reads switches, dimmers and available power and climate
+DIY mode. The hub reads switches, dimmers and available power and climate
 readings on port 8081. A switch with multiple outlets lists each separately.
+For DIY mode, omit the key line and skip the vault command below.
 
 ```toml
 [integrations.sonoff]
 devices = [{ name = "Lamp", host = "192.168.1.101", device_id = "1000abcdef", dimmer = true }]
+"devices.lamp.key" = "secret://devices.lamp.key"
+```
+
+```sh
+wrathd vault seal-secret --adapter /adapters/sonoff --name devices.lamp.key --kind password --allowed-host 192.168.1.101
 ```
 
 ### Meross

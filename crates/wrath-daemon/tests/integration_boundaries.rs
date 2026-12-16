@@ -1037,7 +1037,7 @@ fn every_integration_holds_the_shared_boundary() {
     let root = workspace_root();
     let dirs = integration_dirs(&root);
     assert!(
-        dirs.len() >= 60,
+        dirs.len() >= 56,
         "the audit sees only {} integrations",
         dirs.len()
     );
@@ -1062,8 +1062,8 @@ fn every_integration_holds_the_shared_boundary() {
         failures.extend(found);
     }
     assert!(
-        // The four split LAN adapters now run as scripts outside the Rust workspace.
-        split >= 24,
+        // Nine LAN adapters now run as scripts outside the Rust workspace.
+        split >= 20,
         "only {split} crates split a pure core from a host shell"
     );
     for (path, _) in CORE_VALUES_IN_PURE_CORE {
