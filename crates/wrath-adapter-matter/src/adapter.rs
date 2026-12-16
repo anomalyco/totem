@@ -2058,3 +2058,25 @@ fn truncate(raw: &str, max_chars: usize) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superseded_publisher_cannot_disconnect_a_new_run() {
+        let (status, snapshot) = watch::channel((Uuid::nil(), MatterLink::Idle));
+        let old = LinkPublisher::start(status.clone());
+        let current = LinkPublisher::start(status);
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(current.publish(MatterLink::Synced { tx: tx.clone() }));
+        assert!(!old.publish(MatterLink::Disconnected));
+        drop(old);
+        assert!(matches!(
+            &snapshot.borrow().1,
+            MatterLink::Synced { tx: active } if active.same_channel(&tx)
+        ));
+        drop(current);
+        assert!(matches!(snapshot.borrow().1, MatterLink::Idle));
+    }
+}

@@ -583,8 +583,10 @@ struct RunningShell<'a> {
 impl Drop for RunningShell<'_> {
     fn drop(&mut self) {
         let mut state = self.runtime.write();
-        if matches!(&*state,ShellRuntime::Running(current) if current.action_tx.same_channel(&self.endpoint.action_tx))
-        {
+        if matches!(
+            &*state,
+            ShellRuntime::Running(current) if current.action_tx.same_channel(&self.endpoint.action_tx)
+        ) {
             *state = ShellRuntime::Stopped;
         }
     }

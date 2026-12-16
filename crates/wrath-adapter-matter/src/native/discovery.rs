@@ -356,7 +356,7 @@ mod tests {
         let due = schedule.next().unwrap();
         assert_eq!(schedule.update(due, offline()), Some(vec![node]));
         assert!(
-            matches!(&schedule.state,ProbeState::InFlight {batch,..} if batch.get(&node)==Some(&old))
+            matches!(&schedule.state, ProbeState::InFlight { batch, .. } if batch.get(&node) == Some(&old))
         );
         assert_eq!(schedule.next(), Some(due + Duration::from_secs(30)));
         schedule.update(due, std::iter::empty());
