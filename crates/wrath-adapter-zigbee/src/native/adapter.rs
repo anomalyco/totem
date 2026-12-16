@@ -642,24 +642,105 @@ struct MountedThing {
     last: Option<serde_json::Value>,
 }
 
+// Keep only unsent bytes. Partial writes never leave an offset into a new buffer.
+enum SendState {
+    Idle,
+    Partial(VecDeque<u8>),
+}
+impl SendState {
+    fn queue(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        match self {
+            Self::Idle => *self = Self::Partial(bytes.iter().copied().collect()),
+            Self::Partial(pending) => pending.extend(bytes),
+        }
+    }
+
+    fn chunk(&self) -> &[u8] {
+        match self {
+            Self::Idle => &[],
+            Self::Partial(pending) => pending.as_slices().0,
+        }
+    }
+
+    fn advance(&mut self, written: usize) {
+        if let Self::Partial(pending) = self {
+            if written >= pending.len() {
+                *self = Self::Idle;
+            } else {
+                pending.drain(..written);
+            }
+        }
+    }
+}
+
+enum DriverState {
+    Starting {
+        persist_on_up: Option<StoredNetwork>,
+        ncp_version: Option<(EzspVersion, u8, u16)>,
+    },
+    Ready(NetworkReadyInfo),
+    Failed(String),
+}
+
+impl DriverState {
+    fn status(&self) -> CoordinatorStatus {
+        match self {
+            Self::Starting { .. } => CoordinatorStatus::Starting,
+            Self::Ready(info) => CoordinatorStatus::Ready(*info),
+            Self::Failed(reason) => CoordinatorStatus::Failed(reason.clone()),
+        }
+    }
+}
+
+// EZSP failures identify only the command type. Reserve one slot until a
+// terminal event, even if the original caller times out and drops its receiver.
+enum PermitJoinWaiter {
+    Idle,
+    Awaiting {
+        secs: PermitJoinSecs,
+        reply: oneshot::Sender<SdkResult<()>>,
+    },
+}
+impl PermitJoinWaiter {
+    fn complete(&mut self, result: SdkResult<()>) {
+        if let Self::Awaiting { reply, .. } = std::mem::replace(self, Self::Idle) {
+            let _ = reply.send(result);
+        }
+    }
+
+    fn changed(&mut self, secs: PermitJoinSecs) {
+        if matches!(self, Self::Awaiting { secs: expected, .. } if *expected == secs) {
+            self.complete(Ok(()));
+        }
+    }
+}
+
 struct LoopState {
     ash: AshLink,
     engine: CoordinatorEngine,
     projector: NativeProjector,
     mounted: BTreeMap<String, MountedThing>,
     ezsp_pending: VecDeque<AshPayload>,
-    pending_write: Vec<u8>,
-    write_offset: usize,
-    pending_permit_joins: VecDeque<oneshot::Sender<SdkResult<()>>>,
-    persist_on_up: Option<StoredNetwork>,
-    ncp_version: Option<(EzspVersion, u8, u16)>,
-    fatal: Option<String>,
+    send: SendState,
+    permit: PermitJoinWaiter,
+    driver: DriverState,
 }
 
 impl LoopState {
-    fn fail_waiters(&mut self, reason: &str) {
-        while let Some(reply) = self.pending_permit_joins.pop_front() {
-            let _ = reply.send(Err(SdkError::Protocol(reason.to_string())));
+    fn transition(&mut self, rt: &AdapterRuntime<NativeZigbeeShared>, next: DriverState) {
+        self.driver = next;
+        rt.state().status_tx.send_replace(self.driver.status());
+        match &self.driver {
+            DriverState::Starting { .. } => rt.not_connected("The Zigbee network went down"),
+            DriverState::Ready(_) => rt.connected(),
+            DriverState::Failed(reason) => {
+                rt.not_connected(reason);
+                self.permit
+                    .complete(Err(SdkError::Protocol(reason.clone())));
+            }
         }
     }
 }
@@ -693,12 +774,12 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
         projector: NativeProjector::new(),
         mounted: BTreeMap::new(),
         ezsp_pending: VecDeque::new(),
-        pending_write: Vec::new(),
-        write_offset: 0,
-        pending_permit_joins: VecDeque::new(),
-        persist_on_up: setup.persist_on_up,
-        ncp_version: None,
-        fatal: None,
+        send: SendState::Idle,
+        permit: PermitJoinWaiter::Idle,
+        driver: DriverState::Starting {
+            persist_on_up: setup.persist_on_up,
+            ncp_version: None,
+        },
     };
 
     let (mut reader, mut writer) = tokio::io::split(setup.stream);
@@ -711,10 +792,10 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
     drain_stack(&rt, &shared, &mut state, t0);
 
     loop {
-        if state.fatal.is_some() {
+        if matches!(state.driver, DriverState::Failed(_)) {
             break;
         }
-        let has_write = state.write_offset < state.pending_write.len();
+        let chunk = state.send.chunk();
         let deadline = earliest_deadline(state.ash.poll_timeout(), state.engine.poll_timeout());
         let timer = async {
             match deadline {
@@ -733,28 +814,18 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
                     break;
                 }
             }
-            write_res = writer.write(&state.pending_write[state.write_offset..]), if has_write => {
+            write_res = writer.write(chunk), if !chunk.is_empty() => {
                 match write_res {
                     Ok(0) => {
                         let reason = "Zigbee serial stream closed while writing".to_string();
-                        rt.not_connected(&reason);
-                        let _ = shared.status_tx.send(CoordinatorStatus::Failed(reason.clone()));
-                        state.fail_waiters(&reason);
+                        state.transition(&rt, DriverState::Failed(reason));
                         break;
                     }
-                    Ok(n) => {
-                        state.write_offset = state.write_offset.saturating_add(n);
-                        if state.write_offset >= state.pending_write.len() {
-                            state.pending_write.clear();
-                            state.write_offset = 0;
-                        }
-                    }
+                    Ok(n) => state.send.advance(n),
                     Err(err) => {
                         let reason = format!("Zigbee serial stream write error: {err}");
                         tracing::warn!(error = %err, "Zigbee serial write failed");
-                        rt.not_connected(&reason);
-                        let _ = shared.status_tx.send(CoordinatorStatus::Failed(reason.clone()));
-                        state.fail_waiters(&reason);
+                        state.transition(&rt, DriverState::Failed(reason));
                         break;
                     }
                 }
@@ -763,9 +834,7 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
                 match read_res {
                     Ok(0) => {
                         let reason = "Zigbee serial stream closed (EOF)".to_string();
-                        rt.not_connected(&reason);
-                        let _ = shared.status_tx.send(CoordinatorStatus::Failed(reason.clone()));
-                        state.fail_waiters(&reason);
+                        state.transition(&rt, DriverState::Failed(reason));
                         break;
                     }
                     Ok(n) => {
@@ -776,9 +845,7 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
                     Err(err) => {
                         let reason = format!("Zigbee serial stream read error: {err}");
                         tracing::warn!(error = %err, "Zigbee serial read failed");
-                        rt.not_connected(&reason);
-                        let _ = shared.status_tx.send(CoordinatorStatus::Failed(reason.clone()));
-                        state.fail_waiters(&reason);
+                        state.transition(&rt, DriverState::Failed(reason));
                         break;
                     }
                 }
@@ -804,18 +871,29 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
         }
     }
 
-    state.fail_waiters("native Zigbee coordinator stopped");
+    state.permit.complete(Err(SdkError::Protocol(
+        "native Zigbee coordinator stopped".to_string(),
+    )));
     Ok(())
 }
 
 fn handle_loop_command(cmd: LoopCommand, state: &mut LoopState, now: ZigbeeInstant) {
     match cmd {
-        LoopCommand::PermitJoin { secs, reply } => match state.engine.permit_join(secs, now) {
-            Ok(()) => state.pending_permit_joins.push_back(reply),
-            Err(err) => {
-                let _ = reply.send(Err(SdkError::Protocol(err.to_string())));
+        LoopCommand::PermitJoin { secs, reply } => {
+            if !matches!(state.permit, PermitJoinWaiter::Idle) {
+                let _ = reply.send(Err(SdkError::handler(
+                    "busy",
+                    "a permit-join command is already pending",
+                )));
+                return;
             }
-        },
+            match state.engine.permit_join(secs, now) {
+                Ok(()) => state.permit = PermitJoinWaiter::Awaiting { secs, reply },
+                Err(err) => {
+                    let _ = reply.send(Err(SdkError::Protocol(err.to_string())));
+                }
+            }
+        }
         LoopCommand::BusCommand {
             key,
             schema,
@@ -887,12 +965,7 @@ fn drain_stack(
                 LinkEvent::Failed(failure) => {
                     let reason = format!("Zigbee ASH link failed: {failure:?}");
                     tracing::warn!(failure = ?failure, "Zigbee ASH link failed");
-                    rt.not_connected(&reason);
-                    let _ = shared
-                        .status_tx
-                        .send(CoordinatorStatus::Failed(reason.clone()));
-                    state.fail_waiters(&reason);
-                    state.fatal = Some(reason);
+                    state.transition(rt, DriverState::Failed(reason));
                     return;
                 }
             }
@@ -908,7 +981,7 @@ fn drain_stack(
         while let Some(event) = state.engine.poll_event() {
             progressed = true;
             handle_coordinator_event(rt, shared, state, event, now);
-            if state.fatal.is_some() {
+            if matches!(state.driver, DriverState::Failed(_)) {
                 return;
             }
         }
@@ -943,7 +1016,7 @@ fn drain_stack(
 
         while let Some(wire_bytes) = state.ash.poll_transmit() {
             progressed = true;
-            state.pending_write.extend_from_slice(&wire_bytes);
+            state.send.queue(&wire_bytes);
         }
 
         if !progressed {
@@ -965,47 +1038,60 @@ fn handle_coordinator_event(
             stack_type,
             stack_version,
         } => {
-            state.ncp_version = Some((*version, *stack_type, *stack_version));
+            if let DriverState::Starting { ncp_version, .. } = &mut state.driver {
+                *ncp_version = Some((*version, *stack_type, *stack_version));
+            }
         }
         CoordinatorEvent::NetworkUp { formed } => {
-            if let Some(network_to_save) = state.persist_on_up.take() {
+            let DriverState::Starting {
+                persist_on_up,
+                ncp_version,
+            } = &mut state.driver
+            else {
+                return;
+            };
+            let Some((version, stack_type, stack_version)) = *ncp_version else {
+                state.transition(
+                    rt,
+                    DriverState::Failed("network up before EZSP negotiation".to_string()),
+                );
+                return;
+            };
+            if let Some(network_to_save) = persist_on_up.take() {
                 if let Err(err) = shared.network_store.save(&network_to_save) {
                     let reason = format!("failed to persist Zigbee network in vault: {err}");
                     tracing::error!(error = %err, "failed to persist Zigbee network in vault");
-                    rt.not_connected(&reason);
-                    let _ = shared
-                        .status_tx
-                        .send(CoordinatorStatus::Failed(reason.clone()));
-                    state.fail_waiters(&reason);
-                    state.fatal = Some(reason);
+                    state.transition(rt, DriverState::Failed(reason));
                     return;
                 }
             }
-            rt.connected();
-            let (version, stack_type, stack_version) =
-                state.ncp_version.unwrap_or((EzspVersion::MIN, 2, 0));
-            let _ = shared
-                .status_tx
-                .send(CoordinatorStatus::Ready(NetworkReadyInfo {
+            state.transition(
+                rt,
+                DriverState::Ready(NetworkReadyInfo {
                     version,
                     stack_type,
                     stack_version,
                     formed: *formed,
-                }));
+                }),
+            );
         }
         CoordinatorEvent::NetworkDown => {
-            rt.not_connected("The Zigbee network went down");
-        }
-        CoordinatorEvent::PermitJoinChanged(_) => {
-            if let Some(reply) = state.pending_permit_joins.pop_front() {
-                let _ = reply.send(Ok(()));
+            if let DriverState::Ready(info) = state.driver {
+                state.transition(
+                    rt,
+                    DriverState::Starting {
+                        persist_on_up: None,
+                        ncp_version: Some((info.version, info.stack_type, info.stack_version)),
+                    },
+                );
             }
         }
+        CoordinatorEvent::PermitJoinChanged(secs) => state.permit.changed(*secs),
         CoordinatorEvent::CommandFailed { frame_id, error } => {
             if *frame_id == FrameId::PERMIT_JOINING {
-                if let Some(reply) = state.pending_permit_joins.pop_front() {
-                    let _ = reply.send(Err(SdkError::Protocol(error.to_string())));
-                }
+                state
+                    .permit
+                    .complete(Err(SdkError::Protocol(error.to_string())));
             }
         }
         CoordinatorEvent::DeviceJoined { .. }
@@ -1018,12 +1104,7 @@ fn handle_coordinator_event(
         CoordinatorEvent::Failed(err) => {
             let reason = format!("Zigbee coordinator failed: {err}");
             tracing::warn!(error = %err, "Zigbee coordinator failed");
-            rt.not_connected(&reason);
-            let _ = shared
-                .status_tx
-                .send(CoordinatorStatus::Failed(reason.clone()));
-            state.fail_waiters(&reason);
-            state.fatal = Some(reason);
+            state.transition(rt, DriverState::Failed(reason));
             return;
         }
         _ => {}
@@ -1254,6 +1335,41 @@ mod tests {
             NetworkKey::new([0x33; 16]).expect("net key"),
             LinkKey::zigbee_alliance_09(),
         )
+    }
+
+    #[test]
+    fn partial_writes_preserve_only_unsent_bytes() {
+        let mut send = SendState::Idle;
+        send.queue(&[]);
+        assert!(send.chunk().is_empty());
+        send.queue(&[1, 2, 3]);
+        send.advance(2);
+        send.queue(&[4, 5]);
+        for expected in [3, 4, 5] {
+            assert_eq!(send.chunk().first(), Some(&expected));
+            send.advance(1);
+        }
+        assert!(matches!(send, SendState::Idle));
+        send.queue(&[6]);
+        send.advance(usize::MAX);
+        assert!(send.chunk().is_empty());
+    }
+
+    #[test]
+    fn unrelated_permit_events_do_not_release_the_pending_request() {
+        let (reply, mut rx) = oneshot::channel();
+        let mut waiter = PermitJoinWaiter::Awaiting {
+            secs: PermitJoinSecs::CLOSED,
+            reply,
+        };
+        waiter.changed(PermitJoinSecs::MAX);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        waiter.changed(PermitJoinSecs::CLOSED);
+        assert!(rx.try_recv().unwrap().is_ok());
+        assert!(matches!(waiter, PermitJoinWaiter::Idle));
     }
 
     #[test]
