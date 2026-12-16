@@ -4,18 +4,18 @@
 use rune::{Align, El, col, text};
 use rune_kit::Kit;
 
-use crate::state::{ConnectionStatus, Msg, State, dispatch};
+use crate::state::{SessionState, Msg, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 
 /// Home's body when the hub has reported no devices.
 pub(super) fn no_devices(s: &State, k: &Kit, dark: bool) -> El {
     let (title, detail, action) = match &s.connection {
-        ConnectionStatus::Connecting => (
+        SessionState::Connecting(_) => (
             "Connecting to your hub",
             "Devices appear here once it answers.",
             false,
         ),
-        ConnectionStatus::Offline { preview: false, .. } => (
+        SessionState::Offline { .. } => (
             "Can't load devices",
             "They show here once the hub can be reached again.",
             false,

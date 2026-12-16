@@ -277,12 +277,12 @@ pub const SCENES: &[ManageScene] = &[
     ("connect-local-hub-dark", true, WIDE, |s| {
         *s = State::new(None, None);
         s.color_scheme = ColorScheme::Dark;
-        s.connect.local_hub = Some(crate::connection::DEFAULT_HUB_URL.to_owned());
+        let _ = update(s, Msg::LocalHubFound(crate::connection::DEFAULT_HUB_URL.to_owned()));
     }),
     ("connect-local-hub-light", false, WIDE, |s| {
         *s = State::new(None, None);
         s.color_scheme = ColorScheme::Light;
-        s.connect.local_hub = Some(crate::connection::DEFAULT_HUB_URL.to_owned());
+        let _ = update(s, Msg::LocalHubFound(crate::connection::DEFAULT_HUB_URL.to_owned()));
     }),
     ("connect-web-dark", true, WIDE, |s| {
         *s = State::new(None, None);
@@ -294,7 +294,7 @@ pub const SCENES: &[ManageScene] = &[
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::manage::{AddStage, Page};
+    use crate::manage::{AddingScreen, ManagePage};
     use rune::{Env, Runtime};
 
     fn render(setup: fn(&mut State), size: (u32, u32), dark: bool) -> Runtime<State> {
@@ -379,8 +379,8 @@ mod tests {
     fn the_scenes_reach_the_states_they_are_named_for() {
         let mut s = State::default();
         added(&mut s, true);
-        assert!(matches!(s.manage.adding.as_ref().unwrap().stage, AddStage::Added(_)));
+        assert!(matches!(s.manage.adding().unwrap().screen, AddingScreen::Added(_)));
         apple_home(&mut s, true);
-        assert_eq!(s.manage.page, Page::AppleHome);
+        assert!(matches!(s.manage.page, ManagePage::AppleHome { .. }));
     }
 }

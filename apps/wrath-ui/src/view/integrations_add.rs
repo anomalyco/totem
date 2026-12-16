@@ -9,9 +9,9 @@ use rune_theme_opencode::icons;
 
 use crate::integrations::IntegrationStatus;
 use crate::manage::form::{Form, FormField, SecretView};
-use crate::manage::wire::{CatalogEntry, FieldKind, IntegrationSettings, PairingStatus};
+use crate::manage::wire::{CatalogEntry, FieldKind, IntegrationSettings};
 use crate::manage::{
-    APPLE_HOME_ID, AddStage, Adding, Details, FormTarget, Load, ManageMsg, Page, PairingView,
+    APPLE_HOME_ID, AddingScreen, Adding, AppleBack, Details, DetailsOp, DetailsScreen, FormTarget, Load, ManageMsg, PairingPhase, PairingView,
     READ_ONLY, not_addable_reason, step_titles,
 };
 use crate::state::{Msg, State, dispatch};
@@ -472,12 +472,9 @@ fn choice_row(k: &Kit, _dark: bool, field: &FormField, target: FormTarget, path:
 // ---------------------------------------------------------------------------------------------
 // Add
 
-pub(super) fn add_page(s: &State, k: &Kit, dark: bool) -> El {
-    let Some(adding) = &s.manage.adding else {
-        return quiet_block(k, "add-missing", "Nothing is being added.", None);
-    };
+pub(super) fn add_page(s: &State, k: &Kit, dark: bool, adding: &Adding) -> El {
     let entry = &adding.entry;
-    let (back_label, back_key) = if adding.from_found {
+    let (back_label, back_key) = if adding.found_id.is_some() {
         ("Integrations", "add-back-list")
     } else {
         ("Add an integration", "add-back-picker")
@@ -512,15 +509,15 @@ pub(super) fn add_page(s: &State, k: &Kit, dark: bool) -> El {
         column = column.child(progress(k, &steps, current_step(adding)));
     }
 
-    match &adding.stage {
-        AddStage::Form | AddStage::Sending => {
-            let sending = adding.stage == AddStage::Sending;
+    match &adding.screen {
+        AddingScreen::Form { .. } | AddingScreen::Sending => {
+            let sending = adding.screen == AddingScreen::Sending;
             if !adding.form.fields.is_empty() {
                 column = column.child(form_card(k, dark, &adding.form, FormTarget::Add, "add-form"));
             } else {
                 column = column.child(muted_line(k, "add-no-fields", "Nothing to fill in. The hub sets it up on its own."));
             }
-            if let Some(error) = &adding.error {
+            if let Some(error) = adding.error() {
                 column = column.child(error_line(k, "add-error", error));
             }
             let label = match (sending, entry.add == crate::manage::wire::AddKind::Pairing) {
@@ -534,25 +531,24 @@ pub(super) fn add_page(s: &State, k: &Kit, dark: bool) -> El {
                 primary(k, dark, "add-submit", label, sending, ManageMsg::Submit),
             ]))
         }
-        AddStage::Pairing(view) => column.child(pairing_view(k, dark, adding, view, steps.len())),
-        AddStage::Added(status) => column.child(added_view(k, dark, entry, status.as_ref(), s.clock_ms)),
+        AddingScreen::Pairing(view) => column.child(pairing_view(k, dark, adding, view, steps.len())),
+        AddingScreen::Added(status) => column.child(added_view(k, dark, entry, status.as_ref(), s.clock_ms)),
     }
 }
 
 fn current_step(adding: &Adding) -> usize {
     let has_form = !adding.entry.fields.is_empty();
     let base = usize::from(has_form);
-    match &adding.stage {
-        AddStage::Form | AddStage::Sending => 0,
-        AddStage::Pairing(view) => {
+    match &adding.screen {
+        AddingScreen::Form { .. } | AddingScreen::Sending => 0,
+        AddingScreen::Pairing(view) => {
             let idx = view
-                .step
-                .as_ref()
-                .and_then(|step| adding.entry.steps.iter().position(|s| s.id == step.id))
+                .step()
+                .and_then(|step| adding.entry.steps.iter().position(|s| s.id == step.spec.id))
                 .unwrap_or(0);
             base + idx
         }
-        AddStage::Added(_) => usize::MAX,
+        AddingScreen::Added(_) => usize::MAX,
     }
 }
 
@@ -603,10 +599,10 @@ fn progress(k: &Kit, steps: &[String], current: usize) -> El {
 
 fn pairing_view(k: &Kit, dark: bool, adding: &Adding, view: &PairingView, steps: usize) -> El {
     let entry = &adding.entry;
-    let failed = view.status == PairingStatus::Failed;
-    let working = view.status == PairingStatus::Pairing || view.busy;
+    let failed = view.phase == PairingPhase::Failed;
+    let working = matches!(view.phase, PairingPhase::Polling(_) | PairingPhase::Pending(_));
     let step_no = current_step(adding).saturating_add(1);
-    let (title, message) = match (&view.step, failed) {
+    let (title, message) = match (view.step().map(|step| &step.spec), failed) {
         (_, true) => ("Pairing didn't finish".to_owned(), String::new()),
         (Some(step), false) => (step.title.clone(), step.message.clone()),
         (None, false) => (format!("Pairing with {}", entry.name), String::new()),
@@ -638,9 +634,9 @@ fn pairing_view(k: &Kit, dark: bool, adding: &Adding, view: &PairingView, steps:
                 .wrap(),
         );
     }
-    if !view.step_form.fields.is_empty() && !failed {
+    if let Some(step) = view.step() && !step.form.fields.is_empty() && !failed {
         let mut inputs = col().w_full().gap(16.0).pt(8.0);
-        for field in &view.step_form.fields {
+        for field in &step.form.fields {
             inputs = inputs.child(field_view(k, dark, field, FormTarget::Step, &field.spec.key));
         }
         body = body.child(inputs);
@@ -721,80 +717,72 @@ fn added_view(k: &Kit, dark: bool, entry: &CatalogEntry, status: Option<&serde_j
 // ---------------------------------------------------------------------------------------------
 // Details
 
-pub(super) fn details_page(s: &State, k: &Kit, dark: bool) -> El {
-    let Some(details) = &s.manage.details else {
-        return quiet_block(k, "details-missing", "Nothing is open.", None);
-    };
-    let entry = s.manage.entry(&details.id);
+pub(super) fn details_page(s: &State, k: &Kit, dark: bool, screen: &DetailsScreen) -> El {
+    let entry = s.manage.entry(screen.id());
     let status = crate::integrations::collect(&s.values)
         .into_iter()
-        .find(|st| st.id == details.id);
+        .find(|st| st.id == screen.id());
     let name = status
         .as_ref()
         .map(|st| st.name.clone())
         .or_else(|| entry.map(|e| e.name.clone()))
-        .unwrap_or_else(|| details.id.clone());
+        .unwrap_or_else(|| screen.id().to_owned());
 
     let mut column = page("details-page")
         .child(back_link(k, "details-back", "Integrations", ManageMsg::ShowList))
         .child(details_header(k, &name, status.as_ref(), s.clock_ms));
 
-    let read_only = details.settings.ready().is_some_and(IntegrationSettings::read_only)
+    let details = match screen {
+        DetailsScreen::Loading { .. } => return column.child(loading_line(k, "details-loading", "Getting its settings from the hub")),
+        DetailsScreen::Unavailable { message, .. } => return column.child(quiet_block(k, "details-failed", message, None)),
+        DetailsScreen::Ready(details) => details,
+    };
+    let settings = &details.settings;
+    let read_only = settings.read_only()
         || entry.is_some_and(|e| e.state == crate::manage::wire::EntryState::AddedInConfigFile);
-
-    match &details.settings {
-        Load::Idle | Load::Loading => {
-            column = column.child(loading_line(k, "details-loading", "Getting its settings from the hub"));
+    if read_only {
+        column = column.child(
+            card(k, "details-read-only")
+                .child(
+                    col().w_full().px(18.0).py(14.0).child(
+                        text(READ_ONLY)
+                            .key("details-read-only-text")
+                            .font(k.ty.ui)
+                            .color(k.c.text_base)
+                            .w_full()
+                            .wrap(),
+                    ),
+                )
+                .children(settings_rows(k, entry, settings).map(|rows| {
+                    col().w_full().child(hairline(k, "details-read-only-sep")).child(rows)
+                })),
+        );
+    } else if let Some(form) = details.op.form() {
+        column = column
+            .child(form_card(k, dark, form, FormTarget::Change, "change-form"))
+            .children(details.error.as_deref().map(|e| error_line(k, "details-error", e)))
+            .child(actions(vec![
+                ghost(k, "change-cancel", "Cancel", details.op.busy(), ManageMsg::CancelChange),
+                primary(
+                    k,
+                    dark,
+                    "change-save",
+                    if details.op.busy() { "Saving…" } else { "Save" },
+                    details.op.busy(),
+                    ManageMsg::SubmitChange,
+                ),
+            ]));
+        return column;
+    } else {
+        if let Some(rows) = settings_rows(k, entry, settings) {
+            column = column.child(card(k, "details-settings").child(rows));
         }
-        Load::Failed(message) => {
-            column = column.child(quiet_block(k, "details-failed", message, None));
-        }
-        Load::Ready(settings) => {
-            if read_only {
-                column = column.child(
-                    card(k, "details-read-only")
-                        .child(
-                            col().w_full().px(18.0).py(14.0).child(
-                                text(READ_ONLY)
-                                    .key("details-read-only-text")
-                                    .font(k.ty.ui)
-                                    .color(k.c.text_base)
-                                    .w_full()
-                                    .wrap(),
-                            ),
-                        )
-                        .children(settings_rows(k, entry, settings).map(|rows| {
-                            col().w_full().child(hairline(k, "details-read-only-sep")).child(rows)
-                        })),
-                );
-            } else if let Some(form) = &details.change {
-                column = column
-                    .child(form_card(k, dark, form, FormTarget::Change, "change-form"))
-                    .children(details.error.as_deref().map(|e| error_line(k, "details-error", e)))
-                    .child(actions(vec![
-                        ghost(k, "change-cancel", "Cancel", details.busy, ManageMsg::CancelChange),
-                        primary(
-                            k,
-                            dark,
-                            "change-save",
-                            if details.busy { "Saving…" } else { "Save" },
-                            details.busy,
-                            ManageMsg::SubmitChange,
-                        ),
-                    ]));
-                return column;
-            } else {
-                if let Some(rows) = settings_rows(k, entry, settings) {
-                    column = column.child(card(k, "details-settings").child(rows));
-                }
-                if !settings.enabled {
-                    column = column.child(muted_line(
-                        k,
-                        "details-off",
-                        "Turned off. Its devices stay listed but don't update.",
-                    ));
-                }
-            }
+        if !settings.enabled {
+            column = column.child(muted_line(
+                k,
+                "details-off",
+                "Turned off. Its devices stay listed but don't update.",
+            ));
         }
     }
 
@@ -805,7 +793,6 @@ pub(super) fn details_page(s: &State, k: &Kit, dark: bool) -> El {
         column = column.child(error_line(k, "details-error", error));
     }
 
-    let settings = details.settings.ready();
     if details.id == APPLE_HOME_ID {
         column = column.child(
             row().child(outline(k, "details-apple-home", "Show pairing code", false, ManageMsg::OpenAppleHome)),
@@ -814,22 +801,19 @@ pub(super) fn details_page(s: &State, k: &Kit, dark: bool) -> El {
     if read_only {
         return column;
     }
-    let Some(settings) = settings else {
-        return column;
-    };
-    if details.confirm_remove {
+    if matches!(details.op, DetailsOp::ConfirmingRemove | DetailsOp::Removing) {
         return column.child(remove_confirm(k, &name, details));
     }
     let can_change = entry.is_some_and(|e| !e.fields.is_empty());
     let mut left = row().center_y().gap(8.0).flex_wrap();
     if can_change {
-        left = left.child(outline(k, "details-change", "Change settings", details.busy, ManageMsg::StartChange));
+        left = left.child(outline(k, "details-change", "Change settings", details.op.busy(), ManageMsg::StartChange));
     }
     left = left.child(outline(
         k,
         "details-enable",
         if settings.enabled { "Turn off" } else { "Turn on" },
-        details.busy,
+        details.op.busy(),
         ManageMsg::SetEnabled(!settings.enabled),
     ));
     column.child(
@@ -841,7 +825,7 @@ pub(super) fn details_page(s: &State, k: &Kit, dark: bool) -> El {
             .gap(8.0)
             .flex_wrap()
             .child(left)
-            .child(ghost(k, "details-remove", "Remove", details.busy, ManageMsg::ArmRemove)),
+            .child(ghost(k, "details-remove", "Remove", details.op.busy(), ManageMsg::ArmRemove)),
     )
 }
 
@@ -991,12 +975,12 @@ fn remove_confirm(k: &Kit, name: &str, details: &Details) -> El {
                 .center_y()
                 .justify_end()
                 .gap(8.0)
-                .child(ghost(k, "remove-cancel", "Cancel", details.busy, ManageMsg::CancelRemove))
+                .child(ghost(k, "remove-cancel", "Cancel", details.op.busy(), ManageMsg::CancelRemove))
                 .child(
-                    Button::new(if details.busy { "Removing…" } else { "Remove" })
+                    Button::new(if details.op.busy() { "Removing…" } else { "Remove" })
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Regular)
-                        .disabled(details.busy)
+                        .disabled(details.op.busy())
                         .on_press_tx(send(ManageMsg::ConfirmRemove))
                         .build(k)
                         .key("remove-yes"),
@@ -1015,9 +999,9 @@ fn remove_confirm(k: &Kit, name: &str, details: &Details) -> El {
 // ---------------------------------------------------------------------------------------------
 // Apple Home
 
-pub(super) fn apple_home_page(s: &State, k: &Kit, _dark: bool) -> El {
-    let (label, msg) = match s.manage.apple_back {
-        Page::Details => ("Apple Home", ManageMsg::OpenDetails(APPLE_HOME_ID.to_owned())),
+pub(super) fn apple_home_page(s: &State, k: &Kit, back: AppleBack) -> El {
+    let (label, msg) = match back {
+        AppleBack::Details => ("Apple Home", ManageMsg::OpenDetails(APPLE_HOME_ID.to_owned())),
         _ => ("Integrations", ManageMsg::ShowList),
     };
     let mut column = page("apple-home")

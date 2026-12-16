@@ -45,53 +45,51 @@ pub struct ErrorLogsClearResponse {
     pub bytes: u64,
 }
 
-/// Loading and authorization state of the Local error logs section in Settings > General.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum ErrorLogsStatus {
-    /// Not loaded yet (demo home, offline, or Settings > General has not opened yet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ErrorLogsAction {
     #[default]
     Idle,
-    /// Fetching `GET /v1/admin/error-logs`.
-    Loading,
-    /// Endpoint succeeded; owner or admin may view and manage local error logs.
-    Ready(ErrorLogsSnapshot),
-    /// Unauthorized (401/403) or unsupported by this hub (501); section stays hidden cleanly.
-    Unavailable,
-    /// Transient load error; shows a quiet retry prompt.
-    Failed(String),
+    Toggling { rollback_enabled: bool },
+    Clearing,
 }
 
-/// UI state for Settings > General > Local error logs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LocalErrorLogsUi {
-    pub status: ErrorLogsStatus,
-    /// `true` while `GET /v1/admin/error-logs` is in flight.
-    pub loading: bool,
-    /// `true` while a toggle (`PUT`) or clear (`DELETE`) request is in flight.
-    pub busy: bool,
-    /// Prior `enabled` value so a failed toggle reverts cleanly.
-    pub pending_toggle_rollback: Option<bool>,
-    /// Quiet inline status note (copy confirmation, clear confirmation, or error sentence).
-    pub notice: Option<String>,
+pub enum ErrorLogsState {
+    #[default]
+    Idle,
+    Loading,
+    Unavailable,
+    Failed(String),
+    Ready {
+        snapshot: ErrorLogsSnapshot,
+        action: ErrorLogsAction,
+        notice: Option<String>,
+    },
 }
 
-impl LocalErrorLogsUi {
-    /// Clears hub-derived error log state when signing out or switching hubs.
-    pub fn clear_hub_state(&mut self) {
-        *self = Self::default();
+impl ErrorLogsState {
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Ready { action: ErrorLogsAction::Clearing | ErrorLogsAction::Toggling { .. }, .. })
+    }
+
+    pub fn notice(&self) -> Option<&str> {
+        match self {
+            Self::Ready { notice, .. } => notice.as_deref(),
+            _ => None,
+        }
     }
 
     /// Returns whether local error logging is enabled, once loaded.
     pub fn is_enabled(&self) -> Option<bool> {
-        match &self.status {
-            ErrorLogsStatus::Ready(snap) => Some(snap.enabled),
+        match self {
+            Self::Ready { snapshot: snap, .. } => Some(snap.enabled),
             _ => None,
         }
     }
 
     /// Returns a short human summary of stored entries and size, once loaded.
     pub fn status_summary(&self) -> Option<String> {
-        let ErrorLogsStatus::Ready(snap) = &self.status else {
+        let Self::Ready { snapshot: snap, .. } = self else {
             return None;
         };
         if snap.total_entries == 0 {
@@ -111,17 +109,17 @@ impl LocalErrorLogsUi {
 
     /// Whether the Clear button should be active.
     pub fn can_clear(&self) -> bool {
-        !self.busy
+        !self.busy()
             && matches!(
-                &self.status,
-                ErrorLogsStatus::Ready(snap) if snap.total_entries > 0 || snap.bytes > 0
+                self,
+                Self::Ready { snapshot: snap, .. } if snap.total_entries > 0 || snap.bytes > 0
             )
     }
 
     /// Redacted plain-text export ready to copy to the clipboard.
     pub fn export_text_to_copy(&self) -> Option<&str> {
-        match &self.status {
-            ErrorLogsStatus::Ready(snap) if !snap.text.is_empty() => Some(snap.text.as_str()),
+        match self {
+            Self::Ready { snapshot: snap, .. } if !snap.text.is_empty() => Some(snap.text.as_str()),
             _ => None,
         }
     }

@@ -131,20 +131,26 @@ impl<T> Load<T> {
     }
 }
 
-/// Which screen of Settings > Integrations is showing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Page {
-    /// The integrations the hub runs, what was found, and Add.
-    #[default]
+/// Only these two destinations offer the pairing code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppleBack {
     List,
-    /// The whole catalog, searchable.
-    Picker,
-    /// One integration's form, pairing and result.
-    Add,
-    /// One integration that is already added.
     Details,
-    /// The Apple Home code and QR.
-    AppleHome,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ManagePage {
+    List { notice: Option<String> },
+    Picker,
+    Add(Box<Adding>),
+    Details(DetailsScreen),
+    AppleHome { back: AppleBack },
+}
+
+impl Default for ManagePage {
+    fn default() -> Self {
+        Self::List { notice: None }
+    }
 }
 
 /// Which form an input belongs to.
@@ -158,76 +164,178 @@ pub enum FormTarget {
     Change,
 }
 
-/// A pairing session as the app shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairingStep {
+    pub spec: StepSpec,
+    pub form: Form,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PendingPairingOp {
+    Continue(PairingStep),
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PairingPhase {
+    Waiting(PairingStep),
+    Pending(PendingPairingOp),
+    Polling(Option<PairingStep>),
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PairingView {
     pub pairing_id: String,
-    pub status: PairingStatus,
-    pub step: Option<StepSpec>,
-    pub step_form: Form,
-    /// The hub's latest problem, in words.
+    pub phase: PairingPhase,
     pub message: Option<String>,
-    /// `true` while Continue is on its way.
-    pub busy: bool,
 }
 
-/// Where one add stands.
+impl PairingView {
+    fn take_step(&mut self) -> Option<PairingStep> {
+        match std::mem::replace(&mut self.phase, PairingPhase::Failed) {
+            PairingPhase::Waiting(step) | PairingPhase::Pending(PendingPairingOp::Continue(step)) => Some(step),
+            PairingPhase::Polling(step) => step,
+            _ => None,
+        }
+    }
+
+    pub fn step(&self) -> Option<&PairingStep> {
+        match &self.phase {
+            PairingPhase::Waiting(step) | PairingPhase::Pending(PendingPairingOp::Continue(step))
+            | PairingPhase::Polling(Some(step)) => Some(step),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
-pub enum AddStage {
-    Form,
-    /// The form or pairing start is on its way.
+pub enum AddingScreen {
+    Form { error: Option<String> },
     Sending,
-    /// Boxed: a pairing's step form is far larger than the other stages.
     Pairing(Box<PairingView>),
-    /// Added; the integration's first status when the hub sent one.
     Added(Option<Value>),
 }
 
-/// The integration being added.
+/// Keep the original inputs for validation errors and pairing retries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Adding {
     pub entry: CatalogEntry,
     pub form: Form,
     pub found_id: Option<String>,
-    /// Back goes to the list (it came from "Found on your network") instead of the picker.
-    pub from_found: bool,
-    pub stage: AddStage,
-    /// A problem that belongs to no single field.
-    pub error: Option<String>,
+    pub screen: AddingScreen,
 }
 
-/// One added integration's details.
+impl Adding {
+    pub fn error(&self) -> Option<&str> {
+        match &self.screen {
+            AddingScreen::Form { error } => error.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum DetailsOp {
+    #[default]
+    Idle,
+    Editing(Form),
+    Submitting(Form),
+    ConfirmingRemove,
+    Removing,
+    Toggling { target: bool },
+}
+
+impl DetailsOp {
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Submitting(_) | Self::Removing | Self::Toggling { .. })
+    }
+
+    pub fn form(&self) -> Option<&Form> {
+        match self {
+            Self::Editing(form) | Self::Submitting(form) => Some(form),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Details {
     pub id: String,
-    pub settings: Load<IntegrationSettings>,
-    /// Change settings, while open.
-    pub change: Option<Form>,
-    /// A change, turn off or remove is on its way.
-    pub busy: bool,
-    /// Remove was pressed once.
-    pub confirm_remove: bool,
+    pub settings: IntegrationSettings,
+    pub op: DetailsOp,
     pub error: Option<String>,
     pub notice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DetailsScreen {
+    Loading { id: String },
+    Ready(Box<Details>),
+    Unavailable { id: String, message: String },
+}
+
+impl DetailsScreen {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Loading { id } | Self::Unavailable { id, .. } => id,
+            Self::Ready(details) => &details.id,
+        }
+    }
+
+    fn loaded(id: String, settings: Result<IntegrationSettings, String>) -> Self {
+        match settings {
+            Ok(settings) => Self::Ready(Box::new(Details { id, settings, op: DetailsOp::Idle, error: None, notice: None })),
+            Err(message) => Self::Unavailable { id, message },
+        }
+    }
+}
+
+impl ManagePage {
+    fn adding_mut(&mut self) -> Option<&mut Adding> {
+        match self {
+            Self::Add(adding) => Some(adding),
+            _ => None,
+        }
+    }
+
+    fn details_mut(&mut self) -> Option<&mut Details> {
+        match self {
+            Self::Details(DetailsScreen::Ready(details)) => Some(details),
+            _ => None,
+        }
+    }
+
+    fn form_mut(&mut self, target: FormTarget) -> Option<&mut Form> {
+        match target {
+            FormTarget::Add => {
+                let adding = self.adding_mut()?;
+                matches!(adding.screen, AddingScreen::Form { .. }).then_some(&mut adding.form)
+            }
+            FormTarget::Step => {
+                let AddingScreen::Pairing(view) = &mut self.adding_mut()?.screen else { return None };
+                let PairingPhase::Waiting(step) = &mut view.phase else { return None };
+                Some(&mut step.form)
+            }
+            FormTarget::Change => match &mut self.details_mut()?.op {
+                DetailsOp::Editing(form) => Some(form),
+                _ => None,
+            },
+        }
+    }
 }
 
 /// Settings > Integrations, beside the rest of [`State`].
 #[derive(Debug, Clone, Default)]
 pub struct ManageUi {
-    pub page: Page,
+    pub page: ManagePage,
     pub catalog: Load<Vec<CatalogEntry>>,
     /// Why this hub or token cannot add integrations, when that is known.
     pub unavailable: Option<String>,
     pub found: Vec<FoundItem>,
     found_loading: bool,
     pub search: TextEdit,
-    pub adding: Option<Adding>,
-    pub details: Option<Details>,
     pub homekit: Load<(HomekitPairing, Option<rune::Pixels>)>,
-    /// Where Back on the Apple Home panel goes.
-    pub apple_back: Page,
-    /// One line at the top of the list after something changed ("Philips Hue was removed.").
-    pub notice: Option<String>,
     /// Stands in for an input that no longer exists, so a late edit has somewhere to go.
     scratch: TextEdit,
 }
@@ -279,38 +387,34 @@ impl ManageUi {
         self.catalog.ready().is_some_and(|list| !list.iter().any(|e| e.id == id))
     }
 
+    pub fn adding(&self) -> Option<&Adding> {
+        match &self.page {
+            ManagePage::Add(adding) => Some(adding),
+            _ => None,
+        }
+    }
+
+    pub fn details(&self) -> Option<&Details> {
+        match &self.page {
+            ManagePage::Details(DetailsScreen::Ready(details)) => Some(details),
+            _ => None,
+        }
+    }
+
     pub fn form(&self, target: FormTarget) -> Option<&Form> {
         match target {
-            FormTarget::Add => self.adding.as_ref().map(|a| &a.form),
-            FormTarget::Step => self.adding.as_ref().and_then(|a| match &a.stage {
-                AddStage::Pairing(p) => Some(&p.step_form),
-                _ => None,
-            }),
-            FormTarget::Change => self.details.as_ref().and_then(|d| d.change.as_ref()),
+            FormTarget::Add => self.adding().map(|a| &a.form),
+            FormTarget::Step => {
+                let AddingScreen::Pairing(view) = &self.adding()?.screen else { return None };
+                Some(&view.step()?.form)
+            }
+            FormTarget::Change => self.details()?.op.form(),
         }
     }
 
-    pub fn form_mut(&mut self, target: FormTarget) -> Option<&mut Form> {
-        match target {
-            FormTarget::Add => self.adding.as_mut().map(|a| &mut a.form),
-            FormTarget::Step => self.adding.as_mut().and_then(|a| match &mut a.stage {
-                AddStage::Pairing(p) => Some(&mut p.step_form),
-                _ => None,
-            }),
-            FormTarget::Change => self.details.as_mut().and_then(|d| d.change.as_mut()),
-        }
-    }
-
-    /// The text being edited in one input.
+    /// Late edits for a closed input only reach scratch.
     pub fn edit_for(&mut self, target: FormTarget, key: &str) -> &mut TextEdit {
-        let form = match target {
-            FormTarget::Add => self.adding.as_mut().map(|a| &mut a.form),
-            FormTarget::Step => self.adding.as_mut().and_then(|a| match &mut a.stage {
-                AddStage::Pairing(p) => Some(&mut p.step_form),
-                _ => None,
-            }),
-            FormTarget::Change => self.details.as_mut().and_then(|d| d.change.as_mut()),
-        };
+        let form = self.page.form_mut(target);
         match form.and_then(|f| f.field_mut(key)) {
             Some(field) => &mut field.text,
             None => &mut self.scratch,
@@ -404,7 +508,7 @@ pub enum ManageMsg {
 
 /// Called whenever Settings > Integrations comes into view.
 pub fn on_shown(state: &mut State) -> Vec<Effect> {
-    if state.preview_mode {
+    if state.connection.is_demo() {
         if state.manage.catalog == Load::Idle {
             state.manage.catalog = Load::Ready(samples::catalog());
             state.manage.found = samples::found();
@@ -449,19 +553,16 @@ fn show_settings(state: &mut State) {
 /// The single transition function for [`ManageMsg`].
 pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
     match msg {
-        ManageMsg::ShowList => {
-            leave_add(state);
-            state.manage.page = Page::List;
-            state.manage.details = None;
+        ManageMsg::ShowList | ManageMsg::OpenPicker => {
+            let mut effects = leave_add(state);
+            state.manage.page = if matches!(msg, ManageMsg::OpenPicker) {
+                ManagePage::Picker
+            } else {
+                ManagePage::default()
+            };
             show_settings(state);
-            on_shown(state)
-        }
-        ManageMsg::OpenPicker => {
-            leave_add(state);
-            show_settings(state);
-            state.manage.page = Page::Picker;
-            state.manage.notice = None;
-            on_shown(state)
+            effects.extend(on_shown(state));
+            effects
         }
         ManageMsg::ReloadCatalog => {
             if matches!(state.manage.catalog, Load::Failed(_)) {
@@ -488,21 +589,21 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
             }
         }
         ManageMsg::SetToggle { target, key, on } => {
-            if let Some(field) = state.manage.form_mut(target).and_then(|f| f.field_mut(&key)) {
+            if let Some(field) = state.manage.page.form_mut(target).and_then(|f| f.field_mut(&key)) {
                 field.on = on;
                 field.error = None;
             }
             Vec::new()
         }
         ManageMsg::SetChoice { target, key, value } => {
-            if let Some(field) = state.manage.form_mut(target).and_then(|f| f.field_mut(&key)) {
+            if let Some(field) = state.manage.page.form_mut(target).and_then(|f| f.field_mut(&key)) {
                 field.choice = Some(value);
                 field.error = None;
             }
             Vec::new()
         }
         ManageMsg::Edited { target, key } => {
-            if let Some(form) = state.manage.form_mut(target) {
+            if let Some(form) = state.manage.page.form_mut(target) {
                 if let Some(field) = form.field_mut(&key) {
                     field.error = None;
                 }
@@ -512,32 +613,32 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
             Vec::new()
         }
         ManageMsg::AddItem { target, key } => {
-            if let Some(form) = state.manage.form_mut(target) {
+            if let Some(form) = state.manage.page.form_mut(target) {
                 form.add_item(&key);
             }
             Vec::new()
         }
         ManageMsg::RemoveItem { target, key, index } => {
-            if let Some(form) = state.manage.form_mut(target) {
+            if let Some(form) = state.manage.page.form_mut(target) {
                 form.remove_item(&key, index);
             }
             Vec::new()
         }
         ManageMsg::ReloadOptions(target) => reload_options(state, target),
         ManageMsg::ReplaceSecret { target, key } => {
-            if let Some(form) = state.manage.form_mut(target) {
+            if let Some(form) = state.manage.page.form_mut(target) {
                 form.replace_secret(&key);
             }
             Vec::new()
         }
         ManageMsg::ForgetSecret { target, key } => {
-            if let Some(form) = state.manage.form_mut(target) {
+            if let Some(form) = state.manage.page.form_mut(target) {
                 form.forget_secret(&key);
             }
             Vec::new()
         }
         ManageMsg::KeepSecret { target, key } => {
-            if let Some(form) = state.manage.form_mut(target) {
+            if let Some(form) = state.manage.page.form_mut(target) {
                 form.keep_secret(&key);
             }
             Vec::new()
@@ -545,61 +646,51 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
         ManageMsg::Submit => submit(state),
         ManageMsg::ContinuePairing => continue_pairing(state),
         ManageMsg::RetryPairing => {
-            if let Some(adding) = state.manage.adding.as_mut() {
-                adding.stage = AddStage::Form;
-                adding.error = None;
+            let Some(adding) = state.manage.page.adding_mut() else { return Vec::new() };
+            if !matches!(&adding.screen, AddingScreen::Pairing(view) if view.phase == PairingPhase::Failed) {
+                return Vec::new();
             }
+            adding.screen = AddingScreen::Form { error: None };
             submit(state)
         }
         ManageMsg::CancelAdd => {
-            let back = match &state.manage.adding {
-                Some(a) if a.from_found => Page::List,
-                _ => Page::Picker,
-            };
+            let Some(adding) = state.manage.adding() else { return Vec::new() };
+            let back = if adding.found_id.is_some() { ManagePage::default() } else { ManagePage::Picker };
             let effects = leave_add(state);
             state.manage.page = back;
             effects
         }
         ManageMsg::Done => {
-            state.manage.adding = None;
-            state.manage.page = Page::List;
+            if state.manage.adding().is_some_and(|a| matches!(a.screen, AddingScreen::Added(_))) {
+                state.manage.page = ManagePage::default();
+            }
             Vec::new()
         }
         ManageMsg::OpenDetails(id) => open_details(state, id),
         ManageMsg::StartChange => {
-            let Some(id) = state.manage.details.as_ref().map(|d| d.id.clone()) else {
-                return Vec::new();
-            };
-            let entry = state.manage.entry(&id).cloned();
-            let Some(details) = state.manage.details.as_mut() else {
-                return Vec::new();
-            };
-            let settings = details.settings.ready().cloned();
-            match (entry, settings) {
-                (Some(entry), Some(settings)) if !settings.read_only() => {
-                    details.change = Some(Form::for_change(&entry, &settings));
-                    details.error = None;
-                    details.notice = None;
-                    details.confirm_remove = false;
-                    return Vec::new();
-                }
-                _ => {
-                    details.error =
-                        Some("This integration's settings can't be changed from the app.".to_owned());
-                }
+            let Some(details) = state.manage.details() else { return Vec::new() };
+            let entry = state.manage.entry(&details.id).cloned();
+            let Some(details) = state.manage.page.details_mut() else { return Vec::new() };
+            if details.op != DetailsOp::Idle { return Vec::new() }
+            if let Some(entry) = entry && !details.settings.read_only() {
+                details.op = DetailsOp::Editing(Form::for_change(&entry, &details.settings));
+                details.error = None;
+                details.notice = None;
+            } else {
+                details.error = Some("This integration's settings can't be changed from the app.".to_owned());
             }
             Vec::new()
         }
         ManageMsg::CancelChange => {
-            if let Some(details) = state.manage.details.as_mut() {
-                details.change = None;
+            if let Some(details) = state.manage.page.details_mut() && matches!(details.op, DetailsOp::Editing(_)) {
+                details.op = DetailsOp::Idle;
                 details.error = None;
             }
             Vec::new()
         }
         ManageMsg::SubmitChange => submit_change(state),
         ManageMsg::SetEnabled(enabled) => {
-            let Some(id) = details_action_id(state) else {
+            let Some(id) = begin_details_action(state, DetailsOp::Toggling { target: enabled }) else {
                 return Vec::new();
             };
             vec![call(
@@ -610,27 +701,23 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
             )]
         }
         ManageMsg::ArmRemove => {
-            if let Some(details) = state.manage.details.as_mut() {
-                details.confirm_remove = true;
-                details.change = None;
+            if let Some(details) = state.manage.page.details_mut()
+                && details.op == DetailsOp::Idle && !details.settings.read_only()
+            {
+                details.op = DetailsOp::ConfirmingRemove;
                 details.error = None;
                 details.notice = None;
             }
             Vec::new()
         }
         ManageMsg::CancelRemove => {
-            if let Some(details) = state.manage.details.as_mut() {
-                details.confirm_remove = false;
+            if let Some(details) = state.manage.page.details_mut() && details.op == DetailsOp::ConfirmingRemove {
+                details.op = DetailsOp::Idle;
             }
             Vec::new()
         }
         ManageMsg::ConfirmRemove => {
-            if !state.manage.details.as_ref().is_some_and(|d| d.confirm_remove) {
-                return Vec::new();
-            }
-            let Some(id) = details_action_id(state) else {
-                return Vec::new();
-            };
+            let Some(id) = begin_details_action(state, DetailsOp::Removing) else { return Vec::new() };
             vec![call(
                 AdminOp::Remove(id.clone()),
                 AdminMethod::Delete,
@@ -639,12 +726,15 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
             )]
         }
         ManageMsg::OpenAppleHome => {
-            state.manage.apple_back = match state.manage.page {
-                Page::AppleHome => state.manage.apple_back,
-                page => page,
+            let back = match state.manage.page {
+                ManagePage::AppleHome { back } => back,
+                ManagePage::Details(_) => AppleBack::Details,
+                _ => AppleBack::List,
             };
-            state.manage.page = Page::AppleHome;
-            load_homekit(state)
+            let mut effects = leave_add(state);
+            state.manage.page = ManagePage::AppleHome { back };
+            effects.extend(load_homekit(state));
+            effects
         }
         ManageMsg::Answer { op, result } => answer(state, op, result),
     }
@@ -656,28 +746,24 @@ fn begin_add(
     prefill: &Map<String, Value>,
     found_id: Option<String>,
 ) -> Vec<Effect> {
-    let from_found = found_id.is_some();
-    state.manage.adding = Some(Adding {
+    let effects = leave_add(state);
+    state.manage.page = ManagePage::Add(Box::new(Adding {
         form: Form::for_add(&entry.fields, prefill),
         entry,
         found_id,
-        from_found,
-        stage: AddStage::Form,
-        error: None,
-    });
-    state.manage.page = Page::Add;
-    state.manage.notice = None;
+        screen: AddingScreen::Form { error: None },
+    }));
     show_settings(state);
-    Vec::new()
+    effects
 }
 
 /// Asks the hub for its catalog again, which lists what a select offers as the hub sees it now
 /// (the serial ports plugged into it, say), for the open form's empty selects.
 fn reload_options(state: &mut State, target: FormTarget) -> Vec<Effect> {
-    if state.preview_mode || !state.connection.is_connected() {
+    if !state.connection.is_connected() {
         return Vec::new();
     }
-    let Some(form) = state.manage.form_mut(target) else {
+    let Some(form) = state.manage.page.form_mut(target) else {
         return Vec::new();
     };
     form.empty_selects_loading();
@@ -691,15 +777,14 @@ fn reload_options(state: &mut State, target: FormTarget) -> Vec<Effect> {
 
 /// Closes the add flow; cancels a pairing that is still open on the hub.
 fn leave_add(state: &mut State) -> Vec<Effect> {
-    let Some(mut adding) = state.manage.adding.take() else {
-        return Vec::new();
-    };
+    let Some(adding) = state.manage.page.adding_mut() else { return Vec::new() };
     adding.form.forget_secrets();
-    match adding.stage {
-        AddStage::Pairing(p)
-            if matches!(p.status, PairingStatus::Waiting | PairingStatus::Pairing)
+    match &mut adding.screen {
+        AddingScreen::Pairing(p)
+            if !matches!(p.phase, PairingPhase::Failed | PairingPhase::Pending(PendingPairingOp::Cancel))
                 && is_safe_path_segment(&p.pairing_id) =>
         {
+            p.phase = PairingPhase::Pending(PendingPairingOp::Cancel);
             vec![call(
                 AdminOp::CancelPairing(p.pairing_id.clone()),
                 AdminMethod::Delete,
@@ -736,19 +821,18 @@ pub fn not_addable_reason(entry: &CatalogEntry) -> Option<String> {
 }
 
 fn submit(state: &mut State) -> Vec<Effect> {
-    let preview = state.preview_mode;
-    let Some(adding) = state.manage.adding.as_mut() else {
+    let preview = state.connection.is_demo();
+    let Some(adding) = state.manage.page.adding_mut() else {
         return Vec::new();
     };
-    if adding.stage != AddStage::Form || not_addable_reason(&adding.entry).is_some() {
+    if !matches!(adding.screen, AddingScreen::Form { .. }) || not_addable_reason(&adding.entry).is_some() {
         return Vec::new();
     }
-    adding.error = None;
     let Some(values) = adding.form.values() else {
         return Vec::new();
     };
     if preview {
-        adding.error = Some(DEMO_NOTICE.to_owned());
+        adding.screen = AddingScreen::Form { error: Some(DEMO_NOTICE.to_owned()) };
         return Vec::new();
     }
     let id = adding.entry.id.clone();
@@ -756,7 +840,7 @@ fn submit(state: &mut State) -> Vec<Effect> {
         return Vec::new();
     }
     let body = json!({ "values": values, "found_id": adding.found_id });
-    adding.stage = AddStage::Sending;
+    adding.screen = AddingScreen::Sending;
     let (op, path) = if adding.entry.add == AddKind::Pairing {
         (AdminOp::StartPairing(id.clone()), format!("/v1/integrations/{id}/pairing"))
     } else {
@@ -766,19 +850,17 @@ fn submit(state: &mut State) -> Vec<Effect> {
 }
 
 fn continue_pairing(state: &mut State) -> Vec<Effect> {
-    let Some(adding) = state.manage.adding.as_mut() else {
+    let Some(adding) = state.manage.page.adding_mut() else {
         return Vec::new();
     };
-    let AddStage::Pairing(view) = &mut adding.stage else {
+    let AddingScreen::Pairing(view) = &mut adding.screen else {
         return Vec::new();
     };
-    if view.busy || view.status != PairingStatus::Waiting || !is_safe_path_segment(&view.pairing_id) {
-        return Vec::new();
-    }
-    let Some(values) = view.step_form.values() else {
-        return Vec::new();
-    };
-    view.busy = true;
+    let PairingPhase::Waiting(step) = &mut view.phase else { return Vec::new() };
+    if !is_safe_path_segment(&view.pairing_id) { return Vec::new() }
+    let Some(values) = step.form.values() else { return Vec::new() };
+    let Some(step) = view.take_step() else { return Vec::new() };
+    view.phase = PairingPhase::Pending(PendingPairingOp::Continue(step));
     view.message = None;
     vec![call(
         AdminOp::ContinuePairing(view.pairing_id.clone()),
@@ -800,25 +882,13 @@ fn poll(pairing_id: &str) -> Effect {
 
 fn open_details(state: &mut State, id: String) -> Vec<Effect> {
     show_settings(state);
-    state.manage.page = Page::Details;
-    state.manage.notice = None;
-    let mut details = Details {
-        id: id.clone(),
-        settings: Load::Loading,
-        change: None,
-        busy: false,
-        confirm_remove: false,
-        error: None,
-        notice: None,
-    };
-    let mut effects = on_shown(state);
-    if state.manage.is_hub_part(&id) {
-        details.settings = Load::Failed(HUB_PART.to_owned());
-    } else if state.preview_mode {
-        details.settings = samples::settings(&id).map_or_else(
-            || Load::Failed("No saved settings for this integration.".to_owned()),
-            Load::Ready,
-        );
+    let mut effects = leave_add(state);
+    effects.extend(on_shown(state));
+    let screen = if state.manage.is_hub_part(&id) {
+        DetailsScreen::Unavailable { id, message: HUB_PART.to_owned() }
+    } else if state.connection.is_demo() {
+        let settings = samples::settings(&id).ok_or_else(|| "No saved settings for this integration.".to_owned());
+        DetailsScreen::loaded(id, settings)
     } else if is_safe_path_segment(&id) {
         effects.push(call(
             AdminOp::Settings(id.clone()),
@@ -826,54 +896,45 @@ fn open_details(state: &mut State, id: String) -> Vec<Effect> {
             format!("/v1/integrations/{id}/settings"),
             None,
         ));
+        DetailsScreen::Loading { id }
     } else {
-        details.settings = Load::Failed("This integration can't be changed from the app.".to_owned());
-    }
-    state.manage.details = Some(details);
+        DetailsScreen::Unavailable { id, message: "This integration can't be changed from the app.".to_owned() }
+    };
+    state.manage.page = ManagePage::Details(screen);
     effects
 }
 
-/// The open details' id once it may be changed: not busy, not the demo, not from the file.
-fn details_action_id(state: &mut State) -> Option<String> {
-    let preview = state.preview_mode;
-    let details = state.manage.details.as_mut()?;
-    if details.busy || !is_safe_path_segment(&details.id) {
+fn begin_details_action(state: &mut State, next: DetailsOp) -> Option<String> {
+    let details = state.manage.page.details_mut()?;
+    if !matches!((&details.op, &next),
+        (DetailsOp::Idle, DetailsOp::Toggling { .. }) | (DetailsOp::ConfirmingRemove, DetailsOp::Removing))
+        || !is_safe_path_segment(&details.id) || details.settings.read_only() {
         return None;
     }
-    if details.settings.ready().is_some_and(IntegrationSettings::read_only) {
-        return None;
-    }
-    if preview {
+    if state.connection.is_demo() {
         details.error = Some(DEMO_NOTICE.to_owned());
-        details.confirm_remove = false;
+        details.op = DetailsOp::Idle;
         return None;
     }
-    details.busy = true;
+    details.op = next;
     details.error = None;
     details.notice = None;
     Some(details.id.clone())
 }
 
 fn submit_change(state: &mut State) -> Vec<Effect> {
-    let preview = state.preview_mode;
-    let Some(details) = state.manage.details.as_mut() else {
-        return Vec::new();
-    };
-    if details.busy {
-        return Vec::new();
-    }
-    let Some(values) = details.change.as_mut().and_then(Form::values) else {
-        return Vec::new();
-    };
-    let clear = details.change.as_ref().map(Form::clear_secrets).unwrap_or_default();
-    if preview {
+    let Some(details) = state.manage.page.details_mut() else { return Vec::new() };
+    let DetailsOp::Editing(form) = &mut details.op else { return Vec::new() };
+    let Some(values) = form.values() else { return Vec::new() };
+    let clear = form.clear_secrets();
+    if state.connection.is_demo() {
         details.error = Some(DEMO_NOTICE.to_owned());
         return Vec::new();
     }
     if !is_safe_path_segment(&details.id) {
         return Vec::new();
     }
-    details.busy = true;
+    details.op = DetailsOp::Submitting(std::mem::take(form));
     details.error = None;
     let id = details.id.clone();
     vec![call(
@@ -889,7 +950,7 @@ fn submit_change(state: &mut State) -> Vec<Effect> {
 }
 
 fn load_homekit(state: &mut State) -> Vec<Effect> {
-    if state.preview_mode {
+    if state.connection.is_demo() {
         return answer(state, AdminOp::Homekit, Ok(samples::homekit_json()));
     }
     state.manage.homekit = Load::Loading;
@@ -945,12 +1006,11 @@ fn display_name(state: &State, id: &str) -> String {
 
 /// The add finished: show the result, put the integration in the list as it starts.
 fn added(state: &mut State, status: Option<Value>) -> Vec<Effect> {
-    let Some(adding) = state.manage.adding.as_mut() else {
+    let Some(adding) = state.manage.page.adding_mut() else {
         return Vec::new();
     };
     adding.form.forget_secrets();
-    adding.error = None;
-    adding.stage = AddStage::Added(status.clone());
+    adding.screen = AddingScreen::Added(status.clone());
     let id = adding.entry.id.clone();
     let found_id = adding.found_id.clone();
     if let Some(status) = &status {
@@ -960,9 +1020,7 @@ fn added(state: &mut State, status: Option<Value>) -> Vec<Effect> {
     state.manage.found.retain(|f| f.integration != id && Some(&f.found_id) != found_id.as_ref());
     if id == APPLE_HOME_ID {
         // Adding Apple Home turns the bridge on; what the person needs next is its code.
-        state.manage.apple_back = Page::List;
-        state.manage.page = Page::AppleHome;
-        state.manage.adding = None;
+        state.manage.page = ManagePage::AppleHome { back: AppleBack::List };
         return load_homekit(state);
     }
     Vec::new()
@@ -994,26 +1052,32 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
             Vec::new()
         }
         AdminOp::Settings(id) => {
-            if let Some(details) = state.manage.details.as_mut().filter(|d| d.id == id) {
-                details.settings = match result {
-                    Ok(body) => wire::settings_from(&body).map_or_else(
-                        || Load::Failed("The hub sent settings the app can't read.".to_owned()),
-                        Load::Ready,
-                    ),
-                    Err(f) if f.not_available() => Load::Failed(NOT_AVAILABLE.to_owned()),
-                    Err(f) if f.code == "root_only" => Load::Failed(ROOT_ONLY.to_owned()),
-                    // Running, but not something the app can add: a part of the hub.
-                    Err(f) if f.code == "unknown_integration" => Load::Failed(HUB_PART.to_owned()),
-                    Err(f) => Load::Failed(f.message),
-                };
+            let ManagePage::Details(screen) = &mut state.manage.page else { return Vec::new() };
+            if screen.id() != id { return Vec::new() }
+            let settings = match result {
+                Ok(body) => wire::settings_from(&body).ok_or_else(|| "The hub sent settings the app can't read.".to_owned()),
+                Err(f) if f.not_available() => Err(NOT_AVAILABLE.to_owned()),
+                Err(f) if f.code == "root_only" => Err(ROOT_ONLY.to_owned()),
+                Err(f) if f.code == "unknown_integration" => Err(HUB_PART.to_owned()),
+                Err(f) => Err(f.message),
+            };
+            match screen {
+                DetailsScreen::Loading { .. } => *screen = DetailsScreen::loaded(id, settings),
+                DetailsScreen::Ready(details) if details.op == DetailsOp::Idle => match settings {
+                    Ok(settings) => details.settings = settings,
+                    Err(message) => details.error = Some(message),
+                },
+                _ => {}
             }
             Vec::new()
         }
-        AdminOp::Add(id) | AdminOp::StartPairing(id) => {
-            let Some(adding) = state.manage.adding.as_mut().filter(|a| a.entry.id == id) else {
+        AdminOp::Add(ref id) | AdminOp::StartPairing(ref id) => {
+            let Some(adding) = state.manage.page.adding_mut().filter(|a| a.entry.id == *id) else {
                 return Vec::new();
             };
-            if adding.stage != AddStage::Sending {
+            if adding.screen != AddingScreen::Sending
+                || matches!(op, AdminOp::StartPairing(_)) != (adding.entry.add == AddKind::Pairing)
+            {
                 return Vec::new();
             }
             match result {
@@ -1022,58 +1086,59 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
                     None => added(state, wire::added_status(&body)),
                 },
                 Err(failure) => {
-                    adding.stage = AddStage::Form;
                     refuse(adding, &failure);
                     Vec::new()
                 }
             }
         }
-        AdminOp::ContinuePairing(pid) | AdminOp::PollPairing(pid) => {
-            let Some(view) = current_pairing(state, &pid) else {
+        AdminOp::ContinuePairing(ref pid) | AdminOp::PollPairing(ref pid) => {
+            let Some(view) = current_pairing(state, pid) else { return Vec::new() };
+            if !matches!((&op, &view.phase),
+                (AdminOp::ContinuePairing(_), PairingPhase::Pending(PendingPairingOp::Continue(_)))
+                | (AdminOp::PollPairing(_), PairingPhase::Polling(_)))
+            {
                 return Vec::new();
-            };
-            view.busy = false;
+            }
             match result {
-                Ok(body) => match wire::pairing_from(&body) {
-                    Some(pairing) => pairing_update(state, pairing),
-                    None => Vec::new(),
-                },
+                Ok(body) => {
+                    if let Some(pairing) = wire::pairing_from(&body).filter(|p| p.pairing_id == *pid) {
+                        return pairing_update(state, pairing);
+                    }
+                    view.phase = PairingPhase::Failed;
+                    view.message = Some("The hub sent a pairing step the app can't read.".to_owned());
+                }
                 Err(failure) if failure.code == "pairing_not_found" || failure.status == 404 => {
-                    view.status = PairingStatus::Failed;
+                    view.phase = PairingPhase::Failed;
                     view.message = Some("This pairing ran out of time. Start it again.".to_owned());
-                    Vec::new()
                 }
                 Err(failure) => {
-                    let to_field = failure.field.as_deref().is_some_and(|f| view.step_form.set_error(f, &failure.message));
-                    if failure.code == "button_not_pressed" || to_field || failure.status == 422 {
-                        // Still waiting for the person: say what to do and keep Continue.
-                        view.status = PairingStatus::Waiting;
-                        if !to_field {
-                            view.message = Some(failure.message);
+                    if let Some(mut step) = view.take_step() {
+                        let field = failure.field.as_deref().is_some_and(|f| step.form.set_error(f, &failure.message));
+                        if failure.code == "button_not_pressed" || field || failure.status == 422 {
+                            view.phase = PairingPhase::Waiting(step);
+                            view.message = (!field).then_some(failure.message);
+                            return Vec::new();
                         }
-                    } else {
-                        view.status = PairingStatus::Failed;
-                        view.message = Some(failure.message);
                     }
-                    Vec::new()
+                    view.phase = PairingPhase::Failed;
+                    view.message = Some(failure.message);
                 }
             }
+            Vec::new()
         }
         AdminOp::CancelPairing(_) => Vec::new(),
         AdminOp::Change(id) => {
-            let Some(details) = state.manage.details.as_mut().filter(|d| d.id == id) else {
+            let Some(details) = state.manage.page.details_mut().filter(|d| d.id == id) else {
                 return Vec::new();
             };
-            details.busy = false;
+            let DetailsOp::Submitting(form) = &mut details.op else { return Vec::new() };
             match result {
                 Ok(body) => {
-                    if let Some(form) = details.change.as_mut() {
-                        form.forget_secrets();
-                    }
-                    details.change = None;
+                    form.forget_secrets();
+                    details.op = DetailsOp::Idle;
                     let name = display_name(state, &id);
                     let status = wire::added_status(&body);
-                    if let Some(details) = state.manage.details.as_mut() {
+                    if let Some(details) = state.manage.page.details_mut() {
                         details.notice = Some(format!("Saved. {name} restarts with the new settings."));
                     }
                     if let Some(status) = status {
@@ -1088,10 +1153,8 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
                     )]
                 }
                 Err(failure) => {
-                    let to_field = match (details.change.as_mut(), failure.field.as_deref()) {
-                        (Some(form), Some(field)) => form.set_error(field, &failure.message),
-                        _ => false,
-                    };
+                    let to_field = failure.field.as_deref().is_some_and(|key| form.set_error(key, &failure.message));
+                    details.op = DetailsOp::Editing(std::mem::take(form));
                     if !to_field {
                         details.error = Some(failure.message);
                     }
@@ -1100,15 +1163,14 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
             }
         }
         AdminOp::SetEnabled(id, enabled) => {
-            let Some(details) = state.manage.details.as_mut().filter(|d| d.id == id) else {
+            let Some(details) = state.manage.page.details_mut().filter(|d| d.id == id) else {
                 return Vec::new();
             };
-            details.busy = false;
+            if details.op != (DetailsOp::Toggling { target: enabled }) { return Vec::new() }
+            details.op = DetailsOp::Idle;
             match result {
                 Ok(body) => {
-                    if let Load::Ready(settings) = &mut details.settings {
-                        settings.enabled = enabled;
-                    }
+                    details.settings.enabled = enabled;
                     if let Some(status) = wire::added_status(&body) {
                         apply_status(state, &status);
                     }
@@ -1118,6 +1180,9 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
             Vec::new()
         }
         AdminOp::Remove(id) => {
+            if !state.manage.details().is_some_and(|d| d.id == id && d.op == DetailsOp::Removing) {
+                return Vec::new();
+            }
             let name = display_name(state, &id);
             match result {
                 Ok(_) => {
@@ -1126,17 +1191,12 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
                         INTEGRATION_STATUS_SCHEMA.to_owned(),
                     ));
                     set_entry_state(state, &id, EntryState::NotAdded);
-                    if state.manage.details.as_ref().is_some_and(|d| d.id == id) {
-                        state.manage.details = None;
-                        state.manage.page = Page::List;
-                    }
-                    state.manage.notice = Some(format!("{name} was removed."));
+                    state.manage.page = ManagePage::List { notice: Some(format!("{name} was removed.")) };
                     on_shown(state)
                 }
                 Err(failure) => {
-                    if let Some(details) = state.manage.details.as_mut().filter(|d| d.id == id) {
-                        details.busy = false;
-                        details.confirm_remove = false;
+                    if let Some(details) = state.manage.page.details_mut().filter(|d| d.id == id) {
+                        details.op = DetailsOp::Idle;
                         details.error = Some(failure.message);
                     }
                     Vec::new()
@@ -1145,15 +1205,15 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
         }
         AdminOp::Options(target) => {
             let id = match target {
-                FormTarget::Add | FormTarget::Step => state.manage.adding.as_ref().map(|a| a.entry.id.clone()),
-                FormTarget::Change => state.manage.details.as_ref().map(|d| d.id.clone()),
+                FormTarget::Add | FormTarget::Step => state.manage.adding().map(|a| a.entry.id.clone()),
+                FormTarget::Change => state.manage.details().map(|d| d.id.clone()),
             };
             let fresh = result.ok().map(|body| wire::catalog_from(&body));
             let specs = fresh
                 .as_ref()
                 .and_then(|list| list.iter().find(|e| Some(&e.id) == id.as_ref()))
                 .map(|e| e.fields.clone());
-            if let Some(form) = state.manage.form_mut(target) {
+            if let Some(form) = state.manage.page.form_mut(target) {
                 // Without an answer the form keeps what it had; Look again stays.
                 let keep = form.fields.iter().map(|f| f.spec.clone()).collect::<Vec<_>>();
                 form.refresh_options(specs.as_deref().unwrap_or(&keep));
@@ -1193,14 +1253,12 @@ fn refuse(adding: &mut Adding, failure: &AdminFailure) {
         .field
         .as_deref()
         .is_some_and(|f| adding.form.set_error(f, &failure.message));
-    if !on_field {
-        adding.error = Some(failure.message.clone());
-    }
+    adding.screen = AddingScreen::Form { error: (!on_field).then(|| failure.message.clone()) };
 }
 
 fn current_pairing<'a>(state: &'a mut State, pairing_id: &str) -> Option<&'a mut PairingView> {
-    match &mut state.manage.adding.as_mut()?.stage {
-        AddStage::Pairing(view) if view.pairing_id == pairing_id => Some(view),
+    match &mut state.manage.page.adding_mut()?.screen {
+        AddingScreen::Pairing(view) if view.pairing_id == pairing_id => Some(view),
         _ => None,
     }
 }
@@ -1210,64 +1268,45 @@ fn pairing_update(state: &mut State, pairing: wire::Pairing) -> Vec<Effect> {
     if pairing.status == PairingStatus::Done {
         return added(state, pairing.added);
     }
-    let Some(adding) = state.manage.adding.as_mut() else {
+    let Some(adding) = state.manage.page.adding_mut() else {
         return Vec::new();
     };
     if pairing.status == PairingStatus::Cancelled {
-        adding.stage = AddStage::Form;
-        adding.error = Some("The pairing was cancelled. Start it again when you're ready.".to_owned());
+        adding.screen = AddingScreen::Form {
+            error: Some("The pairing was cancelled. Start it again when you're ready.".to_owned()),
+        };
         return Vec::new();
     }
-    let message = pairing
-        .error
-        .as_ref()
-        .map(|e| e.message.clone())
-        .filter(|m| !m.is_empty());
-    let same = matches!(&adding.stage, AddStage::Pairing(v) if v.pairing_id == pairing.pairing_id);
-    // An answer without a step (`"status":"pairing"`) keeps the step on screen.
-    let step_changed = pairing.step.as_ref().is_some_and(|step| {
-        !matches!(&adding.stage, AddStage::Pairing(v) if v.step.as_ref().map(|s| &s.id) == Some(&step.id))
-    });
-    if !same || step_changed {
-        let fields = pairing.step.as_ref().map(|s| s.fields.clone()).unwrap_or_default();
-        adding.stage = AddStage::Pairing(Box::new(PairingView {
-            pairing_id: pairing.pairing_id.clone(),
-            status: pairing.status,
-            step: pairing.step.clone(),
-            step_form: Form::for_add(&fields, &Map::new()),
-            message: None,
-            busy: false,
-        }));
-    }
-    let AddStage::Pairing(view) = &mut adding.stage else {
-        return Vec::new();
+    let prior = match &mut adding.screen {
+        AddingScreen::Pairing(view) if view.pairing_id == pairing.pairing_id => view.take_step(),
+        _ => None,
     };
-    view.status = pairing.status;
-    if pairing.step.is_some() {
-        view.step = pairing.step;
-    }
-    match pairing.status {
-        PairingStatus::Failed => {
-            view.message = Some(message.unwrap_or_else(|| {
-                "Pairing didn't finish. Check the device, then try again.".to_owned()
-            }));
-            Vec::new()
+    // During polling the hub can omit an unchanged step. Keep typed values
+    // only while the hub is still asking the same question.
+    let step = match pairing.step {
+        Some(spec) => {
+            let form = prior.filter(|p| p.spec.id == spec.id).map(|p| p.form)
+                .unwrap_or_else(|| Form::for_add(&spec.fields, &Map::new()));
+            Some(PairingStep { spec, form })
         }
-        PairingStatus::Pairing => {
-            view.message = None;
-            if is_safe_path_segment(&view.pairing_id) {
-                vec![poll(&view.pairing_id)]
-            } else {
-                Vec::new()
-            }
+        None => prior,
+    };
+    let mut message = pairing.error.map(|e| e.message).filter(|m| !m.is_empty());
+    let mut effects = Vec::new();
+    let phase = match (pairing.status, step) {
+        (PairingStatus::Waiting, Some(step)) => PairingPhase::Waiting(step),
+        (PairingStatus::Pairing, step) if is_safe_path_segment(&pairing.pairing_id) => {
+            effects.push(poll(&pairing.pairing_id));
+            message = None;
+            PairingPhase::Polling(step)
         }
         _ => {
-            if message.is_some() {
-                view.message = message;
-            }
-            Vec::new()
+            message.get_or_insert_with(|| "Pairing didn't finish. Check the device, then try again.".to_owned());
+            PairingPhase::Failed
         }
-    }
+    };
+    adding.screen = AddingScreen::Pairing(Box::new(PairingView { pairing_id: pairing.pairing_id, phase, message }));
+    effects
 }
 
 /// Steps of an add, for the progress line: the form first (named after its first field),
@@ -1285,13 +1324,13 @@ pub fn step_titles(entry: &CatalogEntry) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::manage::form::SecretView;
-    use crate::state::{ConnectionStatus, Msg, update as app_update};
+    use crate::state::{SessionState, Msg, update as app_update};
     use serde_json::json;
 
     fn connected() -> State {
         let mut s = State::new(None, None);
-        s.connect.open = false;
-        s.connection = ConnectionStatus::Connected {
+        s.connection = SessionState::Connected {
+            hub_info: None,
             bus_id: "home".to_owned(),
             principal: "/principals/root".to_owned(),
             grant_epoch: 1,
@@ -1336,7 +1375,7 @@ mod tests {
     fn opening_the_picker_loads_the_catalog_once_and_the_found_list_each_time() {
         let mut s = loaded();
         assert_eq!(s.section, Section::System);
-        assert_eq!(s.manage.page, Page::Picker);
+        assert_eq!(s.manage.page, ManagePage::Picker);
         assert!(s.manage.catalog.ready().is_some_and(|c| !c.is_empty()));
         let offered: Vec<&str> = s.manage.offers().iter().map(|f| f.integration.as_str()).collect();
         assert_eq!(offered, ["hue", "shelly"], "a sensor that is already added is not offered");
@@ -1370,13 +1409,13 @@ mod tests {
         // The hub names a field inside the second item: <group>.<index>.<field>.
         refuse(&mut s, AdminOp::Add("shelly".to_owned()), 422,
             r#"{"error":{"code":"host_not_local","message":"Enter an address on your home network, like 192.168.1.20.","field":"devices.1.host"}}"#);
-        let adding = s.manage.adding.as_ref().unwrap();
+        let adding = s.manage.adding().unwrap();
         assert_eq!(adding.form.fields[0].items[1].fields[1].error.as_deref(),
             Some("Enter an address on your home network, like 192.168.1.20."), "the error lands in the item it names");
-        assert!(adding.error.is_none());
+        assert!(adding.error().is_none());
         assert_eq!(adding.form.fields[0].items[1].fields[3].text.text, "hunter2", "kept to send again once fixed");
         m(&mut s, ManageMsg::Edited { target: add(), key: "devices.1.host".to_owned() });
-        assert!(s.manage.adding.as_ref().unwrap().form.fields[0].items[1].fields[1].error.is_none());
+        assert!(s.manage.adding().unwrap().form.fields[0].items[1].fields[1].error.is_none());
     }
 
     #[test]
@@ -1398,7 +1437,7 @@ mod tests {
         let mut s = loaded();
         let fx = m(&mut s, ManageMsg::Choose("insteon".to_owned()));
         assert!(calls(&fx).is_empty(), "the catalog already lists the ports the hub sees");
-        let field = &s.manage.adding.as_ref().unwrap().form.fields[0];
+        let field = &s.manage.adding().unwrap().form.fields[0];
         assert_eq!(field.spec.key, "serial_port");
         assert!(field.spec.options.is_empty(), "a fresh hub with nothing plugged in");
         assert!(m(&mut s, ManageMsg::Submit).is_empty(), "a port must be chosen");
@@ -1406,9 +1445,9 @@ mod tests {
         let fx = m(&mut s, ManageMsg::ReloadOptions(FormTarget::Add));
         let sent = calls(&fx);
         assert_eq!(sent, vec![(AdminOp::Options(FormTarget::Add), "GET", "/v1/integrations/catalog".to_owned(), None, 0)]);
-        assert!(s.manage.adding.as_ref().unwrap().form.fields[0].options_loading);
+        assert!(s.manage.adding().unwrap().form.fields[0].options_loading);
         hub(&mut s, AdminOp::Options(FormTarget::Add), samples::catalog_with_serial_port_json());
-        let field = &s.manage.adding.as_ref().unwrap().form.fields[0];
+        let field = &s.manage.adding().unwrap().form.fields[0];
         assert!(!field.options_loading);
         assert_eq!(field.choice.as_deref(), Some("/dev/ttyUSB0"), "a required select takes the first port");
         m(&mut s, ManageMsg::SetChoice { target: FormTarget::Add, key: "serial_port".to_owned(), value: "/dev/ttyACM0".to_owned() });
@@ -1420,7 +1459,7 @@ mod tests {
         m(&mut quiet, ManageMsg::Choose("insteon".to_owned()));
         m(&mut quiet, ManageMsg::ReloadOptions(FormTarget::Add));
         refuse(&mut quiet, AdminOp::Options(FormTarget::Add), 500, "");
-        let field = &quiet.manage.adding.as_ref().unwrap().form.fields[0];
+        let field = &quiet.manage.adding().unwrap().form.fields[0];
         assert!(!field.options_loading && field.spec.options.is_empty());
     }
 
@@ -1432,8 +1471,8 @@ mod tests {
         let fx = m(&mut s, ManageMsg::Submit);
         assert_eq!(calls(&fx)[0].2, "/v1/integrations/lutron/pairing");
         hub(&mut s, AdminOp::StartPairing("lutron".to_owned()), samples::lutron_waiting());
-        let AddStage::Pairing(view) = &s.manage.adding.as_ref().unwrap().stage else { panic!() };
-        assert_eq!(view.step.as_ref().unwrap().id, "press_pairing_button");
+        let AddingScreen::Pairing(view) = &s.manage.adding().unwrap().screen else { panic!() };
+        assert_eq!(view.step().unwrap().spec.id, "press_pairing_button");
     }
 
     #[test]
@@ -1457,14 +1496,14 @@ mod tests {
         let mut s = loaded();
         let fx = m(&mut s, ManageMsg::OpenDetails("discovery".to_owned()));
         assert!(!calls(&fx).iter().any(|c| c.2.ends_with("/settings")), "not in the catalog: nothing to read");
-        assert_eq!(s.manage.details.as_ref().unwrap().settings, Load::Failed(HUB_PART.to_owned()));
+        assert!(matches!(&s.manage.page, ManagePage::Details(DetailsScreen::Unavailable { message, .. }) if message == HUB_PART));
 
         // Before the catalog arrives, the hub's 404 says the same thing in the app's words.
         let mut early = connected();
         m(&mut early, ManageMsg::OpenDetails("discovery".to_owned()));
         refuse(&mut early, AdminOp::Settings("discovery".to_owned()), 404,
             r#"{"error":{"code":"unknown_integration","message":"The hub does not know that integration. Update the app and try again."}}"#);
-        assert_eq!(early.manage.details.as_ref().unwrap().settings, Load::Failed(HUB_PART.to_owned()));
+        assert!(matches!(&early.manage.page, ManagePage::Details(DetailsScreen::Unavailable { message, .. }) if message == HUB_PART));
     }
 
     #[test]
@@ -1485,7 +1524,7 @@ mod tests {
     fn a_form_add_sends_typed_values_and_shows_the_result_in_the_list() {
         let mut s = loaded();
         m(&mut s, ManageMsg::Choose("weather".to_owned()));
-        assert_eq!(s.manage.page, Page::Add);
+        assert!(matches!(s.manage.page, ManagePage::Add(_)));
         *s.manage.edit_for(FormTarget::Add, "latitude") = TextEdit::new("52.37");
         *s.manage.edit_for(FormTarget::Add, "longitude") = TextEdit::new("4.9");
         let fx = m(&mut s, ManageMsg::Submit);
@@ -1500,14 +1539,14 @@ mod tests {
             "integration": { "id": "weather", "name": "Weather", "state": "running", "since_ms": 1_796_300_001_000_u64 },
             "source": "app"
         }));
-        let adding = s.manage.adding.as_ref().unwrap();
-        assert!(matches!(adding.stage, AddStage::Added(Some(_))));
+        let adding = s.manage.adding().unwrap();
+        assert!(matches!(adding.screen, AddingScreen::Added(Some(_))));
         let list = crate::integrations::collect(&s.values);
         assert!(list.iter().any(|i| i.id == "weather"), "the new integration is listed as it starts");
         assert!(s.manage.entry("weather").unwrap().is_added());
         m(&mut s, ManageMsg::Done);
-        assert_eq!(s.manage.page, Page::List);
-        assert!(s.manage.adding.is_none());
+        assert!(matches!(s.manage.page, ManagePage::List { .. }));
+        assert!(s.manage.adding().is_none());
     }
 
     #[test]
@@ -1523,27 +1562,27 @@ mod tests {
             422,
             r#"{"error":{"code":"host_not_local","message":"Enter an address on your home network, like 192.168.1.20.","field":"host"}}"#,
         );
-        let adding = s.manage.adding.as_ref().unwrap();
-        assert_eq!(adding.stage, AddStage::Form);
+        let adding = s.manage.adding().unwrap();
+        assert!(matches!(adding.screen, AddingScreen::Form { .. }));
         assert_eq!(
             adding.form.fields.iter().find(|f| f.spec.key == "host").unwrap().error.as_deref(),
             Some("Enter an address on your home network, like 192.168.1.20.")
         );
-        assert!(adding.error.is_none());
+        assert!(adding.error().is_none());
         m(&mut s, ManageMsg::Edited { target: FormTarget::Add, key: "host".to_owned() });
-        assert!(s.manage.adding.as_ref().unwrap().form.fields[0].error.is_none());
+        assert!(s.manage.adding().unwrap().form.fields[0].error.is_none());
 
         // An error for no field shows under the form.
         m(&mut s, ManageMsg::Submit);
         refuse(&mut s, AdminOp::Add("mqtt".to_owned()), 409, r#"{"error":{"code":"vault_off","message":"Turn on the vault to save passwords."}}"#);
-        assert_eq!(s.manage.adding.as_ref().unwrap().error.as_deref(), Some("Turn on the vault to save passwords."));
+        assert_eq!(s.manage.adding().unwrap().error(), Some("Turn on the vault to save passwords."));
     }
 
     #[test]
     fn pairing_waits_for_the_button_polls_and_finishes() {
         let mut s = loaded();
         m(&mut s, ManageMsg::AddFound("f-3c1a9e20".to_owned()));
-        let adding = s.manage.adding.as_ref().unwrap();
+        let adding = s.manage.adding().unwrap();
         assert_eq!(adding.form.fields[0].text.text, "192.0.2.10", "prefilled from the network");
         let fx = m(&mut s, ManageMsg::Submit);
         let sent = calls(&fx);
@@ -1552,17 +1591,17 @@ mod tests {
 
         let fx = hub(&mut s, AdminOp::StartPairing("hue".to_owned()), samples::pairing_waiting());
         assert!(fx.is_empty(), "nothing to poll while the hub waits for the person");
-        let AddStage::Pairing(view) = &s.manage.adding.as_ref().unwrap().stage else { panic!() };
-        assert!(view.step.as_ref().unwrap().physical);
+        let AddingScreen::Pairing(view) = &s.manage.adding().unwrap().screen else { panic!() };
+        assert!(view.step().unwrap().spec.physical);
 
         let fx = m(&mut s, ManageMsg::ContinuePairing);
         assert_eq!(calls(&fx)[0].2, "/v1/integrations/pairing/p_7Hc2");
         assert!(m(&mut s, ManageMsg::ContinuePairing).is_empty(), "no double Continue");
         let fx = hub(&mut s, AdminOp::ContinuePairing("p_7Hc2".to_owned()), json!({ "pairing_id": "p_7Hc2", "status": "pairing" }));
         assert_eq!(calls(&fx), vec![(AdminOp::PollPairing("p_7Hc2".to_owned()), "GET", "/v1/integrations/pairing/p_7Hc2".to_owned(), None, POLL_MS)]);
-        let AddStage::Pairing(view) = &s.manage.adding.as_ref().unwrap().stage else { panic!() };
+        let AddingScreen::Pairing(view) = &s.manage.adding().unwrap().screen else { panic!() };
         assert_eq!(
-            view.step.as_ref().map(|st| st.id.as_str()),
+            view.step().map(|st| st.spec.id.as_str()),
             Some("press_link_button"),
             "an answer without a step keeps the step on screen"
         );
@@ -1573,8 +1612,8 @@ mod tests {
             "error": { "code": "button_not_pressed", "message": "The bridge did not see the button press. Press it, then select Continue within 30 seconds." }
         }));
         assert!(fx.is_empty());
-        let AddStage::Pairing(view) = &s.manage.adding.as_ref().unwrap().stage else { panic!() };
-        assert_eq!(view.status, PairingStatus::Waiting);
+        let AddingScreen::Pairing(view) = &s.manage.adding().unwrap().screen else { panic!() };
+        assert!(matches!(view.phase, PairingPhase::Waiting(_)));
         assert!(view.message.as_deref().unwrap().starts_with("The bridge did not see"));
 
         // A late answer for another pairing is ignored.
@@ -1586,7 +1625,7 @@ mod tests {
             "pairing_id": "p_7Hc2", "status": "done",
             "integration": { "id": "hue", "name": "Philips Hue", "state": "starting" }
         }));
-        assert!(matches!(s.manage.adding.as_ref().unwrap().stage, AddStage::Added(_)));
+        assert!(matches!(s.manage.adding().unwrap().screen, AddingScreen::Added(_)));
         assert!(!s.manage.offers().iter().any(|f| f.integration == "hue"), "the bridge is no longer offered");
     }
 
@@ -1599,8 +1638,61 @@ mod tests {
         hub(&mut s, AdminOp::StartPairing("hue".to_owned()), samples::pairing_waiting());
         let fx = m(&mut s, ManageMsg::CancelAdd);
         assert_eq!(calls(&fx)[0].1, "DELETE");
-        assert_eq!(s.manage.page, Page::Picker);
-        assert!(s.manage.adding.is_none());
+        assert_eq!(s.manage.page, ManagePage::Picker);
+        assert!(s.manage.adding().is_none());
+    }
+
+    #[test]
+    fn stale_poll_cannot_complete_an_inflight_continue() {
+        let mut s = loaded();
+        m(&mut s, ManageMsg::AddFound("f-3c1a9e20".into()));
+        m(&mut s, ManageMsg::Submit);
+        hub(&mut s, AdminOp::StartPairing("hue".into()), samples::pairing_waiting());
+        m(&mut s, ManageMsg::ContinuePairing);
+        hub(&mut s, AdminOp::PollPairing("p_7Hc2".into()), json!({"pairing_id":"p_7Hc2","status":"done"}));
+        let view = current_pairing(&mut s, "p_7Hc2").unwrap();
+        assert!(matches!(view.phase, PairingPhase::Pending(PendingPairingOp::Continue(_))));
+        assert!(m(&mut s, ManageMsg::ContinuePairing).is_empty());
+        assert!(m(&mut s, ManageMsg::RetryPairing).is_empty());
+        assert_eq!(calls(&m(&mut s, ManageMsg::CancelAdd))[0].1, "DELETE");
+        assert_eq!(s.manage.page, ManagePage::default());
+    }
+
+    #[test]
+    fn waiting_without_a_step_cannot_send_continue() {
+        let mut s = loaded();
+        m(&mut s, ManageMsg::AddFound("f-3c1a9e20".into()));
+        m(&mut s, ManageMsg::Submit);
+        hub(&mut s, AdminOp::StartPairing("hue".into()), json!({"pairing_id":"example","status":"waiting"}));
+        assert!(m(&mut s, ManageMsg::ContinuePairing).is_empty());
+        assert_eq!(current_pairing(&mut s, "example").unwrap().phase, PairingPhase::Failed);
+    }
+
+    #[test]
+    fn only_the_requested_details_operation_can_finish() {
+        let mut s = loaded();
+        let id = "mqtt".to_owned();
+        m(&mut s, ManageMsg::OpenDetails(id.clone()));
+        assert!(m(&mut s, ManageMsg::SetEnabled(false)).is_empty());
+        hub(&mut s, AdminOp::Settings(id.clone()), samples::settings_json("mqtt").unwrap());
+        m(&mut s, ManageMsg::SetEnabled(false));
+        m(&mut s, ManageMsg::ArmRemove);
+        m(&mut s, ManageMsg::StartChange);
+        for op in [AdminOp::Remove(id.clone()), AdminOp::Change(id.clone()), AdminOp::SetEnabled(id.clone(), true)] {
+            assert!(hub(&mut s, op, json!({})).is_empty());
+            assert_eq!(s.manage.details().unwrap().op, DetailsOp::Toggling { target: false });
+        }
+        hub(&mut s, AdminOp::SetEnabled(id, false), json!({}));
+        assert_eq!(s.manage.details().unwrap().op, DetailsOp::Idle);
+    }
+
+    #[test]
+    fn reopening_the_pairing_code_keeps_its_original_destination() {
+        let mut s = loaded();
+        m(&mut s, ManageMsg::OpenDetails(APPLE_HOME_ID.into()));
+        m(&mut s, ManageMsg::OpenAppleHome);
+        m(&mut s, ManageMsg::OpenAppleHome);
+        assert_eq!(s.manage.page, ManagePage::AppleHome { back: AppleBack::Details });
     }
 
     #[test]
@@ -1613,8 +1705,8 @@ mod tests {
         m(&mut s, ManageMsg::ContinuePairing);
         hub(&mut s, AdminOp::ContinuePairing("p_7Hc2".to_owned()), json!({ "pairing_id": "p_7Hc2", "status": "pairing" }));
         hub(&mut s, AdminOp::PollPairing("p_7Hc2".to_owned()), samples::pairing_failed());
-        let AddStage::Pairing(view) = &s.manage.adding.as_ref().unwrap().stage else { panic!() };
-        assert_eq!(view.status, PairingStatus::Failed);
+        let AddingScreen::Pairing(view) = &s.manage.adding().unwrap().screen else { panic!() };
+        assert_eq!(view.phase, PairingPhase::Failed);
         assert!(view.message.is_some());
         let fx = m(&mut s, ManageMsg::RetryPairing);
         assert_eq!(calls(&fx)[0].2, "/v1/integrations/hue/pairing");
@@ -1624,12 +1716,12 @@ mod tests {
     fn cloud_and_file_only_entries_never_send_a_form() {
         let mut s = loaded();
         m(&mut s, ManageMsg::Choose("nest".to_owned()));
-        let adding = s.manage.adding.as_ref().unwrap();
+        let adding = s.manage.adding().unwrap();
         assert!(not_addable_reason(&adding.entry).unwrap().starts_with("Google Nest needs a sign-in"), "the hub's own reason");
         assert!(m(&mut s, ManageMsg::Submit).is_empty());
         m(&mut s, ManageMsg::Choose("http".to_owned()));
         assert!(
-            not_addable_reason(&s.manage.adding.as_ref().unwrap().entry).unwrap().starts_with("Webhooks and web polling are built from your own rules"),
+            not_addable_reason(&s.manage.adding().unwrap().entry).unwrap().starts_with("Webhooks and web polling are built from your own rules"),
             "the hub's own reason"
         );
         assert!(m(&mut s, ManageMsg::Submit).is_empty());
@@ -1650,20 +1742,20 @@ mod tests {
         assert_eq!(calls(&fx)[0].3, Some(json!({ "values": { "host": "192.0.2.20", "port": 8883, "username": "wrath" } })), "a kept secret is not sent");
         let fx = hub(&mut s, AdminOp::Change("mqtt".to_owned()), json!({}));
         assert!(calls(&fx).iter().any(|c| c.0 == AdminOp::Settings("mqtt".to_owned())), "reads back what was kept");
-        assert!(s.manage.details.as_ref().unwrap().notice.is_some());
+        assert!(s.manage.details().unwrap().notice.is_some());
 
         let fx = m(&mut s, ManageMsg::SetEnabled(false));
         assert_eq!(calls(&fx)[0].3, Some(json!({ "enabled": false })));
         hub(&mut s, AdminOp::SetEnabled("mqtt".to_owned(), false), json!({}));
-        assert!(!s.manage.details.as_ref().unwrap().settings.ready().unwrap().enabled);
+        assert!(!s.manage.details().unwrap().settings.enabled);
 
         assert!(m(&mut s, ManageMsg::ConfirmRemove).is_empty(), "remove needs the first press");
         m(&mut s, ManageMsg::ArmRemove);
         let fx = m(&mut s, ManageMsg::ConfirmRemove);
         assert_eq!(calls(&fx)[0].1, "DELETE");
         hub(&mut s, AdminOp::Remove("mqtt".to_owned()), Value::Null);
-        assert_eq!(s.manage.page, Page::List);
-        assert_eq!(s.manage.notice.as_deref(), Some("MQTT was removed."));
+        assert!(matches!(s.manage.page, ManagePage::List { .. }));
+        assert_eq!(s.manage.page, ManagePage::List { notice: Some("MQTT was removed.".to_owned()) });
         assert!(!s.manage.entry("mqtt").unwrap().is_added());
     }
 
@@ -1686,7 +1778,7 @@ mod tests {
 
         // Keep it after all: nothing is forgotten.
         hub(&mut s, AdminOp::Settings("mqtt".to_owned()), samples::settings_json("mqtt").unwrap());
-        s.manage.details.as_mut().unwrap().busy = false;
+        hub(&mut s, AdminOp::Change("mqtt".to_owned()), json!({}));
         m(&mut s, ManageMsg::StartChange);
         m(&mut s, ManageMsg::ForgetSecret { target: FormTarget::Change, key: "password".to_owned() });
         m(&mut s, ManageMsg::KeepSecret { target: FormTarget::Change, key: "password".to_owned() });
@@ -1694,7 +1786,7 @@ mod tests {
         assert_eq!(calls(&fx)[0].3, Some(json!({ "values": { "host": "192.0.2.20", "port": 1883, "username": "wrath" } })));
 
         // Replace: a new one is typed and sent; nothing is forgotten.
-        s.manage.details.as_mut().unwrap().busy = false;
+        hub(&mut s, AdminOp::Change("mqtt".to_owned()), json!({}));
         m(&mut s, ManageMsg::StartChange);
         m(&mut s, ManageMsg::ReplaceSecret { target: FormTarget::Change, key: "password".to_owned() });
         assert_eq!(s.manage.form(FormTarget::Change).unwrap().fields[3].secret(), SecretView::Replacing);
@@ -1758,7 +1850,7 @@ mod tests {
         let fx = hub(&mut s, AdminOp::Add(APPLE_HOME_ID.to_owned()), json!({
             "integration": { "id": "homekit", "name": "Apple Home", "state": "starting" }
         }));
-        assert_eq!(s.manage.page, Page::AppleHome);
+        assert_eq!(s.manage.page, ManagePage::AppleHome { back: AppleBack::List });
         assert_eq!(calls(&fx)[0].2, "/v1/integrations/homekit/pairing");
         hub(&mut s, AdminOp::Homekit, samples::homekit_json());
         let (pairing, pixels) = s.manage.homekit.ready().unwrap();
@@ -1782,7 +1874,7 @@ mod tests {
         *s.manage.edit_for(FormTarget::Add, "latitude") = TextEdit::new("52.37");
         *s.manage.edit_for(FormTarget::Add, "longitude") = TextEdit::new("4.9");
         assert!(m(&mut s, ManageMsg::Submit).is_empty());
-        assert_eq!(s.manage.adding.as_ref().unwrap().error.as_deref(), Some(DEMO_NOTICE));
+        assert_eq!(s.manage.adding().unwrap().error(), Some(DEMO_NOTICE));
     }
 
     #[test]
@@ -1790,6 +1882,6 @@ mod tests {
         let mut s = loaded();
         s.manage.clear_hub_state();
         assert_eq!(s.manage.catalog, Load::Idle);
-        assert!(s.manage.found.is_empty() && s.manage.adding.is_none());
+        assert!(s.manage.found.is_empty() && s.manage.adding().is_none());
     }
 }

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::manage::wire::failure_from;
 use crate::protocol::{Causality, Event, EventKind, Origin, Provenance, ThingId};
-use crate::state::{ConnectionStatus, Msg, update as app_update};
+use crate::state::{SessionState, Msg, update as app_update};
 
 fn thing(id: &str, path: &str, owner: &str) -> ThingRecord {
     ThingRecord {
@@ -25,12 +25,12 @@ fn thing(id: &str, path: &str, owner: &str) -> ThingRecord {
 /// under its integration (Helpers), and one plug the person will move.
 fn hub_state() -> State {
     let mut s = State {
-        connection: ConnectionStatus::Connected {
+        connection: SessionState::Connected {
+            hub_info: None,
             bus_id: "bus-1".to_owned(),
             principal: "/principals/root".to_owned(),
             grant_epoch: 1,
         },
-        preview_mode: false,
         ..State::default()
     };
     s.things = vec![
@@ -354,7 +354,7 @@ fn the_hubs_name_errors_show_on_the_name_field() {
     r(&mut s, RoomsMsg::SubmitNewRoom);
     refuse(&mut s, op, 409, r#"{"error":{"code":"room_exists","message":"There is already a room called Garage. Choose another name."}}"#);
     let picker = s.rooms.picker.as_ref().expect("the picker stays open");
-    assert_eq!(picker.error.as_deref(), Some("There is already a room called Garage. Choose another name."));
+    assert_eq!(picker.error(), Some("There is already a room called Garage. Choose another name."));
     assert_eq!(s.room_label_of("/shelly/porch-plug"), NO_ROOM, "it goes back");
     assert!(s.rooms.provisional.is_none());
 
@@ -362,7 +362,7 @@ fn the_hubs_name_errors_show_on_the_name_field() {
     s.rooms.new_room = rune::TextEdit::new("kitchen");
     assert!(r(&mut s, RoomsMsg::SubmitNewRoom).is_empty());
     assert_eq!(
-        s.rooms.picker.as_ref().unwrap().error.as_deref(),
+        s.rooms.picker.as_ref().unwrap().error(),
         Some("There is already a room called Kitchen. Choose another name.")
     );
 
@@ -399,7 +399,7 @@ fn settings_add_rename_and_remove_follow_the_contract() {
     hub(&mut s, RoomOp::Rename("kitchen".into()), json!({"room":{"id":"kitchen","name":"Dining room","device_count":2}}));
     assert_eq!(s.room_label_of("/home/kitchen/pendants"), "Dining room");
     assert_eq!(s.rooms()[0].label, "Dining room");
-    assert!(s.rooms.settings.editing.is_none());
+    assert!(s.rooms.settings.operation.editing().is_none());
 
     r(&mut s, RoomsMsg::ArmRemove("kitchen".into()));
     let fx = r(&mut s, RoomsMsg::ConfirmRemove);
@@ -477,7 +477,7 @@ fn routines_name_the_hubs_rooms() {
 #[test]
 fn the_demo_home_changes_rooms_in_memory() {
     let mut s = State::default();
-    assert!(s.preview_mode);
+    assert!(s.connection.is_demo());
     let lamp = crate::devices::demo::paths::FLOOR_LAMP;
     assert!(s.rooms().iter().any(|r| r.label == "Den"));
     assert!(r(&mut s, RoomsMsg::Move { path: lamp.into(), room: Some("bedroom".into()) }).is_empty());
@@ -493,7 +493,7 @@ fn the_demo_home_changes_rooms_in_memory() {
     r(&mut s, RoomsMsg::StartRenameRoom("reading-nook".into()));
     s.rooms.settings.edit = rune::TextEdit::new("Den");
     r(&mut s, RoomsMsg::SubmitRenameRoom);
-    assert_eq!(s.rooms.settings.edit_error.as_deref(), Some("There is already a room called Den. Choose another name."));
+    assert_eq!(s.rooms.settings.operation.edit_error(), Some("There is already a room called Den. Choose another name."));
     s.rooms.settings.edit = rune::TextEdit::new("Library");
     r(&mut s, RoomsMsg::SubmitRenameRoom);
     assert_eq!(s.room_label_of(lamp), "Library");
@@ -1226,4 +1226,53 @@ fn late_device_replies_never_restore_old_layout_fields() {
         assert_eq!(s.device_name(path), "Lamp");
         assert_eq!(s.room_label_of(path), "Kitchen");
     }
+}
+
+#[test]
+fn saving_and_removing_keep_their_original_target_until_answered() {
+    let mut s = loaded();
+    r(&mut s, RoomsMsg::StartRenameRoom("kitchen".into()));
+    s.rooms.settings.edit = rune::TextEdit::new("Dining");
+    r(&mut s, RoomsMsg::SubmitRenameRoom);
+    r(&mut s, RoomsMsg::ArmRemove("den".into()));
+    assert!(r(&mut s, RoomsMsg::ConfirmRemove).is_empty());
+    assert!(r(&mut s, RoomsMsg::SubmitRenameRoom).is_empty());
+    assert_eq!(s.rooms.settings.operation.editing(), Some("kitchen"));
+    hub(&mut s, RoomOp::Rename("kitchen".into()), json!({}));
+    r(&mut s, RoomsMsg::ArmRemove("kitchen".into()));
+    r(&mut s, RoomsMsg::ConfirmRemove);
+    r(&mut s, RoomsMsg::ArmRemove("den".into()));
+    r(&mut s, RoomsMsg::CancelRemove);
+    assert!(r(&mut s, RoomsMsg::ConfirmRemove).is_empty());
+    assert_eq!(s.rooms.settings.operation.remove_target(), Some("kitchen"));
+}
+
+#[test]
+fn a_room_picker_cannot_create_twice_or_close_a_newer_picker() {
+    const KETTLE: &str = "/home/kitchen/kettle";
+    let mut s = loaded();
+    r(&mut s, RoomsMsg::TogglePicker(KETTLE.into()));
+    s.rooms.new_room = rune::TextEdit::new("Attic");
+    assert!(r(&mut s, RoomsMsg::SubmitNewRoom).is_empty());
+    r(&mut s, RoomsMsg::StartNewRoom);
+    s.rooms.new_room = rune::TextEdit::new("Attic");
+    assert!(!r(&mut s, RoomsMsg::SubmitNewRoom).is_empty());
+    assert!(r(&mut s, RoomsMsg::SubmitNewRoom).is_empty());
+    r(&mut s, RoomsMsg::TogglePicker("/shelly/porch-plug".into()));
+    hub(&mut s, RoomOp::Create { name: "Attic".into(), then_move: Some(KETTLE.into()) },
+        json!({"room":{"name":"Attic","id":"attic"}}));
+    assert_eq!(s.rooms.picker.unwrap().path, "/shelly/porch-plug");
+}
+
+#[test]
+fn a_late_device_rename_cannot_close_another_devices_editor() {
+    let mut s = loaded();
+    let path = "/home/kitchen/kettle";
+    r(&mut s, RoomsMsg::StartRenameDevice(path.into()));
+    s.rooms.rename_text = rune::TextEdit::new("Tea");
+    assert!(!r(&mut s, RoomsMsg::SubmitRenameDevice).is_empty());
+    assert!(r(&mut s, RoomsMsg::SubmitRenameDevice).is_empty());
+    r(&mut s, RoomsMsg::StartRenameDevice("/shelly/porch-plug".into()));
+    hub(&mut s, RoomOp::Name(path.into()), json!({}));
+    assert_eq!(s.rooms.rename.unwrap().path, "/shelly/porch-plug");
 }

@@ -317,7 +317,7 @@ pub(crate) fn thermostat_step(state: &State, path: &str, which: Setpoint, delta:
 }
 
 fn refuse_offline(state: &mut State, path: &str) -> Option<Vec<Effect>> {
-    if !state.preview_mode && !state.connection.is_connected() {
+    if state.showing_stale_state() {
         state.devices.failures.insert(
             path.to_owned(),
             failure_sentence("hub_offline", "", &DeviceAction::TurnOn),
@@ -570,7 +570,7 @@ mod tests {
     use super::*;
     use crate::devices::command::ArmMode;
     use crate::protocol::{Causality, Provenance, ThingId};
-    use crate::state::{ConnectionStatus, Msg, update as app_update};
+    use crate::state::{SessionState, Msg, update as app_update};
     use serde_json::json;
 
     const ALARM: &str = "/home/hallway/alarm";
@@ -581,8 +581,8 @@ mod tests {
 
     fn connected() -> State {
         State {
-            preview_mode: false,
-            connection: ConnectionStatus::Connected {
+            connection: SessionState::Connected {
+                hub_info: None,
                 bus_id: "home".to_owned(),
                 principal: "/principals/owner".to_owned(),
                 grant_epoch: 1,
@@ -796,8 +796,7 @@ mod tests {
     #[test]
     fn offline_commands_are_refused_on_the_row() {
         let mut s = State {
-            preview_mode: false,
-            connection: ConnectionStatus::Offline { preview: false, reason: None },
+            connection: SessionState::Offline { problem: crate::hub_error::describe(&crate::hub_error::HubError::Unreachable, ""), schedule: crate::state::ReconnectSchedule::None },
             ..State::default()
         };
         let effects = dev(

@@ -41,7 +41,7 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
                     Button::new("Dry run")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .disabled(s.dry_run.running)
+                        .disabled(s.dry_run.running())
                         .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RunDryRun, tx))
                         .build(k)
                         .label(format!("Dry run {}", flow.name))
@@ -58,7 +58,7 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
                         .label(format!("Run {} if its conditions are met", flow.name))
                         .key(format!("routine-run-checked-{}", flow.id))
                 }))
-                .children((s.dry_run.report.is_some() || s.dry_run.error.is_some()).then(|| {
+                .children((s.dry_run.report().is_some() || s.dry_run.error().is_some()).then(|| {
                     Button::new("Clear")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
@@ -81,7 +81,7 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
         pane = pane.child(quiet_note(k, "routine-checked-result", message));
     }
 
-    if s.dry_run.running {
+    if s.dry_run.running() {
         pane = pane.child(
             row()
                 .key("dryrun-running")
@@ -102,11 +102,11 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
         );
     }
 
-    if let Some(message) = s.dry_run.error.as_deref() {
+    if let Some(message) = s.dry_run.error() {
         pane = pane.child(quiet_note(k, "dryrun-error", message));
     }
 
-    if let Some(report) = s.dry_run.report.as_ref() {
+    if let Some(report) = s.dry_run.report() {
         pane = pane.child(report_view(s, k, report));
     }
 

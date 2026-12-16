@@ -7,7 +7,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 use rune_theme_opencode::icons;
 
 use crate::routine_edit::RoutineMsg;
-use crate::state::{Msg, SceneEntryView, SceneInspector, SceneSetting, SceneSummary, State, dispatch};
+use crate::state::{Msg, SceneEntryView, SceneDraft, SceneSetting, SceneSummary, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 use crate::view::{Kit, ty_device_title, ty_mono_strong, ty_overline, ty_section_title};
 
@@ -19,11 +19,11 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .gap(16.0)
         .child(scenes_header(s, k, dark));
 
-    if s.scene_inspector.creating && s.may_manage_routines() {
+    if s.scene_inspector.creating() && s.may_manage_routines() {
         return pane.child(scene_picker(s, k, dark));
     }
-    if s.scene_inspector.is_open() && !s.scene_inspector.creating {
-        pane = pane.child(scene_inspector_card(s, k, dark, &s.scene_inspector));
+    if let Some(draft) = s.scene_inspector.draft() && !s.scene_inspector.creating() {
+        pane = pane.child(scene_inspector_card(s, k, dark, draft));
     }
 
     let integrations = integration_scenes(s, k, dark, None);
@@ -116,7 +116,7 @@ fn scenes_header(s: &State, k: &Kit, dark: bool) -> El {
     let allowed = !s.routines_not_allowed() && s.may_manage_routines();
     let mut header = col().key("scenes-header").w_full().gap(10.0)
         .child(text("Scenes").key("scenes-title").font(ty_section_title()).color(k.c.text_base));
-    if allowed && !s.scene_inspector.creating {
+    if allowed && !s.scene_inspector.creating() {
         header = header.child(
             row().key("scenes-header-row").w_full().flex_wrap().gap(8.0)
                 .child(pill_action_button_compact(
@@ -215,7 +215,7 @@ fn scene_picker(s: &State, k: &Kit, dark: bool) -> El {
 
 /// Captured scenes list, or a calm empty state.
 fn scenes_card(s: &State, k: &Kit, dark: bool) -> El {
-    let open_id = s.scene_inspector.is_open().then_some(s.scene_inspector.id.as_str());
+    let open_id = s.scene_inspector.saved_id();
 
     let mut card = col()
         .key("scenes-card")
@@ -371,10 +371,10 @@ fn scene_row(s: &State, k: &Kit, dark: bool, scene: &SceneSummary, open: bool, a
 
 /// The open scene: every device and the setting it restores, a two-step Delete, the confirmed
 /// Edit settings, and Activate.
-fn scene_inspector_card(s: &State, k: &Kit, dark: bool, inspector: &SceneInspector) -> El {
+fn scene_inspector_card(s: &State, k: &Kit, dark: bool, inspector: &SceneDraft) -> El {
     let total = inspector.entries.len();
     let left_out = inspector.excluded.len();
-    let updating = s.routine_ui.recapture_armed;
+    let updating = s.scene_inspector.recapturing();
     let name = s
         .scenes
         .iter()
@@ -411,6 +411,7 @@ fn scene_inspector_card(s: &State, k: &Kit, dark: bool, inspector: &SceneInspect
             k,
             dark,
             inspector,
+            s.scene_inspector.delete_armed(),
             s.scene_activate_armed.as_deref() == Some(inspector.id.as_str()),
         ));
     }
@@ -470,7 +471,7 @@ fn inspector_header(k: &Kit, name: &str, left_out: usize, total: usize, updating
 }
 
 /// Every entry the hub reported for this scene, in hub order.
-fn inspector_entries(s: &State, k: &Kit, dark: bool, inspector: &SceneInspector, updating: bool) -> El {
+fn inspector_entries(s: &State, k: &Kit, dark: bool, inspector: &SceneDraft, updating: bool) -> El {
     let mut list = col()
         .key("scene-inspector-entries")
         .w_full()
@@ -628,11 +629,11 @@ fn include_toggle(k: &Kit, key: String, label: &str, included: bool, msg: Msg) -
 }
 
 /// Delete behind a two-step confirm, Edit settings, and Activate.
-fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneInspector, armed: bool) -> El {
+fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: bool, armed: bool) -> El {
     let delete_id = inspector.id.clone();
     let activate_id = inspector.id.clone();
 
-    if inspector.delete_armed {
+    if delete_armed {
         return col()
             .key("scene-delete-armed")
             .w_full()
@@ -760,7 +761,7 @@ fn rename_block(s: &State, k: &Kit, name: &str) -> El {
 
 /// The explicit update: what it replaces, and a confirming press. The name stays as it is.
 fn update_block(s: &State, k: &Kit, dark: bool) -> El {
-    let creating = s.scene_inspector.creating;
+    let creating = s.scene_inspector.creating();
     let reason = s.scene_edit_plan().err();
     col()
         .key("scene-update-block")

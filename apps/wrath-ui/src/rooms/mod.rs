@@ -115,34 +115,96 @@ pub struct Layout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picker {
     pub path: String,
-    /// "New room..." was chosen: the name field shows.
-    pub typing: bool,
-    pub error: Option<String>,
-    pub busy: bool,
+    pub step: PickerStep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerStep {
+    Choose,
+    Naming { error: Option<String> },
+    Creating,
+}
+
+impl Picker {
+    pub fn error(&self) -> Option<&str> {
+        match &self.step {
+            PickerStep::Naming { error } => error.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// Renaming a device from its row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceRename {
     pub path: String,
-    pub error: Option<String>,
-    pub busy: bool,
+    pub step: RenameStep,
 }
 
-/// Settings > Rooms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameStep {
+    Editing { error: Option<String> },
+    Saving,
+}
+
+impl DeviceRename {
+    pub fn saving(&self) -> bool {
+        self.step == RenameStep::Saving
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match &self.step {
+            RenameStep::Editing { error } => error.as_deref(),
+            RenameStep::Saving => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RoomEdit {
+    #[default]
+    Idle,
+    Adding,
+    Editing { id: String, error: Option<String> },
+    Saving { id: String, name: String },
+    RemoveArmed { id: String },
+    Removing { id: String },
+}
+
+impl RoomEdit {
+    pub fn busy(&self) -> bool {
+        matches!(self, Self::Adding | Self::Saving { .. } | Self::Removing { .. })
+    }
+
+    pub fn editing(&self) -> Option<&str> {
+        match self {
+            Self::Editing { id, .. } | Self::Saving { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn remove_target(&self) -> Option<&str> {
+        match self {
+            Self::RemoveArmed { id } | Self::Removing { id } => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn edit_error(&self) -> Option<&str> {
+        match self {
+            Self::Editing { error, .. } => error.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Settings > Rooms. Text inputs keep stable addresses across transitions.
 #[derive(Debug, Clone, Default)]
 pub struct SettingsRooms {
     pub add: TextEdit,
     pub add_error: Option<String>,
-    pub adding: bool,
-    /// The room being renamed in place, its error, and whether the hub is answering.
-    pub editing: Option<String>,
     pub edit: TextEdit,
-    pub edit_error: Option<String>,
-    pub saving: bool,
-    /// The room whose Remove was pressed once.
-    pub remove_armed: Option<String>,
-    pub removing: bool,
+    pub operation: RoomEdit,
     /// Rooms whose device list is open.
     pub open: BTreeSet<String>,
     /// One sentence about the last change that did not go through.
@@ -271,7 +333,7 @@ fn call(rooms: &mut Rooms, op: RoomOp, method: AdminMethod, path: String, body: 
 /// The calls that load rooms after a hub answers its snapshot.
 pub fn on_connected(state: &mut State) -> Vec<Effect> {
     let bus_id = match &state.connection {
-        crate::state::ConnectionStatus::Connected { bus_id, .. } => bus_id.clone(),
+        crate::state::SessionState::Connected { bus_id, .. } => bus_id.clone(),
         _ => String::new(),
     };
     if bus_id.is_empty() || state.rooms.bus_id != bus_id {
@@ -299,8 +361,7 @@ pub fn on_connected(state: &mut State) -> Vec<Effect> {
 /// added (here or elsewhere) has brought new devices. Reads the hub's devices again, once per
 /// path, so they show on Home and in their rooms without a reload.
 pub fn on_unknown_path(state: &mut State, path: &str) -> Vec<Effect> {
-    if state.preview_mode
-        || !matches!(state.connection, crate::state::ConnectionStatus::Connected { .. })
+    if !state.connection.is_connected()
         || !state.rooms.unknown_paths.insert(path.to_owned())
     {
         return Vec::new();
@@ -642,7 +703,7 @@ impl State {
 
 /// Sends `op` to the hub, or to the in-memory hub of the demo home.
 fn send(state: &mut State, op: RoomOp, method: AdminMethod, path: String, body: Option<Value>) -> Vec<Effect> {
-    if state.preview_mode {
+    if state.connection.is_demo() {
         let result = demo_hub::answer(state, &op, body.as_ref());
         let serial = state.rooms.begin(&op);
         return update(state, RoomsMsg::Answer { op, serial, result });
@@ -669,9 +730,7 @@ pub fn update(state: &mut State, msg: RoomsMsg) -> Vec<Effect> {
             let open = state.rooms.picker.as_ref().is_some_and(|p| p.path == path);
             state.rooms.picker = (!open).then(|| Picker {
                 path: path.clone(),
-                typing: false,
-                error: None,
-                busy: false,
+                step: PickerStep::Choose,
             });
             state.rooms.new_room = TextEdit::new("");
             state.devices.failures.remove(&path);
@@ -679,35 +738,33 @@ pub fn update(state: &mut State, msg: RoomsMsg) -> Vec<Effect> {
         }
         RoomsMsg::Move { path, room } => move_device(state, &path, room, true),
         RoomsMsg::StartNewRoom => {
-            if let Some(p) = state.rooms.picker.as_mut() {
-                p.typing = true;
-                p.error = None;
+            if let Some(p) = state.rooms.picker.as_mut() && p.step == PickerStep::Choose {
+                p.step = PickerStep::Naming { error: None };
+                state.rooms.new_room = TextEdit::new("");
             }
-            state.rooms.new_room = TextEdit::new("");
             Vec::new()
         }
         RoomsMsg::CancelNewRoom => {
-            if let Some(p) = state.rooms.picker.as_mut() {
-                p.typing = false;
-                p.error = None;
+            if let Some(p) = state.rooms.picker.as_mut() && matches!(p.step, PickerStep::Naming { .. }) {
+                p.step = PickerStep::Choose;
             }
             Vec::new()
         }
         RoomsMsg::SubmitNewRoom => submit_new_room(state),
         RoomsMsg::Edited => {
-            if let Some(p) = state.rooms.picker.as_mut() {
-                p.error = None;
+            if let Some(Picker { step: PickerStep::Naming { error }, .. }) = &mut state.rooms.picker {
+                *error = None;
             }
-            if let Some(r) = state.rooms.rename.as_mut() {
-                r.error = None;
+            if let Some(DeviceRename { step: RenameStep::Editing { error }, .. }) = &mut state.rooms.rename {
+                *error = None;
             }
             state.rooms.settings.add_error = None;
-            state.rooms.settings.edit_error = None;
+            if let RoomEdit::Editing { error, .. } = &mut state.rooms.settings.operation { *error = None; }
             Vec::new()
         }
         RoomsMsg::StartRenameDevice(path) => {
             state.rooms.rename_text = TextEdit::new(state.device_name(&path));
-            state.rooms.rename = Some(DeviceRename { path, error: None, busy: false });
+            state.rooms.rename = Some(DeviceRename { path, step: RenameStep::Editing { error: None } });
             Vec::new()
         }
         RoomsMsg::CancelRenameDevice => {
@@ -724,42 +781,42 @@ pub fn update(state: &mut State, msg: RoomsMsg) -> Vec<Effect> {
             state.system_tab = SystemTab::Rooms;
             Vec::new()
         }
+        RoomsMsg::SubmitAdd | RoomsMsg::StartRenameRoom(_) | RoomsMsg::ArmRemove(_)
+            if state.rooms.settings.operation.busy() => Vec::new(),
         RoomsMsg::SubmitAdd => {
             let name = state.rooms.settings.add.text.trim().to_owned();
             if let Some(problem) = local_name_problem(state, &name, None) {
                 state.rooms.settings.add_error = Some(problem);
                 return Vec::new();
             }
-            state.rooms.settings.adding = true;
+            state.rooms.settings.operation = RoomEdit::Adding;
             state.rooms.settings.notice = None;
             create(state, name, None)
         }
         RoomsMsg::StartRenameRoom(id) => {
             state.rooms.settings.edit = TextEdit::new(state.room_name(&id));
-            state.rooms.settings.editing = Some(id);
-            state.rooms.settings.edit_error = None;
-            state.rooms.settings.remove_armed = None;
+            state.rooms.settings.operation = RoomEdit::Editing { id, error: None };
             Vec::new()
         }
         RoomsMsg::CancelRenameRoom => {
-            state.rooms.settings.editing = None;
-            state.rooms.settings.edit_error = None;
+            if matches!(state.rooms.settings.operation, RoomEdit::Editing { .. }) {
+                state.rooms.settings.operation = RoomEdit::Idle;
+            }
             Vec::new()
         }
         RoomsMsg::SubmitRenameRoom => {
-            let Some(id) = state.rooms.settings.editing.clone() else {
-                return Vec::new();
-            };
+            let RoomEdit::Editing { id, .. } = &state.rooms.settings.operation else { return Vec::new() };
+            let id = id.clone();
             let name = state.rooms.settings.edit.text.trim().to_owned();
             if name == state.room_name(&id) {
-                state.rooms.settings.editing = None;
+                state.rooms.settings.operation = RoomEdit::Idle;
                 return Vec::new();
             }
             if let Some(problem) = local_name_problem(state, &name, Some(&id)) {
-                state.rooms.settings.edit_error = Some(problem);
+                state.rooms.settings.operation = RoomEdit::Editing { id, error: Some(problem) };
                 return Vec::new();
             }
-            state.rooms.settings.saving = true;
+            state.rooms.settings.operation = RoomEdit::Saving { id: id.clone(), name: name.clone() };
             state.rooms.settings.notice = None;
             send(
                 state,
@@ -770,19 +827,19 @@ pub fn update(state: &mut State, msg: RoomsMsg) -> Vec<Effect> {
             )
         }
         RoomsMsg::ArmRemove(id) => {
-            state.rooms.settings.remove_armed = Some(id);
-            state.rooms.settings.editing = None;
+            state.rooms.settings.operation = RoomEdit::RemoveArmed { id };
             Vec::new()
         }
         RoomsMsg::CancelRemove => {
-            state.rooms.settings.remove_armed = None;
+            if matches!(state.rooms.settings.operation, RoomEdit::RemoveArmed { .. }) {
+                state.rooms.settings.operation = RoomEdit::Idle;
+            }
             Vec::new()
         }
         RoomsMsg::ConfirmRemove => {
-            let Some(id) = state.rooms.settings.remove_armed.clone() else {
-                return Vec::new();
-            };
-            state.rooms.settings.removing = true;
+            let RoomEdit::RemoveArmed { id } = &state.rooms.settings.operation else { return Vec::new() };
+            let id = id.clone();
+            state.rooms.settings.operation = RoomEdit::Removing { id: id.clone() };
             state.rooms.settings.notice = None;
             send(
                 state,
@@ -843,13 +900,15 @@ fn create(state: &mut State, name: String, then_move: Option<String>) -> Vec<Eff
 }
 
 fn submit_new_room(state: &mut State) -> Vec<Effect> {
-    let Some(path) = state.rooms.picker.as_ref().map(|p| p.path.clone()) else {
+    if state.rooms.provisional.is_some() { return Vec::new() }
+    let Some(Picker { path, step: PickerStep::Naming { .. } }) = &state.rooms.picker else {
         return Vec::new();
     };
+    let path = path.clone();
     let name = state.rooms.new_room.text.trim().to_owned();
     if let Some(problem) = local_name_problem(state, &name, None) {
         if let Some(p) = state.rooms.picker.as_mut() {
-            p.error = Some(problem);
+            p.step = PickerStep::Naming { error: Some(problem) };
         }
         return Vec::new();
     }
@@ -859,7 +918,7 @@ fn submit_new_room(state: &mut State) -> Vec<Effect> {
     state.rooms.pending.insert(path.clone(), Some(room.id));
     state.refresh_room_index();
     if let Some(p) = state.rooms.picker.as_mut() {
-        p.busy = true;
+        p.step = PickerStep::Creating;
     }
     create(state, name, Some(path))
 }
@@ -893,13 +952,13 @@ fn move_device(state: &mut State, path: &str, room: Option<String>, close_picker
 }
 
 fn submit_device_name(state: &mut State) -> Vec<Effect> {
-    let Some(path) = state.rooms.rename.as_ref().map(|r| r.path.clone()) else {
+    let Some(path) = state.rooms.rename.as_ref().filter(|r| !r.saving()).map(|r| r.path.clone()) else {
         return Vec::new();
     };
     let name = state.rooms.rename_text.text.trim().to_owned();
     if let Some(problem) = name_problem(&name, "device") {
         if let Some(r) = state.rooms.rename.as_mut() {
-            r.error = Some(problem);
+            r.step = RenameStep::Editing { error: Some(problem) };
         }
         return Vec::new();
     }
@@ -909,9 +968,6 @@ fn submit_device_name(state: &mut State) -> Vec<Effect> {
     }
     // Typing the device's own name back is the same as restoring it.
     let name = (name != state.own_device_name(&path)).then_some(name);
-    if let Some(r) = state.rooms.rename.as_mut() {
-        r.busy = true;
-    }
     name_device(state, &path, name)
 }
 
@@ -919,6 +975,9 @@ fn name_device(state: &mut State, path: &str, name: Option<String>) -> Vec<Effec
     let Some(id) = state.device_route_id(path) else {
         return Vec::new();
     };
+    if let Some(r) = state.rooms.rename.as_mut().filter(|r| r.path == path) {
+        r.step = RenameStep::Saving;
+    }
     state.devices.failures.remove(path);
     send(
         state,
@@ -945,8 +1004,7 @@ fn note_access(state: &mut State, failure: &AdminFailure) -> Option<&'static str
     state.rooms.access = access;
     state.rooms.picker = None;
     state.rooms.rename = None;
-    state.rooms.settings.editing = None;
-    state.rooms.settings.remove_armed = None;
+    state.rooms.settings.operation = RoomEdit::Idle;
     access.reason()
 }
 
@@ -991,11 +1049,13 @@ fn answer(state: &mut State, op: RoomOp, serial: u64, result: Result<Value, Admi
             Vec::new()
         }
         RoomOp::Create { then_move, .. } => {
-            state.rooms.settings.adding = false;
+            if then_move.is_none() && state.rooms.settings.operation == RoomEdit::Adding {
+                state.rooms.settings.operation = RoomEdit::Idle;
+            }
             match result {
                 Ok(body) => {
                     let created = wire::room_from(&body);
-                    let provisional = state.rooms.provisional.take();
+                    let provisional = then_move.as_ref().and_then(|_| state.rooms.provisional.take());
                     if fresh && let Some(room) = created.clone() {
                         add_stored(&mut state.rooms.layout, room);
                     }
@@ -1007,13 +1067,15 @@ fn answer(state: &mut State, op: RoomOp, serial: u64, result: Result<Value, Admi
                     let Some(path) = then_move else { return Vec::new() };
                     state.rooms.pending.remove(&path);
                     state.refresh_room_index();
-                    state.rooms.picker = None;
+                    if state.rooms.picker.as_ref().is_some_and(|p| p.path == path && p.step == PickerStep::Creating) {
+                        state.rooms.picker = None;
+                    }
                     let target = created.or(provisional).map(|r| r.id);
-                    move_device(state, &path, target, true)
+                    move_device(state, &path, target, false)
                 }
                 Err(failure) => {
-                    state.rooms.provisional = None;
                     if let Some(path) = &then_move {
+                        state.rooms.provisional = None;
                         state.rooms.pending.remove(path);
                         state.refresh_room_index();
                     }
@@ -1023,11 +1085,11 @@ fn answer(state: &mut State, op: RoomOp, serial: u64, result: Result<Value, Admi
                     let message = reason.map_or(failure.message, str::to_owned);
                     match then_move {
                         Some(path) => {
-                            if field_error && let Some(p) = state.rooms.picker.as_mut() {
-                                p.error = Some(message);
-                                p.busy = false;
+                            let current = state.rooms.picker.as_mut().filter(|p| p.path == path && p.step == PickerStep::Creating);
+                            if field_error && let Some(p) = current {
+                                p.step = PickerStep::Naming { error: Some(message) };
                             } else {
-                                state.rooms.picker = None;
+                                if current.is_some() { state.rooms.picker = None; }
                                 let name = state.device_name(&path);
                                 let sentence = match reason {
                                     Some(_) => format!("{name} wasn't moved."),
@@ -1044,17 +1106,15 @@ fn answer(state: &mut State, op: RoomOp, serial: u64, result: Result<Value, Admi
             }
         }
         RoomOp::Rename(id) => {
-            state.rooms.settings.saving = false;
+            let RoomEdit::Saving { id: target, name } = &state.rooms.settings.operation else { return Vec::new() };
+            if *target != id { return Vec::new() }
+            let name = name.clone();
+            state.rooms.settings.operation = RoomEdit::Idle;
             match result {
                 Ok(body) => {
                     if fresh {
-                        let room = wire::room_from(&body).unwrap_or_else(|| RoomRef {
-                            id: id.clone(), name: state.rooms.settings.edit.text.trim().to_owned(),
-                        });
+                        let room = wire::room_from(&body).unwrap_or(RoomRef { id, name });
                         add_stored(&mut state.rooms.layout, room);
-                    }
-                    if state.rooms.settings.editing.as_deref() == Some(id.as_str()) {
-                        state.rooms.settings.editing = None;
                     }
                 }
                 Err(failure) => {
@@ -1063,9 +1123,8 @@ fn answer(state: &mut State, op: RoomOp, serial: u64, result: Result<Value, Admi
                         && (failure.field.as_deref() == Some("name") || failure.code == "room_exists");
                     let message = reason.map_or(failure.message, str::to_owned);
                     if field {
-                        state.rooms.settings.edit_error = Some(message);
+                        state.rooms.settings.operation = RoomEdit::Editing { id, error: Some(message) };
                     } else {
-                        state.rooms.settings.editing = None;
                         state.rooms.settings.notice = Some(message);
                     }
                 }
@@ -1073,8 +1132,10 @@ fn answer(state: &mut State, op: RoomOp, serial: u64, result: Result<Value, Admi
             Vec::new()
         }
         RoomOp::Remove(id) => {
-            state.rooms.settings.removing = false;
-            state.rooms.settings.remove_armed = None;
+            if !matches!(&state.rooms.settings.operation, RoomEdit::Removing { id: target } if *target == id) {
+                return Vec::new();
+            }
+            state.rooms.settings.operation = RoomEdit::Idle;
             match result {
                 Ok(_) if !fresh => {}
                 Ok(_) => {
@@ -1150,9 +1211,10 @@ fn answer(state: &mut State, op: RoomOp, serial: u64, result: Result<Value, Admi
             Vec::new()
         }
         RoomOp::Name(path) => {
+            let current = state.rooms.rename.as_ref().is_some_and(|r| r.path == path && r.saving());
             match result {
                 Ok(body) => {
-                    state.rooms.rename = None;
+                    if current { state.rooms.rename = None; }
                     if fresh {
                         let names = &mut state.rooms.layout.home.device_names;
                         if let Some(name) = wire::device_from(&body).and_then(|d| d.person_name) {
@@ -1165,13 +1227,12 @@ fn answer(state: &mut State, op: RoomOp, serial: u64, result: Result<Value, Admi
                 Err(failure) => {
                     let reason = note_access(state, &failure);
                     let message = reason.map_or(failure.message, str::to_owned);
-                    match state.rooms.rename.as_mut().filter(|r| r.path == path) {
+                    match state.rooms.rename.as_mut().filter(|_| current) {
                         Some(r) if reason.is_none() && failure.field.as_deref() == Some("name") => {
-                            r.error = Some(message);
-                            r.busy = false;
+                            r.step = RenameStep::Editing { error: Some(message) };
                         }
                         _ => {
-                            state.rooms.rename = None;
+                            if current { state.rooms.rename = None; }
                             let name = state.device_name(&path);
                             let sentence = match reason {
                                 Some(_) => format!("{name} kept its name."),

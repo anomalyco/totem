@@ -58,16 +58,16 @@ pub fn settled(sends: &mut DeviceSends, path: &str) -> Option<Effect> {
 mod tests {
     use serde_json::json;
 
-    use crate::state::{update, ConnectionStatus, Effect, Msg, State};
+    use crate::state::{update, SessionState, Effect, Msg, State};
 
     fn connected() -> State {
         State {
-            connection: ConnectionStatus::Connected {
+            connection: SessionState::Connected {
+                hub_info: None,
                 bus_id: "bus-1".to_owned(),
                 principal: "/principals/root".to_owned(),
                 grant_epoch: 1,
             },
-            preview_mode: false,
             ..State::default()
         }
     }

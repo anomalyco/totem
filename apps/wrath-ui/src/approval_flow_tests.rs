@@ -11,7 +11,7 @@ use crate::integrations::HubApproval;
 use crate::protocol::{
     Causality, Event, EventKind, Grant, GrantEffect, Provenance, ThingId,
 };
-use crate::state::{ConnectionStatus, Effect, Msg, State, update};
+use crate::state::{SessionState, Effect, Msg, State, update};
 
 const PANEL: &str = "/home/hallway/alarm";
 const FAMILY: &str = "/principals/check-family";
@@ -19,12 +19,12 @@ const T0: u64 = 1_796_523_550_000;
 
 fn signed_in(principal: &str) -> State {
     let mut s = State {
-        connection: ConnectionStatus::Connected {
+        connection: SessionState::Connected {
+            hub_info: None,
             bus_id: "home".to_owned(),
             principal: principal.to_owned(),
             grant_epoch: 1,
         },
-        preview_mode: false,
         ..State::default()
     };
     s.approvals.clear();

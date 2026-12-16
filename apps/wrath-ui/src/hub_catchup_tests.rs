@@ -7,16 +7,16 @@ use crate::protocol::{
     Causality, Event, EventKind, FLOW_LIST_REQUEST_SCHEMA, FLOW_LIST_RESPONSE_SCHEMA,
     FLOW_MANAGEMENT_PATH, Provenance, ThingId,
 };
-use crate::state::{ConnectionStatus, Effect, Msg, Section, State, update};
+use crate::state::{SessionState, Effect, Msg, Section, State, update};
 
 fn connected() -> State {
     State {
-        connection: ConnectionStatus::Connected {
+        connection: SessionState::Connected {
+            hub_info: None,
             bus_id: "home".to_owned(),
             principal: "/principals/root".to_owned(),
             grant_epoch: 1,
         },
-        preview_mode: false,
         ..State::default()
     }
 }

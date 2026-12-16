@@ -693,7 +693,7 @@ fn history_strip(s: &State, k: &Kit, thing: &ThingRecord) -> El {
         let mut option = Segment::new(label, bucket == active, move |s, tx| {
             dispatch(s, Msg::SelectHistory { path: path.clone(), bucket }, tx);
         });
-        option.disabled = s.preview_mode && history.is_none();
+        option.disabled = s.connection.is_demo() && history.is_none();
         option
     }).collect();
     let chart = history.and_then(|h| h.chart.as_ref());
@@ -747,7 +747,7 @@ fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
         else { "No snapshot available" };
     body.child(row().w_full().center_y().gap(8.0)
         .child(text(label).font(ty_label()).color(k.c.text_muted).min_w(0.0).grow(1.0).wrap())
-        .child(button(k, dark, format!("camera-refresh-{path}"), "Refresh", false, loading || s.preview_mode,
+        .child(button(k, dark, format!("camera-refresh-{path}"), "Refresh", false, loading || s.connection.is_demo(),
             move |s, tx| dispatch(s, Msg::RefreshCamera(path.clone()), tx))))
 }
 

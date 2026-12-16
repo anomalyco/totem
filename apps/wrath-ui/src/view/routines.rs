@@ -167,7 +167,7 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
 
 /// The live list needs no introduction. Explain samples, loading and stale lists.
 fn status_strip(s: &State, k: &Kit) -> Option<El> {
-    let source = if s.preview_mode {
+    let source = if s.connection.is_demo() {
         Some("Sample routines and scenes in the demo home")
     } else if s.routines_not_allowed() || (s.routines_live && s.connection.is_connected()) {
         None
@@ -2323,7 +2323,7 @@ fn spec_with_live_notify(s: &State, spec: &RoutineSpec) -> RoutineSpec {
 }
 
 fn builder_footer(s: &State, k: &Kit, dark: bool, editing: bool, blocker: Option<String>) -> El {
-    let armed = s.routine_ui.delete_armed;
+    let armed = s.routine_ui.delete == crate::state::ConfirmStep::Armed;
     let name = s.routine_builder.name.text.trim().to_owned();
 
     // Delete is two presses, like a scene's: the first asks, the second removes.

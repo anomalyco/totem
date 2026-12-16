@@ -8,7 +8,7 @@ use rune::{Env, Runtime};
 use serde_json::json;
 
 use crate::protocol::Grant;
-use crate::state::{ConnectionStatus, Msg, RoutinesTab, Section, State, update};
+use crate::state::{SessionState, Msg, RoutinesTab, Section, State, update};
 
 fn grant(action: &str, glob: &str, schema: serde_json::Value, effect: &str) -> Grant {
     serde_json::from_value(json!({
@@ -40,12 +40,12 @@ fn signed_in_as(role: &str) -> State {
         ],
     };
     let mut s = State {
-        connection: ConnectionStatus::Connected {
+        connection: SessionState::Connected {
+            hub_info: None,
             bus_id: "home".to_owned(),
             principal: format!("/principals/{role}"),
             grant_epoch: 1,
         },
-        preview_mode: false,
         ..State::default()
     };
     s.grants = grants;
@@ -86,7 +86,7 @@ fn only_the_owner_or_an_admin_is_offered_to_add_change_or_run_routines() {
             s.routine_builder.open = true;
             s.routine_builder.editing_id = Some(flow.clone());
             assert!(update(&mut s, Msg::RunDryRun).is_empty());
-            assert!(!s.dry_run.running);
+            assert!(!s.dry_run.running());
         }
         assert_eq!(shown(s, &["dryrun-run-btn"]), [owner]);
     }

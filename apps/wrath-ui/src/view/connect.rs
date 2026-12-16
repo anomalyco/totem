@@ -68,7 +68,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 ),
         )
         // The desktop app on the hub's own computer signs in with the hub's own token.
-        .children(form.local_hub.as_deref().filter(|_| !form.fixed_address).map(|url| local_hub_offer(k, dark, url, form.submitting)))
+        .children(s.connection.local_hub().filter(|_| !form.fixed_address).map(|url| local_hub_offer(k, dark, url, s.connection.submitting())))
         .child(
             col()
                 .w_full()
@@ -116,7 +116,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .children((!form.fixed_address).then(|| field("Address", address)))
         .child(field("Access token", token));
 
-    if let Some(notice) = form.notice.as_deref() {
+    if let Some(notice) = s.connection.notice() {
         card = card.child(
             text(notice)
                 .key("connect-notice")
@@ -135,14 +135,14 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                     k,
                     dark,
                     "connect-submit".to_owned(),
-                    if form.submitting {
+                    if s.connection.submitting() {
                         "Connecting…"
                     } else {
                         "Connect"
                     },
                     None,
                     true,
-                    !form.can_submit(),
+                    !s.can_submit(),
                     |s: &mut State, tx| dispatch(s, Msg::SubmitConnect, tx),
                 )
                 .w_full(),

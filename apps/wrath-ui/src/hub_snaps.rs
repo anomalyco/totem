@@ -19,7 +19,7 @@ use crate::integrations::HubApproval;
 use crate::protocol::{
     Causality, Event, EventKind, FLOW_MANAGEMENT_PATH, Grant, Provenance, ThingId, ThingRecord,
 };
-use crate::state::{ConnectionStatus, HomeLayout, Msg, RoutinesTab, Section, State, update};
+use crate::state::{SessionState, HomeLayout, Msg, RoutinesTab, Section, State, update};
 
 /// Scene name, dark or light, window size in points, and setup.
 pub type HubScene = (&'static str, bool, (u32, u32), fn(&mut State));
@@ -34,8 +34,8 @@ fn start(s: &mut State, dark: bool, principal: &str) {
     *s = State::default();
     s.color_scheme = if dark { ColorScheme::Dark } else { ColorScheme::Light };
     s.approvals.clear();
-    s.preview_mode = false;
-    s.connection = ConnectionStatus::Connected {
+    s.connection = SessionState::Connected {
+        hub_info: None,
         bus_id: "home".to_owned(),
         principal: principal.to_owned(),
         grant_epoch: 1,

@@ -134,7 +134,7 @@ pub(crate) fn refresh_clock(s: &mut crate::state::State) {
         let now = js_sys::Date::new_0();
         (now.get_time() as u64, -(now.get_timezone_offset() as i32))
     };
-    if !s.preview_mode {
+    if !s.connection.is_demo() {
         s.clock_ms = ms;
     }
     s.utc_offset_minutes = offset;

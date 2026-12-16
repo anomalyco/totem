@@ -210,6 +210,14 @@ enum ErrorLogsCall {
 }
 
 impl ErrorLogsCall {
+    fn failed(self, message: String, generation: u64) -> Msg {
+        match self {
+            Self::Load => Msg::ErrorLogsLoadFailed { message, hidden: false, generation },
+            Self::SetEnabled(_) => Msg::ErrorLogsToggleFailed { message, generation },
+            Self::Clear => Msg::ErrorLogsClearFailed { message, generation },
+        }
+    }
+
     fn method(self) -> &'static str {
         match self {
             Self::Load => "GET",
@@ -272,44 +280,13 @@ fn deliver_error_logs(
         Ok((status, text)) => {
             let hidden = matches!(status, 401 | 403 | 501);
             let message = config.sentence(&classify_status(status, &text));
-            match call {
-                ErrorLogsCall::Load => Msg::ErrorLogsLoadFailed {
-                    message,
-                    hidden,
-                    generation,
-                },
-                ErrorLogsCall::SetEnabled(_) | ErrorLogsCall::Clear => {
-                    if hidden {
-                        Msg::ErrorLogsLoadFailed {
-                            message,
-                            hidden: true,
-                            generation,
-                        }
-                    } else {
-                        Msg::ErrorLogsActionFailed {
-                            message,
-                            generation,
-                        }
-                    }
-                }
+            if hidden {
+                Msg::ErrorLogsLoadFailed { message, hidden, generation }
+            } else {
+                call.failed(message, generation)
             }
         }
-        Err(err) => {
-            let message = config.sentence(&err);
-            match call {
-                ErrorLogsCall::Load => Msg::ErrorLogsLoadFailed {
-                    message,
-                    hidden: false,
-                    generation,
-                },
-                ErrorLogsCall::SetEnabled(_) | ErrorLogsCall::Clear => {
-                    Msg::ErrorLogsActionFailed {
-                        message,
-                        generation,
-                    }
-                }
-            }
-        }
+        Err(err) => call.failed(config.sentence(&err), generation),
     };
     deliver_msg(handle, msg, false);
 }
@@ -548,7 +525,7 @@ mod native {
                 "The hub on this computer listens on another address. {PASTE_IT}"
             )),
             Ok(hub) => match hub.token {
-                Ok(token) => Msg::SignInLink(ConnectionConfig {
+                Ok(token) => Msg::LocalHubSignIn(ConnectionConfig {
                     base_url: hub.url,
                     token: Some(token),
                 }),
@@ -1378,7 +1355,7 @@ mod tests {
             assert!(!request.to_ascii_lowercase().contains("authorization"), "the token is not sent to look");
 
             match super::super::native::local_sign_in(&files) {
-                Msg::SignInLink(config) => {
+                Msg::LocalHubSignIn(config) => {
                     assert_eq!(config.base_url, format!("http://127.0.0.1:{port}"));
                     assert_eq!(config.token.as_deref(), Some("hub-own-token"));
                 }

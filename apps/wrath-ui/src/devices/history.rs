@@ -89,7 +89,7 @@ pub fn supports_history(kind: DeviceKind, thing: &ThingRecord) -> bool {
 }
 
 pub fn load(s: &mut State, path: String, bucket: &'static str) -> Vec<Effect> {
-    if s.preview_mode || !s.devices.expanded.contains(&path) {
+    if s.connection.is_demo() || !s.devices.expanded.contains(&path) {
         return Vec::new();
     }
     let Some(thing) = s.things.iter().find(|t| t.primary_path == path) else {

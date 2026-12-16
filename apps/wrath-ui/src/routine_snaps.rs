@@ -10,7 +10,7 @@ use crate::protocol::{ThingId, ThingRecord};
 use crate::routine_edit::RoutineMsg;
 use crate::routine_model::{DeviceChange, TriggerSubject};
 use crate::state::{
-    ActionKind, ConnectionStatus, DryRunAction, DryRunReport, DryRunSuppressed, DryRunTrace, Msg,
+    ActionKind, SessionState, DryRunAction, DryRunReport, DryRunSuppressed, DryRunTrace, Msg,
     RoutineAction, RoutineCondition, RoutinesTab, SceneSummary, Section, State, TriggerKind, update,
 };
 
@@ -35,9 +35,9 @@ fn routines(s: &mut State, dark: bool) {
 /// The demo home's routines as a connected hub would list them.
 fn live_routines(s: &mut State, dark: bool) {
     routines(s, dark);
-    s.preview_mode = false;
     s.routines_live = true;
-    s.connection = ConnectionStatus::Connected {
+    s.connection = SessionState::Connected {
+        hub_info: None,
         bus_id: "home".to_owned(),
         principal: "/principals/root".to_owned(),
         grant_epoch: 1,
@@ -239,12 +239,12 @@ pub const SCENES: &[RoutineScene] = &[
     ("test-report-dark", true, WIDE, |s| {
         live_routines(s, true);
         msg(s, Msg::EditRoutine("flow-front-door-night".to_owned()));
-        s.dry_run.report = Some(sample_report());
+        s.dry_run = crate::state::DryRunState::Done(sample_report());
     }),
     ("test-empty-light", false, WIDE, |s| {
         live_routines(s, false);
         msg(s, Msg::EditRoutine("flow-studio-motion".to_owned()));
-        s.dry_run.report = Some(DryRunReport {
+        s.dry_run = crate::state::DryRunState::Done(DryRunReport {
             flow_id: "flow-studio-motion".to_owned(),
             ..DryRunReport::default()
         });

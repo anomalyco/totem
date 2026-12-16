@@ -25,7 +25,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::state::{ConnectionStatus, Msg, Section, State, dispatch};
+use crate::state::{SessionState, Msg, Section, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 
 pub(super) const RAIL_WIDTH: f32 = 224.0;
@@ -75,13 +75,13 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         theme: rune_theme_opencode::kit(dark),
         narrow: window_w < home::NARROW_WIDTH,
         dark,
-        demo: s.preview_mode,
+        demo: s.connection.is_demo(),
         room_picker: room_filter_applies(s.section),
         room_picker_open: s.room_picker_open,
     };
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
 
-    if s.connect.open {
+    if s.connection.form_open() {
         let screen = col()
             .w_full()
             .h_full()
@@ -180,7 +180,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                         .font(ty_page_title())
                         .color(k.c.text_base),
                 )
-                .children(s.preview_mode.then(|| demo_tag(k))),
+                .children(s.connection.is_demo().then(|| demo_tag(k))),
         )
         .child(
             IconButton::new(&icons::APPEARANCE)
@@ -268,11 +268,11 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
     }
 
     let (status_color, status_sub) = match &s.connection {
-        ConnectionStatus::Connected { .. } => (k.c.text_muted, "Connected"),
-        ConnectionStatus::Connecting => (k.c.text_muted, "Connecting…"),
-        ConnectionStatus::SignedOut => (k.c.text_muted, "Not connected"),
-        ConnectionStatus::Offline { preview: true, .. } => (k.c.text_muted, "Sample devices"),
-        ConnectionStatus::Offline { preview: false, .. } => (signal_danger(k), "Offline"),
+        SessionState::Connected { .. } => (k.c.text_muted, "Connected"),
+        SessionState::Connecting(_) => (k.c.text_muted, "Connecting…"),
+        SessionState::SignedOut { .. } => (k.c.text_muted, "Not connected"),
+        SessionState::Demo => (k.c.text_muted, "Sample devices"),
+        SessionState::Offline { .. } => (signal_danger(k), "Offline"),
     };
 
     let footer = row()
@@ -713,7 +713,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                     false,
                     |s: &mut State, tx| dispatch(s, Msg::ToggleAddHomeForm, tx),
                 ))
-                .children(s.preview_mode.then(|| {
+                .children(s.connection.is_demo().then(|| {
                     Button::new("Connect to your hub")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Regular)
@@ -721,7 +721,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                         .build(k)
                         .key("home-switcher-connect")
                 }))
-                .children((!s.preview_mode && !s.connection.is_connected()).then(|| {
+                .children(s.showing_stale_state().then(|| {
                     Button::new("Reconnect")
                         .icon(&icons::REFRESH)
                         .variant(ButtonVariant::GhostMuted)
@@ -1050,12 +1050,12 @@ pub(super) fn error_banner(s: &State, k: &Kit) -> Option<El> {
 
 /// "Can't reach the hub at …" with what to do and a Retry, while the hub is unreachable.
 fn offline_banner(s: &State, k: &Kit) -> Option<El> {
-    if s.preview_mode {
+    if s.connection.is_demo() {
         return None;
     }
-    let connecting = s.connection == ConnectionStatus::Connecting;
-    let problem = s.connection_problem.as_ref()?;
-    let next = if s.reconnect.scheduled_ms.is_some() {
+    let connecting = matches!(s.connection, SessionState::Connecting(_));
+    let problem = s.connection.problem()?;
+    let next = if matches!(s.connection, SessionState::Offline { schedule: crate::state::ReconnectSchedule::Scheduled { .. }, .. }) {
         format!("{} Trying again automatically.", problem.next)
     } else {
         problem.next.clone()

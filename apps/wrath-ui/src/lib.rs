@@ -246,9 +246,8 @@ pub const SCENES: &[SceneEntry] = &[
         // A hub that was connected and then dropped: the last-known devices stay visible
         // under a banner, and nothing is sample data.
         demo_scene(s, ColorScheme::Dark);
-        s.preview_mode = false;
         s.approvals.clear();
-        s.connection = crate::state::ConnectionStatus::Connecting;
+        s.connection = crate::state::SessionState::connecting();
         let _ = update(
             s,
             Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
@@ -343,7 +342,7 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("offline-light", |s| {
         demo_scene(s, ColorScheme::Light);
-        s.preview_mode = false;
+        s.connection = crate::state::SessionState::connecting();
         s.approvals.clear();
         s.selected_room = s.room_key_for("Kitchen");
         let _ = update(
@@ -381,7 +380,7 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("narrow-offline-dark", |s| {
         demo_scene(s, ColorScheme::Dark);
-        s.preview_mode = false;
+        s.connection = crate::state::SessionState::connecting();
         s.approvals.clear();
         s.selected_room = s.room_key_for("Kitchen");
         let _ = update(
@@ -394,9 +393,9 @@ pub const SCENES: &[SceneEntry] = &[
 /// The demo home's devices as if a hub had sent them: connected, nothing is sample data.
 fn connected_demo_scene(s: &mut State, scheme: ColorScheme) {
     demo_scene(s, scheme);
-    s.preview_mode = false;
     s.approvals.clear();
-    s.connection = crate::state::ConnectionStatus::Connected {
+    s.connection = crate::state::SessionState::Connected {
+        hub_info: None,
         bus_id: "home".to_owned(),
         principal: "/principals/root".to_owned(),
         grant_epoch: 1,
@@ -563,7 +562,7 @@ fn launch_state(handle: Option<rune::AppHandle<State>>, prefs: &crate::connectio
     s.persist_connection = !startup.from_env;
     s.apply_preferences(prefs);
     s.connect.fixed_address = crate::store::address_is_fixed();
-    if s.connect.open {
+    if s.connection.form_open() {
         s.connect.address = rune::TextEdit::new(crate::store::suggested_address());
     }
     s
@@ -763,10 +762,10 @@ mod tests {
     #[test]
     fn a_first_launch_shows_the_connect_screen_not_a_sample_home() {
         let s = State::new(None, None);
-        assert!(s.connect.open);
+        assert!(s.connection.form_open());
         assert_eq!(s.connect.address.text, "http://127.0.0.1:8787");
         assert!(s.things.is_empty() && s.events.is_empty() && s.approvals.is_empty());
-        assert!(!s.preview_mode);
+        assert!(!s.connection.is_demo());
         assert_eq!(
             s.startup_effects(),
             vec![crate::state::Effect::FindLocalHub],
@@ -787,9 +786,9 @@ mod tests {
         let mut s = State::new(None, None);
         assert!(update(&mut s, Msg::ConnectLocalHub).is_empty(), "nothing offered yet");
         let _ = update(&mut s, Msg::LocalHubFound("http://192.0.2.10:8787".to_owned()));
-        assert_eq!(s.connect.local_hub, None, "only a hub on this computer");
+        assert_eq!(s.connection.local_hub(), None, "only a hub on this computer");
         let _ = update(&mut s, Msg::LocalHubFound("http://127.0.0.1:8787".to_owned()));
-        assert_eq!(s.connect.local_hub.as_deref(), Some("http://127.0.0.1:8787"));
+        assert_eq!(s.connection.local_hub(), Some("http://127.0.0.1:8787"));
 
         let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
         rt.frame(0.0);
@@ -798,16 +797,16 @@ mod tests {
         let mut s = rt.state;
 
         assert_eq!(update(&mut s, Msg::ConnectLocalHub), vec![Effect::ConnectLocalHub]);
-        assert!(s.connect.submitting);
+        assert!(s.connection.submitting());
         assert!(update(&mut s, Msg::ConnectLocalHub).is_empty(), "one press at a time");
         let _ = update(&mut s, Msg::LocalHubProblem("This account can't read the hub's access token.".to_owned()));
-        assert!(!s.connect.submitting);
-        assert!(s.connect.notice.as_deref().unwrap().starts_with("This account can't read"));
+        assert!(!s.connection.submitting());
+        assert!(s.connection.notice().unwrap().starts_with("This account can't read"));
 
         let _ = update(&mut s, Msg::ConnectLocalHub);
         let effects = update(
             &mut s,
-            Msg::SignInLink(ConnectionConfig {
+            Msg::LocalHubSignIn(ConnectionConfig {
                 base_url: "http://127.0.0.1:8787".to_owned(),
                 token: Some("hub-token".to_owned()),
             }),
@@ -820,7 +819,7 @@ mod tests {
         web.connect.fixed_address = true;
         assert!(web.startup_effects().is_empty());
         let _ = update(&mut web, Msg::LocalHubFound("http://127.0.0.1:8787".to_owned()));
-        assert_eq!(web.connect.local_hub, None);
+        assert_eq!(web.connection.local_hub(), None);
     }
 
     #[test]
@@ -832,8 +831,8 @@ mod tests {
             }),
             None,
         );
-        assert!(!s.connect.open);
-        assert_eq!(s.connection, crate::state::ConnectionStatus::Connecting);
+        assert!(!s.connection.form_open());
+        assert_eq!(s.connection, crate::state::SessionState::connecting());
         assert_eq!(s.startup_effects(), vec![crate::state::Effect::Bootstrap]);
         assert!(s.things.is_empty(), "never sample data while connecting");
     }
@@ -842,7 +841,7 @@ mod tests {
     fn the_demo_home_is_explicit_and_tagged() {
         let mut s = State::new(None, None);
         let _ = update(&mut s, Msg::ExploreDemo);
-        assert!(s.preview_mode && !s.connect.open);
+        assert!(s.connection.is_demo() && !s.connection.form_open());
         assert!(!s.things.is_empty());
         let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
         rt.frame(0.0);
@@ -850,7 +849,7 @@ mod tests {
 
         // Leaving the demo drops every sample device.
         let _ = update(&mut rt.state, Msg::OpenConnect);
-        assert!(rt.state.connect.open && rt.state.things.is_empty() && !rt.state.preview_mode);
+        assert!(rt.state.connection.form_open() && rt.state.things.is_empty() && !rt.state.connection.is_demo());
     }
 
     #[test]
@@ -861,7 +860,7 @@ mod tests {
         s.connect.token = rune::TextEdit::new("secret");
         assert_eq!(update(&mut s, Msg::SubmitConnect), vec![crate::state::Effect::Bootstrap]);
         assert_eq!(s.config.base_url, "http://hub.local:8787");
-        assert!(s.connect.open && s.connect.submitting);
+        assert!(s.connection.form_open() && s.connection.submitting());
 
         // A refused token keeps the Connect screen, says why, clears the token field and
         // forgets the saved one.
@@ -870,16 +869,16 @@ mod tests {
             Msg::TransportOffline(crate::hub_error::HubError::Unauthorized),
         );
         assert_eq!(effects, vec![Effect::ForgetConnection]);
-        assert!(s.connect.open && !s.connect.submitting);
+        assert!(s.connection.form_open() && !s.connection.submitting());
         assert!(s.connect.token.text.is_empty());
-        let notice = s.connect.notice.clone().expect("notice");
+        let notice = s.connection.notice().expect("notice");
         assert!(notice.starts_with("The hub didn't accept this access token."), "{notice}");
 
         // A good answer closes the screen and saves the connection for the next launch.
         s.connect.token = rune::TextEdit::new("secret");
         let _ = update(&mut s, Msg::SubmitConnect);
         let effects = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
-        assert!(!s.connect.open);
+        assert!(!s.connection.form_open());
         assert!(s.connection.is_connected());
         assert!(effects.iter().any(|e| matches!(
             e,
@@ -917,11 +916,11 @@ mod tests {
             &mut s,
             Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
         );
-        let problem = s.connection_problem.clone().expect("problem");
+        let problem = s.connection.problem().expect("problem");
         assert_eq!(problem.what, "Can't reach the hub at 127.0.0.1:8787.");
 
         // Retry cancels the pending timer: its late firing must not start a second loop.
-        let stale = s.reconnect.generation;
+        let stale = s.session_generation;
         assert_eq!(update(&mut s, Msg::RetryConnect), vec![crate::state::Effect::Bootstrap]);
         let _ = update(
             &mut s,
@@ -948,9 +947,9 @@ mod tests {
                 reason: "grant epoch advanced".to_owned(),
             }),
         );
-        assert!(s.connect.open);
+        assert!(s.connection.form_open());
         assert_eq!(
-            s.connect.notice.as_deref(),
+            s.connection.notice(),
             Some("The hub ended this session. Sign in again with your access token.")
         );
     }
@@ -967,7 +966,7 @@ mod tests {
         click(&mut rt, "home-empty-integrations");
         assert_eq!(rt.state.section, Section::System);
         assert_eq!(rt.state.system_tab, SystemTab::Integrations);
-        assert_eq!(rt.state.manage.page, crate::manage::Page::Picker, "straight into the picker");
+        assert_eq!(rt.state.manage.page, crate::manage::ManagePage::Picker, "straight into the picker");
         assert!(rt.find("integrations-picker").is_some());
         assert!(rt.find("integrations-search").is_some());
     }
@@ -999,9 +998,9 @@ mod tests {
             token: Some("fresh".to_owned()),
         };
         assert_eq!(update(&mut s, Msg::SignInLink(link.clone())), vec![Effect::Bootstrap]);
-        assert!(s.connect.submitting, "the Connect screen closes once the hub answers");
+        assert!(s.connection.submitting(), "the Connect screen closes once the hub answers");
         let effects = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
-        assert!(!s.connect.open && s.connection.is_connected());
+        assert!(!s.connection.form_open() && s.connection.is_connected());
         assert!(effects.iter().any(|e| matches!(e, Effect::SaveConnection(c) if c.token.as_deref() == Some("fresh"))));
         assert!(update(&mut s, Msg::SignInLink(link)).is_empty(), "the same link twice is a no-op");
         let none = ConnectionConfig { base_url: "http://192.0.2.5:8787".to_owned(), token: None };
@@ -1058,8 +1057,8 @@ mod tests {
             vec![crate::state::Effect::ForgetConnection, crate::state::Effect::FindLocalHub],
             "the desktop app looks for a hub on this computer again"
         );
-        assert!(s.connect.open && s.config.token.is_none());
-        assert_eq!(s.connection, crate::state::ConnectionStatus::SignedOut);
+        assert!(s.connection.form_open() && s.config.token.is_none());
+        assert_eq!(s.connection, crate::state::SessionState::signed_out());
     }
 
     #[test]
@@ -1089,12 +1088,12 @@ mod tests {
     #[test]
     fn dimmer_commit_sends_only_brightness_without_parallel_switch_on() {
         let mut s = State {
-            connection: crate::state::ConnectionStatus::Connected {
+            connection: crate::state::SessionState::Connected {
+                hub_info: None,
                 bus_id: "bus-1".to_owned(),
                 principal: "/principals/root".to_owned(),
                 grant_epoch: 1,
             },
-            preview_mode: false,
             ..State::default()
         };
         let effects = update(
@@ -1570,12 +1569,12 @@ mod tests {
     fn scene_row_opens_the_inspector_and_delete_is_two_step() {
         let s = State {
             // Deleting a scene is a hub operation, so the test runs against a connected hub.
-            connection: crate::state::ConnectionStatus::Connected {
+            connection: crate::state::SessionState::Connected {
+                hub_info: None,
                 bus_id: "bus-1".to_owned(),
                 principal: "/principals/root".to_owned(),
                 grant_epoch: 1,
             },
-            preview_mode: false,
             section: Section::Routines,
             routines_tab: crate::state::RoutinesTab::Scenes,
             scenes: vec![crate::state::SceneSummary {
@@ -1606,7 +1605,7 @@ mod tests {
         rt.frame(0.0);
 
         click(&mut rt, "scene-row-scene-movie-night");
-        assert!(rt.state.scene_inspector.is_open());
+        assert!(rt.state.scene_inspector.draft().is_some());
         assert!(rt.find("scene-inspector").is_some());
         assert!(
             rt.find("scene-entry-0").is_some() && rt.find("scene-entry-1").is_some(),
@@ -1618,7 +1617,7 @@ mod tests {
         let _ = update(&mut rt.state, Msg::ArmSceneDelete);
         settle(&mut rt);
         assert_eq!(rt.state.scenes.len(), 1, "arming must not delete");
-        assert!(rt.state.scene_inspector.delete_armed);
+        assert!(rt.state.scene_inspector.delete_armed());
         assert!(
             rt.find("scene-delete-confirm-btn").is_some(),
             "the confirming control only appears once Delete is armed"
@@ -1630,7 +1629,7 @@ mod tests {
         );
         settle(&mut rt);
         assert!(rt.state.scenes.is_empty());
-        assert!(!rt.state.scene_inspector.is_open());
+        assert!(rt.state.scene_inspector.draft().is_none());
     }
 
     #[test]
@@ -2005,7 +2004,7 @@ mod tests {
 
     #[test]
     fn grants_survive_a_live_snapshot() {
-        let mut s = State::default();
+        let mut s = State::new(Some(ConnectionConfig::default()), None);
         let _ = update(
             &mut s,
             Msg::SnapshotLoaded(Box::new(crate::client::ServerSnapshot {
@@ -2085,12 +2084,12 @@ mod tests {
     /// A connected, non-preview state used by the state-machine tests below.
     fn connected() -> State {
         State {
-            connection: crate::state::ConnectionStatus::Connected {
+            connection: crate::state::SessionState::Connected {
+                hub_info: None,
                 bus_id: "bus-1".to_owned(),
                 principal: "/principals/root".to_owned(),
                 grant_epoch: 1,
             },
-            preview_mode: false,
             ..State::default()
         }
     }
@@ -2360,7 +2359,7 @@ mod tests {
     #[test]
     fn offline_rows_keep_their_state_but_their_controls_take_no_input() {
         let mut s = State {
-            preview_mode: false,
+            connection: crate::state::SessionState::connecting(),
             selected_room: Some("kitchen".to_owned()),
             ..State::default()
         };
@@ -2434,7 +2433,7 @@ mod tests {
         // A guest: the hub refuses to list routines and scenes. Routines says why, once, and
         // offers no new routine or scene, no "loading", and no "none yet" it can't know.
         let guest = || {
-            let mut s = State::default();
+            let mut s = State::new(Some(ConnectionConfig::default()), None);
             let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
             s.flows.clear();
             s.scenes.clear();
@@ -2469,7 +2468,7 @@ mod tests {
     fn a_token_that_cannot_read_integrations_is_not_told_there_are_none() {
         // A guest: the hub keeps its integrations to the hub's own token, so an empty list says
         // nothing about the hub; the reason Add is unavailable is all the page says.
-        let mut s = State::default();
+        let mut s = State::new(Some(ConnectionConfig::default()), None);
         let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
         s.values.clear();
         s.section = crate::state::Section::System;
@@ -2547,17 +2546,17 @@ mod tests {
         let _ = update(&mut rt.state, Msg::Rooms(crate::rooms::RoomsMsg::ArmRemove("den".into())));
         rt.invalidate();
         rt.frame(1.0 / 60.0);
-        assert!(rt.state.rooms.settings.remove_armed.is_some());
+        assert!(rt.state.rooms.settings.operation.remove_target().is_some());
         press(&mut rt, Key::Escape);
-        assert!(rt.state.rooms.settings.remove_armed.is_none(), "Escape leaves a room's remove confirm open");
+        assert!(rt.state.rooms.settings.operation.remove_target().is_none(), "Escape leaves a room's remove confirm open");
 
         // Escape leaves a room's new name unsaved.
         let _ = update(&mut rt.state, Msg::Rooms(crate::rooms::RoomsMsg::StartRenameRoom("den".into())));
         rt.invalidate();
         rt.frame(1.0 / 60.0);
-        assert!(rt.state.rooms.settings.editing.is_some());
+        assert!(rt.state.rooms.settings.operation.editing().is_some());
         press(&mut rt, Key::Escape);
-        assert!(rt.state.rooms.settings.editing.is_none(), "Escape leaves a room's rename open");
+        assert!(rt.state.rooms.settings.operation.editing().is_none(), "Escape leaves a room's rename open");
 
         // Escape sends nothing from a lock's confirm.
         rt.state.section = crate::state::Section::Home;

@@ -14,7 +14,7 @@ use wrath_routines::Home;
 use crate::nl_parser::{ParsedFix, ParsedQuestion};
 use crate::routine_model::{TriggerSubject, step_wait};
 use crate::state::{
-    ActionKind, Effect, RoutineAction, RoutineProposal, RoutineSpec, State, TriggerKind,
+    ActionKind, ConfirmStep, Effect, SceneInspector, RoutineAction, RoutineProposal, RoutineSpec, State, TriggerKind,
     diff_routine, overlay_parsed_routine,
 };
 
@@ -33,14 +33,11 @@ pub struct RoutineUi {
     /// New routines sent to the hub and not yet confirmed. A refusal removes the row, so the
     /// list never shows a routine the hub does not have.
     pub unconfirmed: BTreeSet<String>,
-    /// `true` once Delete in the editor has been pressed and waits for the confirming press.
-    pub delete_armed: bool,
+    pub delete: ConfirmStep,
     /// The last Run now: which routine, and what happened.
     pub last_run: Option<(String, String)>,
     /// Option lists showing every entry instead of the first few.
     pub expanded: BTreeSet<String>,
-    /// `true` while the saved settings are being edited.
-    pub recapture_armed: bool,
     /// Routines asked to run and not answered yet: id, and whether conditions were checked.
     pub running: Vec<(String, bool)>,
     /// Renamed routines sent to the hub under their new id: new id to old id.
@@ -108,13 +105,13 @@ pub enum RoutineMsg {
 pub fn update(state: &mut State, msg: RoutineMsg) -> Vec<Effect> {
     match msg {
         RoutineMsg::ArmDelete => {
-            if state.routine_builder.editing_id.is_some() {
-                state.routine_ui.delete_armed = true;
+            if state.routine_builder.open && state.routine_builder.editing_id.is_some() && !state.scene_inspector.recapturing() {
+                state.routine_ui.delete = ConfirmStep::Armed;
             }
             Vec::new()
         }
         RoutineMsg::CancelDelete => {
-            state.routine_ui.delete_armed = false;
+            state.routine_ui.delete = ConfirmStep::Idle;
             Vec::new()
         }
         RoutineMsg::RunNow(_) | RoutineMsg::RunNowIfConditions(_) if !state.may_manage_routines() => {
@@ -207,20 +204,17 @@ pub fn update(state: &mut State, msg: RoutineMsg) -> Vec<Effect> {
             Vec::new()
         }
         RoutineMsg::ArmRecapture => {
-            if state.scene_inspector.is_open() {
-                state.routine_ui.recapture_armed = true;
+            if let SceneInspector::Viewing { draft, .. } = &state.scene_inspector {
+                state.routine_ui.delete = ConfirmStep::Idle;
+                state.scene_inspector = SceneInspector::Recapturing(draft.clone());
             }
             Vec::new()
         }
         RoutineMsg::CancelRecapture => {
-            state.routine_ui.recapture_armed = false;
-            if let Some(scene) = state
-                .scenes
-                .iter()
-                .find(|scene| scene.id == state.scene_inspector.id)
+            if let SceneInspector::Recapturing(draft) = &state.scene_inspector
+                && let Some(scene) = state.scenes.iter().find(|scene| scene.id == draft.id)
             {
-                state.scene_inspector.entries = crate::state::scene_entry_views(&scene.raw);
-                state.scene_inspector.excluded.clear();
+                state.scene_inspector = SceneInspector::viewing(scene);
                 state.scene_name = TextEdit::new(&scene.name);
             }
             Vec::new()
@@ -264,7 +258,7 @@ fn run_now(state: &mut State, flow_id: &str, check_conditions: bool) -> Vec<Effe
         .spec
         .as_ref()
         .is_some_and(|spec| spec.actions().iter().any(|action| action.kind == ActionKind::Wait));
-    if state.preview_mode {
+    if state.connection.is_demo() {
         let message = if check_conditions && flow.spec.as_ref().is_some_and(|spec| !spec.conditions.is_empty()) {
             "Demo home: nothing was run. On your hub it would check its conditions, then run."
         } else if waits {
@@ -353,7 +347,7 @@ pub fn apply_run_response(state: &mut State, payload: &Value) {
 
 /// Sends the scene panel's name as the open scene's new name. Its settings are untouched.
 fn rename_scene(state: &mut State) -> Vec<Effect> {
-    let id = state.scene_inspector.id.clone();
+    let Some(id) = state.scene_inspector.saved_id().map(str::to_owned) else { return Vec::new() };
     let Some(scene) = state.scenes.iter().find(|scene| scene.id == id) else {
         return Vec::new();
     };
@@ -375,11 +369,11 @@ fn rename_scene(state: &mut State) -> Vec<Effect> {
         state.routines_status = Some(format!("There is already a scene called {}. Choose another name.", other.name));
         return Vec::new();
     }
-    if state.preview_mode || !state.connection.is_connected() {
+    if !state.connection.is_connected() {
         if let Some(scene) = state.scenes.iter_mut().find(|scene| scene.id == id) {
             scene.name = name.clone();
         }
-        state.routines_status = Some(if state.preview_mode {
+        state.routines_status = Some(if state.connection.is_demo() {
             format!("Renamed to {name} in the demo home.")
         } else {
             "Connect to your hub to rename this scene.".to_owned()

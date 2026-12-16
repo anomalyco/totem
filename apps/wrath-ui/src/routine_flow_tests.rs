@@ -13,18 +13,18 @@ use crate::protocol::{
 use crate::routine_edit::RoutineMsg;
 use crate::routine_model::{DeviceChange, TriggerSubject};
 use crate::state::{
-    ActionKind, ConnectionStatus, Effect, Msg, RoutineAction, RoutineCondition, SceneSummary,
+    ActionKind, SessionState, Effect, Msg, RoutineAction, RoutineCondition, SceneSummary,
     State, TriggerKind, update,
 };
 
 fn connected() -> State {
     State {
-        connection: ConnectionStatus::Connected {
+        connection: SessionState::Connected {
+            hub_info: None,
             bus_id: "bus-1".to_owned(),
             principal: "/principals/root".to_owned(),
             grant_epoch: 1,
         },
-        preview_mode: false,
         ..State::default()
     }
 }

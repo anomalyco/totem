@@ -6,7 +6,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::protocol::ThingRecord;
-use crate::rooms::{NO_ROOM, RoomsMsg};
+use crate::rooms::{NO_ROOM, PickerStep, RoomEdit, RoomsMsg};
 use crate::state::{Msg, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 use crate::view::controls_devices::{labeled, strip};
@@ -160,7 +160,7 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
                 .label(format!("New name for {name}"))
                 .placeholder("Name")
                 .width(Some(200.0))
-                .invalid(r.error.is_some())
+                .invalid(r.error().is_some())
                 .on_edit(|s: &mut State| &mut s.rooms.rename_text)
                 .on_change(send(RoomsMsg::Edited))
                 .on_submit(send(RoomsMsg::SubmitRenameDevice))
@@ -176,10 +176,10 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
                     k,
                     dark,
                     format!("rename-save-{path}"),
-                    if r.busy { "Saving" } else { "Save" },
+                    if r.saving() { "Saving" } else { "Save" },
                     None,
                     true,
-                    r.busy,
+                    r.saving(),
                     send(RoomsMsg::SubmitRenameDevice),
                 ))
                 .child(text_button(k, format!("rename-cancel-{path}"), "Cancel", "Cancel renaming".to_owned(), send(RoomsMsg::CancelRenameDevice)))
@@ -217,7 +217,7 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
         }
     };
     body = body.child(labeled(k, "Name", name_control));
-    if let Some(error) = renaming.and_then(|r| r.error.as_deref()) {
+    if let Some(error) = renaming.and_then(|r| r.error()) {
         body = body.child(indented(error_line(k, format!("rename-error-{path}"), error)));
     }
     if let Some(reason) = s.rooms.access.reason() {
@@ -265,7 +265,7 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
         current.is_none(),
         send(RoomsMsg::Move { path: path.to_owned(), room: None }),
     ));
-    if !picker.typing {
+    if picker.step == PickerStep::Choose {
         chips = chips.child(
             el().key(format!("room-new-{path}"))
                 .role("button")
@@ -289,12 +289,12 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
         );
     }
     let mut column = col().w_full().pl(74.0).gap(8.0).child(chips);
-    if picker.typing {
+    if picker.step != PickerStep::Choose {
         let input = TextInput::new(&s.rooms.new_room)
             .label("New room name")
             .placeholder("Room name")
             .width(Some(200.0))
-            .invalid(picker.error.is_some())
+            .invalid(picker.error().is_some())
             .on_edit(|s: &mut State| &mut s.rooms.new_room)
             .on_change(send(RoomsMsg::Edited))
             .on_submit(send(RoomsMsg::SubmitNewRoom))
@@ -310,15 +310,15 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
                     k,
                     dark,
                     format!("room-new-add-{path}"),
-                    if picker.busy { "Adding" } else { "Add and move" },
+                    if picker.step == PickerStep::Creating { "Adding" } else { "Add and move" },
                     None,
                     true,
-                    picker.busy || s.rooms.new_room.text.trim().is_empty(),
+                    picker.step == PickerStep::Creating || s.rooms.new_room.text.trim().is_empty(),
                     send(RoomsMsg::SubmitNewRoom),
                 ))
                 .child(text_button(k, format!("room-new-cancel-{path}"), "Cancel", "Cancel new room".to_owned(), send(RoomsMsg::CancelNewRoom))),
         );
-        if let Some(error) = &picker.error {
+        if let Some(error) = picker.error() {
             column = column.child(error_line(k, format!("room-new-error-{path}"), error));
         }
     }
@@ -434,10 +434,10 @@ pub(super) fn settings_section(s: &State, k: &Kit, dark: bool) -> El {
                     k,
                     dark,
                     "rooms-add-btn".to_owned(),
-                    if ui.adding { "Adding" } else { "Add room" },
+                    if ui.operation == RoomEdit::Adding { "Adding" } else { "Add room" },
                     Some(&icons::PLUS),
                     false,
-                    ui.adding || ui.add.text.trim().is_empty(),
+                    ui.operation.busy() || ui.add.text.trim().is_empty(),
                     send(RoomsMsg::SubmitAdd),
                 )),
         );
@@ -472,8 +472,8 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
     let ui = &s.rooms.settings;
     let key = id.unwrap_or("none").to_owned();
     let open = ui.open.contains(&key);
-    let editing = id.is_some() && ui.editing.as_deref() == id;
-    let armed = id.is_some() && ui.remove_armed.as_deref() == id;
+    let editing = id.is_some() && ui.operation.editing() == id;
+    let armed = id.is_some() && ui.operation.remove_target() == id;
 
     if armed {
         let narrow = k.narrow;
@@ -513,10 +513,10 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
                             .gap(8.0)
                             .child(text_button(k, format!("room-remove-cancel-{room_id}"), "Cancel", "Cancel removing".to_owned(), send(RoomsMsg::CancelRemove)))
                             .child(
-                                Button::new(if ui.removing { "Removing" } else { "Remove" })
+                                Button::new(if matches!(ui.operation, RoomEdit::Removing { .. }) { "Removing" } else { "Remove" })
                                     .variant(ButtonVariant::Danger)
                                     .control_size(ControlSize::Small)
-                                    .disabled(ui.removing)
+                                    .disabled(matches!(ui.operation, RoomEdit::Removing { .. }))
                                     .on_press_tx(send(RoomsMsg::ConfirmRemove))
                                     .build(k)
                                     .key(format!("room-remove-yes-{room_id}")),
@@ -530,7 +530,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
             .label(format!("New name for {name}"))
             .placeholder("Room name")
             .width(Some(200.0))
-            .invalid(ui.edit_error.is_some())
+            .invalid(ui.operation.edit_error().is_some())
             .on_edit(|s: &mut State| &mut s.rooms.settings.edit)
             .on_change(send(RoomsMsg::Edited))
             .on_submit(send(RoomsMsg::SubmitRenameRoom))
@@ -553,10 +553,10 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
                 k,
                 dark,
                 format!("room-rename-save-{key}"),
-                if ui.saving { "Saving" } else { "Save" },
+                if matches!(ui.operation, RoomEdit::Saving { .. }) { "Saving" } else { "Save" },
                 None,
                 true,
-                ui.saving,
+                matches!(ui.operation, RoomEdit::Saving { .. }),
                 send(RoomsMsg::SubmitRenameRoom),
             ))
             .child(text_button(k, format!("room-rename-cancel-{key}"), "Cancel", "Cancel renaming".to_owned(), send(RoomsMsg::CancelRenameRoom)));
@@ -617,7 +617,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
             .child(row().grow(1.0).min_w(0.0).center_y().gap(8.0).child(title).child(count_toggle))
             .child(trailing),
     );
-    if editing && let Some(error) = &ui.edit_error {
+    if editing && let Some(error) = ui.operation.edit_error() {
         block = block.child(row().w_full().px(18.0).pb(10.0).child(error_line(k, format!("room-rename-error-{key}"), error)));
     }
     if open && count > 0 {

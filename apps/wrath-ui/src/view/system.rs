@@ -7,7 +7,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Switch};
 use rune_theme_opencode::icons;
 
 use crate::devices::format::TempUnit;
-use crate::state::{AdapterSummary, ConnectionStatus, DevPanel, Msg, State, SystemTab, dispatch};
+use crate::state::{AdapterSummary, SessionState, DevPanel, Msg, State, SystemTab, dispatch};
 use crate::view::{
     Kit, error_banner, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
     ty_section_title, workspace_header,
@@ -182,15 +182,15 @@ fn general_section(s: &State, k: &Kit) -> El {
 
 /// Strictly local-only hub error log controls shown to the hub owner or an admin.
 fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
-    use crate::error_logs::ErrorLogsStatus;
+    use crate::error_logs::ErrorLogsState;
 
-    if s.preview_mode || !s.connection.is_connected() {
+    if !s.connection.is_connected() {
         return None;
     }
 
-    let body = match &s.error_logs.status {
-        ErrorLogsStatus::Idle | ErrorLogsStatus::Unavailable => return None,
-        ErrorLogsStatus::Loading => card(k, "general-error-logs-card").child(
+    let body = match &s.error_logs {
+        ErrorLogsState::Idle | ErrorLogsState::Unavailable => return None,
+        ErrorLogsState::Loading => card(k, "general-error-logs-card").child(
             row()
                 .key("general-error-logs-loading")
                 .w_full()
@@ -204,7 +204,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                         .color(k.c.text_muted),
                 ),
         ),
-        ErrorLogsStatus::Failed(message) => card(k, "general-error-logs-card").child(
+        ErrorLogsState::Failed(message) => card(k, "general-error-logs-card").child(
             row()
                 .key("general-error-logs-failed")
                 .w_full()
@@ -231,9 +231,9 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                         .key("error-logs-retry"),
                 ),
         ),
-        ErrorLogsStatus::Ready(snap) => {
+        ErrorLogsState::Ready { snapshot: snap, .. } => {
             let enabled = snap.enabled;
-            let busy = s.error_logs.busy;
+            let busy = s.error_logs.busy();
             let summary = s
                 .error_logs
                 .status_summary()
@@ -253,7 +253,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                         .w_full()
                         .wrap(),
                 );
-            if let Some(notice) = s.error_logs.notice.as_deref() {
+            if let Some(notice) = s.error_logs.notice() {
                 status_col = status_col.child(
                     text(notice)
                         .key("error-logs-notice")
@@ -363,7 +363,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
 
 /// The hub's identity and the way out (sign out, or leave the demo).
 fn about_section(s: &State, k: &Kit) -> El {
-    let info = s.hub_info.as_ref();
+    let info = match &s.connection { SessionState::Connected { hub_info, .. } => hub_info.as_ref(), _ => None };
     let version = info
         .and_then(|i| i.version.clone())
         .unwrap_or_else(|| "Not reported".to_owned());
@@ -375,18 +375,18 @@ fn about_section(s: &State, k: &Kit) -> El {
     let hub_id = info
         .and_then(|i| i.hub_id.clone())
         .filter(|id| !id.trim().is_empty());
-    let address = if s.preview_mode {
+    let address = if s.connection.is_demo() {
         "None (demo home)".to_owned()
     } else {
         crate::connection::display_host(&s.config.base_url).to_owned()
     };
     let status = match &s.connection {
-        ConnectionStatus::Offline { preview: false, .. } => "Offline",
+        SessionState::Offline { .. } => "Offline",
         other => other.label(),
     };
 
     let mut rows: Vec<(&str, String, bool)> = Vec::new();
-    if !s.preview_mode {
+    if !s.connection.is_demo() {
         if let Some(name) = hub_name {
             rows.push(("Hub name", name, false));
         }
@@ -395,7 +395,7 @@ fn about_section(s: &State, k: &Kit) -> El {
         }
     }
     rows.extend([
-        ("Hub version", if s.preview_mode { "Demo".to_owned() } else { version }, true),
+        ("Hub version", if s.connection.is_demo() { "Demo".to_owned() } else { version }, true),
         ("Address", address, true),
         ("Connection", status.to_owned(), false),
         ("App version", env!("CARGO_PKG_VERSION").to_owned(), true),
@@ -425,7 +425,7 @@ fn about_section(s: &State, k: &Kit) -> El {
         );
     }
 
-    let (action_label, action_note, msg) = if s.preview_mode {
+    let (action_label, action_note, msg) = if s.connection.is_demo() {
         (
             "Connect to your hub",
             "Leaves the demo home and its sample devices.",
@@ -459,7 +459,7 @@ fn about_section(s: &State, k: &Kit) -> El {
                 .control_size(ControlSize::Regular)
                 .on_press_tx(move |s: &mut State, tx| dispatch(s, msg.clone(), tx))
                 .build(k)
-                .key(if s.preview_mode { "about-connect" } else { "about-sign-out" }),
+                .key(if s.connection.is_demo() { "about-connect" } else { "about-sign-out" }),
         );
 
     col()

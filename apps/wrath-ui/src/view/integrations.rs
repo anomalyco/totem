@@ -8,8 +8,8 @@ use rune_theme_opencode::icons;
 use crate::integrations::{Health, IntegrationStatus};
 use crate::manage::form::{file_only, picker_list};
 use crate::manage::wire::{CatalogEntry, EntryState, FoundItem};
-use crate::manage::{Load, ManageMsg, Page, not_addable_reason};
-use crate::state::{ConnectionStatus, Msg, State, dispatch};
+use crate::manage::{Load, ManageMsg, ManagePage, not_addable_reason};
+use crate::state::{SessionState, Msg, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 use crate::view::system::{card, hairline, section_heading};
 use crate::view::{Kit, integrations_add, signal_danger, signal_ok, ty_mono_sm, ty_overline};
@@ -20,12 +20,12 @@ pub(super) fn send(msg: ManageMsg) -> impl Fn(&mut State, &mut Tx) + 'static {
 }
 
 pub(super) fn section(s: &State, k: &Kit, dark: bool) -> El {
-    match s.manage.page {
-        Page::List => list_page(s, k, dark),
-        Page::Picker => picker_page(s, k),
-        Page::Add => integrations_add::add_page(s, k, dark),
-        Page::Details => integrations_add::details_page(s, k, dark),
-        Page::AppleHome => integrations_add::apple_home_page(s, k, dark),
+    match &s.manage.page {
+        ManagePage::List { .. } => list_page(s, k, dark),
+        ManagePage::Picker => picker_page(s, k),
+        ManagePage::Add(adding) => integrations_add::add_page(s, k, dark, adding),
+        ManagePage::Details(screen) => integrations_add::details_page(s, k, dark, screen),
+        ManagePage::AppleHome { back } => integrations_add::apple_home_page(s, k, *back),
     }
 }
 
@@ -70,10 +70,10 @@ fn add_blocked(s: &State) -> Option<String> {
         return Some(reason.clone());
     }
     match &s.connection {
-        ConnectionStatus::Offline { preview: false, .. } => {
+        SessionState::Offline { .. } => {
             Some("Integrations can be added once the hub is reachable again.".to_owned())
         }
-        ConnectionStatus::Connecting => Some("Waiting for the hub to answer.".to_owned()),
+        SessionState::Connecting(_) => Some("Waiting for the hub to answer.".to_owned()),
         _ => None,
     }
 }
@@ -103,15 +103,15 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
     let mut body = card(k, "integrations-card");
     if list.is_empty() {
         let (title, detail) = match &s.connection {
-            ConnectionStatus::Connected { .. } => (
+            SessionState::Connected { .. } => (
                 "No integrations yet",
                 "Add one to bring in lights, locks and sensors.",
             ),
-            ConnectionStatus::Offline { preview: false, .. } => (
+            SessionState::Offline { .. } => (
                 "Can't load integrations",
                 "They show here once the hub is reachable again.",
             ),
-            ConnectionStatus::Offline { preview: true, .. } => (
+            SessionState::Demo => (
                 "No integrations in the demo home",
                 "Its devices are samples. Connect to your hub to add integrations.",
             ),
@@ -177,7 +177,7 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
         .w_full()
         .gap(12.0)
         .child(header);
-    if let Some(notice) = &s.manage.notice {
+    if let ManagePage::List { notice: Some(notice) } = &s.manage.page {
         section = section.child(
             text(notice)
                 .key("integrations-notice")
