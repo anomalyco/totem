@@ -420,9 +420,88 @@ async fn first_party_shelly_answers_a_real_digest_challenge() {
     harness.shutdown();
 }
 
+async fn serve_yeelight(names: &'static [&'static str]) -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        // Each sighting triggers a probe followed by an initial poll.
+        for name in names.iter().flat_map(|name| [name; 2]) {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap()["method"],
+                "get_prop"
+            );
+            let reply = json!({"id":1,"result":["off","50","","","",name]});
+            stream
+                .write_all(format!("{reply}\r\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    (port, server)
+}
+
+#[tokio::test]
+async fn first_party_yeelight_keeps_the_ssdp_id_after_a_rename() {
+    use wrath_core::{BusAction, PrincipalKind, Schema, SchemaPattern, SubscriberClass};
+    use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
+
+    let names = &["Desk", "Hall"];
+    let (port, server) = serve_yeelight(names).await;
+    let source = script_source("yeelight").replace("port: 55443", &format!("port: {port}"));
+    let harness = hub::hub();
+    let principal = "/adapters/discovery";
+    let discovery = harness
+        .register_principal(principal, PrincipalKind::Adapter, SubscriberClass::Standard)
+        .unwrap();
+    let found = hub::schema("discovery.found@1");
+    harness
+        .register_schema(Schema::new(found.clone(), json!({"type":"object"})))
+        .unwrap();
+    harness
+        .register_thing(principal, vec![found.clone()], vec![])
+        .unwrap();
+    harness
+        .allow(
+            &discovery,
+            BusAction::Emit,
+            principal,
+            SchemaPattern::Exact(found.clone()),
+        )
+        .unwrap();
+
+    let script = ScriptPackage::compile(&source, Some(&["127.0.0.1/32"])).unwrap();
+    let adapter = ScriptAdapter::new(
+        script,
+        vault_broker("yeelight", &[]),
+        Arc::new(MemoryKv::new()),
+        json!({}),
+    );
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    let sighting = json!({
+        "fingerprint":"bulb", "transport":"ssdp", "service_type":"wifi_bulb",
+        "instance_name":"Lamp", "matched_adapters":[], "addresses":["127.0.0.1"],
+        "properties":{"id":"0x000000000000abcd"}
+    });
+    for name in names {
+        harness
+            .emit_as(&discovery, principal, found.clone(), sighting.clone())
+            .unwrap();
+        assert_eq!(
+            first_fact(&harness, "/yeelight/yeelight-0x000000000000abcd", "name@1").await,
+            json!({"name":name})
+        );
+    }
+    tokio::time::timeout(WAIT, server).await.unwrap().unwrap();
+    harness.shutdown();
+}
+
 #[tokio::test]
 async fn first_party_local_scripts_read_udp_and_framed_tcp_devices() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let mut plug = support::FakeKasa {
         id: "plug".into(),
         alias: "Outlet".into(),
@@ -432,24 +511,7 @@ async fn first_party_local_scripts_read_udp_and_framed_tcp_devices() {
     let mut bulb = FakeWiz::new("lamp", "ESP01_SHRGB_03");
     let kasa = serve_udp(move |d| plug.answer(d).into_iter().collect()).await;
     let wiz = serve_udp(move |d| bulb.answer(d).into_iter().collect()).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let yeelight = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
-        for _ in 0..2 {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(socket);
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&line).unwrap()["method"],
-                "get_prop"
-            );
-            stream
-                .write_all(b"{\"id\":1,\"result\":[\"off\",\"50\",\"\",\"\",\"\",\"Desk\"]}\r\n")
-                .await
-                .unwrap();
-        }
-    });
+    let (yeelight, server) = serve_yeelight(&["Desk"]).await;
     for (id, original, port, path) in [
         ("kasa", 9999, kasa, "/kasa/plug"),
         ("wiz", 38899, wiz, "/wiz/lamp"),
