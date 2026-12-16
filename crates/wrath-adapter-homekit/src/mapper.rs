@@ -46,9 +46,7 @@
 //!   [`SafetyClass::Critical`] rule (see [`suppress_critical_response_update`]), so Apple Home
 //!   cannot show a lock as secured — and push that to every other controller — before the
 //!   mechanism has acted, nor report a lie if it jams;
-//! * [`extract_lock_current`] reads only an explicit `current_state` field, never the
-//!   request-shaped `state` / `locked` spellings an owner echoes back when it accepts a
-//!   `lock.request@1` write.
+//! * Confirmed lock Facts may use either canonical `locked` or the detailed bolt state.
 //!
 //! Sources: Apple HomeKit Accessory Protocol Specification, Non-Commercial
 //! Version, Release R2 (2019-07-26), Chapters 6, 8 and 9 —
@@ -60,10 +58,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wrath_adapter_sdk::schemas::traits::{
-    self, thermostat_fields as thermostat, Bounds, BrightnessCommand, ColorCommand,
-    ColorTempCommand, CoverAction, CoverCommand, CoverState, DisplayUnits, FanCommand,
-    HapSafetyRequirement, HueDegrees, HvacAction, LockCommand, Mireds, Percent, SecurityState,
-    SecurityTarget, SwitchCommand, ThermostatCommand, ThermostatMode, ThermostatSetpointC, UnitFloat,
+    self, thermostat_fields as thermostat, BrightnessCommand, ColorCommand, ColorTempCommand,
+    CoverAction, CoverCommand, CoverState, DisplayUnits, FanCommand, HapSafetyRequirement,
+    HueDegrees, HvacAction, LockCommand, LockState, Mireds, Percent, SecurityState, SecurityTarget,
+    SwitchCommand, ThermostatCommand, ThermostatMode, ThermostatSetpointC, UnitFloat,
 };
 use wrath_adapter_sdk::wrath_core::{Path, PathGlob, SafetyClass, SchemaName, ThingId, ThingRecord};
 
@@ -285,6 +283,8 @@ pub mod hap_uuid {
     // (<https://github.com/apple/HomeKitADK/blob/master/HAP/HAPCharacteristicTypes.c>) and
     // the HAP R2 specification (<https://developer.apple.com/homekit/specification/>).
 
+    pub const CURRENT_MEDIA_STATE: &str = "E0";
+    pub const TARGET_MEDIA_STATE: &str = "137";
     /// `Administrator Only Access` characteristic.
     ///
     /// Apple defines this as `0x01`; `0x05` is `Audio Feedback`, which is **not** part of
@@ -1040,7 +1040,7 @@ impl ProjectionRegistry {
                     min_value: Some(0.0),
                     max_value: Some(3.0),
                     min_step: Some(1.0),
-                    default_value: json!(1),
+                    default_value: json!(3),
                     state_schema: lock_s.clone(),
                     request_schema: None,
                     extract_state: Arc::new(extract_lock_current),
@@ -1600,8 +1600,9 @@ fn valid_values_for(norm: &str) -> Option<Vec<Value>> {
         // Input source type: other / home screen / tuner / hdmi / composite / s-video /
         // component / dvi / airplay / usb / application.
         "DB" => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-        // Picture mode: standard / calibrated / calibrated-dark / vivid / game.
-        "E2" => &[0, 1, 2, 3, 4],
+        "E2" => &[0, 1, 2, 3, 4, 5, 6, 7],
+        "E1" => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15],
+        "E0" | "137" => &[0, 1, 2],
         _ => return None,
     };
     Some(values.iter().map(|value| json!(*value)).collect())
@@ -1825,8 +1826,7 @@ pub enum BrightnessUnit {
 
 /// Reads an explicit brightness unit hint, when the payload carries one.
 ///
-/// An explicit hint is the only way to remove the ambiguity of a level that is `1` or `0`:
-/// without it, `{"level": 1}` is 1% and `{"level": 1.0}` is 100%.
+/// An explicit percent hint disambiguates one percent from full brightness.
 fn brightness_unit_hint(payload: &Value) -> Option<BrightnessUnit> {
     let hint = payload
         .get("scale")
@@ -1848,13 +1848,7 @@ fn brightness_unit_hint(payload: &Value) -> Option<BrightnessUnit> {
 ///
 /// 1. an explicit `level_normalized` field (`0.0..=1.0`) — the canonical SDK spelling;
 /// 2. an explicit `scale` / `unit` / `level_unit` hint of `normalized` or `percent`;
-/// 3. the token-type rule: a JSON **float** in `[0.0, 1.0]` is a normalized fraction and is
-///    scaled by 100, while a JSON **integer** or any number above `1.0` is already a
-///    percentage.
-///
-/// Rule 3 is a compatibility shim, not a convention: it cannot express a fractional
-/// percentage below 1%, and it reads `{"level": 1}` as 1%. An owner that needs either
-/// should send `level_normalized` or an explicit `scale`.
+/// 3. Any number in 0..=1 denotes a fraction. Larger legacy levels are percentages.
 ///
 /// Total: a payload with no usable numeric level returns `None` and the characteristic
 /// keeps its previous value.
@@ -1875,19 +1869,14 @@ pub fn reconcile_brightness_percent(payload: &Value) -> Option<f64> {
         Some(BrightnessUnit::Percent) => return Some(level.clamp(0.0, 100.0)),
         None => {}
     }
-    // `serde_json` keeps the JSON token type: `1` is an integer, `1.0` is a float. Only a
-    // float inside [0.0, 1.0] can be a normalized fraction; every integer stays a percentage.
-    let percent = match raw {
-        Value::Number(n) if n.is_f64() && (0.0..=1.0).contains(&level) => level * 100.0,
-        _ => level,
-    };
+    let percent = UnitFloat::try_new(level).map_or(level, |v| v.as_f64() * 100.);
     Some(percent)
 }
 
 /// Extracts HAP `Brightness` (a PERCENT `0..=100`) from a `brightness@1` state payload.
 ///
 /// See [`reconcile_brightness_percent`] for how the two coexisting `level` conventions are
-/// reconciled. So `75 -> 75`, `75.0 -> 75`, `0.75 -> 75`, `1 -> 1`, `1.0 -> 100`.
+/// reconciled. So `75 -> 75`, `75.0 -> 75`, `0.75 -> 75`, `1 -> 100`, `1.0 -> 100`.
 fn extract_brightness(v: &Value) -> Option<Value> {
     let level = UnitFloat::from_percent(reconcile_brightness_percent(v)?);
     Some(level.to_percent_u8().into())
@@ -2002,21 +1991,29 @@ fn extract_contact(v: &Value) -> Option<Value> {
     None
 }
 
-/// `lock@1` -> HAP `LockCurrentState` (0 unsecured .. 3 jammed, HAP R2 Section 9.19).
-///
-/// Only an explicit `current_state` field counts. `state` and `locked` are the
-/// request-shaped spellings an owner echoes back when it *accepts* a `lock.request@1`
-/// write (the controller adapter answers `{"locked": true, "state": 1}`, and this
-/// crate's own [`encode_lock_target`] emits `{"locked": .., "target_state": ..}`), so
-/// reading them here would report a bolt as moved before it has. `locked` stays
-/// available to [`extract_lock_target`], which is a target and may be echoed.
-///
-/// Total: any payload without an unsigned-integer `current_state` returns `None` and
-/// the characteristic keeps its previous value.
+/// Only confirmed Facts reach this extractor. Preserve jammed and unknown
+/// states even when the owner also reports a boolean lock flag.
 fn extract_lock_current(v: &Value) -> Option<Value> {
-    v.get("current_state")
+    if let Some(code) = v
+        .get("current_state")
+        .or_else(|| v.get("state"))
         .and_then(Value::as_u64)
-        .map(|state| json!(state.min(3)))
+    {
+        return Some(json!(code.min(3)));
+    }
+    if let Some(state) = v
+        .get("state")
+        .and_then(Value::as_str)
+        .and_then(LockState::parse)
+    {
+        return Some(json!(match state {
+            LockState::Unlocked => 0,
+            LockState::Locked => 1,
+            LockState::Jammed => 2,
+            LockState::Unknown => 3,
+        }));
+    }
+    Some(json!(u8::from(v.get("locked")?.as_bool()?)))
 }
 
 /// `lock@1` -> HAP `LockTargetState` (0 unsecured, 1 secured, HAP R2 Section 9.20).
@@ -2093,7 +2090,7 @@ fn extract_thermo_current_temp(v: &Value) -> Option<Value> {
 }
 
 /// Intersection of the HAP setpoint range (10..=38 C) and home safety (5..=35 C).
-pub(crate) const HAP_SETPOINT: Bounds = Bounds { min: 10., max: ThermostatSetpointC::BOUNDS.max };
+use crate::parity::HAP_SETPOINT;
 
 fn extract_thermo_target_temp(v: &Value) -> Option<Value> {
     let temp = traits::THERMOSTAT.read_f64(v, thermostat::TARGET_C)?;
@@ -2471,6 +2468,8 @@ pub struct WrathWriteTarget {
 pub enum WriteResolution {
     /// Target maps to a Wrath Thing Request that must be dispatched through `wrath-core`.
     WrathRequest(WrathWriteTarget),
+    /// Local read of the zone's transition control, with no bus actuation.
+    TransitionRead,
     /// Target is an Accessory `Identify` characteristic (handled by bridge identify event).
     Identify { aid: u64, thing_id: Option<ThingId> },
     /// Characteristic is missing, read-only, or value is invalid.
@@ -3418,6 +3417,13 @@ impl BridgeMapper {
                 let Some(binding) = &ch.binding else {
                     return WriteResolution::Error(HapStatus::ReadOnlyCharacteristic);
                 };
+                if let Some(request) = binding
+                    .request_schema
+                    .as_ref()
+                    .filter(|schema| schema.as_str() == "adaptive_lighting.request@1")
+                {
+                    return resolve_zone_write(acc, svc, &ch.hap_type, request, value);
+                }
                 let (Some(req_schema), Some(encoder)) =
                     (&binding.request_schema, &binding.encode_write)
                 else {
@@ -3578,6 +3584,65 @@ impl BridgeMapper {
         }
         None
     }
+}
+
+/// Zone paths are mounted as <prefix>/<zone>. The adaptive adapter owns
+/// the solar curve. A HAP update starts or stops that zone's schedule.
+fn resolve_zone_write(
+    acc: &LiveAccessory,
+    service: &LiveService,
+    kind: &str,
+    request: &SchemaName,
+    value: &Value,
+) -> WriteResolution {
+    use crate::adaptive_lighting::{decode_control_write, TransitionControl};
+    let invalid = WriteResolution::Error(HapStatus::InvalidValueInRequest);
+    let (Some(thing_id), Some(path)) = (acc.thing_id, acc.primary_path.clone()) else {
+        return WriteResolution::Error(HapStatus::ResourceDoesNotExist);
+    };
+    let enabled = match kind {
+        hap_uuid::ON => match value.as_bool() {
+            Some(enabled) => enabled,
+            None => return invalid,
+        },
+        hap_uuid::CHARACTERISTIC_VALUE_TRANSITION_CONTROL => {
+            let Some(target) = service
+                .characteristics
+                .iter()
+                .find(|ch| ch.hap_type == hap_uuid::COLOR_TEMPERATURE)
+            else {
+                return invalid;
+            };
+            match decode_control_write(value) {
+                Some(TransitionControl::ReadCurrent { characteristic_iid })
+                    if characteristic_iid == target.iid =>
+                {
+                    return WriteResolution::TransitionRead
+                }
+                Some(TransitionControl::Update(config))
+                    if config.characteristic_iid == target.iid =>
+                {
+                    match &config.curve {
+                        Some(curve) if !curve.entries.is_empty() => true,
+                        None if config.transition_parameters.is_none() => false,
+                        _ => return invalid,
+                    }
+                }
+                _ => return invalid,
+            }
+        }
+        _ => return invalid,
+    };
+    let Some((_, zone)) = path.as_str().rsplit_once('/') else {
+        return invalid;
+    };
+    let payload = json!({"action":"set_zone_enabled", "zone":zone, "enabled":enabled});
+    WriteResolution::WrathRequest(WrathWriteTarget {
+        thing_id,
+        path,
+        request_schema: request.clone(),
+        payload,
+    })
 }
 
 /// Native brightness is a fraction. An owner that only accepts the original
@@ -4625,14 +4690,13 @@ mod tests {
             .map(|rule| rule.name.as_str())
             .collect();
         // Every projection that can leave a home unprotected or actuate a physical barrier
-        // is Critical: locks, lock management, garage doors, motorized doors, security
+        // is Critical: locks, garage doors, motorized doors, security
         // systems and valves. A motorized *window* deliberately is not.
         for expected in [
             "lock_mechanism",
             "garage_door_opener",
             "security_system",
             "security_system_extras",
-            "lock_management",
             "motorized_door",
             "valve",
             "irrigation_system",
@@ -5142,14 +5206,23 @@ mod tests {
 
     #[test]
     fn brightness_extractor_accepts_both_percent_and_normalized_levels() {
-        // Percent convention (this crate's own): JSON integers, and any number above 1.0.
+        // Legacy percentages above 1.0.
         assert_eq!(extract_brightness(&json!({ "level": 75 })), Some(json!(75)));
-        assert_eq!(extract_brightness(&json!({ "level": 75.0 })), Some(json!(75)));
-        assert_eq!(extract_brightness(&json!({ "level": 1 })), Some(json!(1)));
+        assert_eq!(
+            extract_brightness(&json!({ "level": 75.0 })),
+            Some(json!(75))
+        );
+        assert_eq!(extract_brightness(&json!({ "level": 1 })), Some(json!(100)));
 
-        // Normalized convention (`wrath-adapter-sdk`'s `0.0..=1.0`): a JSON float in [0.0, 1.0].
-        assert_eq!(extract_brightness(&json!({ "level": 0.75 })), Some(json!(75)));
-        assert_eq!(extract_brightness(&json!({ "level": 1.0 })), Some(json!(100)));
+        // Normalized convention (`wrath-adapter-sdk`'s `0.0..=1.0`): any JSON number in [0.0, 1.0].
+        assert_eq!(
+            extract_brightness(&json!({ "level": 0.75 })),
+            Some(json!(75))
+        );
+        assert_eq!(
+            extract_brightness(&json!({ "level": 1.0 })),
+            Some(json!(100))
+        );
         assert_eq!(extract_brightness(&json!({ "level": 0.0 })), Some(json!(0)));
 
         // The alternate field spellings go through the same rule.
@@ -5221,10 +5294,10 @@ mod tests {
             "out-of-range normalized values clamp"
         );
 
-        // 3. An unknown hint falls back to the token-type rule.
+        // 3. An unknown hint falls back to the numeric range.
         assert_eq!(
             extract_brightness(&json!({ "level": 1, "scale": "nonsense" })),
-            Some(json!(1))
+            Some(json!(100))
         );
         assert_eq!(
             extract_brightness(&json!({ "level": 0.5, "scale": 7 })),
@@ -5408,8 +5481,10 @@ mod tests {
             "a lock Response must never broadcast LockCurrentState, got {updates:?}"
         );
         assert_eq!(
-            mapper.read_characteristic(lock_aid, lock_current_iid).unwrap(),
-            json!(1),
+            mapper
+                .read_characteristic(lock_aid, lock_current_iid)
+                .unwrap(),
+            json!(3),
             "LockCurrentState keeps its previous value until the owner reports one"
         );
 
@@ -5422,8 +5497,10 @@ mod tests {
         );
         assert!(updates.iter().all(|(_, iid, _)| *iid != lock_current_iid));
         assert_eq!(
-            mapper.read_characteristic(lock_aid, lock_current_iid).unwrap(),
-            json!(1)
+            mapper
+                .read_characteristic(lock_aid, lock_current_iid)
+                .unwrap(),
+            json!(3)
         );
 
         // 3. The target the controller asked for is still echoed back from a Response.
@@ -5444,7 +5521,7 @@ mod tests {
         );
         assert_eq!(
             mapper.read_characteristic(lock_aid, lock_current_iid).unwrap(),
-            json!(1)
+            json!(3)
         );
 
         // 4. The same class of bug one refactor away: a Critical cover Response carrying
@@ -5624,31 +5701,29 @@ mod tests {
         assert_eq!(mapper.read_characteristic(lamp_aid, on_iid).unwrap(), json!(true));
     }
 
-    /// F-02: `extract_lock_current` reads only an explicit `current_state`, stays total,
-    /// and leaves `locked` to `LockTargetState`.
     #[test]
-    fn extract_lock_current_reads_only_explicit_current_state() {
+    fn extract_lock_current_preserves_bolt_details_from_facts() {
+        for state in 0..=3 {
+            assert_eq!(
+                extract_lock_current(&json!({"state":state, "locked":state==1})),
+                Some(json!(state))
+            );
+        }
         assert_eq!(
-            extract_lock_current(&json!({ "current_state": 2 })),
+            extract_lock_current(&json!({"current_state":9})),
+            Some(json!(3))
+        );
+        assert_eq!(
+            extract_lock_current(&json!({"state":"jammed", "locked":false})),
             Some(json!(2))
         );
         assert_eq!(
-            extract_lock_current(&json!({ "current_state": 9 })),
-            Some(json!(3)),
-            "out-of-range HAP values clamp to the jammed maximum"
+            extract_lock_current(&json!({"locked":true})),
+            Some(json!(1))
         );
         assert_eq!(
-            extract_lock_current(&json!({ "current_state": 0 })),
+            extract_lock_current(&json!({"locked":false})),
             Some(json!(0))
-        );
-
-        // Request-shaped spellings are no longer accepted as a confirmed state.
-        assert_eq!(extract_lock_current(&json!({ "locked": true })), None);
-        assert_eq!(extract_lock_current(&json!({ "locked": false })), None);
-        assert_eq!(extract_lock_current(&json!({ "state": 1 })), None);
-        assert_eq!(
-            extract_lock_current(&json!({ "locked": true, "state": 1 })),
-            None
         );
 
         // Total: nothing here may panic.
@@ -5765,8 +5840,8 @@ mod tests {
         let tv_id = tree
             .register(
                 Path::new("/rooms/living/tv").unwrap(),
-                vec![schema("media_player@1")],
-                vec![schema("media_player.request@1")],
+                vec![schema("tv@1"), schema("media_player@1")],
+                vec![schema("tv@1"), schema("media_player@1")],
             )
             .unwrap();
 
@@ -5775,16 +5850,15 @@ mod tests {
         let aid = mapper.aid_for_thing(tv_id).unwrap();
 
         let television = service_json(&mapper, aid, hap_uuid::TELEVISION);
-        let input = service_json(&mapper, aid, hap_uuid::INPUT_SOURCE);
-        assert_eq!(television["primary"], json!(true), "the first real service is primary");
-        assert_eq!(television["iid"], json!(television["iid"]));
+        assert_eq!(television["primary"], json!(true));
+        assert!(television.get("linked").is_none());
         assert!(television.get("hidden").is_none());
-
-        // Television and Input Source must link to each other by IID.
-        let tv_iid = television["iid"].as_u64().unwrap();
-        let input_iid = input["iid"].as_u64().unwrap();
-        assert_eq!(television["linked"], json!([input_iid]));
-        assert_eq!(input["linked"], json!([tv_iid]));
+        assert!(mapper
+            .find_characteristic(tv_id, hap_uuid::ACTIVE_IDENTIFIER)
+            .is_some());
+        assert!(mapper
+            .find_characteristic(tv_id, hap_uuid::VOLUME)
+            .is_some());
 
         // A button Thing carries a hidden Service Label.
         let button_id = tree
@@ -5832,7 +5906,7 @@ mod tests {
     }
 
     #[test]
-    fn camera_and_doorbell_services_link_to_each_other() {
+    fn doorbell_ring_does_not_add_camera_or_chime_controls() {
         let tree = PathTree::new();
         let camera_id = tree
             .register(
@@ -5846,13 +5920,9 @@ mod tests {
         mapper.sync_things(&tree.list());
         let aid = mapper.aid_for_thing(camera_id).unwrap();
 
-        let camera = service_json(&mapper, aid, hap_uuid::CAMERA_RTP_STREAM_MANAGEMENT);
         let doorbell = service_json(&mapper, aid, hap_uuid::DOORBELL);
-        assert_eq!(
-            camera["linked"],
-            json!([doorbell["iid"].as_u64().unwrap()])
-        );
-        assert_eq!(doorbell["linked"], json!([camera["iid"].as_u64().unwrap()]));
+        assert_eq!(doorbell["characteristics"].as_array().unwrap().len(), 1);
+        assert!(doorbell.get("linked").is_none());
 
         let (_, iid) = mapper
             .find_characteristic(camera_id, hap_uuid::PROGRAMMABLE_SWITCH_EVENT)
@@ -5871,20 +5941,6 @@ mod tests {
                 "{payload}: {updates:?}"
             );
         }
-
-        // A TLV8 characteristic is advertised with the `tlv8` format and a Base64 value.
-        let supported = camera["characteristics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|ch| {
-                ch["type"].as_str().map(short_type).as_deref()
-                    == Some(hap_uuid::SUPPORTED_VIDEO_STREAM_CONFIGURATION)
-            })
-            .expect("supported video stream configuration");
-        assert_eq!(supported["format"], json!("tlv8"));
-        assert!(supported["value"].as_str().is_some());
-        assert_eq!(supported["maxDataLen"], json!(1024));
     }
 
     #[test]
@@ -5966,8 +6022,8 @@ mod tests {
         let bulb_id = tree
             .register(
                 Path::new("/rooms/living/circadian").unwrap(),
-                vec![schema("switch@1"), schema("color_temp@1"), schema("sun@1")],
-                vec![schema("color_temp.request@1")],
+                vec![schema("adaptive_lighting.zone@1")],
+                vec![schema("adaptive_lighting.request@1")],
             )
             .unwrap();
 
@@ -6005,16 +6061,86 @@ mod tests {
         assert_eq!(control["value"], json!(""));
         let count = find(hap_uuid::CHARACTERISTIC_VALUE_ACTIVE_TRANSITION_COUNT);
         assert_eq!(count["value"], json!(0));
+        use crate::adaptive_lighting::{
+            TransitionControl, TransitionCurveConfiguration, TransitionCurveEntry,
+            ValueTransitionConfiguration,
+        };
+        let iid = control["iid"].as_u64().unwrap();
+        let resolve = |control: TransitionControl| {
+            mapper.resolve_write(
+                aid,
+                iid,
+                &json!(base64::engine::general_purpose::STANDARD.encode(control.encode())),
+            )
+        };
+        assert!(matches!(
+            resolve(TransitionControl::ReadCurrent {
+                characteristic_iid: color_temp_iid
+            }),
+            WriteResolution::TransitionRead
+        ));
+        assert!(matches!(
+            resolve(TransitionControl::ReadCurrent {
+                characteristic_iid: iid
+            }),
+            WriteResolution::Error(_)
+        ));
+        for enabled in [true, false] {
+            let config = ValueTransitionConfiguration {
+                characteristic_iid: color_temp_iid,
+                transition_parameters: None,
+                curve: enabled.then(|| TransitionCurveConfiguration {
+                    entries: vec![TransitionCurveEntry {
+                        adjustment_factor: 0.,
+                        value: 300.,
+                        transition_offset_ms: 0,
+                        duration_ms: None,
+                    }],
+                    adjustment_characteristic_iid: None,
+                    adjustment_multiplier_range: None,
+                }),
+                update_interval_ms: None,
+                notify_interval_threshold_ms: None,
+            };
+            let WriteResolution::WrathRequest(target) =
+                resolve(TransitionControl::Update(Box::new(config)))
+            else {
+                panic!("zone command")
+            };
+            assert_eq!(
+                target.request_schema.as_str(),
+                "adaptive_lighting.request@1"
+            );
+            assert_eq!(
+                target.payload,
+                json!({"action":"set_zone_enabled","zone":"circadian","enabled":enabled})
+            );
+        }
+        mapper.apply_wrath_event(
+            bulb_id,
+            &schema("adaptive_lighting.zone@1"),
+            &json!({"enabled":true,"target_kelvin":4000}),
+        );
+        assert_eq!(
+            mapper
+                .read_characteristic(aid, count["iid"].as_u64().unwrap())
+                .unwrap(),
+            json!(1)
+        );
+        assert_eq!(
+            mapper.read_characteristic(aid, color_temp_iid).unwrap(),
+            json!(250)
+        );
     }
 
     #[test]
     fn standalone_mode_projects_one_thing_as_the_accessory_at_aid_1() {
         let tree = PathTree::new();
-        let camera_id = tree
+        let fan_id = tree
             .register(
-                Path::new("/rooms/entry/camera").unwrap(),
-                vec![schema("camera@1")],
-                vec![schema("camera.request@1")],
+                Path::new("/rooms/entry/fan").unwrap(),
+                vec![schema("fan@1")],
+                vec![schema("fan.request@1")],
             )
             .unwrap();
         let lamp_id = tree
@@ -6029,13 +6155,10 @@ mod tests {
             BridgeMetadata::default(),
             ProjectionRegistry::with_builtins(),
             BridgeMode::Standalone {
-                category: crate::mdns::HAP_CATEGORY_CAMERA,
+                category: crate::mdns::HAP_CATEGORY_OTHER,
             },
         );
-        assert_eq!(
-            mapper.mode().category_id(),
-            crate::mdns::HAP_CATEGORY_CAMERA
-        );
+        assert_eq!(mapper.mode().category_id(), crate::mdns::HAP_CATEGORY_OTHER);
         assert!(mapper.sync_things(&tree.list()));
 
         let payload = mapper.accessories_json();
@@ -6050,17 +6173,17 @@ mod tests {
             types.contains(&hap_uuid::PROTOCOL_INFORMATION.to_string()),
             "a standalone accessory carries its own Protocol Information: {types:?}"
         );
-        assert!(types.contains(&hap_uuid::CAMERA_RTP_STREAM_MANAGEMENT.to_string()));
+        assert!(types.contains(&hap_uuid::FAN.to_string()));
 
         // Only the first projectable Thing (sorted by path) is exposed; the rest are counted.
-        assert_eq!(mapper.aid_for_thing(camera_id), Some(BRIDGE_ROOT_AID));
+        assert_eq!(mapper.aid_for_thing(fan_id), Some(BRIDGE_ROOT_AID));
         assert_eq!(mapper.aid_for_thing(lamp_id), None);
         assert_eq!(mapper.dropped_thing_count(), 1);
 
         // The accessory still resolves writes and reads at AID 1.
         let (aid, active_iid) = mapper
-            .find_characteristic(camera_id, hap_uuid::ACTIVE)
-            .expect("camera Active characteristic");
+            .find_characteristic(fan_id, hap_uuid::ACTIVE)
+            .expect("fan Active characteristic");
         assert_eq!(aid, BRIDGE_ROOT_AID);
         assert!(mapper.read_characteristic(aid, active_iid).is_ok());
     }

@@ -2818,6 +2818,7 @@ async fn handle_put_characteristics(
             if let Some(val) = &item.value {
                 let resolution = snapshot.mapper.resolve_write(item.aid, item.iid, val);
                 match resolution {
+                    WriteResolution::TransitionRead => {}
                     WriteResolution::Identify { aid, thing_id } => {
                         state.emit_identify_event(aid, thing_id);
                     }

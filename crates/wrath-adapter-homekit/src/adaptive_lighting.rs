@@ -575,12 +575,15 @@ impl ValueTransitionConfiguration {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let list = TlvList::decode(bytes).ok()?;
         let characteristic_iid = decode_u64(list.get(tlv::CHARACTERISTIC_IID)?)?;
-        let transition_parameters = list
-            .get(tlv::TRANSITION_PARAMETERS)
-            .and_then(TransitionParameters::decode);
-        let curve = list
-            .get(tlv::TRANSITION_CURVE_CONFIGURATION)
-            .and_then(TransitionCurveConfiguration::decode);
+        // A malformed update must never be interpreted as a removal.
+        let transition_parameters = match list.get(tlv::TRANSITION_PARAMETERS) {
+            Some(bytes) => Some(TransitionParameters::decode(bytes)?),
+            None => None,
+        };
+        let curve = match list.get(tlv::TRANSITION_CURVE_CONFIGURATION) {
+            Some(bytes) => Some(TransitionCurveConfiguration::decode(bytes)?),
+            None => None,
+        };
         let update_interval_ms = list.get(tlv::UPDATE_INTERVAL).and_then(decode_u16);
         let notify_interval_threshold_ms = list
             .get(tlv::NOTIFY_INTERVAL_THRESHOLD)
@@ -1069,6 +1072,14 @@ mod tests {
         assert_eq!(ValueTransitionStatus::decode(&wire), Some(status));
         let value = encode_status_value(&status);
         assert!(value.as_str().is_some());
+    }
+
+    #[test]
+    fn malformed_curve_cannot_disable_a_zone() {
+        let mut list = TlvList::new();
+        list.push(tlv::CHARACTERISTIC_IID, vec![1]);
+        list.push(tlv::TRANSITION_CURVE_CONFIGURATION, vec![0xff]);
+        assert!(ValueTransitionConfiguration::decode(&list.encode()).is_none());
     }
 
     #[test]
