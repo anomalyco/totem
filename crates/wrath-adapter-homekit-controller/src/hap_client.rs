@@ -16,17 +16,14 @@
 //!   [`HapFrameReader::read_frame`] is never cancelled mid-frame; responses are
 //!   correlated through a single in-flight `oneshot` and `EVENT/1.0` pushes go to
 //!   a bounded channel.
-//! - All request paths are serialized by a `tokio::sync::Mutex` acquired under the
-//!   same hard per-request timeout as the exchange; a timeout poisons the session,
-//!   shuts the write half down before releasing the lock and makes queued callers
-//!   fail fast. Dropping a request future mid-flight poisons the session too.
+//! - One permit serializes encrypted requests. A timeout or a dropped exchange
+//!   terminates the owner task and closes both halves of the connection.
 //! - Every plaintext (pre-Pair-Verify) exchange has one overall deadline
 //!   ([`PLAINTEXT_EXCHANGE_TIMEOUT`]) covering the write *and* the whole read loop,
 //!   so a device that dribbles bytes can never keep pairing in flight forever.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -35,9 +32,8 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 use zeroize::Zeroizing;
@@ -216,33 +212,55 @@ struct PlainTransport {
     read_buf: Vec<u8>,
 }
 
-/// One established encrypted HAP session (writer + reader task coordination).
+type Response = Result<(u64, HapClientMessage), ControllerError>;
+struct SessionRequest {
+    wire: Vec<u8>,
+    reply: oneshot::Sender<Response>,
+}
+
+/// Only the socket owner can advance the correlation state.
+enum SessionState {
+    Idle,
+    Awaiting(oneshot::Sender<Response>),
+}
+
 struct HapSession {
-    /// `None` once the session is poisoned: every later request fails before
-    /// touching the socket. Dropping the half shuts down the write side of TCP.
-    write_half: tokio::sync::Mutex<Option<OwnedWriteHalf>>,
-    writer: tokio::sync::Mutex<HapFrameWriter>,
-    request_lock: tokio::sync::Mutex<()>,
-    /// The in-flight request's response, with the place the reader read it at.
-    pending: SyncMutex<Option<oneshot::Sender<(u64, HapClientMessage)>>>,
-    poisoned: AtomicBool,
-    close_tx: watch::Sender<bool>,
+    requests: mpsc::Sender<SessionRequest>,
+    permit: Semaphore,
     cancel: CancellationToken,
-    reader: SyncMutex<Option<tokio::task::JoinHandle<()>>>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl HapSession {
-    /// Returns `true` once this session must not be used again.
-    fn is_poisoned(&self) -> bool {
-        self.poisoned.load(Ordering::SeqCst) || *self.close_tx.borrow()
+    fn start(
+        stream: TcpStream,
+        read_key: SymmetricKey,
+        write_key: SymmetricKey,
+        event_tx: mpsc::Sender<(u64, Value)>,
+    ) -> Self {
+        let (requests, rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move {
+            let _closed = stop.clone().drop_guard();
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {}
+                _ = session_loop(stream, read_key, write_key, rx, event_tx) => {}
+            }
+        });
+        Self {
+            requests,
+            permit: Semaphore::new(1),
+            cancel,
+            task,
+        }
     }
 
-    /// Sends one encrypted HAP request and awaits its correlated HTTP/1.1 response.
-    ///
-    /// The request lock is acquired under the same hard timeout as the exchange, so
-    /// a queue behind a wedged session can never block unboundedly. A timed-out or
-    /// failed exchange poisons the session *and* shuts the write half down before
-    /// releasing the lock, so queued callers fail fast without writing a frame.
+    fn is_poisoned(&self) -> bool {
+        self.cancel.is_cancelled() || self.requests.is_closed()
+    }
+
     async fn request(
         &self,
         method: &str,
@@ -253,96 +271,40 @@ impl HapSession {
         if self.is_poisoned() {
             return Err(ControllerError::Closed);
         }
-        let wire = encode_hap_request(method, target, content_type, body);
-
-        let _request_guard =
-            match tokio::time::timeout(REQUEST_TIMEOUT, self.request_lock.lock()).await {
-                Ok(guard) => guard,
-                Err(_) => {
-                    return Err(ControllerError::Timeout(
-                        "timed out waiting for the in-flight HAP request".to_string(),
-                    ))
-                }
-            };
-
-        // Re-check after acquiring the lock: the session may have been poisoned
-        // while this caller was queued, and nothing may be written in that case.
+        let _permit = tokio::time::timeout(REQUEST_TIMEOUT, self.permit.acquire())
+            .await
+            .map_err(|_| {
+                ControllerError::Timeout(
+                    "timed out waiting for the in-flight HAP request".to_string(),
+                )
+            })?
+            .map_err(|_| ControllerError::Closed)?;
         if self.is_poisoned() {
             return Err(ControllerError::Closed);
         }
-
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self.pending.lock();
-            if pending.is_some() {
-                return Err(ControllerError::Protocol(
-                    "another HAP request is already in flight".to_string(),
-                ));
-            }
-            *pending = Some(tx);
-        }
-        // If the caller drops this future mid-exchange, the guard clears `pending`
-        // and poisons the session instead of leaving a stale correlation slot and a
-        // response that could be delivered to the wrong request.
+        let (reply, rx) = oneshot::channel();
+        let wire = encode_hap_request(method, target, content_type, body);
         let in_flight = InFlightRequest::new(self);
-
         let exchange = async {
-            let mut writer = self.writer.lock().await;
-            // Another holder may have poisoned the session between the
-            // `request_lock` re-check and this writer acquisition.
-            if self.is_poisoned() {
-                return Err(ControllerError::Closed);
-            }
-            {
-                let mut half_guard = self.write_half.lock().await;
-                let Some(half) = half_guard.as_mut() else {
-                    return Err(ControllerError::Closed);
-                };
-                writer.write_encrypted(half, &wire).await?;
-            }
-            rx.await.map_err(|_| ControllerError::Closed)
+            self.requests
+                .send(SessionRequest { wire, reply })
+                .await
+                .map_err(|_| ControllerError::Closed)?;
+            rx.await.map_err(|_| ControllerError::Closed)?
         };
-
-        match tokio::time::timeout(REQUEST_TIMEOUT, exchange).await {
-            Ok(Ok(message)) => {
-                in_flight.disarm();
-                Ok(message)
-            }
-            Ok(Err(error)) => {
-                self.poison();
-                Err(error)
-            }
-            Err(_) => {
-                // Still holding `_request_guard`: poisoning here (which takes and
-                // drops the write half) guarantees a queued request cannot reuse a
-                // socket whose request/response pairing is now unknown.
-                self.poison();
-                Err(ControllerError::Timeout(
-                    "HAP request exceeded the per-request timeout".to_string(),
-                ))
-            }
-        }
+        let response = tokio::time::timeout(REQUEST_TIMEOUT, exchange)
+            .await
+            .map_err(|_| {
+                ControllerError::Timeout("HAP request exceeded the per-request timeout".to_string())
+            })??;
+        in_flight.disarm();
+        Ok(response)
     }
 
-    /// Marks the session unusable, stops its reader and shuts down the write half.
     fn poison(&self) {
-        self.poisoned.store(true, Ordering::SeqCst);
+        self.permit.close();
         self.cancel.cancel();
-        let _ = self.close_tx.send(true);
-        let _ = self.pending.lock().take();
-        if let Some(task) = self.reader.lock().take() {
-            task.abort();
-        }
-        // Dropping an `OwnedWriteHalf` shuts down the write side of the socket, so
-        // the peer sees EOF and no later request can append a frame.
-        if let Ok(mut half) = self.write_half.try_lock() {
-            *half = None;
-        }
-    }
-
-    /// Subscribes to session termination.
-    fn closed(&self) -> watch::Receiver<bool> {
-        self.close_tx.subscribe()
+        self.task.abort();
     }
 }
 
@@ -374,7 +336,6 @@ impl<'a> InFlightRequest<'a> {
 impl Drop for InFlightRequest<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.session.pending.lock().take();
             self.session.poison();
         }
     }
@@ -382,10 +343,34 @@ impl Drop for InFlightRequest<'_> {
 
 impl Drop for HapSession {
     fn drop(&mut self) {
-        self.cancel.cancel();
-        let _ = self.close_tx.send(true);
-        if let Some(task) = self.reader.lock().take() {
-            task.abort();
+        self.poison();
+    }
+}
+
+enum ClientTransport {
+    Plain(PlainTransport),
+    Encrypted(Arc<HapSession>),
+    Closed,
+}
+
+impl ClientInner {
+    fn session(&self) -> Option<Arc<HapSession>> {
+        match &*self.transport.lock() {
+            ClientTransport::Encrypted(session) => Some(session.clone()),
+            _ => None,
+        }
+    }
+    // Leave the connection closed on cancellation or a partial exchange.
+    fn take_plain(&self) -> Result<PlainTransport, ControllerError> {
+        let mut transport = self.transport.lock();
+        match std::mem::replace(&mut *transport, ClientTransport::Closed) {
+            ClientTransport::Plain(plain) => Ok(plain),
+            other => {
+                *transport = other;
+                Err(ControllerError::Protocol(
+                    "plaintext pairing phase already completed".to_string(),
+                ))
+            }
         }
     }
 }
@@ -394,10 +379,10 @@ struct ClientInner {
     addr: SocketAddr,
     policy: EgressPolicy,
     identity: Arc<ControllerIdentity>,
-    plain: tokio::sync::Mutex<Option<PlainTransport>>,
+    // LOCK-JUSTIFICATION: synchronous is_encrypted needs an atomic transport snapshot during upgrade.
+    transport: SyncMutex<ClientTransport>,
     /// Overall deadline for one plaintext pairing exchange.
     plain_deadline: Duration,
-    session: SyncMutex<Option<Arc<HapSession>>>,
     event_tx: mpsc::Sender<(u64, Value)>,
     event_rx: tokio::sync::Mutex<Option<mpsc::Receiver<(u64, Value)>>>,
 }
@@ -427,12 +412,11 @@ impl HapClient {
                 addr,
                 policy,
                 identity,
-                plain: tokio::sync::Mutex::new(Some(PlainTransport {
+                transport: SyncMutex::new(ClientTransport::Plain(PlainTransport {
                     stream,
                     read_buf: Vec::with_capacity(4096),
                 })),
                 plain_deadline: PLAINTEXT_EXCHANGE_TIMEOUT,
-                session: SyncMutex::new(None),
                 event_tx,
                 event_rx: tokio::sync::Mutex::new(Some(event_rx)),
             }),
@@ -451,7 +435,7 @@ impl HapClient {
 
     /// Returns `true` once the connection has completed Pair-Verify M4.
     pub fn is_encrypted(&self) -> bool {
-        self.inner.session.lock().is_some()
+        self.inner.session().is_some_and(|s| !s.is_poisoned())
     }
 
     /// Takes the bounded `EVENT/1.0` receiver (callable exactly once).
@@ -465,15 +449,8 @@ impl HapClient {
 
     /// Resolves when the encrypted session ends (peer close, error or poison).
     pub async fn wait_closed(&self) {
-        let session = self.inner.session.lock().clone();
-        let Some(session) = session else {
-            return;
-        };
-        let mut closed = session.closed();
-        while !*closed.borrow_and_update() {
-            if closed.changed().await.is_err() {
-                return;
-            }
+        if let Some(session) = self.inner.session() {
+            session.cancel.cancelled().await;
         }
     }
 
@@ -909,7 +886,7 @@ impl HapClient {
         content_type: Option<&str>,
         body: &[u8],
     ) -> Result<(u64, HapClientMessage), ControllerError> {
-        let session = self.inner.session.lock().clone();
+        let session = self.inner.session();
         let Some(session) = session else {
             return Err(ControllerError::Protocol(
                 "HAP session is not encrypted yet (Pair-Verify must run first)".to_string(),
@@ -944,12 +921,8 @@ impl HapClient {
 
     /// Sends one request over the plaintext (pre-Pair-Verify) transport.
     ///
-    /// The whole exchange — the write *and* every read needed to reassemble one
-    /// response — runs under a single [`PLAINTEXT_EXCHANGE_TIMEOUT`] deadline, so a
-    /// device that trickles bytes can never hold the `plain` mutex (and therefore
-    /// Pair-Setup / Pair-Verify) open indefinitely. A timeout closes the plaintext
-    /// transport instead of leaving a socket whose request/response pairing is now
-    /// unknown.
+    /// A single deadline covers the write and all reads. Only a complete
+    /// response returns ownership of the socket to the client.
     async fn plaintext_request(
         &self,
         method: &str,
@@ -958,13 +931,8 @@ impl HapClient {
         body: &[u8],
     ) -> Result<HapClientMessage, ControllerError> {
         let wire = encode_hap_request(method, target, content_type, body);
-        let mut guard = self.inner.plain.lock().await;
+        let mut plain = self.inner.take_plain()?;
         let deadline = self.inner.plain_deadline;
-        let Some(plain) = guard.as_mut() else {
-            return Err(ControllerError::Protocol(
-                "plaintext pairing phase already completed".to_string(),
-            ));
-        };
 
         let exchange = tokio::time::timeout(deadline, async {
             plain.stream.write_all(&wire).await?;
@@ -993,74 +961,66 @@ impl HapClient {
         })
         .await;
 
-        match exchange {
-            Ok(result) => result,
-            Err(_) => {
-                // The socket may hold a partial response for a request that will never
-                // be completed: drop it so no later exchange can read a stale frame.
-                *guard = None;
-                Err(ControllerError::Timeout(format!(
-                    "HAP pairing exchange exceeded the overall {deadline:?} deadline"
-                )))
-            }
-        }
+        let response = exchange.map_err(|_| {
+            ControllerError::Timeout(format!(
+                "HAP pairing exchange exceeded the overall {deadline:?} deadline"
+            ))
+        })??;
+        *self.inner.transport.lock() = ClientTransport::Plain(plain);
+        Ok(response)
     }
 
-    /// Splits the stream and hands the read half to a dedicated, never-cancelled reader task.
+    /// Transfer both halves of the stream to the encrypted session owner.
     async fn upgrade(
         &self,
         read_key: SymmetricKey,
         write_key: SymmetricKey,
     ) -> Result<(), ControllerError> {
-        let mut guard = self.inner.plain.lock().await;
-        let Some(plain) = guard.take() else {
-            return Err(ControllerError::Protocol(
-                "connection was already upgraded to an encrypted session".to_string(),
-            ));
-        };
-        drop(guard);
-
-        let PlainTransport { stream, read_buf } = plain;
-        drop(read_buf);
-
-        let (read_half, write_half) = stream.into_split();
-        let (close_tx, _close_rx) = watch::channel(false);
-        let session = Arc::new(HapSession {
-            write_half: tokio::sync::Mutex::new(Some(write_half)),
-            writer: tokio::sync::Mutex::new(HapFrameWriter::new(write_key)),
-            request_lock: tokio::sync::Mutex::new(()),
-            pending: SyncMutex::new(None),
-            poisoned: AtomicBool::new(false),
-            close_tx,
-            cancel: CancellationToken::new(),
-            reader: SyncMutex::new(None),
-        });
-
-        let weak: Weak<HapSession> = Arc::downgrade(&session);
-        let event_tx = self.inner.event_tx.clone();
-        let task = tokio::spawn(reader_loop(
-            weak,
-            read_half,
-            HapFrameReader::new(read_key),
-            event_tx,
-        ));
-        *session.reader.lock() = Some(task);
-        *self.inner.session.lock() = Some(session);
+        let plain = self.inner.take_plain()?;
+        let session = HapSession::start(
+            plain.stream,
+            read_key,
+            write_key,
+            self.inner.event_tx.clone(),
+        );
+        *self.inner.transport.lock() = ClientTransport::Encrypted(Arc::new(session));
         Ok(())
     }
 }
 
-/// Dedicated reader task: decrypts frames, routes `EVENT/1.0` pushes and responses.
-async fn reader_loop(
-    session: Weak<HapSession>,
-    mut read_half: OwnedReadHalf,
-    mut frame_reader: HapFrameReader,
+/// Pin each read across writes: partial encrypted frames cannot be restarted.
+async fn session_loop(
+    stream: TcpStream,
+    read_key: SymmetricKey,
+    write_key: SymmetricKey,
+    mut requests: mpsc::Receiver<SessionRequest>,
     event_tx: mpsc::Sender<(u64, Value)>,
 ) {
-    let mut read_buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut read: u64 = 0;
-
-    'outer: while let Ok(Some(plaintext)) = frame_reader.read_frame(&mut read_half).await {
+    let (mut read_half, mut write_half) = stream.into_split();
+    let mut frame_reader = HapFrameReader::new(read_key);
+    let mut writer = HapFrameWriter::new(write_key);
+    let mut state = SessionState::Idle;
+    let mut read_buf = Vec::with_capacity(4096);
+    let mut read = 0u64;
+    'outer: loop {
+        let frame = frame_reader.read_frame(&mut read_half);
+        tokio::pin!(frame);
+        let plaintext = loop {
+            tokio::select! {
+                result = &mut frame => match result {
+                    Ok(Some(bytes)) => break bytes,
+                    _ => return,
+                },
+                job = requests.recv(), if matches!(state, SessionState::Idle) => {
+                    let Some(SessionRequest { wire, reply }) = job else { return; };
+                    if let Err(error) = writer.write_encrypted(&mut write_half, &wire).await {
+                        let _ = reply.send(Err(error.into()));
+                        return;
+                    }
+                    state = SessionState::Awaiting(reply);
+                }
+            }
+        };
         if read_buf.len() + plaintext.len() > MAX_READ_BUF_BYTES {
             break;
         }
@@ -1078,22 +1038,19 @@ async fn reader_loop(
                 }
                 Ok(Some(message)) => {
                     read += 1;
-                    let sender = session
-                        .upgrade()
-                        .and_then(|session| session.pending.lock().take());
-                    if let Some(sender) = sender {
-                        let _ = sender.send((read, message));
+                    let SessionState::Awaiting(reply) =
+                        std::mem::replace(&mut state, SessionState::Idle)
+                    else {
+                        return;
+                    };
+                    if reply.send(Ok((read, message))).is_err() {
+                        return;
                     }
                 }
                 Ok(None) => break,
                 Err(_) => break 'outer,
             }
         }
-    }
-
-    if let Some(session) = session.upgrade() {
-        let _ = session.pending.lock().take();
-        let _ = session.close_tx.send(true);
     }
 }
 
@@ -1323,18 +1280,8 @@ mod tests {
         let addr = listener.local_addr().expect("bound address");
         let client = TcpStream::connect(addr).await.expect("connect");
         let (peer, _) = listener.accept().await.expect("accept peer");
-        let (_, write_half) = client.into_split();
-        let (close_tx, _close_rx) = watch::channel(false);
-        let session = HapSession {
-            write_half: tokio::sync::Mutex::new(Some(write_half)),
-            writer: tokio::sync::Mutex::new(HapFrameWriter::new(SymmetricKey([7u8; 32]))),
-            request_lock: tokio::sync::Mutex::new(()),
-            pending: SyncMutex::new(None),
-            poisoned: AtomicBool::new(false),
-            close_tx,
-            cancel: CancellationToken::new(),
-            reader: SyncMutex::new(None),
-        };
+        let (tx, _rx) = mpsc::channel(1);
+        let session = HapSession::start(client, SymmetricKey([7; 32]), SymmetricKey([7; 32]), tx);
         (session, peer)
     }
 
@@ -1368,10 +1315,20 @@ mod tests {
             "a poisoned session must never write to the TCP stream"
         );
     }
+    #[tokio::test]
+    async fn peer_eof_closes_the_session_writer() {
+        let (session, mut peer) = session_with_peer().await;
+        peer.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), session.cancel.cancelled())
+            .await
+            .unwrap();
+        assert!(session.is_poisoned());
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn dropping_in_flight_request_poisons_session_and_clears_pending() {
-        let (session, _peer) = session_with_peer().await;
+        let (session, mut peer) = session_with_peer().await;
         let session = Arc::new(session);
 
         let requester = {
@@ -1379,35 +1336,25 @@ mod tests {
             tokio::spawn(async move { session.request("GET", "/accessories", None, &[]).await })
         };
 
-        let mut registered = false;
-        for _ in 0..200 {
-            if session.pending.lock().is_some() {
-                registered = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        assert!(
-            registered,
-            "request never registered a pending response slot"
-        );
+        let mut reader = HapFrameReader::new(SymmetricKey([7; 32]));
+        tokio::time::timeout(Duration::from_secs(1), reader.read_frame(&mut peer))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
 
         // Cancelling the caller mid-request must clear `pending` and poison the
         // session: a late response can no longer be matched to a live caller (L5).
         requester.abort();
         let _ = requester.await;
 
-        let mut cleaned_up = false;
-        for _ in 0..200 {
-            if session.is_poisoned() && session.pending.lock().is_none() {
-                cleaned_up = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        assert!(
-            cleaned_up,
-            "a cancelled request must poison the session and clear pending"
+        assert!(session.is_poisoned());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0; 1]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
         );
     }
 
@@ -1428,12 +1375,11 @@ mod tests {
                 addr,
                 policy: local_only_policy(),
                 identity,
-                plain: tokio::sync::Mutex::new(Some(PlainTransport {
+                transport: SyncMutex::new(ClientTransport::Plain(PlainTransport {
                     stream,
                     read_buf: Vec::with_capacity(4096),
                 })),
                 plain_deadline: deadline,
-                session: SyncMutex::new(None),
                 event_tx,
                 event_rx: tokio::sync::Mutex::new(Some(event_rx)),
             }),
@@ -1635,10 +1581,11 @@ mod tests {
 
         const PATH: &str = "/homekit/ceiling-fan";
         let harness = TestHarness::new();
-        let (client, _plain) = plaintext_client_with_peer(REQUEST_TIMEOUT).await;
-        let (session, mut peer) = session_with_peer().await;
-        let session = Arc::new(session);
-        *client.inner.session.lock() = Some(session.clone());
+        let (client, mut peer) = plaintext_client_with_peer(REQUEST_TIMEOUT).await;
+        client
+            .upgrade(SymmetricKey([7; 32]), SymmetricKey([7; 32]))
+            .await
+            .unwrap();
         let store = crate::InMemoryControllerStore::new("fan-test").unwrap();
         let shared = HomeKitControllerAdapter::build(
             HomeKitControllerConfig::new(client.addr()), Arc::new(store),
@@ -1665,14 +1612,32 @@ mod tests {
             inbox.recv().await.unwrap()(&mut projection);
             let put = reader.read_frame(&mut peer).await.unwrap().unwrap();
             assert!(put.starts_with(b"PUT "));
-            session.pending.lock().take().unwrap().send((3, pairings_message(204, vec![]))).unwrap();
+            let mut writer = HapFrameWriter::new(SymmetricKey([7; 32]));
+            let event = b"EVENT/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+            for _ in 0..2 {
+                writer.write_encrypted(&mut peer, event).await.unwrap();
+            }
+            writer
+                .write_encrypted(
+                    &mut peer,
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
             let confirm = inbox.recv().await.unwrap();
             let push = json!({"characteristics":[{"aid":5,"iid":10,"value":80}]});
             crate::emit_updates(&rt, projection.apply_at(4, &push));
             confirm(&mut projection);
             let get = reader.read_frame(&mut peer).await.unwrap().unwrap();
             assert!(get.starts_with(b"GET "));
-            session.pending.lock().take().unwrap().send((5, pairings_message(500, vec![]))).unwrap();
+            writer.write_encrypted(&mut peer, event).await.unwrap();
+            writer
+                .write_encrypted(
+                    &mut peer,
+                    b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
         };
         let (reply, ()) = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(async {
