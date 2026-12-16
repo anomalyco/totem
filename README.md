@@ -79,7 +79,7 @@ See [docs/adding-devices.md](docs/adding-devices.md) for app, CLI, and config-fi
 | Apple TV | Apple TV | Each device's address |
 | Philips Hue | Lights and sensors on a Hue bridge | The bridge's address |
 | HomeKit accessories | A HomeKit accessory on your network | Its address, port and 8-digit code |
-| TP-Link Kasa and Tapo | TP-Link plugs, power strips, switches and bulbs | Each device's address; for Tapo, the TP-Link account |
+| TP-Link Kasa | Bulbs, dimmers, plugs and power strips that use port 9999 | UDP discovery or each device's address for TCP |
 | Z-Wave | Z-Wave devices through a Z-Wave JS server | Z-Wave JS server and its address |
 
 All 53 integrations, with examples and setup notes, are in [docs/integrations.md](docs/integrations.md).

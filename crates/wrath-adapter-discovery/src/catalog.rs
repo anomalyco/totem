@@ -278,22 +278,6 @@ impl DiscoveryCatalog {
                     properties_equals: BTreeMap::new(),
                     properties_contains: BTreeMap::new(),
                 },
-                // TP-Link publishes `_tplink._tcp.local` as the Bonjour service to reflect for
-                // its devices. Which families actually announce it is inferred rather than
-                // verified, and legacy Kasa devices are found authoritatively by the UDP 9999
-                // probe instead. No SSDP fingerprint is declared: none could be confirmed, so
-                // a host that observes one must not be told this adapter matches it.
-                CatalogRule {
-                    adapter_id: "wrath-adapter-tplink".to_string(),
-                    rule_name: "mdns-tplink".to_string(),
-                    display_name: "TP-Link Kasa / Tapo".to_string(),
-                    third_party: false,
-                    transport: DiscoveryTransport::Mdns,
-                    service_type: Some("_tplink._tcp".to_string()),
-                    instance_prefix: None,
-                    properties_equals: BTreeMap::new(),
-                    properties_contains: BTreeMap::new(),
-                },
                 // Zigbee2MQTT advertises no service of its own: it is reached through an MQTT
                 // broker, and brokers commonly announce `_mqtt._tcp`. That announcement says
                 // "there is a broker here", not "there is a Zigbee bridge behind it", so this
@@ -915,15 +899,14 @@ mod tests {
         assert_eq!(lifx.len(), 1);
         assert_eq!(lifx[0].adapter_id, "wrath-adapter-lifx");
 
-        // TP-Link: mDNS `_tplink._tcp`, and deliberately no SSDP claim.
+        // A generic TP-Link announcement does not establish Kasa port 9999 support.
         let tplink = catalog.match_service(
             DiscoveryTransport::Mdns,
             "_tplink._tcp.local.",
             "bench-plug._tplink._tcp.local.",
             &empty,
         );
-        assert_eq!(tplink.len(), 1);
-        assert_eq!(tplink[0].adapter_id, "wrath-adapter-tplink");
+        assert!(tplink.is_empty());
         assert!(catalog
             .match_service(
                 DiscoveryTransport::Ssdp,
@@ -1300,14 +1283,8 @@ mod tests {
             assert_eq!(matched[0].rule_name, rule_name);
         }
 
-        // Nest, Meross, Govee and WiZ declare no passive mDNS/SSDP fingerprint: the first is
-        // cloud-only, and the others are found by their own protocol probe.
-        for adapter_id in [
-            "wrath-adapter-nest",
-            "wrath-adapter-meross",
-            "wrath-adapter-govee",
-            "wrath-adapter-wiz",
-        ] {
+        // Nest is cloud-only and Meross uses its own protocol probe.
+        for adapter_id in ["wrath-adapter-nest", "wrath-adapter-meross"] {
             assert!(
                 !catalog
                     .rules
