@@ -185,12 +185,12 @@ pub fn action_targets(state: &State) -> Vec<ActionTarget> {
 /// The word under a device in the picker: what kind of device it is.
 pub fn kind_word(kind: DeviceKind) -> &'static str {
     match kind {
-        DeviceKind::Alarm => "Alarm",
+        DeviceKind::SecuritySystem => "Alarm",
         DeviceKind::Printer => "Printer",
         DeviceKind::Vacuum => "Vacuum",
         DeviceKind::Valve => "Water valve",
         DeviceKind::Irrigation => "Sprinklers",
-        DeviceKind::Media => "Speaker or TV",
+        DeviceKind::MediaPlayer => "Speaker or TV",
         DeviceKind::Camera => "Camera",
         DeviceKind::Thermostat => "Thermostat",
         DeviceKind::Lock => "Lock",
@@ -201,8 +201,8 @@ pub fn kind_word(kind: DeviceKind) -> &'static str {
         DeviceKind::Light => "Light",
         DeviceKind::Outlet => "Outlet",
         DeviceKind::Switch => "Switch",
-        DeviceKind::Sensor => "Sensor",
-        DeviceKind::Other => "Device",
+        DeviceKind::Sensor | DeviceKind::Button | DeviceKind::Energy => "Sensor",
+        DeviceKind::Generic => "Device",
     }
 }
 
@@ -315,7 +315,7 @@ pub fn action_choices(state: &State, target: &ActionTarget, unit: TempUnit) -> V
             }
             out
         }
-        DeviceKind::Media => [
+        DeviceKind::MediaPlayer => [
             (DeviceAction::MediaPlay, "Play".to_owned()),
             (DeviceAction::MediaPause, "Pause".to_owned()),
             (DeviceAction::MediaSetVolume(0.2), "Volume 20%".to_owned()),
@@ -344,7 +344,7 @@ pub fn action_choices(state: &State, target: &ActionTarget, unit: TempUnit) -> V
         DeviceKind::Irrigation => request(DeviceAction::IrrigationStopAll, "Stop every zone".to_owned())
             .into_iter()
             .collect(),
-        DeviceKind::Alarm => ArmMode::ALL
+        DeviceKind::SecuritySystem => ArmMode::ALL
             .into_iter()
             .filter_map(|mode| {
                 request(DeviceAction::AlarmArm(mode), format!("Arm {}", mode.label().to_lowercase()))
@@ -357,7 +357,8 @@ pub fn action_choices(state: &State, target: &ActionTarget, unit: TempUnit) -> V
         .into_iter()
         .filter_map(|(action, text)| request(action, text.to_owned()))
         .collect(),
-        DeviceKind::Camera | DeviceKind::Sensor | DeviceKind::Other => Vec::new(),
+        DeviceKind::Camera | DeviceKind::Sensor | DeviceKind::Button | DeviceKind::Energy
+        | DeviceKind::Generic => Vec::new(),
     }
 }
 
@@ -438,7 +439,7 @@ mod tests {
         }
         assert!(targets.iter().any(|t| t.kind == DeviceKind::Thermostat));
         assert!(targets.iter().any(|t| t.kind == DeviceKind::Vacuum));
-        assert!(targets.iter().any(|t| t.kind == DeviceKind::Media));
+        assert!(targets.iter().any(|t| t.kind == DeviceKind::MediaPlayer));
     }
 
     #[test]
@@ -460,7 +461,7 @@ mod tests {
         let s = demo();
         let target = action_targets(&s)
             .into_iter()
-            .find(|t| t.kind == DeviceKind::Alarm)
+            .find(|t| t.kind == DeviceKind::SecuritySystem)
             .expect("demo alarm");
         let labels: Vec<String> = action_choices(&s, &target, TempUnit::Celsius)
             .into_iter()

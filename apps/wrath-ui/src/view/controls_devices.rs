@@ -613,7 +613,7 @@ pub(super) fn slot_control(
             view.readout.as_deref().unwrap_or(""),
             Tone::Neutral,
         )),
-        Detail::Sensor | Detail::None if matches!(view.kind, DeviceKind::Sensor | DeviceKind::Other) => {
+        Detail::Sensor | Detail::None if matches!(view.kind, DeviceKind::Sensor | DeviceKind::Generic) => {
             let tone = view.alert.as_ref().map_or(Tone::Neutral, |a| a.tone);
             Some(readout(
                 k,
@@ -1146,7 +1146,7 @@ pub(super) fn disclosure_label(kind: DeviceKind) -> &'static str {
     match kind {
         DeviceKind::Light => "Colour",
         DeviceKind::Thermostat => "Mode",
-        DeviceKind::Media => "Sound",
+        DeviceKind::MediaPlayer => "Sound",
         DeviceKind::Valve => "Run length",
         DeviceKind::Printer => "Temperatures",
         _ => "More",

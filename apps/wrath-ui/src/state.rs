@@ -90,9 +90,6 @@ pub const MAX_EVENTS: usize = 500;
 const ROUTINES_NOT_ALLOWED: &str = "This access token can't see or change routines. Ask the person who runs the hub.";
 /// Status shown when a routine could only be kept on this computer.
 const LOCAL_ONLY_STATUS: &str = "Saved on this computer only. None of its devices are on the hub yet.";
-/// Thermostat setpoint bounds in degrees Celsius.
-pub const THERMOSTAT_MIN_C: f64 = 10.0;
-pub const THERMOSTAT_MAX_C: f64 = 30.0;
 /// State updates a committed compare-and-set stays authoritative for before the server wins
 /// again. At ~60 updates/second this is roughly a 1.5 s settle window.
 pub const CAS_SETTLE_TICKS: u32 = 90;
@@ -2448,13 +2445,10 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             let previous = state.values.get(&key).cloned();
             let current_target = previous
                 .as_ref()
-                .and_then(|v| v.get("target_celsius"))
-                .and_then(Value::as_f64)
+                .and_then(|v| wrath_traits::thermostat_fields::TARGET.read_f64(v))
                 .unwrap_or(21.0);
-            let updated_target = format::setpoint_celsius(
-                (current_target + delta_c).clamp(THERMOSTAT_MIN_C, THERMOSTAT_MAX_C),
-                state.devices.unit,
-            );
+            let updated_target = wrath_traits::thermostat_fields::TARGET_BOUNDS
+                .clamp(format::setpoint_celsius(current_target + delta_c, state.devices.unit));
             let mut next = previous.clone().unwrap_or_else(|| json!({}));
             if let Some(obj) = next.as_object_mut() {
                 obj.insert("target_celsius".to_owned(), json!(updated_target));

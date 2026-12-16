@@ -5762,6 +5762,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wrath-traits"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wrath-core",
+]
+
+[[package]]
 name = "wrath-zigbee"
 version = "0.1.0"
 dependencies = [

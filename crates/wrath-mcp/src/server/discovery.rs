@@ -399,7 +399,7 @@ impl Inventory {
         word: &str,
     ) -> Option<wrath_protocol::safety::ValueClamp> {
         let (_, action, command) = self.capabilities(d).into_iter().find(|c| c.0 == word)?;
-        action.input_clamp(command.schema.as_str(), &command.plan.clamps)
+        action_limit(&action, command)
     }
 
     pub(super) fn actions(&self, d: &Device) -> Vec<&'static str> {
@@ -459,9 +459,7 @@ impl Inventory {
                 .map(|(word, action, command)| {
                     let mut cap = json!(command.plan.gate);
                     cap["action"] = json!(word);
-                    if let Some(limit) =
-                        action.input_clamp(command.schema.as_str(), &command.plan.clamps)
-                    {
+                    if let Some(limit) = action_limit(&action, command) {
                         cap["clamps"] = json!([limit]);
                     }
                     cap
@@ -565,6 +563,38 @@ impl Inventory {
         });
         bound_digest(body);
     }
+}
+
+/// Intersect the catalog and device policy in wire units. The control client then
+/// selects the action's one field and converts it to the input units shown to MCP.
+fn action_limit(
+    action: &control::Action,
+    command: &wrath_protocol::CommandPolicy,
+) -> Option<wrath_protocol::safety::ValueClamp> {
+    use wrath_protocol::{safety::ValueClamp, traits};
+    let schema = &command.schema;
+    let policy = &command.plan.clamps;
+    let Some(spec) = traits::lookup(schema.family())
+        .filter(|spec| u32::from(spec.version) == schema.major())
+    else {
+        return action.input_clamp(schema.as_str(), policy);
+    };
+    let mut limits = policy.clone();
+    for field in spec.fields.iter().filter(|f| f.writable) {
+        let Some(bounds) = field.bounds() else { continue };
+        if let Some(limit) = limits.iter_mut().find(|limit| limit.field == field.canonical) {
+            limit.min = limit.min.max(bounds.min);
+            limit.max = limit.max.min(bounds.max);
+        } else {
+            limits.push(ValueClamp {
+                field: field.canonical.into(),
+                min: bounds.min,
+                max: bounds.max,
+                integral: field.step() == Some(1.),
+            });
+        }
+    }
+    action.input_clamp(schema.as_str(), &limits)
 }
 
 /// Spend the escaped wire budget across sections, leaving room for the

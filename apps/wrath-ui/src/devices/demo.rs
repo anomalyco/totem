@@ -457,12 +457,12 @@ mod tests {
             .map(|t| format!("{:?}", crate::devices::view_for(&s, t).kind))
             .collect();
         for kind in [
-            DeviceKind::Alarm,
+            DeviceKind::SecuritySystem,
             DeviceKind::Printer,
             DeviceKind::Vacuum,
             DeviceKind::Valve,
             DeviceKind::Irrigation,
-            DeviceKind::Media,
+            DeviceKind::MediaPlayer,
             DeviceKind::Camera,
             DeviceKind::Thermostat,
             DeviceKind::Lock,

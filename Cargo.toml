@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/wrath-core",
+    "crates/wrath-traits",
     "crates/wrath-adapter-sdk",
     "crates/wrath-protocol",
     "crates/wrath-client",
@@ -93,6 +94,9 @@ repository = "https://github.com/anomalyco/wrath"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
 
 [workspace.dependencies]
 async-trait = "0.1"

@@ -4650,6 +4650,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wrath-traits"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "wrath-ui"
 version = "0.1.0"
 dependencies = [
@@ -4666,6 +4674,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "wrath-routines",
+ "wrath-traits",
 ]
 
 [[package]]

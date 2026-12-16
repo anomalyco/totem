@@ -27,6 +27,7 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "bf7682489c4a43f17
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "bf7682489c4a43f17a3208f6a2523d1848565ab3" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+wrath-traits = { path = "../../crates/wrath-traits", default-features = false }
 # The routine sentence reader and builder, shared with the wrath command.
 wrath-routines = { path = "../../crates/wrath-routines" }
 

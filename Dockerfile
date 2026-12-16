@@ -48,6 +48,7 @@ COPY rust-toolchain.toml Cargo.toml ./
 COPY apps/wrath-ui ./apps/wrath-ui
 # The app's path dependencies outside its own folder, and the root manifest they inherit from.
 COPY crates/wrath-routines ./crates/wrath-routines
+COPY crates/wrath-traits ./crates/wrath-traits
 
 # The web build needs the wasm target and wasm-bindgen at the version in the app's Cargo.lock.
 RUN rustup target add wasm32-unknown-unknown \

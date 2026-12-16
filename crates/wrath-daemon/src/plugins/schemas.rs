@@ -1,13 +1,4 @@
-//! The hub's own definition of every trait a plugin may name.
-//!
-//! A plugin never registers a schema: it names standard traits in `[profiles]`, and the hub
-//! registers, as root, once a plugin is installed and again before each plugin starts (so before
-//! any plugin mounts a Thing), the one shared definition of each
-//! (`wrath_adapter_sdk::schemas`, the same constructors the built-in integrations use, so the
-//! hub's one-definition rule holds). Whether a trait is `SafetyClass::Critical` is decided here,
-//! by the hub, never by a plugin: `lock@1`, `cover@1`, `valve@1` and `security_system@1` are
-//! Critical, and `blind@1` is one of the hub's protected kinds, so a family member's change to
-//! any of them waits for an approval.
+//! Plugins name capabilities. The hub registers the same descriptors as built-in adapters.
 
 use wrath_adapter_sdk::schemas as sdk;
 use wrath_core::{CoreError, EventBus, Schema};
@@ -18,39 +9,12 @@ pub const HOST_TRAITS: &[&str] = &["availability", "name"];
 
 /// The hub's descriptor for the trait `name` (`switch`, `lock`, `availability`, ...).
 pub fn descriptor(name: &str) -> Option<Schema> {
-    Some(match name {
-        "switch" => sdk::switch_schema(),
-        "brightness" => sdk::brightness_schema(),
-        "color" => sdk::color_schema(),
-        "color_temp" => sdk::color_temp_schema(),
-        "fan" => sdk::fan_schema(),
-        "blind" => sdk::blind_schema(),
-        "cover" => sdk::cover_schema(),
-        "lock" => sdk::lock_schema(),
-        "valve" => sdk::valve_schema(),
-        "thermostat" => sdk::thermostat_schema(),
-        "security_system" => sdk::security_system_schema(),
-        "media_player" => sdk::media_player_schema(),
-        "temperature" => sdk::temperature_schema(),
-        "humidity" => sdk::humidity_schema(),
-        "occupancy" => sdk::occupancy_schema(),
-        "motion" => sdk::motion_schema(),
-        "contact" => sdk::contact_schema(),
-        "illuminance" => sdk::illuminance_schema(),
-        "leak" => sdk::leak_schema(),
-        "smoke" => sdk::smoke_schema(),
-        "co" => sdk::co_schema(),
-        "power" => sdk::power_schema(),
-        "energy" => sdk::energy_schema(),
-        "energy_price" => sdk::energy_price_schema(),
-        "battery" => sdk::battery_schema(),
-        "number" => wrath_adapter_esphome::schemas::number_schema(),
-        "select" => wrath_adapter_esphome::schemas::select_schema(),
-        "button" => sdk::button_schema(),
-        "availability" => sdk::availability_schema(),
-        "name" => wrath_adapter_sdk::names::name_schema(),
-        _ => return None,
-    })
+    if name == "name" {
+        return Some(wrath_adapter_sdk::names::name_schema());
+    }
+    let spec = sdk::traits::lookup(name)?;
+    (name == sdk::traits::AVAILABILITY.name || wrath_plugin_host::traits::standard_trait(name).is_some())
+        .then(|| spec.to_schema())
 }
 
 /// Every definition a plugin's Things may use: the standard and extended traits, the host's

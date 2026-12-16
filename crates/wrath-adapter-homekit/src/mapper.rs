@@ -59,6 +59,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use wrath_adapter_sdk::schemas::traits::{self, thermostat_fields as thermostat, HapSafetyRequirement};
 use wrath_adapter_sdk::wrath_core::{Path, PathGlob, SafetyClass, SchemaName, ThingId, ThingRecord};
 
 use crate::mdns::BridgeMode;
@@ -716,7 +717,7 @@ impl ProjectionRegistry {
         let contact_s = schema("contact@1");
         let lock_s = schema("lock@1");
         let lock_req = schema("lock.request@1");
-        let thermo_s = schema("thermostat@1");
+        let thermo_s = traits::THERMOSTAT.schema_name();
         let thermo_req = schema("thermostat.request@1");
         let cover_s = schema("cover@1");
         let cover_req = schema("cover.request@1");
@@ -1024,7 +1025,7 @@ impl ProjectionRegistry {
             required_schemas: vec![lock_s.clone()],
             any_of_schemas: Vec::new(),
             excluded_if_present: Vec::new(),
-            safety: SafetyClass::Critical,
+            safety: traits::LOCK.safety(),
             characteristics: vec![
                 CharacteristicRule {
                     hap_type: hap_uuid::LOCK_CURRENT_STATE.to_string(),
@@ -1113,9 +1114,9 @@ impl ProjectionRegistry {
                     format: HapFormat::Float,
                     perms: perms_rw_ev(),
                     unit: Some(HapUnit::Celsius),
-                    min_value: Some(10.0),
-                    max_value: Some(38.0),
-                    min_step: Some(0.1),
+                    min_value: Some(thermostat::TARGET_BOUNDS.min),
+                    max_value: Some(thermostat::TARGET_BOUNDS.max),
+                    min_step: thermostat::TARGET.step(),
                     default_value: json!(21.5),
                     state_schema: thermo_s.clone(),
                     request_schema: Some(thermo_req.clone()),
@@ -1151,7 +1152,7 @@ impl ProjectionRegistry {
             required_schemas: vec![cover_s.clone()],
             any_of_schemas: Vec::new(),
             excluded_if_present: Vec::new(),
-            safety: SafetyClass::Critical,
+            safety: traits::COVER.safety(),
             characteristics: vec![
                 CharacteristicRule {
                     hap_type: hap_uuid::CURRENT_DOOR_STATE.to_string(),
@@ -1382,7 +1383,7 @@ impl ProjectionRegistry {
             required_schemas: vec![security_s.clone()],
             any_of_schemas: Vec::new(),
             excluded_if_present: Vec::new(),
-            safety: SafetyClass::Critical,
+            safety: traits::SECURITY_SYSTEM.safety(),
             characteristics: vec![
                 CharacteristicRule {
                     hap_type: hap_uuid::CURRENT_SECURITY_SYSTEM_STATE.to_string(),
@@ -1475,12 +1476,41 @@ impl ProjectionRegistry {
         // Registered last so a characteristic declared by both keeps the historical
         // binding (the mapper de-duplicates by HAP characteristic type, first rule wins).
         crate::parity::register_parity_rules(&mut reg);
+        // Extension rules can use a separate request schema with legacy write keys.
+        // Keep those keys, but use the same read precedence and range on both paths.
+        for rule in &mut reg.rules {
+            if rule.service_type != hap_uuid::THERMOSTAT {
+                continue;
+            }
+            for ch in &mut rule.characteristics {
+                let field = match ch.hap_type.as_str() {
+                    hap_uuid::HEATING_THRESHOLD_TEMPERATURE => thermostat::HEAT,
+                    hap_uuid::COOLING_THRESHOLD_TEMPERATURE => thermostat::COOL,
+                    _ => continue,
+                };
+                let bounds = thermostat::RANGE_BOUNDS;
+                ch.min_value = Some(bounds.min);
+                ch.max_value = Some(bounds.max);
+                ch.min_step = field.step();
+                ch.extract_state = Arc::new(move |v| Some(json!(bounds.clamp(field.read_f64(v)?))));
+                if let Some(encode) = ch.encode_write.take() {
+                    ch.encode_write = Some(Arc::new(move |v| encode(&json!(bounds.clamp(v.as_f64()?)))));
+                }
+            }
+        }
 
         reg
     }
 
     /// Registers an additional schema-to-HAP projection rule dynamically.
-    pub fn register_rule(&mut self, rule: SchemaProjectionRule) {
+    pub fn register_rule(&mut self, mut rule: SchemaProjectionRule) {
+        // A custom projection may strengthen a capability's policy, never weaken it.
+        if rule.characteristics.iter().any(|ch| {
+            ch.request_schema.is_some() && traits::lookup(ch.state_schema.family())
+                .is_some_and(|spec| spec.hap_write_policy() == HapSafetyRequirement::TimedWriteRequired)
+        }) {
+            rule.safety = SafetyClass::Critical;
+        }
         self.rules.push(rule);
     }
 
@@ -2036,10 +2066,9 @@ fn extract_thermo_current_mode(v: &Value) -> Option<Value> {
 
 /// `thermostat@1` -> HAP `TargetHeatingCoolingState` (0 off, 1 heat, 2 cool, 3 auto).
 fn extract_thermo_target_mode(v: &Value) -> Option<Value> {
-    v.get("mode")
-        .and_then(thermo_mode)
-        .or_else(|| v.get("target_mode").and_then(thermo_mode))
-        .map(|n| json!(n))
+    traits::THERMOSTAT.field(thermostat::MODE)?
+        .read(v, thermo_mode)
+        .map(|(_, n)| json!(n))
 }
 
 fn encode_thermo_target_mode(v: &Value) -> Option<Value> {
@@ -2054,22 +2083,16 @@ fn encode_thermo_target_mode(v: &Value) -> Option<Value> {
 }
 
 fn extract_thermo_current_temp(v: &Value) -> Option<Value> {
-    ["current_celsius", "current_temp", "celsius"]
-        .iter()
-        .find_map(|key| v.get(*key).and_then(Value::as_f64))
-        .map(|t| json!(t))
+    traits::THERMOSTAT.read_f64(v, thermostat::CURRENT_C).map(|t| json!(t))
 }
 
 fn extract_thermo_target_temp(v: &Value) -> Option<Value> {
-    ["target_celsius", "target_temp"]
-        .iter()
-        .find_map(|key| v.get(*key).and_then(Value::as_f64))
-        .map(|t| json!(t.clamp(10.0, 38.0)))
+    let temp = traits::THERMOSTAT.read_f64(v, thermostat::TARGET_C)?;
+    Some(json!(thermostat::TARGET_BOUNDS.clamp(temp)))
 }
 
 fn encode_thermo_target_temp(v: &Value) -> Option<Value> {
-    let temp = v.as_f64()?;
-    Some(json!({ "target_celsius": temp.clamp(10.0, 38.0) }))
+    Some(json!({ (thermostat::TARGET_C): thermostat::TARGET_BOUNDS.clamp(v.as_f64()?) }))
 }
 
 fn extract_thermo_units(v: &Value) -> Option<Value> {
@@ -3698,6 +3721,14 @@ mod tests {
         ] {
             assert_eq!(write_payload(&mapper, id, kind, json!(23.0)), json!({key: 23.0}));
         }
+        for (kind, key, lo, hi) in [
+            (hap_uuid::TARGET_TEMPERATURE, "target_celsius", 5., 35.),
+            (hap_uuid::HEATING_THRESHOLD_TEMPERATURE, "heat_setpoint_celsius", 10., 30.),
+            (hap_uuid::COOLING_THRESHOLD_TEMPERATURE, "cool_setpoint_celsius", 10., 30.),
+        ] {
+            assert_eq!(write_payload(&mapper, id, kind, json!(-1.)), json!({key: lo}));
+            assert_eq!(write_payload(&mapper, id, kind, json!(60.)), json!({key: hi}));
+        }
         assert_eq!(
             write_payload(&mapper, id, hap_uuid::TEMPERATURE_DISPLAY_UNITS, json!(0)),
             json!({"display_units": "celsius"})
@@ -4555,7 +4586,7 @@ mod tests {
         assert_eq!(encode_brightness(&json!("nope")), None);
         assert_eq!(
             encode_thermo_target_temp(&json!(100.0)),
-            Some(json!({ "target_celsius": 38.0 }))
+            Some(json!({ "target_celsius": 35.0 }))
         );
         assert_eq!(encode_thermo_target_temp(&json!("nope")), None);
 

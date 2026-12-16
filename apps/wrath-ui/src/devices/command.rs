@@ -296,12 +296,7 @@ impl Target<'_> {
     }
 
     fn range_keys(&self) -> RangeKeys {
-        let t = self.get("thermostat@1");
-        if t.and_then(|t| t.get("heating_threshold_celsius")).is_some() {
-            RangeKeys::Thresholds
-        } else {
-            RangeKeys::HeatCool
-        }
+        self.get("thermostat@1").and_then(RangeKeys::reported).unwrap_or_default()
     }
 }
 
@@ -660,8 +655,7 @@ pub fn expected_facts(t: &Target<'_>, action: &DeviceAction) -> Vec<(String, Val
             let current = t.get("thermostat@1");
             let mut patch = json!({ "mode": mode.wire() });
             let target = current
-                .and_then(|c| c.get("target_celsius"))
-                .and_then(Value::as_f64);
+                .and_then(|c| wrath_traits::thermostat_fields::TARGET.read_f64(c));
             let (hk, ck) = t.range_keys().keys();
             if *mode == ThermoMode::Auto
                 && current.and_then(|c| c.get(hk)).is_none()

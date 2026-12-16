@@ -16,7 +16,6 @@ use crate::devices::model::{Detail, ThermoMode};
 use crate::protocol::{Event, EventKind, SubmitRequestBody};
 use crate::state::{
     DEFAULT_REQUEST_DEADLINE_MS, Effect, LOCK_CONFIRM_TICKS, OptimisticRollback, State,
-    THERMOSTAT_MAX_C, THERMOSTAT_MIN_C,
 };
 
 /// Longest code the keypad accepts, matching the alarm schema's `maxLength`.
@@ -297,7 +296,12 @@ fn thermostat_step(state: &State, path: &str, which: Setpoint, steps: i32) -> Op
     }
     let unit = state.devices.unit;
     let delta = unit.step_celsius() * f64::from(steps);
-    let clamp = |c: f64| format::setpoint_celsius(c, unit).clamp(THERMOSTAT_MIN_C, THERMOSTAT_MAX_C);
+    use wrath_traits::thermostat_fields::{RANGE_BOUNDS, TARGET_BOUNDS};
+    let bounds = match which {
+        Setpoint::Target => TARGET_BOUNDS,
+        Setpoint::Heat | Setpoint::Cool => RANGE_BOUNDS,
+    };
+    let clamp = |c: f64| bounds.clamp(format::setpoint_celsius(c, unit));
     match (which, t.range) {
         (Setpoint::Target, _) => Some(DeviceAction::SetThermostatTarget(clamp(t.target_c? + delta))),
         (Setpoint::Heat, Some((h, c))) => {
