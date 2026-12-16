@@ -316,7 +316,7 @@ pub(crate) fn inspect(config: &DaemonConfig) -> (Vec<SecretUse>, Vec<(String, St
         c.flat("unifi", "secret_handle".into(), s.secret_handle.as_deref(), &s.name, None);
     }
     if let Some(s) = on!(nest) {
-        c.flat("nest", "secret_handle".into(), Some(&s.secret_handle), &s.name, None);
+        c.flat_as("nest", "secret_handle".into(), Some(&s.secret_handle), &s.name, None, SavedAs::OAuth);
     }
     if let Some(s) = on!(appletv) {
         for device in &s.devices {
@@ -461,6 +461,17 @@ mod tests {
         let (problem, fix) = explain(missing[0].0, &missing[0].1);
         assert!(problem.contains("saved for /adapters/tuya, but the hub reads it as /adapters/fan"), "{problem}");
         assert!(fix.contains("--adapter /adapters/fan"), "{fix}");
+    }
+
+    #[test]
+    fn nest_sign_in_uses_the_oauth_vault_command() {
+        let config = config("[nest]\nenabled = true\nproject_id = \"unit-project\"\n");
+        let uses = secret_uses(&config);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].saved_as, SavedAs::OAuth);
+        assert!(uses[0].seal_command().starts_with(
+            "wrathd vault seal-oauth --adapter /adapters/nest --name nest-oauth "
+        ));
     }
 
     /// The Genie sign-in is read as `/adapters/aladdin` under its bare name, and saved with

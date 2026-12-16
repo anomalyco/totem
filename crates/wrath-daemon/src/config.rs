@@ -2284,7 +2284,7 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
 }
 
 /// Sections that are the hub's own, not integrations: never walked for integration rules.
-const HUB_SECTIONS: &[&str] = &["daemon", "vault", "recorder", "clock", "flows"];
+const HUB_SECTIONS: &[&str] = &["daemon", "vault", "recorder", "clock", "flows", "backup", "error_logs"];
 
 /// Calls `visit(field, value)` for every value inside the enabled integration sections of
 /// `config`, skipping any table with `enabled = false`.
@@ -11308,6 +11308,23 @@ mod tests {
 
     fn minimal_toml(extra: &str) -> String {
         format!("[daemon]\nbus_id = \"home\"\n{extra}")
+    }
+
+    #[test]
+    fn integration_checks_skip_enabled_backup_and_error_logs() {
+        let config = DaemonConfig::parse_unvalidated(
+            "[backup]\nenabled = true\n[error_logs]\nenabled = true\n[nest]\nenabled = true\n",
+            |_| None,
+        ).unwrap();
+        let mut fields = Vec::new();
+        walk_enabled(&config, &mut |field, _| {
+            fields.push(field.to_owned());
+            true
+        });
+        assert!(fields.iter().any(|field| field == "nest.secret_handle"));
+        for section in ["backup.", "error_logs."] {
+            assert!(!fields.iter().any(|field| field.starts_with(section)), "{fields:?}");
+        }
     }
 
     #[test]
