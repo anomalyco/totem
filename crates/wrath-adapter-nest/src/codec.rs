@@ -42,7 +42,6 @@ use std::fmt;
 
 use serde_json::{json, Map, Value};
 use wrath_adapter_sdk::pure::{AlgebraError, SchemaTag, ThingKey};
-use wrath_adapter_sdk::schemas::traits::thermostat_fields as thermostat;
 
 use crate::pubsub;
 use crate::sdm::{
@@ -665,9 +664,9 @@ impl NestCodec {
 
         let mode = optional_mode(object)?;
         let effective = mode.or(slot.thermostat.mode);
-        let target = optional_celsius(object, thermostat::TARGET_C)?.map(round_celsius);
-        let heat = setpoint(object, thermostat::HEAT_SETPOINT_C, "heat_celsius")?;
-        let cool = setpoint(object, thermostat::COOL_SETPOINT_C, "cool_celsius")?;
+        let target = optional_celsius(object, "target_celsius")?.map(round_celsius);
+        let heat = setpoint(object, "heat_setpoint_celsius", "heat_celsius")?;
+        let cool = setpoint(object, "cool_setpoint_celsius", "cool_celsius")?;
         let eco = optional_bool(object, "eco")?;
         let fan_seconds = optional_fan_seconds(object)?;
 
