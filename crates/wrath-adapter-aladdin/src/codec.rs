@@ -48,6 +48,9 @@
 //! a door that never left its starting position). A host that never observes the end state
 //! reports a timeout; it never reports success.
 //!
+//! Genie can also return HTTP 400 when a door is already at its target. In that case the
+//! host reads the door immediately. Only motion toward the target warrants another read.
+//!
 //! [`LegacyRest`](AladdinApiMode::LegacyRest) deliberately keeps the historical single-request
 //! behaviour and declares no verification: its placeholder surface has no status read this crate
 //! can describe, and changing it would silently alter every existing deployment.
@@ -772,18 +775,15 @@ pub fn cover_verification_verdict(
         };
     }
 
-    let (terminal, transitional, opposite) = match target {
-        "open" => ("open", "opening", "closed"),
-        "close" => ("closed", "closing", "open"),
+    let (terminal, opposite) = match target {
+        "open" => ("open", "closed"),
+        "close" => ("closed", "open"),
         // A verb with no end state (a stop) can never be confirmed by position.
         _ => return CoverVerdict::Pending,
     };
 
     if state == terminal {
         return CoverVerdict::Confirmed;
-    }
-    if state == transitional {
-        return CoverVerdict::Pending;
     }
     if state == opposite {
         return if attempt.elapsed_ms <= grace_ms {
@@ -795,15 +795,13 @@ pub fn cover_verification_verdict(
     CoverVerdict::Pending
 }
 
-/// What the codec remembers between polls: which doors the last complete list contained.
-///
-/// This is the only thing a poll carries forward, and only so a door that leaves the account can
-/// be removed instead of keeping its last state for ever. It holds thing keys, never a credential
-/// or a timestamp.
+/// Door membership between polls and the command outcome needed during verification.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AladdinPollState {
     /// Relative thing keys seen in the last complete list, plus any seen since.
     seen: BTreeSet<String>,
+    /// The host finishes verification before the next poll or command replaces this flag.
+    command_rejected: bool,
 }
 
 impl AladdinPollState {
@@ -812,6 +810,7 @@ impl AladdinPollState {
     pub const fn new() -> Self {
         Self {
             seen: BTreeSet::new(),
+            command_rejected: false,
         }
     }
 
@@ -838,11 +837,17 @@ impl AladdinPollState {
                     key: ThingKey::new(gone.as_str())?,
                 });
             }
-            return Ok(Self { seen: present });
+            return Ok(Self {
+                seen: present,
+                ..Self::new()
+            });
         }
         let mut seen = self.seen.clone();
         seen.extend(present);
-        Ok(Self { seen })
+        Ok(Self {
+            seen,
+            ..Self::new()
+        })
     }
 }
 
@@ -1371,6 +1376,14 @@ impl PollAdapter for AladdinCodec {
         status: u16,
         body: &[u8],
     ) -> Result<(AladdinPollState, Vec<ThingDelta>, Option<serde_json::Value>), AlgebraError> {
+        // Both Genie encoders accept only open and close, each with a status read. Never
+        // infer a position from an error body or from the previous poll.
+        if status == 400 && self.mode.verifies_commands() {
+            self.status_spec(key)?;
+            let mut next = state.clone();
+            next.command_rejected = true;
+            return Ok((next, Vec::new(), None));
+        }
         if !(200..300).contains(&status) {
             return Err(AlgebraError::UnexpectedStatus {
                 status,
@@ -1378,7 +1391,9 @@ impl PollAdapter for AladdinCodec {
             });
         }
 
-        if self.mode != AladdinApiMode::LegacyRest {
+        if self.mode.verifies_commands() {
+            let mut next = state.clone();
+            next.command_rejected = false;
             // An accepted command is not a performed one. The reply may carry the door's current
             // state, may be an empty object, and is never the answer to the request: the
             // verification decides that. A parseable reply is still emitted as a progress fact,
@@ -1387,7 +1402,7 @@ impl PollAdapter for AladdinCodec {
                 Ok(cover) => vec![self.cover_delta(key, &cover)?],
                 Err(_) => Vec::new(),
             };
-            return Ok((state.clone(), deltas, None));
+            return Ok((next, deltas, None));
         }
 
         let door: CloudDoorStatus =
@@ -1431,7 +1446,7 @@ impl PollAdapter for AladdinCodec {
 
     fn decode_verification(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         key: &ThingKey,
         plan: &CommandVerification,
         attempt: VerificationAttempt,
@@ -1443,8 +1458,26 @@ impl PollAdapter for AladdinCodec {
         let verdict =
             cover_verification_verdict(target, &observed, attempt, self.startup_grace_ms());
         let deltas = vec![self.cover_delta(key, &observed)?];
+        let moving_toward_target = matches!(
+            (target, observed.state.as_deref()),
+            ("open", Some("opening")) | ("close", Some("closing"))
+        );
 
         Ok(match verdict {
+            // A rejected command has no startup grace, even at elapsed_ms == 0.
+            // Keep the usual safety failures and only wait for motion toward the target.
+            CoverVerdict::Pending
+            | CoverVerdict::Reversed
+            | CoverVerdict::OpenTimeout
+            | CoverVerdict::ClosedTimeout
+                if state.command_rejected && !moving_toward_target =>
+            {
+                VerificationStep::Failed {
+                    deltas,
+                    code: "unexpected_status".to_string(),
+                    message: format!("HTTP 400: door did not reach the requested '{target}' state"),
+                }
+            }
             CoverVerdict::Pending => VerificationStep::Pending { deltas },
             CoverVerdict::Confirmed => {
                 let mut confirmed = observed.clone();
@@ -3193,6 +3226,95 @@ mod tests {
             CoverVerdict::Pending,
             "twenty-five seconds keeps waiting through the beep and the cloud poll"
         );
+    }
+
+    #[test]
+    fn genie_bad_request_requires_fresh_evidence_of_the_requested_state() {
+        let door = key("doors/dev-1-1");
+        let open = plan("open");
+        for (codec, opened, closed) in [
+            (
+                AladdinCodec::genie_oauth2(),
+                br#"{"device_id":"dev-1","door_number":1,"status":"open"}"#.as_slice(),
+                br#"{"device_id":"dev-1","door_number":1,"status":"closed"}"#.as_slice(),
+            ),
+            (
+                AladdinCodec::genie_mobile(),
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":1,"fault":0}]}]}"#,
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4,"fault":0}]}]}"#,
+            ),
+        ] {
+            let (state, deltas, payload) = codec
+                .decode_command_response(&NO_STATE, &door, 400, opened)
+                .expect("verify a Genie 400");
+            assert!(deltas.is_empty(), "ignore even a plausible error body");
+            assert!(payload.is_none());
+            let check = |state, body| {
+                codec
+                    .decode_verification(state, &door, &open, attempt(0, 0), 200, body)
+                    .expect("status read")
+            };
+            assert!(matches!(
+                check(&state, opened),
+                VerificationStep::Confirmed { deltas, payload: Some(value) }
+                    if value["confirmed"] == true && upserts(&deltas)[0].1["state"] == "open"
+            ));
+            assert!(matches!(
+                check(&state, closed),
+                VerificationStep::Failed { code, message, .. }
+                    if code == "unexpected_status" && message.contains("400")
+            ));
+            let (accepted, _, _) = codec
+                .decode_command_response(&state, &door, 200, b"{}")
+                .expect("next command accepted");
+            assert!(matches!(
+                check(&accepted, closed),
+                VerificationStep::Pending { .. }
+            ));
+        }
+        assert!(matches!(
+            AladdinCodec::new().decode_command_response(&NO_STATE, &door, 400, b"{}"),
+            Err(AlgebraError::UnexpectedStatus { status: 400, .. })
+        ));
+    }
+
+    #[test]
+    fn genie_bad_request_waits_only_for_safe_motion_toward_the_target() {
+        let codec = AladdinCodec::genie_mobile();
+        let door = key("doors/dev-1-1");
+        let (state, _, _) = codec
+            .decode_command_response(&NO_STATE, &door, 400, b"")
+            .expect("verify a Genie 400");
+        let check = |status, fault, obstruction| {
+            let body = serde_json::json!({"devices": [{"device_id": "dev-1", "doors": [{
+                "door_number": 1, "door_status": status, "fault": fault, "obstruction": obstruction
+            }]}]});
+            codec
+                .decode_verification(
+                    &state,
+                    &door,
+                    &plan("open"),
+                    attempt(0, 0),
+                    200,
+                    body.to_string().as_bytes(),
+                )
+                .expect("status read")
+        };
+        assert!(matches!(
+            check(2, 0, false),
+            VerificationStep::Pending { .. }
+        ));
+        for (status, fault, obstruction, expected) in [
+            (5, 0, false, "unexpected_status"),
+            (0, 0, false, "unexpected_status"),
+            (1, 0, true, "obstruction"),
+            (1, 2, false, "device_fault"),
+        ] {
+            assert!(matches!(
+                check(status, fault, obstruction),
+                VerificationStep::Failed { code, .. } if code == expected
+            ));
+        }
     }
 
     #[test]

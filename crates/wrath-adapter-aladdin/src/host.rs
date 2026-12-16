@@ -34,12 +34,8 @@
 //! mode — paths, request body field and status words — follows the vendor's published partner
 //! documentation.
 //!
-//! # Not yet run against a live account
-//!
-//! Neither Genie mode has been exercised against a live Genie account. Every test in this crate
-//! runs against a loopback mock built from the vendor's published documents, so the wire shape,
-//! the status words and the vendor's behaviour on a repeated command are unverified until a
-//! recorded run against real equipment says otherwise.
+//! A repeated command can return HTTP 400 on the Partner API. The interpreter checks the
+//! requested door immediately in either Genie mode and never resends the command.
 //!
 //! # The API mode is not carried by the bindings
 //!

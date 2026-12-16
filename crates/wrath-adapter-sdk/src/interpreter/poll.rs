@@ -545,8 +545,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
         };
 
         // The verification plan is a pure function of the command, so it is computed before the
-        // command is consumed by `encode_command`. A plan is only performed once the command
-        // itself was accepted and answered.
+        // command is consumed by `encode_command`. The decoder decides whether to proceed.
         let verification = self.adapter.command_verification(state, &key, &command);
 
         let spec = match self.adapter.encode_command(state, &key, command) {
@@ -602,6 +601,14 @@ impl<A: PollAdapter> PollInterpreter<A> {
             _ = shutdown.changed() => return,
         };
 
+        let rejected = !(200..300).contains(&response.status);
+        if rejected && verification.is_some() {
+            tracing::warn!(
+                status = response.status,
+                "Device command returned an HTTP error"
+            );
+        }
+
         let (next_state, deltas, payload) =
             match self
                 .adapter
@@ -643,7 +650,9 @@ impl<A: PollAdapter> PollInterpreter<A> {
             None => payload,
             Some(plan) => {
                 let outcome = self
-                    .confirm_end_state(ctx, state, &key, &plan, request, diff, shutdown, remaining)
+                    .confirm_end_state(
+                        ctx, state, &key, &plan, request, diff, shutdown, remaining, rejected,
+                    )
                     .await;
                 if let Some(observe) = self.observer {
                     let result = match &outcome {
@@ -711,6 +720,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
         diff: &mut DiffEngine,
         shutdown: &mut watch::Receiver<bool>,
         budget: Duration,
+        rejected: bool,
     ) -> Confirmation {
         let interval = Duration::from_millis(plan.interval_ms.max(1));
         let timeout = Duration::from_millis(plan.timeout_ms).min(budget);
@@ -718,9 +728,13 @@ impl<A: PollAdapter> PollInterpreter<A> {
         let mut index: u32 = 0;
 
         loop {
-            tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
-                _ = shutdown.changed() => return Confirmation::Aborted,
+            // If the decoder requests verification despite a rejection, check for an
+            // already satisfied command immediately. Subsequent reads keep their cadence.
+            if !rejected || index > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = shutdown.changed() => return Confirmation::Aborted,
+                }
             }
 
             let elapsed = started.elapsed();
@@ -806,14 +820,36 @@ impl<A: PollAdapter> PollInterpreter<A> {
                 ),
             };
 
-            let report = diff.apply(
-                ctx,
-                &deltas,
-                &self.principal,
-                self.bindings.origin,
-                Some(request),
-                None,
-            );
+            let mut publish = |batch: &[ThingDelta]| {
+                diff.apply(
+                    ctx,
+                    batch,
+                    &self.principal,
+                    self.bindings.origin,
+                    Some(request),
+                    None,
+                )
+            };
+            let mut report = publish(&deltas);
+            // A rejection overturned by a fresh read needs a fact even when the normal
+            // change filter suppressed an identical snapshot. Never repeat a changed fact.
+            if rejected
+                && matches!(outcome, Some(Confirmation::Confirmed(_)))
+                && report.emitted.is_empty()
+                && report.errors.is_empty()
+            {
+                if let Some(ThingDelta::Upsert { schemas, state, .. }) =
+                    deltas.into_iter().find(|delta| delta.key() == key)
+                {
+                    if let Some(schema) = schemas.into_iter().next() {
+                        report = publish(&[ThingDelta::Emit {
+                            key: key.clone(),
+                            schema,
+                            payload: state,
+                        }]);
+                    }
+                }
+            }
             for err in &report.errors {
                 tracing::warn!(
                     adapter = %self.bindings.name,

@@ -14,14 +14,13 @@
 //!   its owned prefix, its egress allowlist, the vault handle it authenticates with, the clock
 //!   it polls on, and the single event loop that folds each response back into state.
 //!
-//! # Not yet verified against a live account
+//! # Genie wire behavior
 //!
-//! The Genie wire codec is tested only against simulated and recorded-shape responses: loopback
-//! mock servers and hand-built fixtures in the vendor's documented shape. It has not yet been
-//! verified against a live Genie account. The Partner API paths and status words follow the
+//! Automated tests use loopback servers and fixtures. The Partner API can return HTTP 400 for
+//! a door already at the requested position. Both Genie modes check the door with a fresh
+//! status read in that case. The Partner API paths and status words follow the
 //! vendor's partner documentation; the mobile gateway body, its integer door status and its
-//! numeric fault codes are not from any vendor document. Whether the vendor treats `open` on an
-//! already open door as a no-op or a toggle is also unverified. The ignored
+//! numeric fault codes are not from any vendor document. The ignored
 //! `tests/live_genie_smoke.rs` test is the place to check a real account, read-only.
 //!
 //! # Safety

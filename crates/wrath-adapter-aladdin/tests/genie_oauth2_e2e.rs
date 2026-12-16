@@ -91,8 +91,8 @@ const DOOR_PATH: &str = "/aladdin/doors/dev-1-1";
 const CLOCK_PATH: &str = "/adapters/clock/aladdin-poll";
 /// Path the mock API serves the device list on.
 const PARTNER_DEVICES_PATH: &str = "/devices";
-/// Path the mock API serves a close command on.
-const PARTNER_CLOSE_PATH: &str = "/devices/dev-1/doors/1/command";
+/// Path the mock API serves door commands on.
+const PARTNER_COMMAND_PATH: &str = "/devices/dev-1/doors/1/command";
 /// How long the host waits between two status reads in these tests.
 const CONFIRM_INTERVAL: Duration = Duration::from_millis(200);
 /// How long a command may wait for its end state in these tests.
@@ -221,6 +221,7 @@ async fn spawn_mock_token_endpoint() -> (String, MockTokenEndpoint) {
 #[derive(Clone)]
 struct DoorSim {
     status: String,
+    reject_command: bool,
     link_status: Option<String>,
     battery_level: Option<u8>,
     /// Statuses the single-door status reads return, in order.
@@ -237,6 +238,7 @@ impl DoorSim {
     fn new(status: &str) -> Self {
         Self {
             status: status.to_string(),
+            reject_command: false,
             link_status: Some("connected".to_string()),
             battery_level: Some(91),
             queue: VecDeque::new(),
@@ -498,6 +500,9 @@ async fn door_command(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let door = doors.get_mut(&key).ok_or(StatusCode::NOT_FOUND)?;
+    if door.reject_command {
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
     // The command is *accepted*: the door starts moving, and only later reaches its end state.
     match verb {
@@ -732,12 +737,8 @@ fn pin_operator_requests(fixture: &Fixture) {
         .expect("pinned operator request grant");
 }
 
-/// Primes the door with one poll so the command route sees a mounted, active thing.
+/// Wait for the startup poll without queuing another read that could race the command.
 async fn prime(fixture: &Fixture) {
-    fixture
-        .harness
-        .emit_clock_tick(CLOCK_PATH, "aladdin-poll", 1)
-        .expect("clock tick 1");
     fixture
         .harness
         .next_fact_matching(DOOR_PATH, schemas::cover(), Duration::from_secs(5))
@@ -1104,7 +1105,7 @@ async fn genie_critical_commands_ask_first_and_are_answered_only_by_the_observed
     assert_eq!(
         paths
             .iter()
-            .filter(|path| *path == PARTNER_CLOSE_PATH)
+            .filter(|path| *path == PARTNER_COMMAND_PATH)
             .count(),
         2,
         "one open and one close command share the Partner command path, saw {paths:?}"
@@ -1140,6 +1141,64 @@ async fn genie_critical_commands_ask_first_and_are_answered_only_by_the_observed
 // 5. A command is never answered from the acceptance reply: progress facts on the way, an
 //    explicit error when the end state is never observed.
 // ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn genie_bad_request_checks_the_door_once_and_only_confirms_the_target() {
+    for (action, cached, actual, at_target) in [
+        ("open", "closed", "open", true),
+        ("close", "open", "closed", true),
+        ("open", "open", "open", true),
+        ("close", "closed", "closed", true),
+        ("open", "open", "closed", false),
+        ("close", "closed", "open", false),
+    ] {
+        let fixture = boot(cached, true).await;
+        pin_operator_requests(&fixture);
+        prime(&fixture).await;
+        fixture.harness.drain_events();
+        fixture.api.set_status(actual);
+        fixture.api.with(|door| door.reject_command = true);
+
+        let request = fixture.harness.request_as(
+            &fixture.operator,
+            DOOR_PATH,
+            schemas::cover(),
+            json!({ "action": action }),
+            REQUEST_DEADLINE_MS,
+        );
+        let response = tokio::time::timeout(CONFIRM_INTERVAL, request)
+            .await
+            .expect("a rejected command should skip the initial poll delay")
+            .expect("command response");
+        assert_eq!(
+            fixture.api.requested_paths(),
+            [
+                PARTNER_DEVICES_PATH,
+                PARTNER_COMMAND_PATH,
+                PARTNER_DEVICES_PATH
+            ]
+        );
+        if at_target {
+            assert_eq!(response.schema, schemas::cover());
+            assert_eq!(response.payload["confirmed"], true);
+            assert_eq!(response.payload["state"], actual);
+        } else {
+            assert_eq!(response.schema, wrath_adapter_sdk::adapter_error_name());
+            assert_eq!(response.payload["code"], "unexpected_status");
+            assert!(response.payload["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("400")));
+            assert_eq!(response.payload["ok"], false);
+            assert!(response.payload.get("confirmed").is_none());
+        }
+        let fact = fixture
+            .harness
+            .next_fact_matching(DOOR_PATH, schemas::cover(), Duration::from_secs(1))
+            .await
+            .expect("fresh cover fact");
+        assert_eq!(fact.payload["state"], actual);
+    }
+}
 
 #[tokio::test]
 async fn a_close_is_answered_only_after_the_device_reports_closed() {
