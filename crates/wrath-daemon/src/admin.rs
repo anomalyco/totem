@@ -32,7 +32,9 @@ use wrath_adapter_setup::{
     PairingOutcome, RealHuePairer, RealLutronPairer, SetupFlowKind, SetupFlowListRequest,
     SetupFlowSnapshot, SetupFlowStartRequest, SetupFlowStatus, SetupFlowStepRequest, StepAction, StepResponse,
 };
-use wrath_adapter_vault::{SecretEntry, SecretKind, SecretValue, VaultStore};
+use wrath_adapter_vault::{
+    OAuthBroker, OAuthCredential, SecretEntry, SecretKey, SecretKind, SecretValue, VaultError, VaultStore,
+};
 use wrath_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Grant, GrantEffect, GrantTarget, Path as WrathPath, PathGlob, PrincipalId, PrincipalKind,
@@ -95,6 +97,63 @@ fn missed_the_button(engine: Engine, raw: &str) -> bool {
             lower.contains("timed out") || lower.contains("timeout") || lower.contains("physicalaccess")
         }
         _ => lower.contains("not pressed"),
+    }
+}
+
+/// Undo the vault side of a settings change unless the managed file commits.
+pub(crate) struct VaultEdit<'a> {
+    pub(crate) store: &'a Arc<VaultStore>,
+    undo: Vec<(SecretKey, Option<SecretEntry>)>,
+    pub(crate) grant: Option<(SecretKey, Option<OAuthCredential>)>,
+}
+
+impl<'a> VaultEdit<'a> {
+    pub(crate) fn new(store: &'a Arc<VaultStore>) -> Self {
+        Self { store, undo: Vec::new(), grant: None }
+    }
+
+    pub(crate) fn put(&mut self, entry: SecretEntry, prior: Option<SecretEntry>) -> Result<(), VaultError> {
+        let key = SecretKey::new(entry.metadata.adapter_id.clone(), &entry.metadata.secret_name);
+        self.store.put(entry)?;
+        self.undo.push((key, prior));
+        Ok(())
+    }
+
+    pub(crate) fn delete(&mut self, key: SecretKey) -> Result<(), VaultError> {
+        if let Some(prior) = self.store.get(&key.adapter_id, &key.secret_name)? {
+            self.store.delete(&key.adapter_id, &key.secret_name)?;
+            self.undo.push((key, Some(prior)));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.undo.clear();
+        self.grant = None;
+    }
+}
+
+impl Drop for VaultEdit<'_> {
+    fn drop(&mut self) {
+        if let Some((key, prior)) = self.grant.take() {
+            let broker = OAuthBroker::disabled(Arc::clone(self.store));
+            let result = match prior {
+                Some(grant) => broker.register(key.adapter_id, key.secret_name, grant),
+                None => broker.revoke(&key.adapter_id, &key.secret_name).map(|_| ()),
+            };
+            if let Err(problem) = result {
+                tracing::warn!("Could not put back a saved sign-in: {problem}");
+            }
+        }
+        for (key, prior) in self.undo.drain(..).rev() {
+            let result = match prior {
+                Some(entry) => self.store.put(entry),
+                None => self.store.delete(&key.adapter_id, &key.secret_name).map(|_| ()),
+            };
+            if let Err(problem) = result {
+                tracing::warn!("Could not put back a saved secret: {problem}");
+            }
+        }
     }
 }
 
@@ -1088,23 +1147,15 @@ impl AdminActor {
         if enabled && Self::watch_only(&candidate) && crate::config::first_write_adapter_section(&candidate).is_some() {
             return Err(watch_only());
         }
-        let mut undo = Vec::new();
-        let kept = self.store_secrets(spec, values, handles, &mut undo).and_then(|()| {
-            Arc::make_mut(&mut self.books).known.write_file(&current.daemon.data_dir, id, &contents)
-                .map_err(|problem| not_kept(&current.daemon.data_dir, problem))
-        }).inspect_err(|_| {
-            if let Some(vault) = self.vault() {
-                for (owner, name, prior) in undo.into_iter().rev() {
-                    let result = match prior {
-                        Some(entry) => vault.put(entry),
-                        None => vault.delete(&owner, &name).map(|_| ()),
-                    };
-                    if let Err(problem) = result {
-                        tracing::warn!("Could not put back a saved secret: {problem}");
-                    }
-                }
-            }
-        })?;
+        let mut edit = self.runtime.vault().map(VaultEdit::new);
+        if let Some(edit) = edit.as_mut() {
+            self.store_secrets(spec, values, handles, edit)?;
+        }
+        let kept = Arc::make_mut(&mut self.books).known.write_file(&current.daemon.data_dir, id, &contents)
+            .map_err(|problem| not_kept(&current.daemon.data_dir, problem))?;
+        if let Some(edit) = edit {
+            edit.commit();
+        }
         self.runtime.stop(id).await;
         // Whatever it mounted goes with it: a device the new settings leave out is not left
         // listed, and a turned-off integration lists nothing. The devices that stay (renamed
@@ -1153,14 +1204,11 @@ impl AdminActor {
         spec: &Spec,
         values: &Validated,
         handles: &BTreeMap<String, String>,
-        undo: &mut Vec<(PrincipalId, String, Option<SecretEntry>)>,
+        edit: &mut VaultEdit<'_>,
     ) -> AdminResult<()> {
         if spec.engine != Engine::Generic {
             return Ok(());
         }
-        let Some(vault) = self.vault() else {
-            return Ok(());
-        };
         for (key, handle) in handles {
             let host = catalog::secret_host(key, values);
             let Some((owner, name)) = Self::secret_place(spec.id, key, handle) else {
@@ -1169,7 +1217,7 @@ impl AdminActor {
                 }
                 continue;
             };
-            let prior = vault.get(&owner, &name).map_err(|e| not_kept(&self.vault_folder(), e))?;
+            let prior = edit.store.get(&owner, &name).map_err(|e| not_kept(&self.vault_folder(), e))?;
             let entry = if values.secrets.contains_key(key) {
                 let value = catalog::secret_value(spec, key, values)
                     .ok_or_else(|| internal(format!("no value for {key}")))?;
@@ -1183,8 +1231,7 @@ impl AdminActor {
                 SecretEntry::new(owner.clone(), &name, vec![host],
                     old.metadata.kind.clone(), old.value.clone(), old.metadata.expires_at)
             };
-            vault.put(entry).map_err(|e| not_kept(&self.vault_folder(), e))?;
-            undo.push((owner, name, prior));
+            edit.put(entry, prior).map_err(|e| not_kept(&self.vault_folder(), e))?;
         }
         Ok(())
     }
@@ -1429,12 +1476,12 @@ impl AdminActor {
         if !books.managed.contains_key(id) {
             return Err(not_added(id));
         }
-        self.cancel_pairings_for(id);
         let config = self.runtime.config();
         let saved = catalog::values_from_config(id, &config).unwrap_or_default();
-        self.runtime.unmount_things(id, self.rooms.as_deref()).await;
         Arc::make_mut(&mut self.books).known.remove_file(&config.daemon.data_dir, id)
             .map_err(|problem| not_kept(&config.daemon.data_dir, problem))?;
+        self.cancel_pairings_for(id);
+        self.runtime.unmount_things(id, self.rooms.as_deref()).await;
         self.forget_secrets(id, &saved.handles, &BTreeMap::new());
         self.forget_pairing_slots(id, &config);
         let pairing_files: Vec<std::path::PathBuf> = match BuiltinIntegration::parse(id) {

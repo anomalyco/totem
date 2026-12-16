@@ -7,12 +7,13 @@
 //! like any integration, and reports on the same status board.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use wrath_adapter_vault::{
-    OAuthBroker, OAuthCredential, PkceBootstrap, SecretEntry, SecretKind, SecretValue, VaultStore,
+    OAuthBroker, OAuthCredential, PkceBootstrap, SecretEntry, SecretKey, SecretValue,
 };
 use wrath_plugin_host::manifest::{ClientId, OAuthPlan, OAUTH_ACCESS};
 use wrath_protocol::{
@@ -22,7 +23,7 @@ use wrath_protocol::{
 use wrath_server::{AdminError, AdminResult};
 
 use super::{check_form, digest, secret_hosts, FormProblem, Installed, PluginSettings};
-use crate::admin::Books;
+use crate::admin::{Books, VaultEdit};
 use crate::driver::{IntegrationDriver, IntegrationRegistry};
 use crate::integrations::{IntegrationState, IntegrationStatus};
 use crate::runtime::IntegrationRuntime;
@@ -153,18 +154,25 @@ fn principal(installed: &Installed) -> wrath_core::PrincipalId {
     installed.derived.principal()
 }
 
-fn location(installed: &Installed, key: &str) -> (wrath_core::PrincipalId, String) {
-    if matches!(installed.program, super::Program::Script(_))
-        && super::local::supported(installed.id())
-    {
-        let id = installed.id();
-        let principal = super::local::owner(id, &PluginSettings::default(), key);
-        return (
-            wrath_core::PrincipalId::new(principal).expect("validated device name"),
-            super::local::vault_name(id, key),
-        );
+/// Resolve the owner and handle together, including names retained from older settings.
+fn location(installed: &Installed, settings: &PluginSettings, key: &str) -> AdminResult<SecretKey> {
+    if is_oauth_input(installed, key) {
+        return Ok(SecretKey::new(principal(installed), OAUTH_ACCESS));
     }
-    (principal(installed), key.to_string())
+    let id = installed.id();
+    if !settings.legacy_names.contains_key(key) && super::local::reservation(installed).is_none() {
+        return Ok(SecretKey::new(principal(installed), key));
+    }
+    let owner = super::local::owner(id, settings, key);
+    let name = settings
+        .legacy_names
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| super::local::vault_name(id, key));
+    Ok(SecretKey::new(
+        wrath_core::PrincipalId::new(owner).map_err(not_kept)?,
+        name,
+    ))
 }
 
 fn is_oauth_input(installed: &Installed, key: &str) -> bool {
@@ -176,36 +184,12 @@ fn is_oauth_input(installed: &Installed, key: &str) -> bool {
         .is_some_and(|p| p.uses_secret(key))
 }
 
-fn seal(
-    vault: &VaultStore,
-    installed: &Installed,
-    key: &str,
-    value: &str,
-    kind: SecretKind,
-    hosts: &[String],
-) -> AdminResult<()> {
-    if is_oauth_input(installed, key) {
-        return Ok(());
-    }
-    let (owner, name) = location(installed, key);
-    vault
-        .put(SecretEntry::new(
-            owner,
-            name,
-            hosts.to_vec(),
-            kind,
-            SecretValue::from_utf8(value),
-            None,
-        ))
-        .map_err(not_kept)
-}
-
 /// Only the bundle holds OAuth inputs. In particular the initial refresh token is never
 /// stored under a second, injectable handle or replayed after the provider rotates it: what
 /// the form leaves out is taken from the grant as it is sealed at that moment, in one step
 /// with sealing the result.
 fn seal_oauth(
-    store: &Arc<VaultStore>,
+    edit: &mut VaultEdit<'_>,
     installed: &Installed,
     plan: &OAuthPlan,
     settings: &PluginSettings,
@@ -267,6 +251,7 @@ fn seal_oauth(
             )?),
             _ => None,
         };
+        edit.grant = Some((SecretKey::new(principal(installed), OAUTH_ACCESS), saved));
         Ok(OAuthCredential {
             token_url: plan.token_url.clone(),
             token_auth: plan.token_auth,
@@ -280,52 +265,71 @@ fn seal_oauth(
             expires_at: None,
         })
     };
-    OAuthBroker::disabled(Arc::clone(store))
+    OAuthBroker::disabled(Arc::clone(edit.store))
         .edit(&principal(installed), OAUTH_ACCESS, credential)
         .map_err(not_kept)?
 }
 
-/// Binds each secret already sealed to the addresses the settings name now.
-fn rebind(
-    vault: &VaultStore,
+/// Only retire a slot once no field refers to it, even for shared legacy handles.
+fn secret_keys(
     installed: &Installed,
-    keys: &[String],
-    hosts: &[String],
+    settings: &PluginSettings,
+) -> AdminResult<BTreeSet<SecretKey>> {
+    settings
+        .secrets
+        .iter()
+        .filter(|key| !is_oauth_input(installed, key))
+        .map(|key| location(installed, settings, key))
+        .collect()
+}
+
+fn save_secrets(
+    edit: &mut VaultEdit<'_>,
+    installed: &Installed,
+    previous: Option<&PluginSettings>,
+    settings: &PluginSettings,
+    submitted: &BTreeMap<String, String>,
 ) -> AdminResult<()> {
-    for key in keys {
-        if is_oauth_input(installed, key) {
+    let hosts = secret_hosts(&installed.derived, &settings.values);
+    let rebind = !digest::grouped(&installed.derived)
+        && !matches!(installed.id(), "calendar" | "media" | "unifi");
+    for key in &settings.secrets {
+        if is_oauth_input(installed, key) || (!submitted.contains_key(key) && !rebind) {
             continue;
         }
-        if let Ok(Some(mut entry)) = vault.get(&principal(installed), key) {
-            if entry.metadata.allowed_hosts != hosts {
-                entry.metadata.allowed_hosts = hosts.to_vec();
-                vault.put(entry).map_err(not_kept)?;
+        let slot = location(installed, settings, key)?;
+        let prior = edit
+            .store
+            .get(&slot.adapter_id, &slot.secret_name)
+            .map_err(not_kept)?;
+        let entry = if let Some(value) = submitted.get(key) {
+            let bound = digest::host(&settings.values, key).map(|host| vec![host]);
+            SecretEntry::new(
+                slot.adapter_id,
+                slot.secret_name,
+                bound.unwrap_or_else(|| hosts.clone()),
+                digest::secret_kind(&settings.values, key),
+                SecretValue::from_utf8(value),
+                None,
+            )
+        } else {
+            let Some(old) = prior.as_ref() else { continue };
+            if old.metadata.allowed_hosts == hosts {
+                continue;
             }
+            let mut entry = old.clone();
+            entry.metadata.allowed_hosts = hosts.clone();
+            entry
+        };
+        edit.put(entry, prior).map_err(not_kept)?;
+    }
+    if let Some(previous) = previous {
+        let keep = secret_keys(installed, settings)?;
+        for key in secret_keys(installed, previous)?.difference(&keep) {
+            edit.delete(key.clone()).map_err(not_kept)?;
         }
     }
     Ok(())
-}
-
-fn forget_secrets(vault: Option<&Arc<VaultStore>>, installed: &Installed, keys: &[String]) {
-    let Some(vault) = vault else { return };
-    if installed.derived.http.oauth.is_some() {
-        let broker = OAuthBroker::disabled(Arc::clone(vault));
-        if let Err(err) = broker.revoke(&principal(installed), OAUTH_ACCESS) {
-            tracing::warn!(
-                "Could not delete the saved sign-in for {}: {err}",
-                installed.derived.name
-            );
-        }
-    }
-    for key in keys {
-        let (owner, name) = location(installed, key);
-        if let Err(err) = vault.delete(&owner, &name) {
-            tracing::warn!(
-                "Could not delete a saved secret of {}: {err}",
-                installed.derived.name
-            );
-        }
-    }
 }
 
 fn saved_settings(
@@ -346,36 +350,19 @@ async fn apply(
     runtime: &IntegrationRuntime,
     books: &mut Books,
     installed: &Arc<Installed>,
+    previous: Option<&PluginSettings>,
     settings: &PluginSettings,
     submitted: &BTreeMap<String, String>,
 ) -> AdminResult<IntegrationChangeResponse> {
     let id = installed.id();
-    if let Some(plan) = &installed.derived.http.oauth {
-        let previous = saved_settings(runtime, installed).ok();
-        let store = runtime.vault().ok_or_else(vault_off)?;
-        let changed = previous.as_ref().is_none_or(|old| {
-            installed.derived.fields.iter().any(|field| {
-                let key = &field.key;
-                (plan.uses_secret(key)
-                    && old.secrets.contains(key) != settings.secrets.contains(key))
-                    || (plan.requires(key) && old.values.get(key) != settings.values.get(key))
-            })
-        }) || submitted.keys().any(|key| plan.uses_secret(key));
-        if changed {
-            runtime.stop(id).await;
-            if let Err(error) = seal_oauth(store, installed, plan, settings, submitted) {
-                if previous.is_some_and(|s| s.enabled) {
-                    runtime.spawn(id);
-                }
-                return Err(error);
-            }
-        }
+    if runtime.vault().is_none() && installed.derived.http.oauth.is_some() {
+        return Err(vault_off());
     }
     let mut config = (*runtime.config()).clone();
     let mut section = settings.section();
     if super::local::reservation(installed).is_some() {
         for key in &settings.secrets {
-            let (_, name) = location(installed, key);
+            let name = location(installed, settings, key)?.secret_name;
             section
                 .fields
                 .insert(key.clone(), format!("secret://{name}").into());
@@ -387,10 +374,44 @@ async fn apply(
         .map(|entry| entry.names.clone())
         .unwrap_or_default();
     let contents = section.render(id, &names).map_err(not_kept)?;
-    let kept = books
-        .known
-        .write_file(&config.daemon.data_dir, id, &contents)
-        .map_err(not_kept)?
+    let grant = installed.derived.http.oauth.as_ref().filter(|plan| {
+        previous.is_none_or(|old| {
+            installed.derived.fields.iter().any(|field| {
+                let key = &field.key;
+                (plan.uses_secret(key)
+                    && old.secrets.contains(key) != settings.secrets.contains(key))
+                    || (plan.requires(key) && old.values.get(key) != settings.values.get(key))
+            })
+        }) || submitted.keys().any(|key| plan.uses_secret(key))
+    });
+    if grant.is_some() {
+        runtime.stop(id).await;
+    }
+    // No suspension between editing credentials and committing the file. On error the
+    // guard restores the old settings before a stopped plugin can read them again.
+    let mut save = || -> AdminResult<_> {
+        let mut edit = runtime.vault().map(VaultEdit::new);
+        if let Some(edit) = edit.as_mut() {
+            save_secrets(edit, installed, previous, settings, submitted)?;
+            if let Some(plan) = grant {
+                seal_oauth(edit, installed, plan, settings, submitted)?;
+            }
+        }
+        let kept = books
+            .known
+            .write_file(&config.daemon.data_dir, id, &contents)
+            .map_err(not_kept)?;
+        if let Some(edit) = edit {
+            edit.commit();
+        }
+        Ok(kept)
+    };
+    let kept = save()
+        .inspect_err(|_| {
+            if grant.is_some() && previous.is_some_and(|old| old.enabled) {
+                runtime.spawn(id);
+            }
+        })?
         .map(|copy| {
             wrath_adapter_config::kept::kept_sentence(
                 &crate::managed::managed_file(&config.daemon.data_dir, id)
@@ -468,40 +489,17 @@ pub(crate) async fn add(
         &BTreeSet::new(),
     )
     .map_err(form_error)?;
-    let vault = runtime.vault().cloned();
-    if !checked.secrets.is_empty() && vault.is_none() {
+    if !checked.secrets.is_empty() && runtime.vault().is_none() {
         return Err(vault_off());
     }
     pin(installed, &mut checked, None, learner, stop).await?;
-    let hosts = secret_hosts(derived, &checked.values);
-    let mut sealed = Vec::new();
-    for (key, value) in &checked.secrets {
-        let store = vault.as_ref().ok_or_else(vault_off)?;
-        let bound = digest::host(&checked.values, key).map(|host| vec![host]);
-        if let Err(problem) = seal(
-            store,
-            installed,
-            key,
-            value,
-            digest::secret_kind(&checked.values, key),
-            bound.as_deref().unwrap_or(&hosts),
-        ) {
-            forget_secrets(vault.as_ref(), installed, &sealed);
-            return Err(problem);
-        }
-        sealed.push(key.clone());
-    }
     let settings = PluginSettings {
         enabled: true,
         values: checked.values,
-        secrets: sealed.clone(),
+        secrets: checked.secrets.keys().cloned().collect(),
         ..Default::default()
     };
-    let result = apply(runtime, books, installed, &settings, &checked.secrets).await;
-    if result.is_err() {
-        forget_secrets(vault.as_ref(), installed, &sealed);
-    }
-    result
+    apply(runtime, books, installed, None, &settings, &checked.secrets).await
 }
 
 /// Changes the plugin's settings, turns it on or off, or forgets saved secrets.
@@ -538,20 +536,16 @@ pub(crate) async fn change(
     let submitted = request.values.unwrap_or_default();
     let mut checked =
         check_form(&installed.derived, &submitted, &saved.values, &kept).map_err(form_error)?;
-    let vault = runtime.vault().cloned();
-    if !checked.secrets.is_empty() && vault.is_none() {
+    if !checked.secrets.is_empty() && runtime.vault().is_none() {
         return Err(vault_off());
     }
     pin(installed, &mut checked, Some(&saved), learner, stop).await?;
-    let hosts = secret_hosts(&installed.derived, &checked.values);
-    let mut secrets: BTreeSet<String> = kept;
-    let mut retired = Vec::new();
+    let mut secrets = kept;
     if installed.id() == "frigate" {
         let keys: BTreeSet<_> = digest::keys(&installed.derived, &checked.values).collect();
-        retired = secrets.difference(&keys).cloned().collect();
         secrets.retain(|k| keys.contains(k));
     }
-    if let Some(store) = vault.as_ref() {
+    if runtime.vault().is_some() {
         let unchanged: Vec<String> = secrets
             .iter()
             .filter(|k| !checked.secrets.contains_key(*k))
@@ -566,57 +560,75 @@ pub(crate) async fn change(
                     }));
                 }
             }
-        } else {
-            if installed.id() == "unifi"
-                && !unchanged.is_empty()
-                && saved.values.get("host") != checked.values.get("host")
-            {
-                return Err(form_error(FormProblem {
-                    field: "api_key".into(),
-                    message: "Enter the API key again for this console.".into(),
-                }));
-            }
-            if !matches!(installed.id(), "calendar" | "media" | "unifi") {
-                rebind(store, installed, &unchanged, &hosts)?;
-            }
-        }
-        for (key, value) in &checked.secrets {
-            let bound = digest::host(&checked.values, key).map(|host| vec![host]);
-            seal(
-                store,
-                installed,
-                key,
-                value,
-                digest::secret_kind(&checked.values, key),
-                bound.as_deref().unwrap_or(&hosts),
-            )?;
-            secrets.insert(key.clone());
-        }
-        for key in &request.clear_secrets {
-            if !secrets.contains(key)
-                && !is_oauth_input(installed, key)
-                && !saved.legacy_names.contains_key(key)
-            {
-                let (owner, name) = location(installed, key);
-                store.delete(&owner, &name).map_err(not_kept)?;
-            }
+        } else if installed.id() == "unifi"
+            && !unchanged.is_empty()
+            && saved.values.get("host") != checked.values.get("host")
+        {
+            return Err(form_error(FormProblem {
+                field: "api_key".into(),
+                message: "Enter the API key again for this console.".into(),
+            }));
         }
     }
+    secrets.extend(checked.secrets.keys().cloned());
     let settings = PluginSettings {
         enabled,
         values: checked.values,
         legacy_names: saved
             .legacy_names
-            .into_iter()
-            .filter(|(k, _)| secrets.contains(k) && !checked.secrets.contains_key(k))
+            .iter()
+            .filter(|(k, _)| secrets.contains(*k) && !checked.secrets.contains_key(*k))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         secrets: secrets.into_iter().collect(),
     };
-    let response = apply(runtime, books, installed, &settings, &checked.secrets).await?;
-    if !retired.is_empty() {
-        forget_secrets(vault.as_ref(), installed, &retired);
+    apply(
+        runtime,
+        books,
+        installed,
+        Some(&saved),
+        &settings,
+        &checked.secrets,
+    )
+    .await
+}
+
+/// Move auxiliary files aside until the hub has safely kept and removed the managed
+/// file. A failed rename or a refused hand edit puts all earlier files back.
+#[derive(Default)]
+struct PendingRemoval(Vec<(PathBuf, PathBuf)>);
+
+impl PendingRemoval {
+    fn stage(&mut self, path: PathBuf) -> std::io::Result<()> {
+        match path.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+            Ok(meta) if meta.is_dir() => return Err(std::io::ErrorKind::IsADirectory.into()),
+            Ok(_) => {}
+        }
+        let temporary = path.with_file_name(format!(".remove.{}", uuid::Uuid::now_v7()));
+        std::fs::rename(&path, &temporary)?;
+        self.0.push((path, temporary));
+        Ok(())
     }
-    Ok(response)
+
+    fn commit(mut self) {
+        for (_, temporary) in self.0.drain(..) {
+            if let Err(error) = std::fs::remove_file(&temporary) {
+                tracing::warn!(%error, file = %temporary.display(), "Could not discard a removed plugin file");
+            }
+        }
+    }
+}
+
+impl Drop for PendingRemoval {
+    fn drop(&mut self) {
+        for (path, temporary) in self.0.drain(..).rev() {
+            if let Err(error) = std::fs::rename(&temporary, &path) {
+                tracing::error!(%error, file = %temporary.display(), "Could not restore a plugin file");
+            }
+        }
+    }
 }
 
 /// Removes the plugin's settings, secrets and devices. Its folder stays installed.
@@ -627,35 +639,53 @@ pub(crate) async fn remove(
     rooms: Option<&wrath_server::RoomsActor>,
 ) -> AdminResult<RemovedIntegrationResponse> {
     let saved = saved_settings(runtime, installed)?;
-    runtime.unmount_things(installed.id(), rooms).await;
+    let id = installed.id();
     let mut config = (*runtime.config()).clone();
     let data_dir = &config.daemon.data_dir;
-    for file in [
-        data_dir
-            .join(super::SETTINGS_DIR)
-            .join(format!("{}.json", installed.id())),
-        super::state_file(data_dir, installed.id()),
-    ] {
-        match std::fs::remove_file(file) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(not_kept(err)),
-            _ => {}
+    let mut edit = runtime.vault().map(VaultEdit::new);
+    if let Some(edit) = edit.as_mut() {
+        for key in secret_keys(installed, &saved)? {
+            edit.delete(key).map_err(not_kept)?;
+        }
+    } else if !saved.secrets.is_empty() {
+        return Err(vault_off());
+    }
+    let mut files = PendingRemoval::default();
+    files
+        .stage(
+            data_dir
+                .join(super::SETTINGS_DIR)
+                .join(format!("{id}.json")),
+        )
+        .map_err(not_kept)?;
+    let state = super::state_file(data_dir, id);
+    files.stage(state.clone()).map_err(not_kept)?;
+    books.known.remove_file(data_dir, id).map_err(not_kept)?;
+    files.commit();
+    if let Some(edit) = edit {
+        edit.commit();
+    }
+    runtime.unmount_things(id, rooms).await;
+    // A plugin can make one final state write while it is stopping.
+    if let Err(error) = std::fs::remove_file(state) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%error, id, "Could not discard the plugin's final state");
         }
     }
-    books
-        .known
-        .remove_file(data_dir, installed.id())
-        .map_err(not_kept)?;
-    books.managed.remove(installed.id());
-    config.integrations.remove(installed.id());
-    config.typed_names.remove(installed.id());
+    if let Some(store) = runtime
+        .vault()
+        .filter(|_| installed.derived.http.oauth.is_some())
+    {
+        let broker = OAuthBroker::disabled(Arc::clone(store));
+        if let Err(error) = broker.revoke(&principal(installed), OAUTH_ACCESS) {
+            tracing::warn!(%error, id, "Could not delete the saved sign-in");
+        }
+    }
+    books.managed.remove(id);
+    config.integrations.remove(id);
+    config.typed_names.remove(id);
     runtime.swap_config(config).await;
-    let owned: Vec<_> = saved
-        .secrets
-        .into_iter()
-        .filter(|k| !saved.legacy_names.contains_key(k))
-        .collect();
-    forget_secrets(runtime.vault(), installed, &owned);
-    runtime.forget(installed.id()).await;
+    runtime.forget(id).await;
     tracing::info!(
         "the plugin {} was removed from the app or the wrath command",
         installed.derived.name
@@ -681,27 +711,16 @@ pub(crate) fn settings(
     let mut secrets: BTreeMap<String, SecretState> = keys
         .iter()
         .map(|key| {
-            let (mut owner, name) = location(installed, key);
-            if saved.legacy_names.contains_key(key) {
-                owner =
-                    wrath_core::PrincipalId::new(super::local::owner(installed.id(), &saved, key))
-                        .expect("validated principal");
-            }
-            let handle = if is_oauth_input(installed, key) {
-                OAUTH_ACCESS
-            } else {
-                saved
-                    .legacy_names
-                    .get(key)
-                    .map_or(name.as_str(), String::as_str)
-            };
+            let slot = location(installed, &saved, key)?;
             let usable = saved.secrets.contains(key)
-                && runtime
-                    .vault()
-                    .is_some_and(|vault| vault.get(&owner, handle).is_ok_and(|e| e.is_some()));
-            (key.clone(), SecretState { saved: usable })
+                && runtime.vault().is_some_and(|vault| {
+                    vault
+                        .get(&slot.adapter_id, &slot.secret_name)
+                        .is_ok_and(|e| e.is_some())
+                });
+            Ok((key.clone(), SecretState { saved: usable }))
         })
-        .collect();
+        .collect::<AdminResult<_>>()?;
     if matches!(installed.id(), "frigate" | "ev") {
         for key in keys {
             if let Some(prefix) = key.strip_suffix(".password") {

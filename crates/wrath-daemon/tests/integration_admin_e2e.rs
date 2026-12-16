@@ -513,6 +513,20 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     let (status, on) = api.call(reqwest::Method::PATCH, "/v1/integrations/sun", Some(json!({"enabled":true}))).await;
     assert_eq!((status, on["integration"]["state"].as_str()), (StatusCode::OK, Some("running")));
 
+    let sun = api.devices().await.into_iter()
+        .find(|device| device["path"].as_str().is_some_and(|path| path.starts_with("/astronomy")))
+        .expect("Sun sensor");
+    let contents = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let (status, body) = api.call(reqwest::Method::DELETE, "/v1/integrations/sun", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "not_kept");
+    assert_eq!(api.status_of("sun").await.unwrap()["state"], "running");
+    assert!(api.devices().await.iter().any(|item| item["id"] == sun["id"]));
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, contents).unwrap();
+
     // Remove: stopped, file and secrets deleted, status gone.
     let (status, removed) = api.call(reqwest::Method::DELETE, "/v1/integrations/sun", None).await;
     assert_eq!((status, removed), (StatusCode::OK, json!({"id":"sun","removed":true})));
@@ -1272,6 +1286,26 @@ async fn removing_an_integration_forgets_the_names_and_rooms_given_to_its_device
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(api.one_wled().await["name"], "Desk lamp");
+
+    // A folder at the managed path cannot be kept as a hand edit. Removal must leave
+    // the running device and its original identity intact so the owner can retry.
+    let file = dir.path().join("integrations/wled.toml");
+    let original = std::fs::read(&file).unwrap();
+    let state = dir.path().join("plugin-state/wled.json");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::fs::write(&state, b"{}").unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let (status, body) = api.call(reqwest::Method::DELETE, "/v1/integrations/wled", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"]["code"], "not_kept");
+    assert_eq!(std::fs::read(&state).unwrap(), b"{}");
+    let kept = api.one_wled().await;
+    assert_eq!(kept["id"], id);
+    assert_eq!(kept["name"], "Desk lamp");
+    assert!(!kept["room"].is_null());
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(file, original).unwrap();
 
     let (status, body) = api.call(reqwest::Method::DELETE, "/v1/integrations/wled", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");

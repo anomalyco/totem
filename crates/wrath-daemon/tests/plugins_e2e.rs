@@ -1553,6 +1553,29 @@ async fn stays(what: &str, holds: impl Fn() -> bool) {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_oauth_edit_restores_the_rotated_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, _cloud) = oauth::start().await;
+    install(dir.path(), "ecobee", oauth::ECOBEE, &origin);
+    let values = json!({"api_key":"test-key","refresh_token":"test-initial"});
+    let (hub, api) = oauth_hub(dir.path(), "ecobee", values).await;
+    api.device("/ecobee/d-101").await;
+    let route = "/v1/integrations/ecobee";
+    let (status, body) = api.call(ROOT_TOKEN, reqwest::Method::PATCH, route, Some(json!({"enabled":false}))).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(sealed_grant(&hub, "ecobee").as_deref(), Some("test-rotated"));
+
+    let path = dir.path().join("integrations/ecobee.toml");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let change = json!({"values":{"refresh_token":"test-second"}});
+    let (status, body) = api.call(ROOT_TOKEN, reqwest::Method::PATCH, route, Some(change)).await;
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(sealed_grant(&hub, "ecobee").as_deref(), Some("test-rotated"));
+    hub.shutdown().await.unwrap();
+}
+
 /// The service retires the plugin's grant and keeps its answer back; the plugin is removed
 /// meanwhile. The answer that then arrives belongs to nothing: it must not put the sign-in
 /// back in the vault.
@@ -2002,6 +2025,93 @@ fn old_lan_tables_translate_without_overwriting_new_settings() {
     assert!(!settings["govee"].enabled);
     assert!(!settings["kasa"].enabled);
     assert!(!Value::Object(settings["kasa"].fields.clone()).to_string().contains("secret://"));
+}
+
+#[tokio::test]
+async fn failed_plugin_edit_restores_cleared_replaced_and_new_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = DaemonRuntime::start(hub_config(dir.path())).await.unwrap();
+    let api = Api { client: reqwest::Client::new(), addr: hub.http_addr() };
+    let route = "/v1/integrations/notify";
+    let channel = |name: &str, secret: &str| json!({
+        "name": name, "kind": "webhook", "url": "http://192.168.1.7/events", "secret": secret
+    });
+    let add = json!({"values":{"channels":[channel("door", "first"), channel("hall", "second")]}});
+    let (status, body) = api.call(ROOT_TOKEN, reqwest::Method::POST, route, Some(add)).await;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "{body}");
+
+    let path = dir.path().join("integrations/notify.toml");
+    let original = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let change = json!({
+        "clear_secrets":["channels.door.secret"],
+        "values":{"channels":[{"name":"door","kind":"mock"}, channel("hall","replacement"), channel("yard","new")]}
+    });
+    let (status, body) = api.call(ROOT_TOKEN, reqwest::Method::PATCH, route, Some(change)).await;
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"]["code"], "not_kept");
+    let vault = hub.vault_store().unwrap();
+    let owner = PrincipalId::new("/adapters/notify").unwrap();
+    let read = |name| vault.get(&owner, &format!("channels.{name}.secret")).unwrap();
+    assert_eq!(read("door").unwrap().value.as_bytes(), b"first");
+    assert_eq!(read("hall").unwrap().value.as_bytes(), b"second");
+    assert!(read("yard").is_none());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(path, original).unwrap();
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn removing_a_plugin_deletes_only_the_stored_legacy_handle() {
+    use wrath_adapter_vault::{SecretEntry, SecretKind, SecretValue};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("integrations/notify.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, r#"
+        [integrations.notify]
+        enabled = false
+        "channels.door.secret" = "secret://legacy-signing-key"
+        [[integrations.notify.channels]]
+        name = "door"
+        kind = "webhook"
+        url = "http://192.168.1.7/events"
+    "#).unwrap();
+    std::fs::write(dir.path().join("integrations/unifi.toml"), r#"
+        [integrations.unifi]
+        enabled = false
+        [integrations.unifi.legacy]
+        name = "panel"
+        secret_handle = "secret://legacy-console"
+    "#).unwrap();
+    let hub = DaemonRuntime::start(hub_config(dir.path())).await.unwrap();
+    let api = Api { client: reqwest::Client::new(), addr: hub.http_addr() };
+    let vault = hub.vault_store().unwrap();
+    let owner = PrincipalId::new("/adapters/notify").unwrap();
+    for name in ["legacy-signing-key", "channels.door.secret"] {
+        vault.put(SecretEntry::new(owner.clone(), name, vec![], SecretKind::HmacSigningKey,
+            SecretValue::from_utf8("fixture"), None)).unwrap();
+    }
+    let state = dir.path().join("plugin-state/notify.json");
+    std::fs::create_dir_all(&state).unwrap();
+    let (status, body) = api.call(ROOT_TOKEN, reqwest::Method::DELETE, "/v1/integrations/notify", None).await;
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(vault.get(&owner, "legacy-signing-key").unwrap().is_some());
+    assert!(path.is_file());
+    std::fs::remove_dir(&state).unwrap();
+    let (status, body) = api.call(ROOT_TOKEN, reqwest::Method::DELETE, "/v1/integrations/notify", None).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert!(vault.get(&owner, "legacy-signing-key").unwrap().is_none());
+    assert!(vault.get(&owner, "channels.door.secret").unwrap().is_some());
+
+    // Local settings can retain both an old adapter name and an old secret name.
+    let panel = PrincipalId::new("/adapters/panel").unwrap();
+    vault.put(SecretEntry::new(panel.clone(), "legacy-console", vec![], SecretKind::StaticToken,
+        SecretValue::from_utf8("fixture"), None)).unwrap();
+    let (status, body) = api.call(ROOT_TOKEN, reqwest::Method::DELETE, "/v1/integrations/unifi", None).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert!(vault.get(&panel, "legacy-console").unwrap().is_none());
+    hub.shutdown().await.unwrap();
 }
 
 #[tokio::test]
