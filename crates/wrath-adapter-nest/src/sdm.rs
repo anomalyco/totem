@@ -375,13 +375,9 @@ pub fn merge_traits(base: &ThermostatTraits, update: &ThermostatTraits) -> Therm
     }
 }
 
-/// When each thermostat trait was last reported, as Unix milliseconds.
-/// A cloud event uses its timestamp. A poll or command uses the host send time.
-///
-/// Pub/Sub does not deliver events in order, so an event is applied field by field, and a field
-/// is applied only when the event is at least as new as the last report of that field. A
-/// confirmed command marks every field with the moment it was sent: an event from before the
-/// command describes the thermostat before it and is not applied.
+/// Google timestamps in Unix milliseconds. Pub/Sub events can arrive out of order;
+/// compare each field only with Google reports and SDM confirmations. Local
+/// reads and writes use the shell's generation fence.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TraitTimes {
     /// `ThermostatMode.mode`.
@@ -403,7 +399,7 @@ pub struct TraitTimes {
 }
 
 impl TraitTimes {
-    /// Marks every field as known at least as of `at_ms`.
+    /// Marks every field as known as of the Google confirmation time.
     pub fn hold_from(&mut self, at_ms: i64) {
         for field in self.fields_mut() {
             *field = Some(field.map_or(at_ms, |known| known.max(at_ms)));

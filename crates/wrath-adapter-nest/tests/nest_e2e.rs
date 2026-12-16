@@ -40,6 +40,8 @@ const SECRET_NAME: &str = "nest-oauth";
 const ACCESS_TOKEN: &str = "test-access-token";
 const REFRESHED_TOKEN: &str = "refreshed-access-token";
 const WAIT: Duration = Duration::from_secs(5);
+// Keep the simulated Google clock independent of the machine running the adapter.
+const SDM_DATE: &str = "Fri, 02 Jan 2026 03:04:05 GMT";
 
 /// The in-process stand-in for Google's two APIs.
 struct Mock {
@@ -138,7 +140,7 @@ async fn execute_command(
     Path((_project, rest)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
     mock.record_auth(&headers);
     let Some((device_id, suffix)) = rest.split_once(':') else {
         return Err(StatusCode::NOT_FOUND);
@@ -171,7 +173,7 @@ async fn execute_command(
     if mock.hold.gate(Some(HoldTarget::CommandReply)).await {
         mock.hold.written();
     }
-    Ok(Json(reply))
+    Ok(([("date", SDM_DATE)], Json(reply)))
 }
 
 fn apply_command(device: &mut Value, document: &Value) -> Result<(), StatusCode> {
@@ -850,7 +852,10 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
 async fn an_event_published_before_a_command_never_overwrites_its_confirmation() {
     let (harness, mock) = start(config("http://127.0.0.1:1")).await;
 
-    let before_command = Utc::now() - ChronoDuration::seconds(2);
+    let google_time = chrono::DateTime::parse_from_rfc2822(SDM_DATE)
+        .unwrap()
+        .with_timezone(&Utc);
+    let before_command = google_time - ChronoDuration::seconds(2);
     let response = harness
         .request(
             THERMOSTAT_PATH,
@@ -876,6 +881,14 @@ async fn an_event_published_before_a_command_never_overwrites_its_confirmation()
         Some(&json!(23.0)),
         "after the confirmed 23 the setpoint was published as {setpoints:?}"
     );
+    // The next cloud report must pass even when the host clock is far ahead.
+    mock.queued.lock().expect("queue lock").push(setpoint_event(
+        "after",
+        google_time + ChronoDuration::seconds(1),
+        24.0,
+    ));
+    acknowledged(&mock, "after").await;
+    assert_eq!(queued_setpoints(&harness).await.last(), Some(&json!(24.0)));
     harness.shutdown();
 }
 
@@ -885,11 +898,10 @@ async fn an_event_published_before_a_command_never_overwrites_its_confirmation()
 async fn an_older_event_delivered_after_a_newer_one_never_overwrites_it() {
     let (harness, mock) = start(config("http://127.0.0.1:1")).await;
 
-    // Both updates follow the initial poll, whose timestamp also fences older events.
     let now = Utc::now();
     mock.queued.lock().expect("queue lock").extend([
-        setpoint_event("newer", now + ChronoDuration::milliseconds(1), 25.0),
-        setpoint_event("older", now, 21.0),
+        setpoint_event("newer", now - ChronoDuration::seconds(1), 25.0),
+        setpoint_event("older", now - ChronoDuration::seconds(3), 21.0),
     ]);
     acknowledged(&mock, "older").await;
 

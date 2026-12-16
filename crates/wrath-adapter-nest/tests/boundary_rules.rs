@@ -15,6 +15,7 @@ const FORBIDDEN_DEPENDENCIES: &[&str] = &["axum", "reqwest", "hyper", "wrath-cor
 
 /// Dependency names this crate is allowed to declare.
 const ALLOWED_DEPENDENCIES: &[&str] = &[
+    "chrono", // Host-only parsing of SDM Date headers.
     "serde",
     "serde_json",
     "wrath-adapter-sdk",

@@ -365,8 +365,7 @@ pub enum NestEffect {
 /// One input to the reducer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NestInput {
-    /// An untimed `GET /devices` response for replay. The live owner supplies
-    /// the poll start time and the per-device fence to `apply_devices`.
+    /// A `GET /devices` response. Live polls also check the per-device fence.
     Devices {
         /// Response body.
         body: Vec<u8>,
@@ -392,14 +391,12 @@ pub enum NestInput {
         /// Reply body.
         body: Vec<u8>,
     },
-    /// A confirmed command that was sent at `sent_at_ms` (Unix milliseconds on the host's clock).
-    ///
-    /// Every thermostat field of `key` is marked as known as of that moment, so a Pub/Sub event
-    /// from before the command, delivered late, is not applied over the confirmation.
+    /// A command confirmed by SDM with a Google server timestamp. Omit this
+    /// input when the response lacks a valid Date header.
     CommandSettled {
         /// Relative key of the commanded thermostat.
         key: ThingKey,
-        /// When the command was sent.
+        /// SDM response time in Unix milliseconds, never a local clock reading.
         sent_at_ms: i64,
     },
     /// A transport failure.
@@ -430,8 +427,7 @@ pub struct DeviceSlot {
     pub thermostat: ThermostatTraits,
     /// Last emitted state fact per schema tag, for change-only emission.
     pub last_facts: BTreeMap<String, Value>,
-    /// When each thermostat trait was last reported by a poll, event or confirmed command, so an
-    /// older event never overwrites a newer state.
+    /// Per-trait Google timestamps used to order delayed Pub/Sub events.
     pub trait_times: sdm::TraitTimes,
 }
 
@@ -603,9 +599,8 @@ impl NestCodec {
         let mut next = state.clone();
         let mut effects = Vec::new();
         match input {
-            // An untimed replay must never supersede timestamped reports.
             NestInput::Devices { body } => {
-                self.apply_devices(&mut next, &mut effects, &body, i64::MIN, |_| true);
+                self.apply_devices(&mut next, &mut effects, &body, |_| true);
             }
             NestInput::PubSubPull { body } => self.apply_pull(&mut next, &mut effects, &body),
             NestInput::Command {
@@ -772,7 +767,6 @@ impl NestCodec {
         state: &mut NestState,
         effects: &mut Vec<NestEffect>,
         body: &[u8],
-        started_at_ms: i64,
         is_current: impl Fn(&str) -> bool,
     ) {
         let list = match sdm::parse_device_list(body, &self.project_id) {
@@ -844,12 +838,7 @@ impl NestCodec {
                 .display_name
                 .filter(|name| name.len() <= MAX_NAME_LEN);
             slot.online = device.online;
-            slot.thermostat = sdm::merge_traits_at(
-                &slot.thermostat,
-                &device.traits,
-                &mut slot.trait_times,
-                started_at_ms,
-            );
+            slot.thermostat = sdm::merge_traits(&slot.thermostat, &device.traits);
             emit_changed_facts(slot, effects);
         }
 
@@ -1608,7 +1597,7 @@ mod tests {
             )
             .unwrap()
             .remove(0);
-        let (state, _) = codec().reduce(
+        let (mut state, _) = codec().reduce(
             &state,
             NestInput::CommandReply {
                 plan,
@@ -1616,22 +1605,12 @@ mod tests {
             },
         );
         assert!(fence.command_settled(key.as_str(), command));
-        let (mut state, _) = codec().reduce(
-            &state,
-            NestInput::CommandSettled {
-                key,
-                sent_at_ms: 10,
-            },
-        );
+        assert_eq!(state.slots[0].trait_times, sdm::TraitTimes::default());
         let confirmed = state.clone();
         let mut effects = Vec::new();
-        codec().apply_devices(
-            &mut state,
-            &mut effects,
-            &thermostat_document(),
-            11,
-            |key| fence.is_current(key, read),
-        );
+        codec().apply_devices(&mut state, &mut effects, &thermostat_document(), |key| {
+            fence.is_current(key, read)
+        });
         assert_eq!(state, confirmed);
         assert!(effects.is_empty());
         assert_eq!(
@@ -1661,43 +1640,40 @@ mod tests {
     }
 
     #[test]
-    fn polls_and_events_share_per_trait_timestamps() {
-        let at = sdm::timestamp_millis("2026-01-02T03:04:05Z").unwrap();
-        let mut initial = NestState::default();
-        codec().apply_devices(
-            &mut initial,
-            &mut Vec::new(),
-            &thermostat_document(),
-            at - 2,
-            |_| true,
-        );
-        assert_eq!(initial.slots[0].trait_times.mode, Some(at - 2));
-        let (mut state, _) = codec().reduce(&initial, mode_event());
+    fn polls_do_not_advance_or_erase_google_event_times() {
+        let initial = thermostat_state();
+        assert_eq!(initial.slots[0].trait_times, sdm::TraitTimes::default());
+        let (state, _) = codec().reduce(&initial, mode_event());
         assert_eq!(state.slots[0].thermostat.mode, Some(ThermostatMode::Cool));
-        let mut effects = Vec::new();
-        codec().apply_devices(
-            &mut state,
-            &mut effects,
-            &thermostat_document(),
-            at - 1,
-            |_| true,
+        let (next, _) = codec().reduce(
+            &state,
+            NestInput::Devices {
+                body: thermostat_document(),
+            },
         );
-        assert_eq!(state.slots[0].thermostat.mode, Some(ThermostatMode::Cool));
-        assert_eq!(state.slots[0].trait_times.heat_celsius, Some(at - 1));
-        assert!(effects.is_empty());
-        codec().apply_devices(
-            &mut state,
-            &mut effects,
-            &thermostat_document(),
-            at + 1,
-            |_| true,
-        );
-        assert_eq!(state.slots[0].trait_times.mode, Some(at + 1));
-        let (next, effects) = codec().reduce(&state, mode_event());
         assert_eq!(next.slots[0].thermostat.mode, Some(ThermostatMode::Heat));
-        assert!(!effects
-            .iter()
-            .any(|e| matches!(e, NestEffect::EmitFact { .. })));
+        assert_eq!(next.slots[0].trait_times, state.slots[0].trait_times);
+        assert_eq!(next.slots[0].trait_times.heat_celsius, None);
+    }
+
+    #[test]
+    fn only_an_older_cloud_event_is_fenced_by_a_google_confirmation() {
+        let at = sdm::timestamp_millis("2026-01-02T03:04:05Z").unwrap();
+        for (google_time, expected) in [
+            (at - 1, ThermostatMode::Cool),
+            (at, ThermostatMode::Cool),
+            (at + 1, ThermostatMode::Heat),
+        ] {
+            let (state, _) = codec().reduce(
+                &thermostat_state(),
+                NestInput::CommandSettled {
+                    key: key("thermostat/0"),
+                    sent_at_ms: google_time,
+                },
+            );
+            let (next, _) = codec().reduce(&state, mode_event());
+            assert_eq!(next.slots[0].thermostat.mode, Some(expected));
+        }
     }
 
     #[test]

@@ -40,15 +40,14 @@
 //!   too, so a poll that left before it does not overwrite it.
 //! - Of two commands to one thermostat the older one can be answered last; its answer is not
 //!   applied.
-//! - Pub/Sub does not deliver events in order. The codec applies an event field by field, only
-//!   where it is at least as new as what is known, and a confirmed command marks every field of
-//!   its thermostat with the moment it was sent (on this host's clock), so an event from before
-//!   the command, delivered late, is not applied.
+//! - Pub/Sub events are ordered per field by Google timestamps. When SDM returns a Date
+//!   header, its time also fences older events after a command. Without that header we
+//!   cannot date the confirmation. The host clock never participates in this comparison.
 
-use wrath_adapter_sdk::schemas::CameraEventHistory;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use wrath_adapter_sdk::schemas::CameraEventHistory;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
@@ -59,7 +58,7 @@ use wrath_adapter_sdk::{
     schemas, AdapterApp, AdapterRuntime, FenceStamp, HandlerResponse, RequestContext, SdkError,
     SdkResult, StateFence,
 };
-use wrath_adapter_vault::{is_valid_secret_name, EgressBroker, EgressRequest};
+use wrath_adapter_vault::{is_valid_secret_name, EgressBroker, EgressRequest, EgressResponse};
 
 use crate::codec::{
     self, is_critical_schema_tag, NestCodec, NestEffect, NestInput, NestState, RequestTarget,
@@ -537,7 +536,6 @@ enum Update {
     Devices {
         body: Vec<u8>,
         stamp: FenceStamp,
-        started_at_ms: i64,
     },
     Events {
         body: Vec<u8>,
@@ -551,8 +549,7 @@ enum Update {
         req: Box<RequestContext>,
         plan: Box<codec::CommandPlan>,
         stamp: FenceStamp,
-        sent_at_ms: i64,
-        result: SdkResult<Vec<u8>>,
+        result: SdkResult<EgressResponse>,
         more: bool,
         reply: oneshot::Sender<SdkResult<Option<FenceStamp>>>,
     },
@@ -580,17 +577,12 @@ impl Shared {
             self.snapshot.send_replace(Arc::new(next.clone()));
         };
         match update {
-            Update::Devices {
-                body,
-                stamp,
-                started_at_ms,
-            } => {
+            Update::Devices { body, stamp } => {
                 let mut effects = Vec::new();
                 self.codec.apply_devices(
                     Arc::make_mut(&mut next.state),
                     &mut effects,
                     &body,
-                    started_at_ms,
                     |key| fence.is_current(key, stamp),
                 );
                 publish(next, fence);
@@ -619,20 +611,26 @@ impl Shared {
                 req,
                 plan,
                 stamp,
-                sent_at_ms,
                 result,
                 more,
                 reply,
             } => {
                 let key = plan.key.clone();
                 let current = fence.command_settled(key.as_str(), stamp);
-                let outcome = result.and_then(|body| {
+                let outcome = result.and_then(|response| {
                     if !current {
                         return Ok(None);
                     }
-                    let (state, effects) = self.codec.reduce(&next.state, NestInput::CommandReply { plan: *plan, body });
-                    let settled = NestInput::CommandSettled { key: key.clone(), sent_at_ms };
-                    next.state = Arc::new(self.codec.reduce(&state, settled).0);
+                    let google_time = google_date_ms(&response);
+                    let (mut state, effects) = self.codec.reduce(
+                        &next.state,
+                        NestInput::CommandReply { plan: *plan, body: response.body },
+                    );
+                    if let Some(sent_at_ms) = google_time {
+                        let settled = NestInput::CommandSettled { key: key.clone(), sent_at_ms };
+                        state = self.codec.reduce(&state, settled).0;
+                    }
+                    next.state = Arc::new(state);
                     for effect in effects {
                         match effect {
                             NestEffect::EmitFact { schema, payload, .. } => {
@@ -676,7 +674,11 @@ impl Shared {
     }
 
     /// Performs one HTTPS request through the host-owned egress broker.
-    async fn request(&self, rt: &AdapterRuntime, request: &WireRequest) -> SdkResult<Vec<u8>> {
+    async fn request(
+        &self,
+        rt: &AdapterRuntime,
+        request: &WireRequest,
+    ) -> SdkResult<EgressResponse> {
         let base = match request.target {
             RequestTarget::Sdm => &self.config.api_base_url,
             RequestTarget::PubSub => &self.config.pubsub_base_url,
@@ -713,7 +715,7 @@ impl Shared {
                 detail,
             });
         }
-        Ok(response.body)
+        Ok(response)
     }
 
     /// Performs every non-command effect and returns the Pub/Sub ids to acknowledge.
@@ -776,9 +778,9 @@ impl Shared {
 
     async fn fetch_devices(&self, rt: &AdapterRuntime) -> Option<Vec<u8>> {
         match self.request(rt, &self.codec.devices_request()).await {
-            Ok(body) => {
+            Ok(response) => {
                 rt.connected();
-                Some(body)
+                Some(response.body)
             }
             Err(err) => {
                 rt.not_connected(&err);
@@ -790,17 +792,10 @@ impl Shared {
 
     async fn poll_devices_once(&self, rt: &AdapterRuntime) -> bool {
         let stamp = self.snapshot.borrow().stamp;
-        let started_at_ms = unix_millis_now();
         let Some(body) = self.fetch_devices(rt).await else {
             return false;
         };
-        self.submit(Update::Devices {
-            body,
-            stamp,
-            started_at_ms,
-        })
-        .await
-        .is_ok()
+        self.submit(Update::Devices { body, stamp }).await.is_ok()
     }
 
     /// Performs one Pub/Sub pull and acknowledges whatever it received.
@@ -819,7 +814,7 @@ impl Shared {
             }
         };
         let body = match self.request(rt, &request).await {
-            Ok(body) => body,
+            Ok(response) => response.body,
             Err(err) => {
                 tracing::warn!(error = %codec::safe_message(&err.to_string()), "could not pull Nest Pub/Sub events");
                 return false;
@@ -901,7 +896,6 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
     let mut stamp = started.await.map_err(|_| stopped())?;
     let mut plans = plans.into_iter();
     while let Some(plan) = plans.next() {
-        let sent_at_ms = unix_millis_now();
         let result = shared.request(&req.runtime, &plan.request).await;
         let (reply, settled) = oneshot::channel();
         shared
@@ -909,7 +903,6 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                 req: Box::new(req.clone()),
                 plan: Box::new(plan),
                 stamp,
-                sent_at_ms,
                 result,
                 more: !plans.as_slice().is_empty(),
                 reply,
@@ -923,13 +916,15 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
     shared.command_response(&key)
 }
 
-/// This host's clock, as Unix milliseconds.
-fn unix_millis_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
+/// HTTP Date has whole-second precision. Events in the same second still apply.
+fn google_date_ms(response: &EgressResponse) -> Option<i64> {
+    let (_, date) = response
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("date"))?;
+    chrono::DateTime::parse_from_rfc2822(date)
+        .ok()
+        .map(|time| time.timestamp_millis())
 }
 
 async fn sleep_or_shutdown(rt: &AdapterRuntime, duration: Duration) -> bool {
@@ -1088,17 +1083,12 @@ pub fn build_nest_adapter_with_broker(
         .on_init(move |rt| {
             let shared = Arc::clone(&init_shared);
             async move {
-                let started_at_ms = unix_millis_now();
                 let mut state = NestState::default();
                 if let Some(body) = shared.fetch_devices(&rt).await {
                     let mut effects = Vec::new();
-                    shared.codec.apply_devices(
-                        &mut state,
-                        &mut effects,
-                        &body,
-                        started_at_ms,
-                        |_| true,
-                    );
+                    shared
+                        .codec
+                        .apply_devices(&mut state, &mut effects, &body, |_| true);
                     shared.apply_effects(&rt, effects);
                 }
                 shared.snapshot.send_replace(Arc::new(Snapshot {
@@ -1252,6 +1242,23 @@ mod tests {
 
     fn base_config() -> NestConfig {
         NestConfig::new("example-project").with_secret_handle("secret://nest-oauth")
+    }
+
+    #[test]
+    fn a_command_uses_only_the_cloud_date_for_event_ordering() {
+        let mut response = EgressResponse {
+            status: 200,
+            headers: vec![],
+            body: vec![],
+        };
+        assert_eq!(google_date_ms(&response), None);
+        response.headers.push(("Date".into(), "unknown".into()));
+        assert_eq!(google_date_ms(&response), None);
+        response.headers[0].1 = "Fri, 02 Jan 2026 03:04:05 GMT".into();
+        assert_eq!(
+            google_date_ms(&response),
+            crate::sdm::timestamp_millis("2026-01-02T03:04:05Z")
+        );
     }
 
     #[test]

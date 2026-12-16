@@ -12,6 +12,7 @@ stacks-on = ["wrath-adapter-camera"]
 [features]
 default = ["host"]
 host = [
+    "dep:chrono",
     "dep:parking_lot",
     "dep:tokio",
     "dep:tracing",
@@ -21,6 +22,7 @@ host = [
 ]
 
 [dependencies]
+chrono = { workspace = true, optional = true }
 serde_json.workspace = true
 wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
 parking_lot = { workspace = true, optional = true }
@@ -32,7 +34,6 @@ url = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum.workspace = true
-chrono.workspace = true
 tokio.workspace = true
 wrath-adapter-vault = { path = "../wrath-adapter-vault" }
 
