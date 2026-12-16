@@ -996,7 +996,7 @@ async fn switch_family_discovers_channels_and_suppresses_duplicate_facts() {
             .unwrap_or_else(|err| panic!("switch fact for {path}: {err}"));
         assert_eq!(fact.payload["on"], expected_on, "{path}");
         assert!(
-            fact.provenance.tainted_by_external,
+            fact.provenance().tainted_by_external,
             "device-derived facts must stay tainted"
         );
     }
@@ -1361,7 +1361,7 @@ async fn cover_family_enforces_critical_ask_and_never_leaks_denied_requests() {
         "the cover state word is normalised to the documented allowlist"
     );
     assert_close(&fact.payload["position"], 0.4, "cover position");
-    assert!(fact.provenance.tainted_by_external);
+    assert!(fact.provenance().tainted_by_external);
 
     // (a) A tainted LLM request is denied inside the core, before any encoding.
     let cover_path = Path::new(COVER_PATH).expect("valid cover path");
@@ -1379,7 +1379,7 @@ async fn cover_family_enforces_critical_ask_and_never_leaks_denied_requests() {
         fixture.llm_agent.clone(),
         Origin::LlmDerived,
     );
-    tainted.provenance.tainted_by_external = true;
+    tainted.inherit_taint(&wrath_adapter_sdk::wrath_core::Provenance::from_origin(Origin::ExternalUntrusted));
 
     let tainted_result = harness.bus().request(tainted).await;
     let denied = match &tainted_result {
@@ -1419,7 +1419,7 @@ async fn cover_family_enforces_critical_ask_and_never_leaks_denied_requests() {
     );
     assert_eq!(opened.payload, json!({ "ok": true }));
     assert!(
-        opened.provenance.tainted_by_external,
+        opened.provenance().tainted_by_external,
         "an external command response must preserve external taint"
     );
 

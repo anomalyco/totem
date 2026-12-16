@@ -647,7 +647,7 @@ async fn e2e_script_delay_wait_for_event_and_condition_preserve_causality_and_pr
     );
     let trig_id = trig.id;
     let trig_trace = trig.causality.trace_id;
-    assert!(!trig.provenance.tainted_by_external);
+    assert!(!trig.provenance().tainted_by_external);
     bus.emit(trig).unwrap();
 
     wait_for("the script run to start", || {
@@ -663,7 +663,7 @@ async fn e2e_script_delay_wait_for_event_and_condition_preserve_causality_and_pr
     assert_eq!(pre.causality.trace_id, trig_trace);
     assert_eq!(pre.causality.caused_by, Some(trig_id));
     assert!(
-        !pre.provenance.tainted_by_external,
+        !pre.provenance().tainted_by_external,
         "an emission made before awaiting untrusted input must stay clean"
     );
 
@@ -694,7 +694,7 @@ async fn e2e_script_delay_wait_for_event_and_condition_preserve_causality_and_pr
     assert_eq!(then_ev.causality.trace_id, trig_trace);
     assert_eq!(then_ev.causality.caused_by, Some(trig_id));
     assert!(
-        then_ev.provenance.tainted_by_external,
+        then_ev.provenance().tainted_by_external,
         "the awaited untrusted Event's provenance must be merged into later emissions"
     );
 
@@ -705,7 +705,7 @@ async fn e2e_script_delay_wait_for_event_and_condition_preserve_causality_and_pr
         .event;
     assert_eq!(out_ev.causality.trace_id, trig_trace);
     assert_eq!(out_ev.causality.caused_by, Some(trig_id));
-    assert!(out_ev.provenance.tainted_by_external);
+    assert!(out_ev.provenance().tainted_by_external);
 
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(
@@ -2257,15 +2257,15 @@ async fn e2e_a_scene_captured_by_an_llm_manager_activates_with_llm_provenance() 
     .expect("activation must answer")
     .unwrap();
     assert_eq!(activate_resp.schema, scene_activate_response_schema_name());
+    assert!(
+        !activate_resp.provenance().llm_derived,
+        "the activating request itself is untainted; only the derived Requests may not be"
+    );
     let activated: SceneActivateResponse = serde_json::from_value(activate_resp.payload).unwrap();
     assert!(activated.ok, "activate failed: {:?}", activated.error);
     assert_eq!(activated.requested, 1);
     assert_eq!(activated.confirmed, 1);
     assert_eq!(activated.unresolved, 0);
-    assert!(
-        !activate_resp.provenance.llm_derived,
-        "the activating request itself is untainted; only the derived Requests may not be"
-    );
 
     let lamp_req = tokio::time::timeout(Duration::from_secs(3), lamp_obs.recv())
         .await
@@ -2275,7 +2275,7 @@ async fn e2e_a_scene_captured_by_an_llm_manager_activates_with_llm_provenance() 
     assert!(matches!(lamp_req.kind, EventKind::Request { .. }));
     assert_eq!(lamp_req.payload, json!({ "level": 25 }));
     assert!(
-        lamp_req.provenance.llm_derived,
+        lamp_req.provenance().llm_derived,
         "a Scene authored by an LLM-derived principal must never activate clean"
     );
 

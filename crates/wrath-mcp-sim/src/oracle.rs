@@ -116,10 +116,10 @@ impl InvariantOracle {
                 KernelEffect::DeliverEvent { event, .. } => {
                     let llm = self.assistant.contains(&event.id);
                     if llm {
-                        self.check(event.provenance.llm_derived, Violation::Authority);
+                        self.check(event.provenance().llm_derived, Violation::Authority);
                         self.check(
                             !self.tainted.contains(&event.id)
-                                && !event.provenance.tainted_by_external,
+                                && !event.provenance().tainted_by_external,
                             Violation::Taint,
                         );
                         self.check(!self.critical.contains(&event.thing_id), Violation::Hazard);

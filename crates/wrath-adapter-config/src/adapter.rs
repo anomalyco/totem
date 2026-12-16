@@ -812,7 +812,7 @@ impl ConfigAdapter {
             Ok(request) => request,
             Err(error) => return self.respond(ctx, event, schema, &home_set_failed(false, error)),
         };
-        if event.provenance.tainted_by_external {
+        if event.provenance().tainted_by_external {
             return self.respond(
                 ctx,
                 event,
@@ -868,7 +868,7 @@ impl ConfigAdapter {
                         target: None,
                         changed_paths: applied.changed_paths.clone(),
                         actor_principal: event.emitter.as_str().to_string(),
-                        actor_origin: origin_label(event.provenance.origin).to_string(),
+                        actor_origin: origin_label(event.provenance().origin).to_string(),
                         reason: request.reason,
                         request_id: Some(event.id.to_string()),
                         correlation_id: correlation_of(event),
@@ -908,7 +908,7 @@ impl ConfigAdapter {
                 }
             };
         let room_id = request.room.id.clone();
-        if event.provenance.tainted_by_external {
+        if event.provenance().tainted_by_external {
             return self.respond(
                 ctx,
                 event,
@@ -970,7 +970,7 @@ impl ConfigAdapter {
                         target: Some(room_id.clone()),
                         changed_paths: applied.changed_paths.clone(),
                         actor_principal: event.emitter.as_str().to_string(),
-                        actor_origin: origin_label(event.provenance.origin).to_string(),
+                        actor_origin: origin_label(event.provenance().origin).to_string(),
                         reason: request.reason,
                         request_id: Some(event.id.to_string()),
                         correlation_id: correlation_of(event),
@@ -1016,7 +1016,7 @@ impl ConfigAdapter {
                 }
             };
         let flow_id = request.flow.id.clone();
-        if event.provenance.tainted_by_external {
+        if event.provenance().tainted_by_external {
             return self.respond(
                 ctx,
                 event,
@@ -1078,7 +1078,7 @@ impl ConfigAdapter {
                         target: Some(flow_id.clone()),
                         changed_paths: applied.changed_paths.clone(),
                         actor_principal: event.emitter.as_str().to_string(),
-                        actor_origin: origin_label(event.provenance.origin).to_string(),
+                        actor_origin: origin_label(event.provenance().origin).to_string(),
                         reason: request.reason,
                         request_id: Some(event.id.to_string()),
                         correlation_id: correlation_of(event),
@@ -1124,7 +1124,7 @@ impl ConfigAdapter {
                 }
             };
         let id = request.id.clone();
-        if event.provenance.tainted_by_external {
+        if event.provenance().tainted_by_external {
             return self.respond(
                 ctx,
                 event,
@@ -1185,7 +1185,7 @@ impl ConfigAdapter {
                         target: Some(id.clone()),
                         changed_paths: applied.changed_paths.clone(),
                         actor_principal: event.emitter.as_str().to_string(),
-                        actor_origin: origin_label(event.provenance.origin).to_string(),
+                        actor_origin: origin_label(event.provenance().origin).to_string(),
                         reason: request.reason,
                         request_id: Some(event.id.to_string()),
                         correlation_id: correlation_of(event),
@@ -1224,7 +1224,7 @@ impl ConfigAdapter {
             Ok(request) => request,
             Err(error) => return self.respond(ctx, event, schema, &rollback_failed(false, error)),
         };
-        if event.provenance.tainted_by_external {
+        if event.provenance().tainted_by_external {
             return self.respond(
                 ctx,
                 event,
@@ -1283,7 +1283,7 @@ impl ConfigAdapter {
                         target: None,
                         changed_paths: applied.changed_paths.clone(),
                         actor_principal: event.emitter.as_str().to_string(),
-                        actor_origin: origin_label(event.provenance.origin).to_string(),
+                        actor_origin: origin_label(event.provenance().origin).to_string(),
                         reason: request.reason,
                         request_id: Some(event.id.to_string()),
                         correlation_id: correlation_of(event),
@@ -1516,7 +1516,7 @@ fn json_error_kind(err: &serde_json::Error) -> &'static str {
 fn actor_for(event: &Event, reason: Option<String>) -> Actor {
     Actor::new(
         event.emitter.as_str(),
-        origin_label(event.provenance.origin),
+        origin_label(event.provenance().origin),
         reason,
     )
 }

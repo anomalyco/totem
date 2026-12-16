@@ -302,7 +302,7 @@ async fn drive_provider(
         .await
         .expect("the first poll should emit a weather fact");
     assert!(
-        first.provenance.tainted_by_external,
+        first.provenance().tainted_by_external,
         "forecast-derived facts must stay tainted"
     );
     assert_eq!(first.payload["condition"], "partly_cloudy");

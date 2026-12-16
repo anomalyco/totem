@@ -970,7 +970,7 @@ impl Adapter for RecorderQueryAdapter {
                                             let provs: Vec<_> = resp
                                                 .events
                                                 .iter()
-                                                .map(|e| e.provenance)
+                                                .map(|e| e.provenance())
                                                 .collect();
                                             (resp, provs)
                                         }
@@ -1008,7 +1008,7 @@ impl Adapter for RecorderQueryAdapter {
                     // OR the provenance taint of every returned event into the response event
                     // so tainted historical data can NEVER be laundered through a query!
                     for prov in &extra_taint_events {
-                        resp_ev.provenance = resp_ev.provenance.merge_parent(prov);
+                        resp_ev.inherit_taint(prov);
                     }
                     let _ = ctx.emit(resp_ev);
 
@@ -1122,7 +1122,7 @@ impl RecorderQueryAdapter {
         // OR every matched bucket's provenance taint into the response Event so rollup
         // data can NEVER be laundered through a statistics query.
         if let Some(provenance) = extra_taint {
-            resp_ev.provenance = resp_ev.provenance.merge_parent(&provenance);
+            resp_ev.inherit_taint(&provenance);
         }
         let _ = ctx.emit(resp_ev);
 

@@ -94,7 +94,34 @@ pub struct AdapterManifest {
     pub sandbox: Vec<SandboxCapability>,
 }
 
+/// An immutable snapshot checked at the host boundary. No mutable access
+/// or deserialization can invalidate its sandbox or principal constraints.
+///
+/// ```compile_fail
+/// fn elevate(mut manifest: wrath_core::adapter::ValidatedManifest) {
+///     manifest.principal_kind = wrath_core::PrincipalKind::Human;
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedManifest(AdapterManifest);
+
+impl std::ops::Deref for ValidatedManifest {
+    type Target = AdapterManifest;
+
+    fn deref(&self) -> &AdapterManifest {
+        &self.0
+    }
+}
+
 impl AdapterManifest {
+    pub fn validate_into(mut self) -> Result<ValidatedManifest, ManifestError> {
+        self.validate()?;
+        if self.principal_kind == PrincipalKind::LlmAgent {
+            self.subscriber_class = SubscriberClass::Agent;
+        }
+        Ok(ValidatedManifest(self))
+    }
+
     /// Validates manifest metadata, principal kind, and off-bus sandbox capabilities.
     pub fn validate(&self) -> Result<(), ManifestError> {
         let name = self.name.trim();
@@ -156,7 +183,7 @@ pub struct AdapterHandle {
 /// by-value manifest would deep-copy every declared grant and sandbox capability each time.
 #[derive(Clone)]
 pub struct AdapterContext {
-    manifest: Arc<AdapterManifest>,
+    manifest: Arc<ValidatedManifest>,
     bus: Arc<EventBus>,
     supervisor: Weak<Supervisor>,
     /// The launch this context belongs to; a stopped launch may no longer mount.
@@ -226,7 +253,7 @@ impl AdapterContext {
                 .is_some_and(|desc| desc.safety == crate::schema::SafetyClass::Critical)
     }
 
-    pub fn manifest(&self) -> &AdapterManifest {
+    pub fn manifest(&self) -> &ValidatedManifest {
         &self.manifest
     }
 
@@ -771,9 +798,8 @@ impl PrincipalSession {
     }
 
     /// Suspend the exact change for an owner. This never sends an Allow directly.
-    pub async fn request_approval(&self, event: Event, reason: String) -> Result<Event, CoreError> {
-        crate::safety::validate_reason(&reason)?;
-        self.bus.submit_request(self.bind_request(event)?, RequestMode::Approval(reason, &self.token)).await.map(|result| result.outcome)
+    pub async fn request_approval(&self, event: Event, reason: crate::safety::ApprovalReason) -> Result<Event, CoreError> {
+        self.bus.submit_request(self.bind_request(event)?, RequestMode::Approval(reason.into_string(), &self.token)).await.map(|result| result.outcome)
     }
 
     /// An answer alone never confirms a change. A retry can observe a later report.
@@ -984,13 +1010,19 @@ impl PrincipalSession {
     /// Submits a human approval or denial bound to `(approval_id, correlation_id, payload_hash, expires_at)` (C3, M8).
     pub fn submit_approval(
         &self,
-        approval: GrantApprovalPayload,
+        approval_id: Uuid,
+        correlation_id: crate::CorrelationId,
+        payload_hash: String,
+        expires_at: chrono::DateTime<Utc>,
+        decision: crate::safety::ApprovalDecision,
     ) -> Result<EventId, CoreError> {
+        use crate::safety::{ApprovalDecision, ApprovalReason};
+
         self.verify_active()?;
         let ask = self
             .bus
-            .pending_ask(approval.approval_id)
-            .ok_or(CoreError::ApprovalNotFound(approval.approval_id))?;
+            .pending_ask(approval_id)
+            .ok_or(CoreError::ApprovalNotFound(approval_id))?;
         if !self
             .token
             .allows_event(ask.thing_id, &ask.path, &ask.schema)
@@ -1000,13 +1032,24 @@ impl PrincipalSession {
                 ask.path, ask.schema
             )));
         }
-        self.bus.submit_approval(&self.token.principal, approval)
+        let (approved, reason) = match decision {
+            ApprovalDecision::Granted { note } => (true, note),
+            ApprovalDecision::Denied { reason } => (false, reason),
+        };
+        self.bus.submit_approval(&self.token.principal, GrantApprovalPayload {
+            approval_id,
+            correlation_id,
+            payload_hash,
+            expires_at,
+            approved,
+            reason: reason.map(ApprovalReason::into_string),
+        })
     }
 }
 
 struct SupervisedEntry {
     generation: u64,
-    manifest: AdapterManifest,
+    manifest: Arc<ValidatedManifest>,
     effective_sandbox: Vec<SandboxCapability>,
     status: AdapterStatus,
     shutdown_tx: watch::Sender<bool>,
@@ -1057,17 +1100,12 @@ impl Supervisor {
         self: &Arc<Self>,
         adapter: Arc<dyn Adapter>,
     ) -> Result<AdapterHandle, CoreError> {
-        let mut manifest = adapter.manifest().clone();
-        manifest.validate()?;
+        let manifest = Arc::new(adapter.manifest().clone().validate_into()?);
 
         if manifest.principal.is_root() {
             return Err(CoreError::Denied(
                 "adapter cannot register as the root principal".to_string(),
             ));
-        }
-
-        if manifest.principal_kind == PrincipalKind::LlmAgent {
-            manifest.subscriber_class = SubscriberClass::Agent;
         }
 
         let effective_sandbox = manifest.sandbox.clone();
@@ -1149,8 +1187,7 @@ impl Supervisor {
         parent_principal: &PrincipalId,
         child: Arc<dyn Adapter>,
     ) -> Result<AdapterHandle, CoreError> {
-        let mut child_manifest = child.manifest().clone();
-        child_manifest.validate()?;
+        let mut child_manifest = child.manifest().clone().validate_into()?;
 
         if child_manifest.is_policy_adapter {
             return Err(CoreError::PolicySelfElevation(
@@ -1267,9 +1304,12 @@ impl Supervisor {
             effective_sub_class = SubscriberClass::Agent;
         }
 
-        child_manifest.principal = derived_principal.clone();
-        child_manifest.principal_kind = effective_kind;
-        child_manifest.subscriber_class = effective_sub_class;
+        // Only the supervisor can narrow a validated declaration. Both kinds
+        // come from validated manifests, so neither can be Human.
+        child_manifest.0.principal = derived_principal.clone();
+        child_manifest.0.principal_kind = effective_kind;
+        child_manifest.0.subscriber_class = effective_sub_class;
+        let child_manifest = Arc::new(child_manifest);
 
         let effective = self.bus.grants().delegate_for_child(
             parent_principal,
@@ -1342,7 +1382,7 @@ impl Supervisor {
     fn spawn_task(
         self: &Arc<Self>,
         adapter: Arc<dyn Adapter>,
-        manifest: AdapterManifest,
+        manifest: Arc<ValidatedManifest>,
         effective_sandbox: Vec<SandboxCapability>,
         shutdown_rx: watch::Receiver<bool>,
         launch_gen: u64,
@@ -1352,7 +1392,7 @@ impl Supervisor {
         let effective_principal_kind = manifest.principal_kind;
 
         let ctx = AdapterContext {
-            manifest: Arc::new(manifest.clone()),
+            manifest,
             bus: Arc::clone(&self.bus),
             supervisor: Arc::downgrade(self),
             generation: launch_gen,

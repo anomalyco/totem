@@ -375,7 +375,7 @@ pub(crate) async fn toggle(
             let mut response = DeviceToggleResponse::refused(path, code, message);
             if let Some(command) = submitted.refused {
                 use wrath_adapter_sdk::wrath_core::safety::PolicyRefusal;
-                if matches!(command.plan.admission(false), Err(PolicyRefusal::BlockedByOverride
+                if matches!(command.plan.admit(false), Err(PolicyRefusal::BlockedByOverride
                     | PolicyRefusal::ProtectedLoadRequiresApproval))
                 {
                     response.preview = Some(json!({

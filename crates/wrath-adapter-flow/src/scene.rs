@@ -657,7 +657,7 @@ impl SceneStateCache {
             schema: event.schema.clone(),
             thing_id: event.thing_id,
             payload: event.payload.clone(),
-            provenance: event.provenance,
+            provenance: event.provenance(),
             observed_seq: self.sequence,
         });
 
@@ -1068,9 +1068,9 @@ pub fn build_scene_activation_events(
 
         // Monotonic: an entry captured from untrusted input taints every activation,
         // and so does the provenance of whoever authored the Scene itself.
-        ev.provenance = scene.activation_provenance(entry, ev.provenance);
+        ev.inherit_taint(&scene.activation_provenance(entry, ev.provenance()));
         for extra in extra_provenances {
-            ev.provenance = ev.provenance.merge_parent(extra);
+            ev.inherit_taint(extra);
         }
 
         events.push(ev);
@@ -1457,10 +1457,10 @@ mod tests {
         );
         assert_eq!(plan.events.len(), 1);
         assert!(
-            plan.events[0].provenance.tainted_by_external,
+            plan.events[0].provenance().tainted_by_external,
             "activating a scene captured from untrusted input must stay tainted"
         );
-        assert!(!plan.events[0].provenance.llm_derived);
+        assert!(!plan.events[0].provenance().llm_derived);
 
         // Extra provenances are merged monotonically too.
         let llm = Provenance::from_origin(Origin::LlmDerived);
@@ -1472,8 +1472,8 @@ mod tests {
             &[llm],
             1_500,
         );
-        assert!(tainted.events[0].provenance.llm_derived);
-        assert!(tainted.events[0].provenance.tainted_by_external);
+        assert!(tainted.events[0].provenance().llm_derived);
+        assert!(tainted.events[0].provenance().tainted_by_external);
     }
 
     #[test]

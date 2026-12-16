@@ -685,7 +685,7 @@ async fn c4_bus_stamps_origin_from_principal_kind_and_taints_unknown_caused_by()
     ));
 
     // Exploit 1: LlmAgent declares Origin::Human + llm_derived = false!
-    let mut spoof_ev = Event::fact(
+    let spoof_ev = Event::fact(
         tid,
         p("/zone/item"),
         note_s.clone(),
@@ -693,16 +693,11 @@ async fn c4_bus_stamps_origin_from_principal_kind_and_taints_unknown_caused_by()
         llm.clone(),
         Origin::Human,
     );
-    spoof_ev.provenance = Provenance {
-        origin: Origin::Human,
-        tainted_by_external: false,
-        llm_derived: false,
-    };
     bus.emit(spoof_ev).unwrap();
 
     let delivered = sub.try_recv().unwrap();
-    assert_eq!(delivered.event.provenance.origin, Origin::LlmDerived);
-    assert!(delivered.event.provenance.llm_derived);
+    assert_eq!(delivered.event.provenance().origin, Origin::LlmDerived);
+    assert!(delivered.event.provenance().llm_derived);
 
     // Exploit 2: ExternalUntrusted declares Origin::Human!
     bus.emit(Event::fact(
@@ -716,10 +711,10 @@ async fn c4_bus_stamps_origin_from_principal_kind_and_taints_unknown_caused_by()
     .unwrap();
     let ext_delivered = sub.try_recv().unwrap();
     assert_eq!(
-        ext_delivered.event.provenance.origin,
+        ext_delivered.event.provenance().origin,
         Origin::ExternalUntrusted
     );
-    assert!(ext_delivered.event.provenance.tainted_by_external);
+    assert!(ext_delivered.event.provenance().tainted_by_external);
 
     // Exploit 3: LlmAgent sends request referencing an unknown / evicted caused_by!
     // Must default to tainted -> blocked by deny_tainted_llm!
@@ -741,8 +736,8 @@ async fn c4_bus_stamps_origin_from_principal_kind_and_taints_unknown_caused_by()
             ..
         }
     ));
-    assert!(outcome.provenance.tainted_by_external);
-    assert!(outcome.provenance.llm_derived);
+    assert!(outcome.provenance().tainted_by_external);
+    assert!(outcome.provenance().llm_derived);
 
     // Exploit 4: Adapter manifest trying to self-declare PrincipalKind::Human -> rejected!
     let bad_manifest = AdapterManifest {
@@ -1259,21 +1254,12 @@ async fn h2_bystander_cannot_hijack_response_or_reuse_correlation_or_emit_reject
     );
 
     // Exploit: Bystander tries to emit EventKind::Rejection directly -> rejected!
-    let fake_rej = Event {
-        id: EventId::mint(),
-        thing_id: tid,
-        path: p("/adapters/owner/item-1"),
-        schema: ack_s.clone(),
-        timestamp: Utc::now(),
-        payload: json!({}),
-        kind: EventKind::Rejection {
-            correlation_id: reused_corr_id,
-            reason: RejectionReason::Timeout,
-        },
-        causality: Causality::root(),
-        provenance: Provenance::from_origin(Origin::Adapter),
-        emitter: bystander,
-        idempotency_key: None,
+    let mut fake_rej = Event::fact(
+        tid, p("/adapters/owner/item-1"), ack_s.clone(), json!({}), bystander, Origin::Adapter,
+    );
+    fake_rej.kind = EventKind::Rejection {
+        correlation_id: reused_corr_id,
+        reason: RejectionReason::Timeout,
     };
     assert!(matches!(bus.emit(fake_rej), Err(CoreError::Denied(_))));
 
@@ -2607,7 +2593,7 @@ async fn c4_r2_taint_follows_the_request_and_never_sticks_to_the_reader() {
     );
     bus.emit(injected.clone()).unwrap();
     let read = llm_sub.try_recv().expect("llm received tainted event");
-    assert!(read.event.provenance.tainted_by_external);
+    assert!(read.event.provenance().tainted_by_external);
     let _ = human_sub.try_recv().expect("human received tainted event");
 
     // Exploit: the LLM acts BECAUSE of the injected text. Its request names the cause, so it
@@ -2633,8 +2619,8 @@ async fn c4_r2_taint_follows_the_request_and_never_sticks_to_the_reader() {
         ),
         "a request caused by untrusted content MUST be denied, got {rejected:?}"
     );
-    assert!(rejected.provenance.tainted_by_external);
-    assert!(rejected.provenance.llm_derived);
+    assert!(rejected.provenance().tainted_by_external);
+    assert!(rejected.provenance().llm_derived);
 
     // Forged clean provenance cannot launder the origin: the bus stamps the LLM's own kind.
     let mut fresh_req = Event::request(
@@ -2647,16 +2633,11 @@ async fn c4_r2_taint_follows_the_request_and_never_sticks_to_the_reader() {
         Origin::Human,
     );
     fresh_req.causality.caused_by = None;
-    fresh_req.provenance = Provenance {
-        origin: Origin::Human,
-        tainted_by_external: false,
-        llm_derived: false,
-    };
     // Reading the feed marked nothing about the LLM: an unrelated request is judged on its own
     // and goes through, still stamped LLM-derived so no approval can ever rest on it.
     let ok = bus.request(fresh_req).await.unwrap();
     assert!(matches!(ok.kind, EventKind::Response { .. }), "{ok:?}");
-    assert!(ok.provenance.llm_derived);
+    assert!(ok.provenance().llm_derived);
 
     // A fact the LLM emits with no cause is LLM-derived, and carries no taint it never had.
     let mut fresh_fact = Event::fact(
@@ -2670,9 +2651,9 @@ async fn c4_r2_taint_follows_the_request_and_never_sticks_to_the_reader() {
     fresh_fact.causality.caused_by = None;
     bus.emit(fresh_fact).unwrap();
     let audited = audit_sub.try_recv().unwrap();
-    assert!(audited.event.provenance.llm_derived);
-    assert_eq!(audited.event.provenance.origin, Origin::LlmDerived);
-    assert!(!audited.event.provenance.tainted_by_external);
+    assert!(audited.event.provenance().llm_derived);
+    assert_eq!(audited.event.provenance().origin, Origin::LlmDerived);
+    assert!(!audited.event.provenance().tainted_by_external);
 
     // A tainted Response marks the answer, never the requester.
     let ext_req_s = reg_schema(&bus, "ext.query@1");
@@ -2722,7 +2703,7 @@ async fn c4_r2_taint_follows_the_request_and_never_sticks_to_the_reader() {
         .await
         .unwrap();
     assert!(matches!(resp.kind, EventKind::Response { .. }));
-    assert!(resp.provenance.tainted_by_external);
+    assert!(resp.provenance().tainted_by_external);
     let next = bus
         .request(Event::request(
             target_tid,
@@ -4346,11 +4327,11 @@ async fn protected_load_needs_a_clean_explicit_ask_and_single_owner_consent() {
     tainted.causality.caused_by = Some(bus.emit(derived).unwrap());
     assert_eq!(session.preview(tainted.clone()).unwrap().gate,
         ActionGate::Refuse { refusal: PolicyRefusal::TaintedCausalChain });
-    let rejected = session.request_approval(tainted, "Defrost".into()).await.unwrap();
+    let rejected = session.request_approval(tainted, wrath_core::safety::ApprovalReason::parse("Defrost").unwrap()).await.unwrap();
     assert!(matches!(rejected.kind, EventKind::Rejection { .. }));
     assert!(asks.try_recv().is_none() && device.try_recv().is_none());
 
-    let mut waiting = std::pin::pin!(session.request_approval(change(), "Defrost".into()));
+    let mut waiting = std::pin::pin!(session.request_approval(change(), wrath_core::safety::ApprovalReason::parse("Defrost").unwrap()));
     let raised = tokio::select! {
         result = &mut waiting => panic!("no approval: {result:?}"),
         raised = asks.recv() => raised.unwrap(),
@@ -4372,7 +4353,7 @@ async fn protected_load_needs_a_clean_explicit_ask_and_single_owner_consent() {
         sent = device.recv() => sent.unwrap().event,
     };
     assert_eq!(delivered.emitter, agent);
-    assert!(delivered.provenance.llm_derived);
+    assert!(delivered.provenance().llm_derived);
     bus.emit(Event::response_to(&delivered, command.clone(), json!({"on":false}), owner.clone(), Origin::Human)).unwrap();
     assert!(matches!(waiting.await.unwrap().kind, EventKind::Response { .. }));
     assert_ne!(bus.state_revision(id), preview.revision);
@@ -4380,7 +4361,7 @@ async fn protected_load_needs_a_clean_explicit_ask_and_single_owner_consent() {
     // Even an ordinary report while the owner is deciding invalidates the
     // exact revision reviewed. A decision cannot cross that boundary.
     while device.try_recv().is_some() {}
-    let mut held = std::pin::pin!(session.request_approval(change(), "Defrost again".into()));
+    let mut held = std::pin::pin!(session.request_approval(change(), wrath_core::safety::ApprovalReason::parse("Defrost again").unwrap()));
     let notice = tokio::select! {
         result = &mut held => panic!("no approval: {result:?}"),
         raised = asks.recv() => raised.unwrap(),

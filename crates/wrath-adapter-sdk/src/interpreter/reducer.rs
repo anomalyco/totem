@@ -174,7 +174,7 @@ where
                     };
 
                     // Monotonically fold the triggering event's provenance into sticky state.
-                    sticky_provenance = sticky_provenance.merge_parent(&event.provenance);
+                    sticky_provenance = sticky_provenance.merge_parent(&event.provenance());
                     let (next, outputs) = self.reducer.step(&state, input);
                     state = next;
 
@@ -402,7 +402,7 @@ mod tests {
             PrincipalId::root(),
             Origin::LlmDerived,
         );
-        llm_event.provenance.tainted_by_external = true;
+        llm_event.inherit_taint(&wrath_core::Provenance::from_origin(wrath_core::Origin::ExternalUntrusted));
         harness.bus().emit(llm_event).expect("emit llm event");
 
         let first = harness
@@ -413,8 +413,8 @@ mod tests {
             )
             .await
             .expect("first output");
-        assert!(first.provenance.llm_derived);
-        assert!(first.provenance.tainted_by_external);
+        assert!(first.provenance().llm_derived);
+        assert!(first.provenance().tainted_by_external);
 
         // Now send a completely clean clock tick: sticky state provenance must NOT be laundered!
         harness
@@ -426,11 +426,11 @@ mod tests {
             .expect("second output");
         assert_eq!(second.payload, json!(3));
         assert!(
-            second.provenance.llm_derived,
+            second.provenance().llm_derived,
             "llm_derived folded into reducer state must never be laundered by a clean tick"
         );
         assert!(
-            second.provenance.tainted_by_external,
+            second.provenance().tainted_by_external,
             "tainted_by_external folded into reducer state must never be laundered"
         );
     }

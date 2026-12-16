@@ -422,7 +422,7 @@ async fn a_snapshot_and_a_command_round_trip_through_the_egress_broker() {
     assert_eq!(generic.payload["title"], "Example Track");
     assert_eq!(generic.payload["artist"], "Example Artist");
     assert!(
-        generic.provenance.tainted_by_external,
+        generic.provenance().tainted_by_external,
         "HTTP-derived facts must stay tainted"
     );
     assert_no_token(&generic.payload, "a media_player@1 fact");
@@ -465,7 +465,7 @@ async fn a_snapshot_and_a_command_round_trip_through_the_egress_broker() {
     assert_eq!(status.schema, status_schema());
     assert_eq!(status.emitter.as_str(), "/adapters/media");
     assert!(
-        status.provenance.tainted_by_external,
+        status.provenance().tainted_by_external,
         "the adapter's own status is still derived from vendor data"
     );
     assert_eq!(status.payload["snapshot_players"], 3);
@@ -488,7 +488,7 @@ async fn a_snapshot_and_a_command_round_trip_through_the_egress_broker() {
     .await;
     assert_eq!(response.schema, adapter_ack_name());
     assert_eq!(response.payload["ok"], true);
-    assert!(response.provenance.tainted_by_external);
+    assert!(response.provenance().tainted_by_external);
     assert_no_token(&response.payload, "an adapter.ack@1 response");
     assert_eq!(fixture.endpoint.command_hits(), 1);
 

@@ -149,9 +149,9 @@ pub fn ensure_owner_request(req: &RequestContext) -> SdkResult<()> {
             "only an owner may manage Matter devices",
         ));
     }
-    if req.event.provenance.llm_derived
-        || req.event.provenance.origin == Origin::LlmDerived
-        || req.event.provenance.tainted_by_external
+    if req.event.provenance().llm_derived
+        || req.event.provenance().origin == Origin::LlmDerived
+        || req.event.provenance().tainted_by_external
     {
         return Err(SdkError::handler(
             "denied",

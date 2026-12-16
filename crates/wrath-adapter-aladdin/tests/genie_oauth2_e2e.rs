@@ -794,7 +794,7 @@ async fn vault_broker_refreshes_an_expired_access_token_and_injects_both_credent
     assert_eq!(fact.payload["link_status"], "connected");
     assert_eq!(fact.payload["battery_level"], 91);
     assert!(
-        fact.provenance.tainted_by_external,
+        fact.provenance().tainted_by_external,
         "cloud-derived facts must stay tainted"
     );
 
@@ -1004,7 +1004,7 @@ async fn genie_critical_commands_ask_first_and_are_answered_only_by_the_observed
         fixture.llm_agent.clone(),
         Origin::LlmDerived,
     );
-    tainted.provenance.tainted_by_external = true;
+    tainted.inherit_taint(&wrath_adapter_sdk::wrath_core::Provenance::from_origin(Origin::ExternalUntrusted));
 
     let tainted_result = harness.bus().request(tainted).await;
     let denied = match &tainted_result {
@@ -1041,7 +1041,7 @@ async fn genie_critical_commands_ask_first_and_are_answered_only_by_the_observed
     assert!(matches!(opened.kind, EventKind::Response { .. }));
     assert_eq!(opened.schema, schemas::cover());
     assert!(
-        opened.provenance.tainted_by_external,
+        opened.provenance().tainted_by_external,
         "an external command response must preserve external taint"
     );
     assert_eq!(opened.payload["state"], "open");

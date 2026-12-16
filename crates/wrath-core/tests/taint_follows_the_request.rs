@@ -223,7 +223,7 @@ impl Home {
             DeliveryClass::Latest { capacity: 8 },
         ));
         let read = sub.try_recv().expect("the reader hears the headline");
-        assert!(read.event.provenance.tainted_by_external);
+        assert!(read.event.provenance().tainted_by_external);
         self.bus.unsubscribe(sub.route_id());
     }
 }
@@ -267,7 +267,7 @@ async fn an_untrusted_or_failed_answer_never_marks_the_assistant() {
     let lamp = home.turn_on_lamp(&home.assistant).await;
     done(&lamp, "first action");
     assert!(
-        lamp.provenance.tainted_by_external,
+        lamp.provenance().tainted_by_external,
         "the lamp's integration talks to the network, so its answer is marked"
     );
 
@@ -330,7 +330,7 @@ async fn an_action_that_follows_untrusted_content_stays_marked() {
     }
     let marked = marked.expect("the lamp's integration heard the routine");
     assert!(
-        marked.provenance.tainted_by_external,
+        marked.provenance().tainted_by_external,
         "the routine's action lost the mark: {marked:?}"
     );
 
@@ -352,7 +352,7 @@ async fn an_action_that_follows_untrusted_content_stays_marked() {
         }
     }
     assert!(
-        followed.expect("the routine reached the lamp").provenance.llm_derived,
+        followed.expect("the routine reached the lamp").provenance().llm_derived,
         "an action caused by an assistant lost its LLM mark"
     );
 }

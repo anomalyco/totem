@@ -463,14 +463,14 @@ impl McpServer {
                 Ok(plan) if integration.is_some_and(|s| s.id != plan.revision.thing_id.id) => {
                     return JsonRpcResponse::ok(id, denied_result(&what));
                 }
-                Ok(plan) => match plan.admission(false) {
+                Ok(plan) => match plan.admit(false) {
                     Err(reason) => return JsonRpcResponse::ok(id,outcomes::refusal(reason,&plan,
                         json!({"scene":scene_id}),&what,None)),
-                    Ok(true) => return JsonRpcResponse::ok(id,tool_ok(&json!({
+                    Ok(wrath_core::safety::Admission::AwaitApproval) => return JsonRpcResponse::ok(id,tool_ok(&json!({
                         "outcome":ActionOutcome::DryRunPreview,"would_apply":[],
                         "excluded":[{"scene":scene_id,"reason":"approval_required"}]
                     }))),
-                    Ok(false) => if let Some((_, change)) = recall {
+                    Ok(wrath_core::safety::Admission::Dispatch) => if let Some((_, change)) = recall {
                         return JsonRpcResponse::ok(id, tool_ok(&json!({
                             "status":"preview","outcome":ActionOutcome::DryRunPreview,
                             "would_apply":[change],"excluded":[]

@@ -837,7 +837,7 @@ impl<'a> Sim<'a> {
             &mut self.state,
             event,
             event.payload.clone(),
-            event.provenance,
+            event.provenance(),
             Duration::from_millis(start_ms),
             self.zone,
         );
@@ -1198,7 +1198,7 @@ impl<'a> Sim<'a> {
                 caused_by: cause.caused_by.map(|id| id.to_string()),
                 trace_id: cause.trace_id.to_string(),
                 hop_count: cause.hop_count,
-                provenance: Provenance::derive(&trigger.provenance, Origin::Adapter)
+                provenance: Provenance::derive(&trigger.provenance(), Origin::Adapter)
                     .merge_parent(&provenance),
                 at_ms,
                 at_timestamp: timestamp_at(self.anchor, at_ms),
@@ -1374,7 +1374,7 @@ impl<'a> Sim<'a> {
                 match matched {
                     Some(index) => {
                         let at_ms = elapsed[index];
-                        env.provenance = env.provenance.merge_parent(&events[index].provenance);
+                        env.provenance = env.provenance.merge_parent(&events[index].provenance());
                         env.now_ms = env.now_ms.max(at_ms);
                         self.trace(
                             trigger,
@@ -1715,7 +1715,7 @@ mod tests {
     use crate::script::ExecutionMode;
     use crate::spec::{DebounceMode, EmitAction, TriggerRoute};
     use wrath_adapter_sdk::wrath_core::{
-        EventKind, GrantTarget, PathGlob, PrincipalId, RouteFilter, SchemaPattern, ThingId,
+        GrantTarget, PathGlob, PrincipalId, RouteFilter, SchemaPattern, ThingId,
     };
 
     fn base_time() -> DateTime<Utc> {
@@ -1754,22 +1754,13 @@ mod tests {
         payload: Value,
     ) -> Event {
         let id = uuid::Uuid::from_u128(thing.id.as_u128().wrapping_add_signed(i128::from(offset_ms)));
-        Event {
-            id: wrath_core::EventId(id),
-            thing_id: thing,
-            path: path(path_raw),
-            schema: schema(schema_raw),
-            timestamp: base_time() + TimeDelta::milliseconds(offset_ms),
-            payload,
-            kind: EventKind::Fact,
-            causality: wrath_core::Causality {
-                trace_id: id, caused_by: None,
-                hop_count: wrath_core::DEFAULT_HOP_COUNT, visited_buses: vec![],
-            },
-            provenance: Provenance::from_origin(Origin::Adapter),
-            emitter: PrincipalId::root(),
-            idempotency_key: None,
-        }
+        let mut event = Event::fact(
+            thing, path(path_raw), schema(schema_raw), payload, PrincipalId::root(), Origin::Adapter,
+        );
+        event.id = wrath_core::EventId(id);
+        event.timestamp = base_time() + TimeDelta::milliseconds(offset_ms);
+        event.causality.trace_id = id;
+        event
     }
 
     fn fact_action(target: &str, schema_raw: &str) -> EmitAction {
@@ -1982,7 +1973,7 @@ mod tests {
             "ack@1",
             json!({ "ok": true }),
         );
-        awaited.provenance = Provenance::from_origin(Origin::ExternalUntrusted);
+        awaited.inherit_taint(&Provenance::from_origin(Origin::ExternalUntrusted));
 
         let report = simulate(
             &spec,
@@ -2045,7 +2036,7 @@ mod tests {
             "ack@1",
             json!({ "ok": true }),
         );
-        awaited.provenance = Provenance::from_origin(Origin::ExternalUntrusted);
+        awaited.inherit_taint(&Provenance::from_origin(Origin::ExternalUntrusted));
 
         let report = simulate(&spec, &[trigger, awaited], &SimulationOptions::default(), &HomeZone::System);
 
@@ -2678,8 +2669,9 @@ mod tests {
         let spec = routine(sensor_route(),vec![],TransformSpec::Identity,vec![]);
         let lamp = ThingId::mint();
         let sensor = ThingId::mint();
-        let mut press = event_at(lamp,-10_000,"/den/lamp","switch@1",json!({"on":false}));
-        press.provenance=Provenance::from_origin(Origin::PhysicalControl);
+        let mut press = Event::fact(lamp, path("/den/lamp"), schema("switch@1"),
+            json!({"on":false}), PrincipalId::root(), Origin::PhysicalControl);
+        press.timestamp = base_time() - TimeDelta::seconds(10);
         let mut replay = Replay::new(Window::Day, base_time()+TimeDelta::days(1),vec![
             press,event_at(sensor,0,"/sensors/a","reading@1", json!({})),
             event_at(sensor,290_000,"/sensors/a","reading@1",json!({})),

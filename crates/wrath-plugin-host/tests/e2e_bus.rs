@@ -319,7 +319,7 @@ async fn assistant_request_preserves_taint_and_causality_on_confirmed_fact() {
         agent.clone(),
         Origin::LlmDerived,
     );
-    assert!(request.provenance.llm_derived);
+    assert!(request.provenance().llm_derived);
     let request_id = request.id;
     let trace_id = request.causality.trace_id;
 
@@ -333,7 +333,7 @@ async fn assistant_request_preserves_taint_and_causality_on_confirmed_fact() {
         .unwrap();
     assert_eq!(fact.payload, json!({"on": true}));
     assert!(
-        fact.provenance.llm_derived,
+        fact.provenance().llm_derived,
         "confirmed switch@1 Fact must preserve llm_derived taint from its originating Request"
     );
     assert_eq!(
@@ -351,7 +351,7 @@ async fn assistant_request_preserves_taint_and_causality_on_confirmed_fact() {
     );
 
     // External taint follows the assistant's rejected change, never a new command.
-    let tainted_request = Event::request(
+    let mut tainted_request = Event::request(
         thing_id,
         path,
         hub::schema("switch@1"),
@@ -359,8 +359,8 @@ async fn assistant_request_preserves_taint_and_causality_on_confirmed_fact() {
         3_000,
         agent,
         Origin::LlmDerived,
-    )
-    .with_provenance(Provenance {
+    );
+    tainted_request.inherit_taint(&Provenance {
         origin: Origin::LlmDerived,
         tainted_by_external: true,
         llm_derived: true,
@@ -372,7 +372,7 @@ async fn assistant_request_preserves_taint_and_causality_on_confirmed_fact() {
     assert!(matches!(rejected.kind, wrath_core::EventKind::Rejection {
         reason: wrath_core::RejectionReason::Denied { .. }, ..
     }));
-    assert!(rejected.provenance.llm_derived && rejected.provenance.tainted_by_external);
+    assert!(rejected.provenance().llm_derived && rejected.provenance().tainted_by_external);
     assert_eq!(rejected.causality.caused_by, Some(tainted_request.id));
     assert_eq!(rejected.causality.trace_id, tainted_request.causality.trace_id);
     assert!(gate.bulb.lock().on);
@@ -386,8 +386,8 @@ async fn assistant_request_preserves_taint_and_causality_on_confirmed_fact() {
         .await
         .unwrap();
     assert_eq!(fact2.payload, json!({"on": false}));
-    assert!(fact2.provenance.llm_derived);
-    assert!(!fact2.provenance.tainted_by_external);
+    assert!(fact2.provenance().llm_derived);
+    assert!(!fact2.provenance().tainted_by_external);
     assert_eq!(fact2.causality.caused_by, Some(clean_id));
     assert_eq!(fact2.causality.trace_id, clean_trace);
 }
@@ -562,7 +562,7 @@ async fn assistant_request_preserves_taint_and_causality_when_confirm_is_false()
         .unwrap();
     assert_eq!(fact.payload, json!({ "on": true }));
     assert!(
-        fact.provenance.llm_derived,
+        fact.provenance().llm_derived,
         "polled switch@1 Fact after confirm=false Request must preserve llm_derived"
     );
     assert_eq!(
@@ -590,15 +590,15 @@ async fn assistant_request_preserves_taint_and_causality_when_confirm_is_false()
         .unwrap();
     assert_eq!(manual_off.payload, json!({ "on": false }));
     assert!(
-        !manual_off.provenance.llm_derived,
+        !manual_off.provenance().llm_derived,
         "unrelated later physical change must not inherit consumed pending cause"
     );
-    assert!(!manual_off.provenance.tainted_by_external);
+    assert!(!manual_off.provenance().tainted_by_external);
     assert_eq!(manual_off.causality.caused_by, None);
 
     // 3. Refuse the tainted command before either effect. A subsequent clean
     // command must still preserve causality on both affected traits.
-    let tainted_request = Event::request(
+    let mut tainted_request = Event::request(
         thing_id,
         path,
         hub::schema("brightness@1"),
@@ -606,8 +606,8 @@ async fn assistant_request_preserves_taint_and_causality_when_confirm_is_false()
         3_000,
         agent,
         Origin::LlmDerived,
-    )
-    .with_provenance(Provenance {
+    );
+    tainted_request.inherit_taint(&Provenance {
         origin: Origin::LlmDerived,
         tainted_by_external: true,
         llm_derived: true,
@@ -619,7 +619,7 @@ async fn assistant_request_preserves_taint_and_causality_when_confirm_is_false()
     assert!(matches!(rejected.kind, wrath_core::EventKind::Rejection {
         reason: wrath_core::RejectionReason::Denied { .. }, ..
     }));
-    assert!(rejected.provenance.llm_derived && rejected.provenance.tainted_by_external);
+    assert!(rejected.provenance().llm_derived && rejected.provenance().tainted_by_external);
     assert_eq!(rejected.causality.caused_by, Some(tainted_request.id));
     assert_eq!(rejected.causality.trace_id, tainted_request.causality.trace_id);
     assert!(!state.lock().on);
@@ -634,8 +634,8 @@ async fn assistant_request_preserves_taint_and_causality_when_confirm_is_false()
         .await
         .unwrap();
     assert_eq!(brightness_fact.payload, json!({ "level": 0.5 }));
-    assert!(brightness_fact.provenance.llm_derived);
-    assert!(!brightness_fact.provenance.tainted_by_external);
+    assert!(brightness_fact.provenance().llm_derived);
+    assert!(!brightness_fact.provenance().tainted_by_external);
     assert_eq!(brightness_fact.causality.caused_by, Some(clean_id));
     assert_eq!(brightness_fact.causality.trace_id, clean_trace);
     assert!(brightness_fact.causality.hop_count < DEFAULT_HOP_COUNT);
@@ -645,8 +645,8 @@ async fn assistant_request_preserves_taint_and_causality_when_confirm_is_false()
         .await
         .unwrap();
     assert_eq!(side_effect_switch.payload, json!({ "on": true }));
-    assert!(side_effect_switch.provenance.llm_derived);
-    assert!(!side_effect_switch.provenance.tainted_by_external);
+    assert!(side_effect_switch.provenance().llm_derived);
+    assert!(!side_effect_switch.provenance().tainted_by_external);
     assert_eq!(side_effect_switch.causality.caused_by, Some(clean_id));
     assert_eq!(side_effect_switch.causality.trace_id, clean_trace);
     assert!(side_effect_switch.causality.hop_count < DEFAULT_HOP_COUNT);
@@ -711,7 +711,7 @@ async fn moving_trait_settle_reads_preserve_causality_and_provenance() {
     let path = Path::new("/shelly/a8032ab1-cover0").unwrap();
     let thing_id = harness.bus().paths().resolve(&path).unwrap();
 
-    let request = Event::request(
+    let mut request = Event::request(
         thing_id,
         path,
         hub::schema("cover@1"),
@@ -719,8 +719,8 @@ async fn moving_trait_settle_reads_preserve_causality_and_provenance() {
         3_000,
         owner,
         Origin::Human,
-    )
-    .with_provenance(Provenance {
+    );
+    request.inherit_taint(&Provenance {
         origin: Origin::Human,
         tainted_by_external: true,
         llm_derived: false,
@@ -743,7 +743,7 @@ async fn moving_trait_settle_reads_preserve_causality_and_provenance() {
         moving.payload,
         json!({ "state": "opening", "position": 0.0 })
     );
-    assert!(moving.provenance.tainted_by_external);
+    assert!(moving.provenance().tainted_by_external);
     assert_eq!(moving.causality.caused_by, Some(request_id));
     assert_eq!(moving.causality.trace_id, trace_id);
     assert!(moving.causality.hop_count < DEFAULT_HOP_COUNT);
@@ -758,7 +758,7 @@ async fn moving_trait_settle_reads_preserve_causality_and_provenance() {
         .await
         .unwrap();
     assert_eq!(settled.payload, json!({ "state": "open", "position": 1.0 }));
-    assert!(settled.provenance.tainted_by_external);
+    assert!(settled.provenance().tainted_by_external);
     assert_eq!(settled.causality.caused_by, Some(request_id));
     assert_eq!(settled.causality.trace_id, trace_id);
     assert!(settled.causality.hop_count < DEFAULT_HOP_COUNT);
@@ -780,7 +780,7 @@ async fn moving_trait_settle_reads_preserve_causality_and_provenance() {
         manual.payload,
         json!({ "state": "closed", "position": 0.0 })
     );
-    assert!(!manual.provenance.tainted_by_external);
+    assert!(!manual.provenance().tainted_by_external);
     assert_eq!(manual.causality.caused_by, None);
 }
 

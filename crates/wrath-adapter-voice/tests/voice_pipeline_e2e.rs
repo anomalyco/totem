@@ -1165,9 +1165,9 @@ async fn satellite_input_cannot_start_an_approval_or_drive_an_agent_action() {
             next_intent_with_route(harness, IntentRoute::AgentFallback, BUS_TIMEOUT).await;
         }
         let event = harness.next_fact_matching(INTENT_PATH, voice_intent(), BUS_TIMEOUT).await.unwrap();
+        assert!(event.provenance().tainted_by_external);
         let intent: VoiceIntent = serde_json::from_value(event.payload).unwrap();
         assert_eq!(intent.route, IntentRoute::Denied, "{text}");
-        assert!(event.provenance.tainted_by_external);
         assert!(pipeline.targets.lock_log.lock().is_empty());
         assert!(pipeline.targets.garage_log.lock().is_empty());
         assert!(pipeline.targets.kitchen_log.lock().is_empty());

@@ -257,7 +257,7 @@ async fn installed_home_policy_keeps_external_facts_usable_for_deterministic_nor
         result = &mut sent => panic!("deterministic command was refused: {result:?}"),
         delivery = handler.recv() => delivery.unwrap().event,
     };
-    assert!(command.provenance.tainted_by_external && !command.provenance.llm_derived);
+    assert!(command.provenance().tainted_by_external && !command.provenance().llm_derived);
     bus.emit(Event::response_to(&command, switch.clone(), json!({"on":true}),
         PrincipalId::root(), Origin::Human)).unwrap();
     assert!(matches!(sent.await.unwrap().kind, EventKind::Response { .. }));

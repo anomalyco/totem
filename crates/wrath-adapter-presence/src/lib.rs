@@ -611,7 +611,7 @@ impl PresenceAdapter {
 
                         // H5: a manual override is an authoritative human statement; anything
                         // else (adapter, agent, externally tainted input) may not forge it.
-                        let origin = req.event.provenance.origin;
+                        let origin = req.event.provenance().origin;
                         if matches!(&signal.signal, SignalPayload::Manual { .. })
                             && origin != Origin::Human
                         {

@@ -522,7 +522,7 @@ async fn vault_bearer_auth_poll_diff_tainted_llm_and_critical_ask_e2e() {
     assert_eq!(first.payload["state"], "closed");
     assert_eq!(first.payload["position"], 0.0);
     assert!(
-        first.provenance.tainted_by_external,
+        first.provenance().tainted_by_external,
         "cloud-derived facts must stay tainted"
     );
     assert_eq!(fixture.cloud.poll_hits(), 1);
@@ -566,7 +566,7 @@ async fn vault_bearer_auth_poll_diff_tainted_llm_and_critical_ask_e2e() {
         fixture.llm_agent.clone(),
         Origin::LlmDerived,
     );
-    tainted.provenance.tainted_by_external = true;
+    tainted.inherit_taint(&wrath_adapter_sdk::wrath_core::Provenance::from_origin(Origin::ExternalUntrusted));
 
     let tainted_result = harness.bus().request(tainted).await;
     let denied = match &tainted_result {
@@ -603,7 +603,7 @@ async fn vault_bearer_auth_poll_diff_tainted_llm_and_critical_ask_e2e() {
     assert!(matches!(opened.kind, EventKind::Response { .. }));
     assert_eq!(opened.schema, schemas::cover());
     assert!(
-        opened.provenance.tainted_by_external,
+        opened.provenance().tainted_by_external,
         "an external command response must preserve external taint"
     );
     assert_eq!(opened.payload["state"], "open");

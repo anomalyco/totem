@@ -23,7 +23,7 @@ use wrath_adapter_flow::{
 use wrath_core::{
     Adapter, AdapterContext, AdapterManifest, AdapterStatus, BusAction, Causality, CoreError,
     DeliveryClass, EgressRule, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget,
-    Origin, Path, PathGlob, PrincipalId, PrincipalKind, Provenance, Route, RouteFilter,
+    Origin, Path, PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter,
     SandboxCapability, Schema, SchemaName, SchemaPattern, SubscriberClass, Supervisor, ThingId,
 };
 
@@ -162,7 +162,7 @@ fn flow_spec_serde_and_pure_transforms_work() {
                 "scaled_num": 35.0,
                 "summary": "/sensors/zone-a -> elevated (35.0)"
             }),
-            provenance: ev.provenance,
+            provenance: ev.provenance(),
         }
     );
 
@@ -245,7 +245,7 @@ fn flow_spec_serde_and_pure_transforms_work() {
             &mut dstate,
             &ev1,
             ev1.payload.clone(),
-            ev1.provenance,
+            ev1.provenance(),
             t0, &HomeZone::System
         ),
         TransformOutcome::Emit { .. }
@@ -257,7 +257,7 @@ fn flow_spec_serde_and_pure_transforms_work() {
             &mut dstate,
             &forged_future_ev,
             forged_future_ev.payload.clone(),
-            forged_future_ev.provenance,
+            forged_future_ev.provenance(),
             t0 + Duration::from_millis(10), &HomeZone::System
         ),
         TransformOutcome::Suppressed
@@ -269,7 +269,7 @@ fn flow_spec_serde_and_pure_transforms_work() {
             &mut dstate,
             &forged_future_ev,
             forged_future_ev.payload.clone(),
-            forged_future_ev.provenance,
+            forged_future_ev.provenance(),
             t0 + Duration::from_millis(501), &HomeZone::System
         ),
         TransformOutcome::Emit { .. }
@@ -294,24 +294,16 @@ fn flow_spec_serde_and_pure_transforms_work() {
 }
 
 fn make_tick(rfc3339: &str) -> Event {
-    Event {
-        id: wrath_core::EventId(uuid::Uuid::from_u128(1)),
-        thing_id: ThingId { id: uuid::Uuid::from_u128(2), generation: 1 },
-        path: p("/adapters/clock/minute"),
-        schema: clock_tick_schema_name(),
-        timestamp: rfc3339.parse().unwrap(),
-        payload: json!({
-            "schedule":"minute", "interval_ms":60_000, "sequence":1, "emitted_at":rfc3339
-        }),
-        kind: EventKind::Fact,
-        causality: Causality {
-            trace_id: uuid::Uuid::from_u128(3), caused_by: None,
-            hop_count: wrath_core::DEFAULT_HOP_COUNT, visited_buses: vec![],
-        },
-        provenance: Provenance::from_origin(Origin::Adapter),
-        emitter: principal("/adapters/clock"),
-        idempotency_key: None,
-    }
+    let mut event = Event::fact(
+        ThingId { id: uuid::Uuid::from_u128(2), generation: 1 },
+        p("/adapters/clock/minute"), clock_tick_schema_name(),
+        json!({"schedule":"minute","interval_ms":60_000,"sequence":1,"emitted_at":rfc3339}),
+        principal("/adapters/clock"), Origin::Adapter,
+    );
+    event.id = wrath_core::EventId(uuid::Uuid::from_u128(1));
+    event.timestamp = rfc3339.parse().unwrap();
+    event.causality.trace_id = uuid::Uuid::from_u128(3);
+    event
 }
 
 #[test]
@@ -735,14 +727,14 @@ async fn e2e_a_trigger_transform_request_confirmation_preserves_causality_and_pr
     assert_eq!(dispatched_req.causality.trace_id, trigger_trace);
     assert_eq!(dispatched_req.causality.caused_by, Some(trigger_id));
     assert_eq!(dispatched_req.causality.hop_count, 8);
-    assert!(dispatched_req.provenance.tainted_by_external);
+    assert!(dispatched_req.provenance().tainted_by_external);
 
     assert_eq!(confirmation.payload["applied"], true);
     assert_eq!(confirmation.payload["level"], 80.0);
     assert_eq!(confirmation.causality.trace_id, trigger_trace);
     assert_eq!(confirmation.causality.caused_by, Some(dispatched_req.id));
     assert_eq!(confirmation.causality.hop_count, 7);
-    assert!(confirmation.provenance.tainted_by_external);
+    assert!(confirmation.provenance().tainted_by_external);
     assert_eq!(confirmation.correlation_id(), dispatched_req.correlation_id());
 
     // Dynamically remove the flow via `flow.remove.request@1` and confirm it stops firing.
@@ -1486,7 +1478,7 @@ async fn security_fable_1_rejects_unauthorized_and_llm_upsert_and_propagates_ins
         .unwrap()
         .event;
     assert!(
-        emitted.provenance.llm_derived,
+        emitted.provenance().llm_derived,
         "output of LLM-installed flow MUST retain llm_derived provenance (no laundering)"
     );
 
@@ -1580,7 +1572,7 @@ async fn security_fable_2_coalesce_preserves_accumulated_taint_across_later_clea
         .unwrap()
         .unwrap()
         .event;
-    assert!(first.provenance.tainted_by_external);
+    assert!(first.provenance().tainted_by_external);
 
     // Step 2: Clean Adapter event writes `local_temp` to the same coalesce bucket.
     bus.emit(Event::fact(
@@ -1601,7 +1593,7 @@ async fn security_fable_2_coalesce_preserves_accumulated_taint_across_later_clea
     assert_eq!(second.payload["external_note"], "untrusted-title");
     assert_eq!(second.payload["local_temp"], 21.5);
     assert!(
-        second.provenance.tainted_by_external,
+        second.provenance().tainted_by_external,
         "coalesced output containing earlier ExternalUntrusted field MUST remain tainted"
     );
 

@@ -323,26 +323,15 @@ impl SimWorld {
                 if thing.kind == DeviceKind::Sensor {
                     continue;
                 }
-                let event = Event {
-                    id: self.ids.next_event_id(),
-                    thing_id: thing.id,
-                    path: thing.path.clone(),
-                    schema: name.clone(),
-                    payload,
-                    timestamp: self.now,
-                    emitter: self.agent.clone(),
-                    provenance: Default::default(),
-                    idempotency_key: None,
-                    causality: Causality {
-                        trace_id: self.ids.next_uuid(),
-                        caused_by: None,
-                        hop_count: DEFAULT_HOP_COUNT,
-                        visited_buses: vec![],
-                    },
-                    kind: EventKind::Request {
-                        correlation_id: self.ids.next_correlation_id(),
-                        deadline_ms: 60000,
-                    },
+                let mut event = Event::fact(
+                    thing.id, thing.path.clone(), name.clone(), payload, self.agent.clone(), Origin::Adapter,
+                );
+                event.id = self.ids.next_event_id();
+                event.timestamp = self.now;
+                event.causality.trace_id = self.ids.next_uuid();
+                event.kind = EventKind::Request {
+                    correlation_id: self.ids.next_correlation_id(),
+                    deadline_ms: 60000,
                 };
                 let plan = self.kernel.preview(event, self.now, None).unwrap();
                 commands.push(CommandPolicy {

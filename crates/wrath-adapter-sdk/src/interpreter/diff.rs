@@ -412,7 +412,7 @@ fn make_event(
         None => Event::fact(thing_id, path, schema, payload, emitter.clone(), origin),
     };
     if let Some(sticky_prov) = sticky {
-        event.provenance = event.provenance.merge_parent(&sticky_prov);
+        event.inherit_taint(&sticky_prov);
     }
     event
 }

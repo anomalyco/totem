@@ -485,7 +485,7 @@ async fn a_startup_poll_becomes_player_group_and_status_facts() {
             .expect("a retained name on the same thing");
         assert_eq!(fact.path, thing.path);
         assert_eq!(fact.payload, names::name_payload(name));
-        assert!(fact.provenance.tainted_by_external);
+        assert!(fact.provenance().tainted_by_external);
     }
 }
 

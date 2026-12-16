@@ -115,7 +115,7 @@ async fn start_home() -> Home {
             let _ = tx.send((
                 event.path.as_str().to_owned(),
                 event.payload.clone(),
-                event.provenance.origin,
+                event.provenance().origin,
             ));
             let _ = integration_bus.emit(Event::response_to(
                 event,

@@ -41,7 +41,7 @@ pub(super) fn preview(
     doing: &str,
 ) -> Value {
     let target = json!({"id":device.id,"name":device.name,"room":device.room});
-    match plan.admission(false) {
+    match plan.admit(false) {
         Err(reason) => refusal(
             reason,
             plan,
@@ -49,12 +49,12 @@ pub(super) fn preview(
             doing,
             action.input_clamp(request.schema.as_str(), &plan.clamps),
         ),
-        Ok(held) => {
+        Ok(admission) => {
             let mut result = json!({
                 "status":"preview", "outcome":ActionOutcome::DryRunPreview,
                 "would_apply":[], "excluded":[], "gate":plan.gate,"rate_budget_remaining":plan.rate_remaining,
             });
-            if held {
+            if admission == wrath_core::safety::Admission::AwaitApproval {
                 result["excluded"] = json!([{"target":target,"reason":"approval_required"}]);
             } else {
                 result["would_apply"] =

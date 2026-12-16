@@ -606,7 +606,7 @@ fn verify_peer_emit_authority(
         schema_ephemeral: schema.ephemeral,
         schema_safety: schema.safety,
         thing_mounted_at: mounted_at,
-        provenance: event.provenance,
+        provenance: event.provenance(),
         hop_count: event.causality.hop_count,
         now,
     };
@@ -1115,7 +1115,7 @@ async fn handle_inbound_frame(
                     return false;
                 }
             }
-            event.provenance = config.trust.apply_inbound_provenance(&event.provenance);
+            event.inherit_taint(&config.trust.apply_inbound_provenance(&event.provenance()));
 
             // 4. Handle by EventKind:
             //    - NEVER trust wire `thing_id`!

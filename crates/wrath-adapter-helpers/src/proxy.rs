@@ -1525,7 +1525,7 @@ async fn handle_repoint(
             "only an owner may repoint a proxy helper",
         ));
     }
-    if req.event.provenance.llm_derived || req.event.provenance.origin == Origin::LlmDerived {
+    if req.event.provenance().llm_derived || req.event.provenance().origin == Origin::LlmDerived {
         return Err(SdkError::handler(
             "denied",
             "assistant-derived requests may not repoint a proxy helper",

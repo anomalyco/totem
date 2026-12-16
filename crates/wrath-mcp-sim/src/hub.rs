@@ -250,12 +250,12 @@ impl SimWorld {
                     .kernel
                     .preview(event.clone(), self.now, Some(expected))
                     .unwrap();
-                match plan.admission(false) {
+                match plan.admit(false) {
                     Err(PolicyRefusal::RevisionConflict) => {
                         report.skipped_modified.push(id.id);
                         continue 'target;
                     }
-                    Ok(false) if plan.now_ms < point.expires_at_ms => {}
+                    Ok(wrath_core::safety::Admission::Dispatch) if plan.now_ms < point.expires_at_ms => {}
                     _ => {
                         report.unconfirmed.push(id.id);
                         continue 'target;

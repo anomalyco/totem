@@ -126,7 +126,7 @@ fn hub() -> Hub {
                     let _ = heard_tx.send((
                         request.path.as_str().to_string(),
                         request.emitter.as_str().to_string(),
-                        request.provenance.llm_derived,
+                        request.provenance().llm_derived,
                     ));
                     let _ = bus.emit(Event::response_to(&request, answer.clone(), json!({}), devices.clone(), Origin::Adapter));
                 }

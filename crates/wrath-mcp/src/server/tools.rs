@@ -202,12 +202,11 @@ impl McpServer {
                 let Some(Value::String(reason)) = reason else {
                     return JsonRpcResponse::ok(id, tool_error(&json!({"status":"invalid_arguments","message":"Give the administrator a reason."})));
                 };
-                if wrath_core::safety::validate_reason(&reason).is_err()
-                    || ["dry_run","idempotency_key","color","seconds"].iter().any(|field| args.get(field).is_some())
-                {
-                    return JsonRpcResponse::ok(id, tool_error(&json!({"status":"invalid_arguments","message":"Use a short single-line reason and an exact change."})));
+                match wrath_core::safety::ApprovalReason::parse(reason) {
+                    Ok(reason) if ["dry_run","idempotency_key","color","seconds"].iter().all(|field| args.get(field).is_none()) =>
+                        self.exec_control_device(id, args, Some(reason)).await,
+                    _ => JsonRpcResponse::ok(id, tool_error(&json!({"status":"invalid_arguments","message":"Use a short single-line reason and an exact change."}))),
                 }
-                self.exec_control_device(id, args, Some(reason)).await
             }
             "simulate_routine" | "get_routine" | "propose_routine" | "explain_causality" => self.exec_replay(id,name,args).await,
             "list_routines" => self.exec_list_routines(id,args).await,

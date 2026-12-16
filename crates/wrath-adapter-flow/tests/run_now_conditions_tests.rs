@@ -319,7 +319,7 @@ async fn manage(bus: &Arc<EventBus>, request_schema: SchemaName, payload: Value,
         who.clone(),
         provenance.origin,
     );
-    request.provenance = provenance;
+    request.inherit_taint(&provenance);
     bus.request(request).await.unwrap()
 }
 
@@ -1159,7 +1159,7 @@ async fn assistant_triggered_routine_refuses_protected_step_and_routine_asks_pre
         principal(HOME_PRINCIPAL),
         Origin::Adapter,
     );
-    assert!(tainted_fact.provenance.llm_derived);
+    assert!(tainted_fact.provenance().llm_derived);
     let rejected_before = engine.stats().requests_rejected;
     bus.emit(tainted_fact).unwrap();
     wait_for("assistant-derived protected step to be refused", || {

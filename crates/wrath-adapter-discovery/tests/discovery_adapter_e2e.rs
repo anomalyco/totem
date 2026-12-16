@@ -163,8 +163,8 @@ async fn real_udp_mdns_and_ssdp_emit_found_and_lost_with_catalog_matches() {
 
         let ev = recv_event(&sub, Duration::from_secs(2)).await;
         assert_eq!(ev.schema, schemas::discovery_found());
-        assert_eq!(ev.provenance.origin, Origin::ExternalUntrusted);
-        assert!(ev.provenance.tainted_by_external);
+        assert_eq!(ev.provenance().origin, Origin::ExternalUntrusted);
+        assert!(ev.provenance().tainted_by_external);
         // Untrusted LAN instance names must NEVER be interpolated into Wrath Paths!
         assert_eq!(ev.path.as_str(), "/adapters/discovery");
 

@@ -24,9 +24,9 @@ use serde_json::json;
 use tokio::sync::{oneshot, watch};
 use wrath_core::kernel::{step, KernelEffect, KernelInput, KernelState};
 use wrath_core::{
-    Adapter, AdapterContext, AdapterManifest, BusAction, Causality, CoreError, CorrelationId,
+    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, CorrelationId,
     DeliveryClass, Event, EventBus, EventId, EventKind, Grant, GrantConstraints, GrantEffect,
-    GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind, Provenance, Route, RouteFilter,
+    GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter,
     RouteId, RouteRole, Schema, SchemaName, SchemaPattern, SubscriberClass, Supervisor, ThingId,
 };
 use uuid::Uuid;
@@ -88,24 +88,14 @@ fn event(
     emitter: &PrincipalId,
     kind: EventKind,
 ) -> Event {
-    Event {
-        id: EventId(uuid(n)),
-        thing_id: thing,
-        path: at_path.clone(),
-        schema: schema_name.clone(),
-        timestamp: at(0) + Duration::milliseconds(n as i64),
-        payload,
-        kind,
-        causality: Causality {
-            trace_id: uuid(0x0000_ACE0_0000 + n),
-            caused_by: None,
-            hop_count: 16,
-            visited_buses: Vec::new(),
-        },
-        provenance: Provenance::from_origin(Origin::Human),
-        emitter: emitter.clone(),
-        idempotency_key: None,
-    }
+    let mut event = Event::fact(
+        thing, at_path.clone(), schema_name.clone(), payload, emitter.clone(), Origin::Human,
+    );
+    event.id = EventId(uuid(n));
+    event.timestamp = at(0) + Duration::milliseconds(n as i64);
+    event.kind = kind;
+    event.causality.trace_id = uuid(0x0000_ACE0_0000 + n);
+    event
 }
 
 fn fact(

@@ -315,7 +315,7 @@ async fn a_startup_poll_becomes_player_and_status_facts() {
         "an Apple TV has no input source"
     );
     assert!(
-        player.provenance.tainted_by_external,
+        player.provenance().tainted_by_external,
         "a device writes the text in this fact, so the taint must survive the bus"
     );
 

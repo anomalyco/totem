@@ -21,7 +21,7 @@ use wrath_core::kernel::{
 };
 use wrath_core::safety::{ActionGate, PolicyRefusal};
 use wrath_core::{
-    BusAction, Causality, CorrelationId, DeliveryClass, Event, EventBus, EventId, EventKind,
+    BusAction, CorrelationId, DeliveryClass, Event, EventBus, EventId, EventKind,
     Grant, GrantApprovalPayload, GrantConstraints, GrantEffect, GrantTarget, Origin, Path,
     PathGlob, PathTree, PrincipalId, PrincipalKind, Provenance, Route, RouteFilter, RouteId,
     RouteRole, SafetyClass, Schema, SchemaName, SchemaPattern, SubscriberClass, ThingId,
@@ -82,24 +82,17 @@ fn event(
     caused_by: Option<EventId>,
     hop_count: u8,
 ) -> Event {
-    Event {
-        id: EventId(uuid(n)),
-        thing_id: thing,
-        path: at_path.clone(),
-        schema: schema_name.clone(),
-        timestamp: at(0) + Duration::milliseconds(n as i64),
-        payload,
-        kind,
-        causality: Causality {
-            trace_id: uuid(0x0000_ACE0_0000 + n),
-            caused_by,
-            hop_count,
-            visited_buses: Vec::new(),
-        },
-        provenance,
-        emitter: emitter.clone(),
-        idempotency_key: None,
-    }
+    let mut event = Event::fact(
+        thing, at_path.clone(), schema_name.clone(), payload, emitter.clone(), provenance.origin,
+    );
+    event.inherit_taint(&provenance);
+    event.id = EventId(uuid(n));
+    event.timestamp = at(0) + Duration::milliseconds(n as i64);
+    event.kind = kind;
+    event.causality.trace_id = uuid(0x0000_ACE0_0000 + n);
+    event.causality.caused_by = caused_by;
+    event.causality.hop_count = hop_count;
+    event
 }
 
 fn fact(n: u128, thing: ThingId, at: &Path, s: &SchemaName, emitter: &PrincipalId) -> Event {
@@ -398,7 +391,7 @@ fn scenario(state: &mut KernelState) -> Vec<Vec<KernelEffect>> {
     assert!(
         effects.iter().any(|e| matches!(
             e,
-            KernelEffect::DeliverEvent { event, .. } if event.provenance.tainted_by_external
+            KernelEffect::DeliverEvent { event, .. } if event.provenance().tainted_by_external
         )),
         "the tainted event is delivered with its mark"
     );
@@ -1664,7 +1657,7 @@ fn bus_and_kernel_agree_on_request_routing_and_approval() {
     assert_eq!(kernel_rejection.schema, bus_rejection.schema);
     assert_eq!(kernel_rejection.payload, bus_rejection.payload);
     assert_eq!(kernel_rejection.kind, bus_rejection.kind);
-    assert_eq!(kernel_rejection.provenance, bus_rejection.provenance);
+    assert_eq!(kernel_rejection.provenance(), bus_rejection.provenance());
 }
 
 #[test]

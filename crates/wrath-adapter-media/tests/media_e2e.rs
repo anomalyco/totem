@@ -378,7 +378,7 @@ async fn every_player_becomes_a_tainted_fact_under_the_owned_prefix() {
         assert_eq!(fact.path.as_str(), player_path(id));
         assert_eq!(fact.schema, schema());
         assert!(
-            fact.provenance.tainted_by_external,
+            fact.provenance().tainted_by_external,
             "{id}: vendor text must never arrive as local, trustworthy state"
         );
         assert_eq!(fact.emitter.as_str(), "/adapters/media");
@@ -503,7 +503,7 @@ async fn a_command_is_acked_and_reaches_the_transport_exactly_once() {
     assert_eq!(response.schema, adapter_ack_name());
     assert_eq!(response.payload["ok"], true);
     assert!(
-        response.provenance.tainted_by_external,
+        response.provenance().tainted_by_external,
         "an ack from an external adapter must stay tainted"
     );
 
@@ -535,7 +535,7 @@ async fn an_unknown_thing_and_invalid_commands_are_correlated_errors() {
     assert_eq!(malformed.schema, adapter_error_name());
     assert_eq!(malformed.payload["ok"], false);
     assert_eq!(malformed.payload["code"], "invalid_command");
-    assert!(malformed.provenance.tainted_by_external);
+    assert!(malformed.provenance().tainted_by_external);
 
     // A well-formed command the codec refuses (volume out of range) is reported by the pure
     // validator, still before any transport call.

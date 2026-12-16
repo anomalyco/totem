@@ -635,7 +635,7 @@ mod tests {
         assert!(matches!(response.kind, EventKind::Response { .. }));
         assert_eq!(response.schema, adapter_ack_name());
         assert!(
-            response.provenance.tainted_by_external,
+            response.provenance().tainted_by_external,
             "external stream ack responses must preserve external taint"
         );
         assert_eq!(response.payload["ok"], true);

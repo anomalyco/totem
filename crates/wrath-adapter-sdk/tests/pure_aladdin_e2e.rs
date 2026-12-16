@@ -753,7 +753,7 @@ async fn vault_auth_clock_poll_and_change_only_diffing() {
     assert_eq!(first.payload["state"], "closed");
     assert_eq!(first.payload["position"], 0.0);
     assert!(
-        first.provenance.tainted_by_external,
+        first.provenance().tainted_by_external,
         "cloud-derived facts must stay tainted"
     );
     assert_eq!(fixture.cloud.poll_hits(), 1);
@@ -820,7 +820,7 @@ async fn blocks_tainted_llm_and_enforces_critical_ask_before_commands() {
         fixture.llm_agent.clone(),
         Origin::LlmDerived,
     );
-    tainted.provenance.tainted_by_external = true;
+    tainted.inherit_taint(&wrath_core::Provenance::from_origin(wrath_core::Origin::ExternalUntrusted));
 
     let tainted_result = harness.bus().request(tainted).await;
     let denied = match &tainted_result {
@@ -858,7 +858,7 @@ async fn blocks_tainted_llm_and_enforces_critical_ask_before_commands() {
     assert!(matches!(response.kind, EventKind::Response { .. }));
     assert_eq!(response.schema, schemas::cover());
     assert!(
-        response.provenance.tainted_by_external,
+        response.provenance().tainted_by_external,
         "C1: external cloud command response must preserve tainted_by_external"
     );
     assert_eq!(response.payload["state"], "closed");
@@ -884,7 +884,7 @@ async fn blocks_tainted_llm_and_enforces_critical_ask_before_commands() {
         .expect("correlated error response");
     assert_eq!(bad_err.schema, wrath_adapter_sdk::adapter_error_name());
     assert!(
-        bad_err.provenance.tainted_by_external,
+        bad_err.provenance().tainted_by_external,
         "C1: error responses from external adapters must also preserve external taint"
     );
     assert_eq!(fixture.cloud.command_hits(), 1);

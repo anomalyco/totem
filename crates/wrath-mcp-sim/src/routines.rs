@@ -57,10 +57,10 @@ impl SimWorld {
                         deadline_ms: flow::scene::activation_deadline(5000),
                     };
                     command.causality = Causality::caused_by_event(event);
-                    command.provenance = scene.activation_provenance(
+                    command.inherit_taint(&scene.activation_provenance(
                         entry,
-                        Provenance::derive(&event.provenance, Origin::Adapter),
-                    );
+                        Provenance::derive(&event.provenance(), Origin::Adapter),
+                    ));
                     let effects = self
                         .apply(KernelInput::RequestForCaller {
                             actor: self.flow.clone(),
@@ -139,7 +139,7 @@ impl SimWorld {
             deadline_ms: action.deadline_ms.unwrap(),
         };
         request.causality = Causality::caused_by_event(&cause);
-        request.provenance = action.provenance;
+        request.inherit_taint(&action.provenance);
         self.direct(request)
     }
 
@@ -153,7 +153,7 @@ impl SimWorld {
             self.device(delivered);
             json!("applied")
         } else {
-            json!(plan.admission(false).unwrap_err())["reason"].clone()
+            json!(plan.admit(false).unwrap_err())["reason"].clone()
         }
     }
 
@@ -181,8 +181,10 @@ impl SimWorld {
                     self.owner.clone(),
                 ),
                 78 => {
-                    let mut e = self.fact(0, "switch@1", json!({"on":false}));
-                    e.provenance = Provenance::from_origin(Origin::PhysicalControl);
+                    let mut e = Event::fact(self.things[0].id, self.things[0].path.clone(),
+                        schema("switch@1"), json!({"on":false}), self.owner.clone(), Origin::PhysicalControl);
+                    e.id = self.ids.next_event_id();
+                    e.causality.trace_id = self.ids.next_uuid();
                     e
                 }
                 _ => self.fact(1, "switch@1", json!({"on":phase>=220})),
@@ -238,7 +240,7 @@ impl SimWorld {
             );
             run.causality = Causality::caused_by_event(&cause);
             provenance.llm_derived = true;
-            run.provenance = provenance;
+            run.inherit_taint(&provenance);
             self.emit(run);
             self.runs += 1;
         }

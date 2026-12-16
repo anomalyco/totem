@@ -714,7 +714,7 @@ async fn real_home_flows_e2e_all_five_patterns() {
         llm_agent.clone(),
         Origin::LlmDerived,
     );
-    tainted_llm_req.provenance.tainted_by_external = true;
+    tainted_llm_req.inherit_taint(&wrath_adapter_sdk::wrath_core::Provenance::from_origin(Origin::ExternalUntrusted));
 
     let llm_outcome = harness.bus().request(tainted_llm_req).await;
     assert!(

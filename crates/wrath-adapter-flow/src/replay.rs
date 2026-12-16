@@ -139,7 +139,7 @@ impl Replay {
             .filter(|e| {
                 e.timestamp >= first
                     && matches!(e.kind, EventKind::Fact)
-                    && e.provenance.origin == Origin::PhysicalControl
+                    && e.provenance().origin == Origin::PhysicalControl
             })
             .collect();
         presses.sort_by_key(|e| e.timestamp);

@@ -227,7 +227,7 @@ pub struct Event {
     pub payload: serde_json::Value,
     pub kind: EventKind,
     pub causality: Causality,
-    pub provenance: Provenance,
+    pub(crate) provenance: Provenance,
     pub emitter: PrincipalId,
     /// Optional idempotency key used by `DeliveryClass::Reliable` routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,10 +355,21 @@ impl Event {
         self
     }
 
-    /// Overrides provenance explicitly.
-    pub fn with_provenance(mut self, provenance: Provenance) -> Self {
-        self.provenance = provenance;
-        self
+    /// The origin of a draft or deserialized event is only a claim. The kernel
+    /// stamps the registered principal's origin and merges causal taint on admission.
+    ///
+    /// ```compile_fail
+    /// fn forge(event: &mut wrath_core::Event) {
+    ///     event.provenance = wrath_core::Provenance::default();
+    /// }
+    /// ```
+    pub fn provenance(&self) -> Provenance {
+        self.provenance
+    }
+
+    /// Additional inputs can only add taint, never change the origin or clear flags.
+    pub fn inherit_taint(&mut self, input: &Provenance) {
+        self.provenance = self.provenance.merge_parent(input);
     }
 
     /// Returns the correlation id if this event is a Request, Response, or Rejection.
@@ -451,4 +462,25 @@ pub fn compute_request_payload_hash(
         let _ = write!(&mut hex, "{b:02x}");
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn additional_inputs_can_only_add_taint() {
+        let mut event = Event::fact(
+            ThingId::mint(),
+            Path::new("/source").unwrap(),
+            SchemaName::adapter_health(),
+            serde_json::json!({}),
+            PrincipalId::new("/adapter").unwrap(),
+            Origin::LlmDerived,
+        );
+        event.inherit_taint(&Provenance::from_origin(Origin::ExternalUntrusted));
+        event.inherit_taint(&Provenance::from_origin(Origin::Human));
+        assert_eq!(event.provenance().origin, Origin::LlmDerived);
+        assert!(event.provenance().is_tainted_llm());
+    }
 }

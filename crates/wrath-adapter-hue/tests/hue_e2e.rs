@@ -857,7 +857,7 @@ async fn hue_unauthorized_principal_is_rejected_by_wrath_core_grants() {
     let approved = pending.approve().await.unwrap();
     assert!(matches!(approved.kind, EventKind::Response { .. }));
     assert_eq!(approved.payload, json!({ "level": 0.25 }));
-    assert!(approved.provenance.llm_derived);
+    assert!(approved.provenance().llm_derived);
     assert_eq!(
         bridge.take_puts(),
         vec![RecordedPut {

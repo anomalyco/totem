@@ -638,7 +638,7 @@ pub(super) fn changes_directory(event: &Event) -> bool {
     matches!(family, "name" | "room" | "rooms" | "adapter.health")
         || family.starts_with("thing.") || family.starts_with("schema.")
         || family.starts_with("room.") || family.starts_with("home.layout")
-        || event.provenance.origin == wrath_core::Origin::PhysicalControl
+        || event.provenance().origin == wrath_core::Origin::PhysicalControl
 }
 
 pub(super) fn is_device_report(event: &Event) -> bool {

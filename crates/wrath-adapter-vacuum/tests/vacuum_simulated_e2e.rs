@@ -625,7 +625,7 @@ async fn the_first_poll_projects_the_robot_and_its_battery() {
     );
     assert_eq!(robot.payload["error_code"], json!("none"));
     assert!(
-        robot.provenance.tainted_by_external,
+        robot.provenance().tainted_by_external,
         "device-derived facts must stay tainted"
     );
 
@@ -633,7 +633,7 @@ async fn the_first_poll_projects_the_robot_and_its_battery() {
     assert_eq!(battery_fact.payload["level"], json!(87));
     assert_eq!(battery_fact.payload["low"], json!(false));
     assert_eq!(battery_fact.payload["charging"], json!(true));
-    assert!(battery_fact.provenance.tainted_by_external);
+    assert!(battery_fact.provenance().tainted_by_external);
 
     // An unchanged second poll emits no duplicate.
     harness.drain_events();
@@ -676,7 +676,7 @@ async fn a_command_reaches_the_robot_and_is_acknowledged_without_device_json() {
         "the robot's reply body is never echoed back onto the bus"
     );
     assert!(
-        response.provenance.tainted_by_external,
+        response.provenance().tainted_by_external,
         "an external command response must preserve external taint"
     );
 
@@ -863,7 +863,7 @@ async fn an_inbound_mqtt_message_updates_the_bus() {
     )
     .await;
     assert_eq!(status.payload["state"], json!("cleaning"));
-    assert!(status.provenance.tainted_by_external);
+    assert!(status.provenance().tainted_by_external);
 
     let battery_fact = wait_for_injected_fact(
         harness,

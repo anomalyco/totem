@@ -741,7 +741,7 @@ async fn security_fable_3_rejects_malformed_payload_enforces_query_auth_and_prop
     assert_eq!(north_resp.events.len(), 1);
     assert_eq!(north_resp.events[0].path, p("/zones/north/s1"));
     assert!(
-        !north_ev.provenance.tainted_by_external,
+        !north_ev.provenance().tainted_by_external,
         "query returning only clean events should remain untainted"
     );
 
@@ -751,7 +751,7 @@ async fn security_fable_3_rejects_malformed_payload_enforces_query_auth_and_prop
     assert!(full_resp.ok);
     assert_eq!(full_resp.events.len(), 2);
     assert!(
-        full_ev.provenance.tainted_by_external,
+        full_ev.provenance().tainted_by_external,
         "recorder.query.response@1 MUST OR returned events' taint into response provenance"
     );
 
@@ -1523,7 +1523,7 @@ async fn statistics_queries_enforce_auth_scope_strict_parsing_and_propagate_tain
         .buckets
         .iter()
         .all(|b| b.path == p("/zones/north/s1")));
-    assert!(!north_ev.provenance.tainted_by_external);
+    assert!(!north_ev.provenance().tainted_by_external);
 
     // 4. Root sees every bucket and its response Event carries the merged taint.
     let (full_ev, full_resp) =
@@ -1534,7 +1534,7 @@ async fn statistics_queries_enforce_auth_scope_strict_parsing_and_propagate_tain
         .iter()
         .any(|b| b.path == p("/zones/south/s2")));
     assert!(
-        full_ev.provenance.tainted_by_external,
+        full_ev.provenance().tainted_by_external,
         "recorder.stats.query.response@1 MUST OR bucket taint into response provenance"
     );
 
@@ -1552,7 +1552,7 @@ async fn statistics_queries_enforce_auth_scope_strict_parsing_and_propagate_tain
         .buckets
         .iter()
         .all(|b| b.path == p("/zones/north/s1")));
-    assert!(!key_ev.provenance.tainted_by_external);
+    assert!(!key_ev.provenance().tainted_by_external);
 
     supervisor.shutdown_all();
 }

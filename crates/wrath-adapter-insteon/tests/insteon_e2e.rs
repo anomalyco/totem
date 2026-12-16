@@ -609,6 +609,7 @@ async fn physical_paddle_press_emits_switch_and_brightness_facts_immediately() {
         )
         .await
         .unwrap();
+    assert_eq!(cleanup_br_ev.provenance().origin, Origin::Adapter);
     let cleanup_br: BrightnessState = serde_json::from_value(cleanup_br_ev.payload).unwrap();
     assert!((cleanup_br.level - (128.0 / 255.0)).abs() < 1e-6);
 
@@ -661,8 +662,7 @@ async fn physical_paddle_press_emits_switch_and_brightness_facts_immediately() {
     assert_eq!(wall_sw.payload, json!({ "on": true }));
     use wrath_core::{safety::{ActionGate, PolicyRefusal}, BusAction, Grant, GrantEffect,
         GrantTarget, Origin, PrincipalId, PrincipalKind, SchemaPattern, SubscriberClass};
-    assert_eq!(wall_sw.provenance.origin, Origin::PhysicalControl);
-    assert_eq!(cleanup_br_ev.provenance.origin, Origin::Adapter);
+    assert_eq!(wall_sw.provenance().origin, Origin::PhysicalControl);
     let bus = harness.bus();
     for kind in [PrincipalKind::LlmAgent, PrincipalKind::Adapter] {
         let actor = PrincipalId::new("/principals/automation").unwrap();

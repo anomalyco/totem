@@ -585,7 +585,7 @@ async fn critical_cover_blocks_tainted_llm_and_requires_approval() {
         llm,
         Origin::LlmDerived,
     );
-    tainted.provenance.tainted_by_external = true;
+    tainted.inherit_taint(&wrath_core::Provenance::from_origin(wrath_core::Origin::ExternalUntrusted));
     let outcome = harness.bus().request(tainted).await;
     assert!(
         matches!(outcome, Err(CoreError::Denied(_)))

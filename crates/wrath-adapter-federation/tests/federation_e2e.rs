@@ -823,8 +823,8 @@ async fn e2e_d_spoofed_event_outside_edge_grant_is_rejected_by_hub_and_inbound_l
     assert_eq!(delivered.event.path.as_str(), "/edge/node-1/valid-sensor");
     assert_eq!(delivered.event.thing_id, valid_hub_tid);
     assert_eq!(delivered.event.emitter, peer_principal);
-    assert_eq!(delivered.event.provenance.origin, Origin::ExternalUntrusted);
-    assert!(delivered.event.provenance.tainted_by_external);
+    assert_eq!(delivered.event.provenance().origin, Origin::ExternalUntrusted);
+    assert!(delivered.event.provenance().tainted_by_external);
 
     assert!(
         tokio::time::timeout(Duration::from_millis(150), audit_sub.recv())
@@ -1209,7 +1209,7 @@ async fn pluggable_in_memory_transport_bridges_two_buses_with_hub_side_remapping
         .unwrap();
     assert_eq!(delivery.event.path.as_str(), "/edge/garage/door-contact");
     assert_eq!(delivery.event.payload, json!({ "closed": true }));
-    assert_eq!(delivery.event.provenance, Provenance::from_origin(Origin::Adapter));
+    assert_eq!(delivery.event.provenance(), Provenance::from_origin(Origin::Adapter));
 
     let _ = shutdown_tx.send(true);
     let _ = hub_task.await;

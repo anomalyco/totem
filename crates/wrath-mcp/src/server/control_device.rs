@@ -242,7 +242,7 @@ impl McpServer {
         JsonRpcResponse::ok(id,result)
     }
 
-    pub(super) async fn exec_control_device(&self, id: Value, args: Value, approval: Option<String>) -> JsonRpcResponse {
+    pub(super) async fn exec_control_device(&self, id: Value, args: Value, approval: Option<wrath_core::safety::ApprovalReason>) -> JsonRpcResponse {
         let parsed: ControlToolArgs = match serde_json::from_value(args.clone()) {
             Ok(a) => a,
             Err(_) => {
@@ -330,7 +330,7 @@ impl McpServer {
                 return JsonRpcResponse::ok(id,tool_error(&json!({"status":"invalid_arguments",
                     "message":"Ask for an exact setting, such as turn_on or turn_off."})));
             }
-            let body = wrath_protocol::RequestApproval { device_id: device.id, request, reason };
+            let body = wrath_protocol::RequestApproval { device_id: device.id, request, reason: reason.into_string() };
             let result = match self.client.request_approval(&body).await {
                 Ok(ticket) => {
                     let mut ticket = json!(ticket);
@@ -380,7 +380,7 @@ impl McpServer {
                     match (serde_json::from_value::<wrath_core::safety::ActuationPlan>(preview["plan"].clone()),
                         serde_json::from_value::<SchemaName>(preview["schema"].clone())) {
                         (Ok(gate), Ok(schema)) if gate.revision.thing_id.id == device.id
-                            && (parsed.dry_run || gate.admission(false).is_err()) => {
+                            && (parsed.dry_run || gate.admit(false).is_err()) => {
                             request.schema=schema;
                             request.payload=preview["payload"].clone();
                             outcomes::preview(&gate,&request,&device,&action,&plan.doing)
@@ -397,7 +397,7 @@ impl McpServer {
             || matches!(&sent, Sent::Failed(ClientError::Api { status: 422, code, .. }) if code == "invalid_payload");
         if refused && !plan.is_toggle() {
             if let Ok(gate) = self.client.preview_request(&request).await {
-                if gate.revision.thing_id.id == device.id && gate.admission(false).is_err() {
+                if gate.revision.thing_id.id == device.id && gate.admit(false).is_err() {
                     return JsonRpcResponse::ok(id,outcomes::preview(&gate,&request,&device,&action,&plan.doing));
                 }
             }

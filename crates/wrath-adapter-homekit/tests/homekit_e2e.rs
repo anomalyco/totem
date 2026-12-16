@@ -311,7 +311,7 @@ impl Adapter for DemoHomeThingsAdapter {
                     if let EventKind::Request { .. } = ev.kind {
                         self.requests_received.fetch_add(1, Ordering::SeqCst);
                         // Finding 6: adapter/bus-stamped provenance MUST be Adapter (never forged Human).
-                        assert_eq!(ev.provenance.origin, Origin::Adapter);
+                        assert_eq!(ev.provenance().origin, Origin::Adapter);
                         if ev.schema == schema("switch.request@1") {
                             let on = ev.payload.get("on").and_then(Value::as_bool).unwrap_or(false);
                             self.lamp_on.store(on, Ordering::SeqCst);

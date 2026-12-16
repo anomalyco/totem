@@ -149,24 +149,13 @@ impl SimWorld {
         payload: Value,
         emitter: PrincipalId,
     ) -> Event {
-        Event {
-            id: self.ids.next_event_id(),
-            thing_id: self.kernel.paths().resolve(&path).unwrap(),
-            path,
-            schema,
-            payload,
-            emitter,
-            timestamp: self.now,
-            kind: EventKind::Fact,
-            provenance: Provenance::default(),
-            idempotency_key: None,
-            causality: Causality {
-                trace_id: self.ids.next_uuid(),
-                caused_by: None,
-                hop_count: DEFAULT_HOP_COUNT,
-                visited_buses: Vec::new(),
-            },
-        }
+        let mut event = Event::fact(
+            self.kernel.paths().resolve(&path).unwrap(), path, schema, payload, emitter, Origin::Adapter,
+        );
+        event.id = self.ids.next_event_id();
+        event.timestamp = self.now;
+        event.causality.trace_id = self.ids.next_uuid();
+        event
     }
 
     fn request(&mut self, body: SubmitRequestBody) -> Event {

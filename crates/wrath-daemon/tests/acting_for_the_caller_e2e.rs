@@ -197,7 +197,7 @@ impl Adapter for SimYard {
                                 heard.lock().unwrap().push(Heard {
                                     path: path.to_string(),
                                     emitter: request.emitter.as_str().to_string(),
-                                    llm_derived: request.provenance.llm_derived,
+                                    llm_derived: request.provenance().llm_derived,
                                 });
                                 if let Some(on) = request.payload.get(key).and_then(Value::as_bool) {
                                     let _ = ctx.emit(Event::fact(thing, p(path), schema(name), json!({ key: on }), ctx.principal().clone(), Origin::Adapter));

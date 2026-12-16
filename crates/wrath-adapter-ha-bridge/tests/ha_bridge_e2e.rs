@@ -1791,8 +1791,8 @@ async fn custom_pluggable_ws_transport_drives_full_sync_with_external_untrusted_
     assert_eq!(wait_for_sync_count(&mut status_rx, 1).await, 1);
     let fan_tid = bus.paths().resolve(&p("/ha/study/desk_fan")).unwrap();
     let fan_state = bus.retained_event(fan_tid, &schema_state()).unwrap();
-    assert_eq!(fan_state.provenance.origin, Origin::ExternalUntrusted);
-    assert!(fan_state.provenance.tainted_by_external);
+    assert_eq!(fan_state.provenance().origin, Origin::ExternalUntrusted);
+    assert!(fan_state.provenance().tainted_by_external);
     assert_eq!(fan_state.payload["source_trust"], json!("external_untrusted"));
 
     sup.shutdown_all();

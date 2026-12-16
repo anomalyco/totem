@@ -397,9 +397,9 @@ async fn principle_5_webhook_push_and_clock_poll_produce_indistinguishable_event
     assert_eq!(push_event.payload, pull_event.payload);
     assert_eq!(push_event.kind, EventKind::Fact);
     assert_eq!(pull_event.kind, EventKind::Fact);
-    assert_eq!(push_event.provenance, pull_event.provenance);
-    assert_eq!(push_event.provenance.origin, Origin::ExternalUntrusted);
-    assert!(push_event.provenance.tainted_by_external);
+    assert_eq!(push_event.provenance(), pull_event.provenance());
+    assert_eq!(push_event.provenance().origin, Origin::ExternalUntrusted);
+    assert!(push_event.provenance().tainted_by_external);
     assert_eq!(push_event.idempotency_key, pull_event.idempotency_key);
     assert_eq!(
         push_event.payload,
@@ -413,8 +413,8 @@ async fn principle_5_webhook_push_and_clock_poll_produce_indistinguishable_event
 
     assert_eq!(push_alert.schema, pull_alert.schema);
     assert_eq!(push_alert.payload, pull_alert.payload);
-    assert!(push_alert.provenance.tainted_by_external);
-    assert!(pull_alert.provenance.tainted_by_external);
+    assert!(push_alert.provenance().tainted_by_external);
+    assert!(pull_alert.provenance().tainted_by_external);
     assert_eq!(push_alert.causality.caused_by, Some(push_event.id));
     assert_eq!(pull_alert.causality.caused_by, Some(pull_event.id));
 
@@ -578,8 +578,8 @@ async fn poller_blocks_redirects_ssrf_oversized_bodies_and_triggers_tainted_llm_
 
     // End-to-end Invariant 9 proof: an LlmAgent request caused_by the polled event is BLOCKED!
     let polled_ev = ok_event.expect("expected valid polled event");
-    assert_eq!(polled_ev.provenance.origin, Origin::ExternalUntrusted);
-    assert!(polled_ev.provenance.tainted_by_external);
+    assert_eq!(polled_ev.provenance().origin, Origin::ExternalUntrusted);
+    assert!(polled_ev.provenance().tainted_by_external);
 
     let lock_schema = SchemaName::parse("lock.request@1").unwrap();
     bus.schemas()
@@ -784,7 +784,7 @@ async fn unified_http_adapter_handles_change_only_cadence_and_availability_recov
     let ev_push = recv_event(&sub, Duration::from_secs(2)).await;
     assert_eq!(ev_push.schema, ev2.schema);
     assert_eq!(ev_push.payload, ev2.payload);
-    assert_eq!(ev_push.provenance, ev2.provenance);
+    assert_eq!(ev_push.provenance(), ev2.provenance());
 
     sup.shutdown_all();
     upstream_handle.abort();

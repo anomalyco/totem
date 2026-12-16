@@ -66,7 +66,7 @@ pub fn wait_for_a_person(request: &mut Event) {
 }
 
 /// Builds the `routine.asks@1` fact derived from `cause` (the triggering event already on the
-/// bus), merging `request.provenance` so the causal chain and `llm_derived` /
+/// bus), merging `request.provenance()` so the causal chain and `llm_derived` /
 /// `tainted_by_external` flags are always preserved.
 pub fn announce_fact(
     cause: &Event,
@@ -92,7 +92,7 @@ pub fn announce_fact(
         emitter,
         Origin::Adapter,
     );
-    fact.provenance = fact.provenance.merge_parent(&request.provenance);
+    fact.inherit_taint(&request.provenance());
     Some(fact)
 }
 
@@ -198,7 +198,7 @@ mod tests {
         .expect("request has correlation_id");
         assert_eq!(fact.causality.caused_by, Some(trigger.id));
         assert_eq!(fact.causality.trace_id, trigger.causality.trace_id);
-        assert!(fact.provenance.llm_derived, "llm_derived must never be dropped");
+        assert!(fact.provenance().llm_derived, "llm_derived must never be dropped");
         assert_eq!(fact.payload["routine_name"], json!("RLock"));
     }
 }

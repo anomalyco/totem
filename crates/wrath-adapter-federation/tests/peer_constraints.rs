@@ -182,7 +182,7 @@ fn fact(fx: &Fixture, provenance: Provenance, hop_count: u8) -> Event {
         fx.peer.clone(),
         Origin::Adapter,
     );
-    event.provenance = provenance;
+    event.inherit_taint(&provenance);
     event.causality = Causality::with_hops(hop_count);
     event
 }

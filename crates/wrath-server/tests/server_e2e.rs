@@ -853,8 +853,8 @@ async fn http_security_regressions_c1_c3_c4_c5_h5_m3_m8() {
     assert_eq!(spoof_emit.status, 202);
     let delivered = watch_sub.try_recv().unwrap();
     assert_eq!(delivered.event.thing_id, pub_tid);
-    assert_eq!(delivered.event.provenance.origin, Origin::LlmDerived);
-    assert!(delivered.event.provenance.llm_derived);
+    assert_eq!(delivered.event.provenance().origin, Origin::LlmDerived);
+    assert!(delivered.event.provenance().llm_derived);
 
     // C5: Unregistered schema rejected with 400!
     let unreg_resp = http_request(

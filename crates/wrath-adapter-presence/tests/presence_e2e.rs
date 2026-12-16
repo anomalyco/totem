@@ -803,7 +803,7 @@ async fn agent_origin_is_never_laundered_into_a_clean_fact() {
         .await
         .expect("presence fact");
     assert!(
-        fact.provenance.llm_derived,
+        fact.provenance().llm_derived,
         "agent-derived presence must stay llm-tainted"
     );
     assert_eq!(fact.causality.caused_by, Some(request_id));
@@ -813,7 +813,7 @@ async fn agent_origin_is_never_laundered_into_a_clean_fact() {
         .next_fact_matching("/presence/house", occupancy(), Duration::from_secs(3))
         .await
         .expect("occupancy fact");
-    assert!(house.provenance.llm_derived);
+    assert!(house.provenance().llm_derived);
 
     // A later tick emits a Fact with no inbound Request, yet the stored tainted trigger
     // keeps the provenance tainted instead of laundering it down to `Origin::Adapter`.
@@ -824,7 +824,7 @@ async fn agent_origin_is_never_laundered_into_a_clean_fact() {
         .await
         .expect("ticked presence fact");
     assert!(
-        ticked.provenance.llm_derived,
+        ticked.provenance().llm_derived,
         "a tick must not launder the provenance of an agent-sourced reading"
     );
     assert!(ticked.causality.caused_by.is_some());

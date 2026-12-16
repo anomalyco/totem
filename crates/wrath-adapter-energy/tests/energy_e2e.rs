@@ -248,7 +248,7 @@ async fn multi_source_flows_emit_and_answer_exact_totals() {
     })
     .await;
 
-    assert!(!fact_event.provenance.tainted_by_external);
+    assert!(!fact_event.provenance().tainted_by_external);
     assert!((fact_summary.grid_export_kwh - 0.5).abs() < 1e-9);
     assert!((fact_summary.solar_kwh - 2.0).abs() < 1e-9);
     assert!((fact_summary.battery_charge_kwh - 0.5).abs() < 1e-9);
@@ -644,7 +644,7 @@ async fn external_untrusted_readings_taint_summaries_and_responses() {
 
     let (tainted_fact, tainted_summary) =
         await_summary_where(&harness, |summary| (summary.solar_kwh - 0.5).abs() < 1e-9).await;
-    assert!(tainted_fact.provenance.tainted_by_external);
+    assert!(tainted_fact.provenance().tainted_by_external);
     assert!(engine.tainted_by_external());
     assert!((tainted_summary.solar_kwh - 0.5).abs() < 1e-9);
 
@@ -656,7 +656,7 @@ async fn external_untrusted_readings_taint_summaries_and_responses() {
         )
         .await
         .unwrap();
-    assert!(response.provenance.tainted_by_external);
+    assert!(response.provenance().tainted_by_external);
     let queried: EnergySummary = serde_json::from_value(response.payload).unwrap();
     assert!((queried.solar_kwh - 0.5).abs() < 1e-9);
 
@@ -664,7 +664,7 @@ async fn external_untrusted_readings_taint_summaries_and_responses() {
     emit_power(&harness, "/meters/solar/roof", 1_000.0, at(11, 0));
     let (later_fact, later_summary) =
         await_summary_where(&harness, |summary| (summary.solar_kwh - 1.0).abs() < 1e-9).await;
-    assert!(later_fact.provenance.tainted_by_external);
+    assert!(later_fact.provenance().tainted_by_external);
     assert!((later_summary.solar_kwh - 1.0).abs() < 1e-9);
 
     let stranger = harness

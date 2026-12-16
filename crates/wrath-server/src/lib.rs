@@ -46,7 +46,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use wrath_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, Causality, CoreError, CorrelationId,
     DeliveryClass,
-    EgressRule, Event, EventKind, Grant, GrantApprovalPayload, GrantAskPayload, GrantEffect,
+    EgressRule, Event, EventKind, Grant, GrantAskPayload, GrantEffect,
     GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind, PrincipalSession,
     RouteFilter, SandboxCapability, SchemaName, SchemaPattern, StreamCapabilityToken,
     RejectionReason, SubscriberClass, Subscription,
@@ -1341,7 +1341,7 @@ async fn handle_list_rooms(
 struct ApprovalJob {
     session: PrincipalSession,
     event: Event,
-    reason: String,
+    reason: wrath_core::safety::ApprovalReason,
     hazard: wrath_core::safety::HazardClass,
     reply: oneshot::Sender<Result<wrath_protocol::ApprovalTicket, ApiError>>,
 }
@@ -1415,11 +1415,12 @@ async fn handle_request_approval(
         return Err(ApiError::new(StatusCode::CONFLICT, "device_replaced", "Refresh the device directory."));
     }
     let plan = session.preview(event.clone()).map_err(ApiError::from_core)?;
-    if plan.admission(true).is_err() {
+    if plan.admit(true).is_err() {
         return Err(ApiError::new(StatusCode::FORBIDDEN,"not_allowed","This change cannot be queued."));
     }
     let (reply, ready) = oneshot::channel();
-    let job = ApprovalJob { session, event, reason: body.reason, hazard: plan.hazard, reply };
+    let reason = wrath_core::safety::ApprovalReason::parse(body.reason).map_err(ApiError::from_core)?;
+    let job = ApprovalJob { session, event, reason, hazard: plan.hazard, reply };
     state.approvals.commands.try_send(ApprovalCmd::Request(Box::new(job))).map_err(|_| approval_busy())?;
     Ok((StatusCode::ACCEPTED, Json(ready.await.map_err(ApiError::internal)??)))
 }
@@ -1943,7 +1944,7 @@ async fn submit_bound_request(state:&AppState, session:&PrincipalSession, event:
     let outcome = result.outcome;
     if let Some(command) = result.refused {
         let plan = command.plan;
-        if plan.admission(false) == Err(wrath_core::safety::PolicyRefusal::ValueOutOfRange) {
+        if plan.admit(false) == Err(wrath_core::safety::PolicyRefusal::ValueOutOfRange) {
             let detail = plan.clamps.iter().find(|c| !c.accepts(&command.payload))
                 .and_then(|c| {
                     let value = command.payload.get(&c.field)?.as_f64()?;
@@ -2070,16 +2071,10 @@ async fn handle_submit_approval(
     ApiJson(body): ApiJson<ApprovalDecisionRequest>,
 ) -> Result<Json<ApprovalDecisionResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
-    let payload = GrantApprovalPayload {
-        approval_id,
-        correlation_id: body.correlation_id,
-        payload_hash: body.payload_hash,
-        expires_at: body.expires_at,
-        approved: body.approved,
-        reason: body.reason,
-    };
+    let decision = wrath_core::safety::ApprovalDecision::parse(body.approved, body.reason)
+        .map_err(ApiError::from_core)?;
     let event_id = session
-        .submit_approval(payload)
+        .submit_approval(approval_id, body.correlation_id, body.payload_hash, body.expires_at, decision)
         .map_err(ApiError::from_core)?;
     Ok(Json(ApprovalDecisionResponse {
         approval_id,
@@ -2096,7 +2091,7 @@ mod tests {
     async fn approvals_drain_without_readers_and_survive_lag_and_cancellation() {
         use chrono::DateTime;
         use serde_json::json;
-        use wrath_core::{EventBus, EventId, Provenance, Route, Schema};
+        use wrath_core::{EventBus, EventId, Route, Schema};
 
         let bus = EventBus::new("approvals");
         bus.grants().set_policy_active(true);
@@ -2120,11 +2115,13 @@ mod tests {
             DeliveryClass::Latest { capacity: 1 },
         ))));
         let mut updates = actor.index.clone();
-        let event = |id, schema, kind, payload| Event {
-            id: EventId(Uuid::from_u128(id)), thing_id, path: path.clone(), schema, kind, payload,
-            timestamp: DateTime::UNIX_EPOCH, emitter: flow.clone(), idempotency_key: None,
-            provenance: Provenance::from_origin(Origin::Adapter),
-            causality: Causality { trace_id: Uuid::from_u128(id), caused_by: None, hop_count: 16, visited_buses: vec![] },
+        let event = |id, schema, kind, payload| {
+            let mut event = Event::fact(thing_id, path.clone(), schema, payload, flow.clone(), Origin::Adapter);
+            event.id = EventId(Uuid::from_u128(id));
+            event.kind = kind;
+            event.timestamp = DateTime::UNIX_EPOCH;
+            event.causality.trace_id = Uuid::from_u128(id);
+            event
         };
         let request = |n| bus.request(event(n, command.clone(), EventKind::Request {
             correlation_id: CorrelationId(Uuid::from_u128(n)), deadline_ms: 10_000,

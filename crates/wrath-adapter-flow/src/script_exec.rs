@@ -277,9 +277,9 @@ fn build_derived_event(
 ///
 /// Provenance is never rebuilt from scratch: taint can only ever be added.
 fn stamp_provenance(ctx: &RunCtx<'_>, event: &mut Event, accumulated: &Provenance) {
-    event.provenance = event.provenance.merge_parent(accumulated);
+    event.inherit_taint(accumulated);
     for extra in ctx.extra {
-        event.provenance = event.provenance.merge_parent(extra);
+        event.inherit_taint(extra);
     }
 }
 
@@ -563,7 +563,7 @@ fn run_step<'a, 'c: 'a>(
                 {
                     Some(event) => {
                         // An awaited Event taints every later emission.
-                        let merged = prov.merge_parent(&event.provenance);
+                        let merged = prov.merge_parent(&event.provenance());
                         ctx.trace(
                             index,
                             step.label(),
@@ -1194,7 +1194,7 @@ mod tests {
                 steps,
                 trigger,
                 payload,
-                trigger.provenance,
+                trigger.provenance(),
                 &emitter(),
                 extra,
                 &mut rx, &crate::zone::HomeZone::System
@@ -1235,7 +1235,7 @@ mod tests {
         let host = FakeHost::new(clock);
         host.mount("/actuators/valve-1");
         let trigger = trigger_event();
-        assert!(!trigger.provenance.tainted_by_external);
+        assert!(!trigger.provenance().tainted_by_external);
         host.push_awaited(tainted_event());
 
         let steps = vec![
@@ -1249,7 +1249,7 @@ mod tests {
 
         let facts = host.facts();
         assert_eq!(facts.len(), 1);
-        assert!(facts[0].provenance.tainted_by_external);
+        assert!(facts[0].provenance().tainted_by_external);
         assert!(outcome.provenance.tainted_by_external);
         assert!(outcome
             .traces
@@ -1320,7 +1320,7 @@ mod tests {
             .iter()
             .find(|ev| ev.path.as_str() == "/actuators/valve-2")
             .unwrap();
-        assert!(later.provenance.tainted_by_external);
+        assert!(later.provenance().tainted_by_external);
         assert!(outcome.traces.iter().any(|t| t.kind == "parallel"));
     }
 
@@ -1413,7 +1413,7 @@ mod tests {
             &steps,
             &trigger,
             json!({}),
-            trigger.provenance,
+            trigger.provenance(),
             &run_emitter,
             &[],
             &mut rx, &crate::zone::HomeZone::System
@@ -1470,7 +1470,7 @@ mod tests {
         let host = FakeHost::new(clock);
         host.mount("/actuators/valve-1");
         let trigger = trigger_event();
-        assert!(!trigger.provenance.llm_derived);
+        assert!(!trigger.provenance().llm_derived);
         let extra = [Provenance {
             origin: Origin::LlmDerived,
             tainted_by_external: false,
@@ -1482,7 +1482,7 @@ mod tests {
 
         let facts = host.facts();
         assert_eq!(facts.len(), 1);
-        assert!(facts[0].provenance.llm_derived);
+        assert!(facts[0].provenance().llm_derived);
         assert!(outcome.provenance.llm_derived);
     }
 
@@ -1571,7 +1571,7 @@ mod tests {
             assert_eq!(request.emitter, emitter(), "sent by the engine itself");
             assert_eq!(request.causality.trace_id, trigger.causality.trace_id);
             assert!(
-                request.provenance.tainted_by_external,
+                request.provenance().tainted_by_external,
                 "the scene's capture taint travels with the routine's requests"
             );
         }

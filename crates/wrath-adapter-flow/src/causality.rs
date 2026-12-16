@@ -5,7 +5,7 @@ use wrath_adapter_sdk::wrath_core::{Event, EventKind, DEFAULT_HOP_COUNT};
 
 fn node(event: &Event) -> Value {
     json!({"event_id":event.id,"at":event.timestamp,"path":event.path,"schema":event.schema,
-        "origin": event.provenance.origin,
+        "origin": event.provenance().origin,
         "kind":match event.kind {EventKind::Fact=>"fact", EventKind::Request{..}=>"request",
             EventKind::Response{..}=>"response",EventKind::Rejection{..}=>"rejection"}})
 }

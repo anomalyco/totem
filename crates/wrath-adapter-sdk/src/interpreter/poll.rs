@@ -1451,7 +1451,7 @@ mod tests {
         assert!(matches!(response.kind, EventKind::Response { .. }));
         assert_eq!(response.schema, command_schema);
         assert!(
-            response.provenance.tainted_by_external,
+            response.provenance().tainted_by_external,
             "external command responses must preserve external taint"
         );
         assert_eq!(response.payload["ok"], true);

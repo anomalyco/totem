@@ -221,8 +221,8 @@ impl Drafts {
                 ctx.principal().clone(),
                 Origin::Adapter,
             );
-            fact.provenance = fact.provenance.merge_parent(&provenance);
-            fact.provenance.llm_derived = true;
+            fact.inherit_taint(&provenance);
+            fact.inherit_taint(&Provenance::from_origin(Origin::LlmDerived));
             if ctx.emit(fact).is_ok() {
                 draft.runs += 1;
                 draft.recent.record(Some(event.id), run);
@@ -269,7 +269,7 @@ impl Shadow {
             &mut self.state,
             event,
             event.payload.clone(),
-            event.provenance,
+            event.provenance(),
             now,
             zone,
         )
@@ -398,7 +398,7 @@ impl FlowEngineAdapter {
             .ok()?;
         let session = ctx.open_session(&token).ok()?;
         (self.is_untainted_root(req)
-            || (session.is_household_agent() && !req.provenance.tainted_by_external))
+            || (session.is_household_agent() && !req.provenance().tainted_by_external))
             .then_some(session)
     }
 
@@ -764,7 +764,7 @@ impl Job {
             ))
             .unwrap_or(start);
         let page = history.read(Some(since), replay.end, MAX_SIMULATION_EVENTS, &|e| {
-            ((e.provenance.origin == Origin::PhysicalControl
+            ((e.provenance().origin == Origin::PhysicalControl
                 && replay.targets.values().any(|t| t.0 == e.thing_id))
                 || (e.timestamp >= start
                     && (state(e)

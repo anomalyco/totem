@@ -2210,7 +2210,7 @@ impl PendingCauses {
             .filter(|((s, _), _)| s == slug)
             .map(|(_, entry)| entry)
             .max_by_key(|entry| {
-                let p = &entry.request.provenance;
+                let p = &entry.request.provenance();
                 (p.llm_derived, p.tainted_by_external, entry.seq)
             })
             .map(|entry| &entry.request)

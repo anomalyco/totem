@@ -487,7 +487,7 @@ async fn critical_lock_proxy_refuses_assistant_taint_and_never_emits_optimistic_
             .expect("grant pinned");
     }
 
-    let tainted_event = Event::request(
+    let mut tainted_event = Event::request(
         proxy_tid,
         Path::new(proxy_lock).unwrap(),
         lock(),
@@ -495,8 +495,8 @@ async fn critical_lock_proxy_refuses_assistant_taint_and_never_emits_optimistic_
         3000,
         tainted_user.clone(),
         Origin::Human,
-    )
-    .with_provenance(Provenance {
+    );
+    tainted_event.inherit_taint(&Provenance {
         origin: Origin::Human,
         llm_derived: true,
         tainted_by_external: true,
@@ -1295,7 +1295,7 @@ async fn repoint_requires_clean_owner_and_refuses_non_owner_family_and_assistant
         .expect("lock_b mounted");
 
     for tainted_by_external in [false, true] {
-        let llm_event = Event::request(
+        let mut llm_event = Event::request(
             proxy_lock_tid,
             Path::new(proxy_lock).unwrap(),
             helper_proxy_repoint(),
@@ -1303,8 +1303,8 @@ async fn repoint_requires_clean_owner_and_refuses_non_owner_family_and_assistant
             3000,
             owner.clone(),
             Origin::Human,
-        )
-        .with_provenance(Provenance {
+        );
+        llm_event.inherit_taint(&Provenance {
             origin: Origin::Human,
             llm_derived: true,
             tainted_by_external,

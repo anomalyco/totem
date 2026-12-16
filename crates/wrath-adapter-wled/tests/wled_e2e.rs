@@ -719,7 +719,7 @@ async fn the_first_poll_projects_the_master_and_every_segment() {
     let master = fact(harness, "/wled/strip", schemas::switch()).await;
     assert_eq!(master.payload["on"], json!(true));
     assert!(
-        master.provenance.tainted_by_external,
+        master.provenance().tainted_by_external,
         "device-derived facts must stay tainted"
     );
 
@@ -756,7 +756,7 @@ async fn the_first_poll_projects_the_master_and_every_segment() {
     ] {
         let event = fact(harness, path, tag).await;
         assert!(
-            event.provenance.tainted_by_external,
+            event.provenance().tainted_by_external,
             "{path} must stay tainted"
         );
     }
@@ -809,7 +809,7 @@ async fn a_command_reaches_the_device_and_the_reply_is_folded_back() {
         "the device's reply body is never echoed back onto the bus"
     );
     assert!(
-        response.provenance.tainted_by_external,
+        response.provenance().tainted_by_external,
         "an external command response must preserve external taint"
     );
 
@@ -951,7 +951,7 @@ async fn a_pushed_frame_updates_the_bus() {
     )
     .await;
     assert_close(&pushed.payload["level"], 200.0 / 255.0, "pushed brightness");
-    assert!(pushed.provenance.tainted_by_external);
+    assert!(pushed.provenance().tainted_by_external);
 }
 
 #[tokio::test]

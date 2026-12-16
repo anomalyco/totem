@@ -1363,7 +1363,7 @@ fn trusted_speaker(config: &IntentConfig, event: &Event, transcript: &VoiceTrans
         .verified_speaker_emitters
         .iter()
         .any(|allowed| allowed == &event.emitter);
-    if emitter_allowed && !event.provenance.llm_derived {
+    if emitter_allowed && !event.provenance().llm_derived {
         return claim.clone();
     }
     SpeakerClaim {

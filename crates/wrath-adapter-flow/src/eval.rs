@@ -177,7 +177,7 @@ pub fn evaluate_predicate_on_payload(
         FilterPredicate::Contains { pointer, substring } => resolve_field(payload, pointer)
             .and_then(Value::as_str)
             .is_some_and(|s| s.contains(substring.as_str())),
-        FilterPredicate::OriginIs { origin } => event.provenance.origin == *origin,
+        FilterPredicate::OriginIs { origin } => event.provenance().origin == *origin,
         FilterPredicate::EventKindIs { kind } => matches!(
             (&event.kind, kind),
             (EventKind::Fact, EventKindMatch::Fact)
@@ -514,7 +514,7 @@ pub fn apply_transform(
         state,
         event,
         input_payload,
-        event.provenance,
+        event.provenance(),
         Instant::now(),
         zone,
     )
@@ -948,7 +948,7 @@ impl EmitAction {
 /// - Always resolves target `ThingId` strictly from `target_path` via `resolve_thing`;
 ///   unresolved paths are skipped (never substituted with an unrelated `ThingId`).
 /// - Preserves `causality` (`trace_id`, `caused_by`, decremented `hop_count`).
-/// - Monotonically merges `trigger.provenance` AND every provenance in `extra_provenances`
+/// - Monotonically merges `trigger.provenance()` AND every provenance in `extra_provenances`
 ///   (such as `install_provenance` and coalesced bucket provenance) via `merge_parent`.
 pub fn build_derived_events(
     spec: &FlowSpec,
@@ -996,7 +996,7 @@ pub fn build_derived_events(
 
         // Monotonically merge all additional causal provenances (installer + coalesce buckets).
         for extra in extra_provenances {
-            ev.provenance = ev.provenance.merge_parent(extra);
+            ev.inherit_taint(extra);
         }
 
         events.push(ev);

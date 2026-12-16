@@ -862,8 +862,8 @@ impl RecorderStore {
         let thing_id = event.thing_id.to_string();
         let path = event.path.as_str();
         let schema_name = event.schema.as_str();
-        let tainted_by_external = i64::from(event.provenance.tainted_by_external);
-        let llm_derived = i64::from(event.provenance.llm_derived);
+        let tainted_by_external = i64::from(event.provenance().tainted_by_external);
+        let llm_derived = i64::from(event.provenance().llm_derived);
         let cumulative = schema_name == "energy@1"
             && event
                 .payload

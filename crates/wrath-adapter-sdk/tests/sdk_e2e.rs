@@ -250,7 +250,7 @@ async fn mock_http_sse_adapter_e2e_facts_requests_reconnect_and_grants() {
     let approved_resp = pending.approve().await.unwrap();
     assert!(matches!(approved_resp.kind, EventKind::Response { .. }));
     assert_eq!(approved_resp.payload, json!({ "on": false }));
-    assert!(approved_resp.provenance.llm_derived);
+    assert!(approved_resp.provenance().llm_derived);
 
     harness.shutdown();
 }

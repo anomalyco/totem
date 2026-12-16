@@ -362,17 +362,17 @@ impl EnergyEngine {
                 if !tracker.accept_price(price) {
                     return false;
                 }
-                tracker.note_provenance(&event.provenance);
+                tracker.note_provenance(&event.provenance());
                 true
             }));
         }
         let result = if event.schema == power() {
             let reading: PowerReading = serde_json::from_value(event.payload.clone())?;
-            self.note_provenance(&event.provenance);
+            self.note_provenance(&event.provenance());
             self.ingest_power(path, &reading, reading.timestamp.unwrap_or(event.timestamp))
         } else {
             let reading: EnergyReading = serde_json::from_value(event.payload.clone())?;
-            self.note_provenance(&event.provenance);
+            self.note_provenance(&event.provenance());
             self.ingest_energy(path, &reading, reading.timestamp.unwrap_or(event.timestamp))
         };
         result
@@ -541,7 +541,7 @@ fn respond_summary(
         ctx.principal().clone(),
         origin,
     );
-    response.provenance = merge_taint(response.provenance, engine);
+    response.inherit_taint(&merge_taint(response.provenance(), engine));
     ctx.emit(response)?;
     Ok(HandlerResponse::already_responded())
 }
@@ -582,7 +582,7 @@ fn emit_summary_fact(
             origin,
         ),
     };
-    fact.provenance = merge_taint(fact.provenance, engine);
+    fact.inherit_taint(&merge_taint(fact.provenance(), engine));
     if let Err(err) = ctx.emit(fact) {
         tracing::warn!(error = %err, "Could not publish the energy summary");
     }

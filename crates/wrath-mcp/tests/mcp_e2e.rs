@@ -246,12 +246,12 @@ async fn mcp_initialize_static_tools_resources_and_llm_provenance_e2e() {
     let ack_bg = ack_s.clone();
     tokio::spawn(async move {
         if let Some(d) = cmd_sub.recv().await {
-            assert_eq!(d.event.provenance.origin, Origin::LlmDerived);
-            assert!(d.event.provenance.llm_derived);
+            assert_eq!(d.event.provenance().origin, Origin::LlmDerived);
+            assert!(d.event.provenance().llm_derived);
             let reply = Event::response_to(
                 &d.event,
                 ack_bg,
-                json!({"applied": d.event.payload["mode"], "llm": d.event.provenance.llm_derived}),
+                json!({"applied": d.event.payload["mode"], "llm": d.event.provenance().llm_derived}),
                 owner_bg,
                 Origin::Adapter,
             );
@@ -613,7 +613,7 @@ async fn mcp_untrusted_content_marks_the_request_it_causes_never_the_session() {
     let safety_owner_bg = safety_owner.clone();
     tokio::spawn(async move {
         while let Some(d) = safety_sub.recv().await {
-            if d.event.provenance.tainted_by_external {
+            if d.event.provenance().tainted_by_external {
                 tainted_reached_bg.store(true, Ordering::SeqCst);
             }
             let _ = bus_owner.emit(Event::response_to(

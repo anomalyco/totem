@@ -1709,7 +1709,6 @@ async fn invariant_9_provenance_taint_is_monotonic_and_blocks_tainted_llm() {
         Origin::LlmDerived,
     );
     forged_req.causality.caused_by = Some(ext_id);
-    forged_req.provenance.tainted_by_external = false; // malicious attempt to strip taint
 
     let rejected = bus.request(forged_req).await.unwrap();
     assert!(matches!(
@@ -1719,8 +1718,8 @@ async fn invariant_9_provenance_taint_is_monotonic_and_blocks_tainted_llm() {
             ..
         }
     ));
-    assert!(rejected.provenance.tainted_by_external);
-    assert!(rejected.provenance.llm_derived);
+    assert!(rejected.provenance().tainted_by_external);
+    assert!(rejected.provenance().llm_derived);
 
     // 3. Untainted LLM request (no external taint) SUCCEEDS!
     let owner_sub = bus.subscribe(Route::new(
@@ -1990,7 +1989,7 @@ async fn functional_flow_reducer_transforms_events_preserving_causality_and_prov
     assert_eq!(scaled.event.payload["value"], 42.0);
     assert_eq!(scaled.event.causality.trace_id, raw_trace);
     assert_eq!(scaled.event.causality.caused_by, Some(raw_id));
-    assert!(scaled.event.provenance.tainted_by_external);
+    assert!(scaled.event.provenance().tainted_by_external);
 
     supervisor.shutdown_all();
 }

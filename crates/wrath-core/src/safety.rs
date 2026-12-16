@@ -180,6 +180,13 @@ pub struct BatchPlan {
     pub children: Vec<Result<ActuationPlan, CoreError>>,
 }
 
+/// Whether a permitted command can be sent now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    Dispatch,
+    AwaitApproval,
+}
+
 impl ActuationPlan {
     /// An approval authorizes the hazard originally presented to the owner.
     /// No earlier Allow can satisfy a new Ask at commit time.
@@ -194,17 +201,22 @@ impl ActuationPlan {
     }
 
     /// An explicit request for approval must never become a direct command.
-    pub fn admission(&self, explicit: bool) -> Result<bool, PolicyRefusal> {
+    pub fn admit(&self, explicit: bool) -> Result<Admission, PolicyRefusal> {
         match self.gate {
             ActionGate::Refuse { refusal } => Err(refusal),
             ActionGate::Ask { explicit: true, .. } if !explicit => {
                 Err(PolicyRefusal::ProtectedLoadRequiresApproval)
             }
             ActionGate::Ask { explicit: false, .. } if explicit => Err(PolicyRefusal::GrantDenied),
-            ActionGate::Ask { .. } => Ok(true),
+            ActionGate::Ask { .. } => Ok(Admission::AwaitApproval),
             ActionGate::Allow if explicit => Err(PolicyRefusal::GrantDenied),
-            ActionGate::Allow => Ok(false),
+            ActionGate::Allow => Ok(Admission::Dispatch),
         }
+    }
+
+    // The replay kernel still represents suspension as a boolean.
+    pub(crate) fn admission(&self, explicit: bool) -> Result<bool, PolicyRefusal> {
+        self.admit(explicit).map(|action| action == Admission::AwaitApproval)
     }
 }
 
@@ -519,11 +531,75 @@ impl SafetyState {
     }
 }
 
-pub fn validate_reason(reason: &str) -> Result<(), CoreError> {
+/// A bounded, single-line explanation, checked before a change can be queued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ApprovalReason(String);
+
+impl ApprovalReason {
+    pub fn parse(raw: impl Into<String>) -> Result<Self, CoreError> {
+        let raw = raw.into();
+        validate_reason(&raw)?;
+        Ok(Self(raw))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl TryFrom<String> for ApprovalReason {
+    type Error = CoreError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(raw)
+    }
+}
+
+/// The HTTP wire format also permits a note on a grant. Keep it distinct
+/// from a denial reason when making the decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Granted { note: Option<ApprovalReason> },
+    Denied { reason: Option<ApprovalReason> },
+}
+
+impl ApprovalDecision {
+    pub fn parse(approved: bool, reason: Option<String>) -> Result<Self, CoreError> {
+        let reason = reason.map(ApprovalReason::parse).transpose()?;
+        Ok(if approved {
+            Self::Granted { note: reason }
+        } else {
+            Self::Denied { reason }
+        })
+    }
+}
+
+pub(crate) fn validate_reason(reason: &str) -> Result<(), CoreError> {
     if reason.trim().is_empty() || reason.len() > 512 || reason.chars().any(char::is_control) {
         return Err(CoreError::Denied(
             "provide a short, single-line reason for approval".into(),
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_reasons_cannot_cross_the_wire_or_enter_a_decision() {
+        for reason in ["   ", "a\nb", "a\0b", &"a".repeat(513)] {
+            assert!(serde_json::from_value::<ApprovalReason>(serde_json::json!(reason)).is_err());
+            assert!(ApprovalDecision::parse(false, Some(reason.into())).is_err());
+        }
+        let reason = ApprovalReason::parse("a".repeat(512)).unwrap();
+        assert_eq!(serde_json::to_value(&reason).unwrap(), reason.as_str());
+        assert_eq!(ApprovalDecision::parse(true, None).unwrap(), ApprovalDecision::Granted { note: None });
+    }
 }

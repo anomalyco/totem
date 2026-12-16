@@ -1027,7 +1027,7 @@ async fn tainted_llm_agent_is_blocked_from_writing_config() {
             agent.clone(),
             Origin::LlmDerived,
         );
-        request.provenance.tainted_by_external = true;
+        request.inherit_taint(&wrath_core::Provenance::from_origin(wrath_core::Origin::ExternalUntrusted));
 
         let outcome = rig.harness.bus().request(request).await;
         match outcome {
@@ -1090,7 +1090,7 @@ async fn tainted_llm_agent_is_blocked_from_writing_config() {
             agent.clone(),
             Origin::LlmDerived,
         );
-        request.provenance.tainted_by_external = true;
+        request.inherit_taint(&wrath_core::Provenance::from_origin(wrath_core::Origin::ExternalUntrusted));
 
         let outcome = rig.harness.bus().request(request).await;
         match outcome {
@@ -1182,7 +1182,7 @@ async fn a_clean_agent_can_still_mutate_after_a_tainted_llm_attempt() {
         tainted.clone(),
         Origin::LlmDerived,
     );
-    read.provenance.tainted_by_external = true;
+    read.inherit_taint(&wrath_core::Provenance::from_origin(wrath_core::Origin::ExternalUntrusted));
     match rig.harness.bus().request(read).await {
         Err(CoreError::Denied(_)) => {}
         Ok(event) => assert!(
@@ -1204,7 +1204,7 @@ async fn a_clean_agent_can_still_mutate_after_a_tainted_llm_attempt() {
         tainted.clone(),
         Origin::LlmDerived,
     );
-    mutation.provenance.tainted_by_external = true;
+    mutation.inherit_taint(&wrath_core::Provenance::from_origin(wrath_core::Origin::ExternalUntrusted));
     match rig.harness.bus().request(mutation).await {
         Err(CoreError::Denied(_)) => {}
         Ok(event) => assert!(
@@ -1228,7 +1228,7 @@ async fn a_clean_agent_can_still_mutate_after_a_tainted_llm_attempt() {
         flow_payload("unapproved"), 2_000, tainted.clone(), Origin::LlmDerived,
     )).await.unwrap();
     assert!(matches!(blocked.kind, EventKind::Rejection { .. }));
-    assert!(!blocked.provenance.tainted_by_external);
+    assert!(!blocked.provenance().tainted_by_external);
     assert!(flow_files(&rig.root).is_empty());
     assert_eq!(revisions(&rig).await.len(), 1);
 
@@ -1267,7 +1267,7 @@ async fn a_clean_agent_can_still_mutate_after_a_tainted_llm_attempt() {
     // Two mutations in a row: the second proves the first did not taint the agent's session
     // (or the Adapter's) through the response or the audit Fact.
     for id in ["clean-flow-1", "clean-flow-2"] {
-        let mut request = Event::request(
+        let request = Event::request(
             rig.thing_id,
             config_path(),
             flow_upsert_request_schema_name(),
@@ -1276,8 +1276,6 @@ async fn a_clean_agent_can_still_mutate_after_a_tainted_llm_attempt() {
             clean.clone(),
             Origin::Adapter,
         );
-        request.provenance.llm_derived = false;
-        request.provenance.tainted_by_external = false;
 
         let response = rig
             .harness
@@ -1310,9 +1308,9 @@ async fn a_clean_agent_can_still_mutate_after_a_tainted_llm_attempt() {
             .await
             .expect("a clean agent's mutation emits config.changed@1");
         assert!(
-            !fact.provenance.tainted_by_external,
+            !fact.provenance().tainted_by_external,
             "the audit Fact must not be tainted: {:?}",
-            fact.provenance
+            fact.provenance()
         );
         let changed: ConfigChanged = parse(&fact);
         assert_eq!(changed.change, CHANGE_FLOW_UPSERT);
@@ -1378,8 +1376,7 @@ async fn a_non_llm_tainted_read_never_marks_the_adapter_or_its_later_answers() {
         webhook.clone(),
         Origin::ExternalUntrusted,
     );
-    read.provenance.tainted_by_external = true;
-    read.provenance.llm_derived = false;
+    read.inherit_taint(&wrath_core::Provenance::from_origin(wrath_core::Origin::ExternalUntrusted));
 
     // Reads are allowed for a non-LLM tainted caller, so the Adapter serves it.
     let response = rig
@@ -1395,7 +1392,7 @@ async fn a_non_llm_tainted_read_never_marks_the_adapter_or_its_later_answers() {
         response.kind
     );
     assert!(
-        response.provenance.tainted_by_external,
+        response.provenance().tainted_by_external,
         "the answer to a tainted read is marked"
     );
     let parsed: HomeGetResponse = parse(&response);
@@ -1470,7 +1467,7 @@ async fn a_non_llm_tainted_read_never_marks_the_adapter_or_its_later_answers() {
         .expect("serialize the flow request")
     };
     let agent_request = |id: &str| {
-        let mut request = Event::request(
+        Event::request(
             rig.thing_id,
             config_path(),
             flow_upsert_request_schema_name(),
@@ -1478,10 +1475,7 @@ async fn a_non_llm_tainted_read_never_marks_the_adapter_or_its_later_answers() {
             2_000,
             agent.clone(),
             Origin::Adapter,
-        );
-        request.provenance.llm_derived = false;
-        request.provenance.tainted_by_external = false;
-        request
+        )
     };
 
     for id in ["agent-flow-1", "agent-flow-2"] {
@@ -1499,9 +1493,9 @@ async fn a_non_llm_tainted_read_never_marks_the_adapter_or_its_later_answers() {
         let parsed: FlowUpsertResponse = parse(&answer);
         assert!(parsed.ok, "{id}: a clean agent's mutation is applied: {:?}", parsed.error);
         assert!(
-            !answer.provenance.tainted_by_external,
+            !answer.provenance().tainted_by_external,
             "{id}: an earlier tainted read must not mark a later answer: {:?}",
-            answer.provenance
+            answer.provenance()
         );
     }
     assert_eq!(
@@ -2764,8 +2758,7 @@ async fn externally_tainted_non_llm_caller_is_refused_by_the_adapter() {
         caller.clone(),
         Origin::ExternalUntrusted,
     );
-    request.provenance.tainted_by_external = true;
-    request.provenance.llm_derived = false;
+    request.inherit_taint(&wrath_core::Provenance::from_origin(wrath_core::Origin::ExternalUntrusted));
 
     // The manifest's `deny_tainted_llm` only covers tainted LLM callers, so this one is
     // delivered — and the Adapter's own refusal is what stops it.

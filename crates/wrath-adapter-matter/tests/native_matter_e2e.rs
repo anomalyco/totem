@@ -1101,7 +1101,7 @@ async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_l
     // Even an owner carrying llm_derived or tainted_by_external provenance is refused.
     for (llm_derived, tainted) in [(true, false), (false, true), (true, true)] {
         for (schema, payload) in &payloads {
-            let req = Event::request(
+            let mut req = Event::request(
                 ctrl_tid,
                 Path::new(ctrl_path).unwrap(),
                 schema.clone(),
@@ -1109,8 +1109,8 @@ async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_l
                 5_000,
                 delegated_owner.clone(),
                 Origin::Human,
-            )
-            .with_provenance(Provenance {
+            );
+            req.inherit_taint(&Provenance {
                 origin: Origin::Human,
                 llm_derived,
                 tainted_by_external: tainted,
