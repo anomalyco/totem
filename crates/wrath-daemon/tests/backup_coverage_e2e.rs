@@ -314,6 +314,9 @@ fn encrypted_restore_puts_hub_files_back_at_their_live_paths() {
     let files = [
         ("helpers.json", "helpers.json"),
         ("energy.json", "energy.json"),
+        ("alarm.json", "alarm.json"),
+        ("adaptive-lighting.json", "adaptive-lighting.json"),
+        ("scheduler.json", "scheduler.json"),
         (
             "homekit-controller-pairings.json",
             "homekit-controller-pairings.json",

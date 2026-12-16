@@ -1216,13 +1216,25 @@ pub(crate) async fn start_builtin(
         AppleTv => start_appletv_adapter(supervisor, grants, section!(appletv)).await,
         Cast => start_cast_adapter(supervisor, grants, section!(cast)).await,
         Ble => start_ble_adapter(supervisor, grants, section!(ble)).await,
-        Alarm => start_alarm_adapter(supervisor, grants, section!(alarm), vault).await,
+        Alarm => {
+            start_alarm_adapter(supervisor, grants, section!(alarm), vault, &config.daemon.data_dir)
+                .await
+        }
         AdaptiveLighting => {
-            start_adaptive_lighting_adapter(supervisor, grants, section!(adaptive_lighting)).await
+            start_adaptive_lighting_adapter(
+                supervisor,
+                grants,
+                section!(adaptive_lighting),
+                &config.daemon.data_dir,
+            )
+            .await
         }
         PowerCalc => start_powercalc_adapter(supervisor, grants, section!(powercalc)).await,
         Health => start_health_adapter(supervisor, grants, section!(health)).await,
-        Scheduler => start_scheduler_adapter(supervisor, grants, section!(scheduler)).await,
+        Scheduler => {
+            start_scheduler_adapter(supervisor, grants, section!(scheduler), &config.daemon.data_dir)
+                .await
+        }
         RoomPresence => {
             start_room_presence_adapter(supervisor, grants, section!(room_presence)).await
         }
@@ -5238,6 +5250,8 @@ impl wrath_server::SnapshotFetcher for CameraStills {
     }
 }
 
+pub(crate) const ALARM_STATE_FILE: &str = "alarm.json";
+
 /// Starts the security and alarm panel Adapter.
 ///
 /// User slots with a `secret://` PIN handle are resolved through the Vault and hashed here, so
@@ -5247,10 +5261,12 @@ async fn start_alarm_adapter(
     grants: &GrantTable,
     section: &crate::config::AlarmSection,
     vault_store: Option<&Arc<VaultStore>>,
+    data_dir: &FsPath,
 ) -> Result<(), DaemonError> {
     let mut config = section
         .to_adapter_config()
         .map_err(|err| adapter_failed("alarm", err))?;
+    config.state_file = Some(data_dir.join(ALARM_STATE_FILE));
     config
         .users
         .extend(resolve_alarm_user_slots(section, vault_store)?);
@@ -5332,13 +5348,17 @@ fn resolve_alarm_user_slots(
     Ok(users)
 }
 
+pub(crate) const ADAPTIVE_LIGHTING_STATE_FILE: &str = "adaptive-lighting.json";
+
 /// Starts the Circadian Adaptive Lighting Adapter.
 async fn start_adaptive_lighting_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     section: &crate::config::AdaptiveLightingSection,
+    data_dir: &FsPath,
 ) -> Result<(), DaemonError> {
-    let config = section.to_adapter_config();
+    let mut config = section.to_adapter_config();
+    config.state_file = Some(data_dir.join(ADAPTIVE_LIGHTING_STATE_FILE));
     let app = build_adaptive_lighting_adapter(config)
         .map_err(|err| adapter_failed("adaptive_lighting", err))?;
     let principal =
@@ -5393,13 +5413,17 @@ async fn start_health_adapter(
     Ok(())
 }
 
+pub(crate) const SCHEDULER_STATE_FILE: &str = "scheduler.json";
+
 /// Starts the weekly schedule and waste collection Adapter.
 async fn start_scheduler_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     section: &crate::config::SchedulerSection,
+    data_dir: &FsPath,
 ) -> Result<(), DaemonError> {
-    let config = section.to_adapter_config();
+    let mut config = section.to_adapter_config();
+    config.state_file = Some(data_dir.join(SCHEDULER_STATE_FILE));
     let app = build_scheduler_adapter(config).map_err(|err| adapter_failed("scheduler", err))?;
     let principal =
         start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
@@ -5906,11 +5930,13 @@ mod tests {
                 .expect("pin the alarm panel before start");
         }
 
+        let data_dir = tempfile::tempdir().unwrap();
         start_alarm_adapter(
             harness.supervisor(),
             harness.bus().grants().as_ref(),
             &section,
             Some(&vault),
+            data_dir.path(),
         )
         .await
         .expect("the alarm adapter starts with a resolved PIN slot");

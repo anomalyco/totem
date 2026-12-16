@@ -342,6 +342,9 @@ pub(crate) fn builtin_files(
     match driver {
         Energy => vec![local(crate::runtime::ENERGY_STATE_FILE)],
         Helpers => vec![local(crate::runtime::HELPERS_STATE_FILE)],
+        Alarm => vec![local(crate::runtime::ALARM_STATE_FILE)],
+        AdaptiveLighting => vec![local(crate::runtime::ADAPTIVE_LIGHTING_STATE_FILE)],
+        Scheduler => vec![local(crate::runtime::SCHEDULER_STATE_FILE)],
         HomeKit => vec![(HOMEKIT_ENTRY.into(), config.homekit_pairing_store())],
         HomeKitController => {
             let mut files = vec![local(HOMEKIT_CONTROLLER_PAIRINGS_FILE)];
@@ -356,8 +359,8 @@ pub(crate) fn builtin_files(
         }
         Sun | Discovery | Setup | HaBridge | Hue | Lutron | Insteon | Http | Mqtt | EspHome
         | ZWave | Matter | Aladdin | Presence | Weather | Config | Backup | Diagnostics
-        | Camera | Voice | Zigbee | AppleTv | Cast | Ble | Alarm | AdaptiveLighting
-        | PowerCalc | Health | Scheduler | RoomPresence | Nest | Federation => Vec::new(),
+        | Camera | Voice | Zigbee | AppleTv | Cast | Ble | PowerCalc | Health | RoomPresence
+        | Nest | Federation => Vec::new(),
     }
 }
 
