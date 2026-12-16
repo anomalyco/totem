@@ -872,6 +872,11 @@ const READ_WITH_TARGET: &[(&str, &str, &str)] = &[
     ("security_system", "state", "target_state"),
 ];
 
+/// Writable device preferences that a scene should never capture or overwrite.
+const SCENE_EXCLUDED_FIELDS: &[(&str, &str)] = &[
+    ("thermostat", "display_units"),
+];
+
 /// What of a device's reported `payload` a scene can set back: its readings (a room's
 /// temperature, whether a fan is blowing right now, a blind's current tilt when its target
 /// tilt is there too) are left out, because a device refuses them. `None` when nothing is
@@ -887,6 +892,9 @@ pub fn settable_part(schema: &SchemaName, payload: &Value) -> Option<Value> {
         .iter()
         .filter(|(key, _)| {
             spec.field(key).is_some_and(|field| field.writable)
+                && !SCENE_EXCLUDED_FIELDS
+                    .iter()
+                    .any(|(f, excluded)| *f == family && excluded == key)
                 && !READ_WITH_TARGET.iter().any(|(f, reading, target)| {
                     *f == family && reading == key && fields.contains_key(*target)
                 })
