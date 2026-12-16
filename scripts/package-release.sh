@@ -43,18 +43,7 @@ for bin in wrathd wrath wrath-mcp; do
   chmod 0755 "$pkg/bin/$bin"
 done
 
-for req in index.html app.js app_bg.wasm icon.png; do
-  [ -s "$ui_dir/$req" ] || { echo "package-release.sh: missing $ui_dir/$req" >&2; exit 1; }
-done
-shopt -s nullglob
-fonts=("$ui_dir"/Inter-*.ttf)
-[ "${#fonts[@]}" -gt 0 ] || { echo "package-release.sh: missing Inter-*.ttf in $ui_dir" >&2; exit 1; }
-
-for entry in "$ui_dir"/*; do
-  name=$(basename "$entry")
-  [ "$name" = SHA256SUMS ] && continue
-  cp -R "$entry" "$pkg/share/wrath/ui/$name"
-done
+"$repo/apps/wrath-ui/web/build.sh" --package "$ui_dir" "$pkg/share/wrath/ui"
 
 case "$target" in
   linux-*)

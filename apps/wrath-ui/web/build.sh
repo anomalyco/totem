@@ -6,6 +6,43 @@
 # or point the hub at it so the app connects to the hub that serves it.
 set -euo pipefail
 
+# The release job receives the output of a different build. Check both ends
+# against the same list and ship only files in this build's service worker.
+required_web_assets=(index.html manifest.webmanifest sw.js app.js app_bg.wasm
+                     apple-touch-icon.png icon-192.png icon-512.png icon.png favicon.png)
+check_web_assets() {
+    local asset
+    for asset in "${required_web_assets[@]}"; do
+        [[ -f $1/$asset && -s $1/$asset ]] || { echo "Missing web asset: $1/$asset" >&2; exit 1; }
+    done
+}
+
+if [[ ${1:-} == --package ]]; then
+    check_web_assets "$2"
+    python3 - "$2" "$3" "${required_web_assets[@]}" <<'PY'
+import json, pathlib, shutil, sys
+
+root, out = map(pathlib.Path, sys.argv[1:3])
+with (root / 'sw.js').open() as worker:
+    line = worker.readline().strip()
+files = set(json.loads(line.removeprefix('const files = ').removesuffix(';')))
+files.discard('./')
+files.add('sw.js')
+missing = set(sys.argv[3:]) - files
+if missing:
+    sys.exit(f"Missing from web bundle: {sorted(missing)}")
+if not any(name.startswith('Inter-') and name.endswith('.ttf') for name in files):
+    sys.exit("Missing Inter fonts in web bundle")
+for name in sorted(files):
+    path = pathlib.Path(name)
+    if path.is_absolute() or '..' in path.parts or (root / path).resolve() != root.resolve() / path:
+        sys.exit(f"Invalid web asset: {name}")
+    (out / path).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(root / path, out / path)
+PY
+    exit 0
+fi
+
 ui_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 out=${1:-$ui_dir/dist}
 target_dir=$ui_dir/target/web
@@ -44,6 +81,8 @@ cp "$ui_dir/web/"{apple-touch-icon.png,icon-192.png} "$staging/"
 cp "$ui_dir/assets/wrath-icon-64.png" "$staging/icon.png" 2>/dev/null \
     || cp "$ui_dir/assets/wrath-icon-512.png" "$staging/icon.png"
 
+cp "$staging/icon.png" "$staging/favicon.png"
+
 # Rune draws its first frames with a cut-down Inter and then fetches the full faces from beside
 # app.js; ship them so text in every language renders once the page has loaded.
 rune_dir=$(CARGO_TARGET_DIR=$target_dir "$cargo" metadata --manifest-path "$ui_dir/Cargo.toml" \
@@ -72,6 +111,7 @@ version = "const version = '" + digest.hexdigest()[:16] + "';\n"
 (root / 'sw.js').write_text(assets + version + worker.read_text())
 PY
 
+check_web_assets "$staging"
 mkdir -p "$out"
 rm -f "$out"/app.js "$out"/app_bg.wasm "$out"/index.html "$out"/icon.png "$out"/Inter-*.ttf
 rm -rf "$out"/snippets
