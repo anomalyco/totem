@@ -4051,14 +4051,16 @@ async fn notification_paths_are_stable_and_keep_the_display_name() {
 async fn tv_media_commands_require_matching_readback_on_both_protocols() {
     let source = script_source("tv")
         + r#"
-        let volume = 24, mute = false, title = "One", state = "playing";
+        let volume = 24, mute = false, title = "One", state = "playing", inputId = "";
         const remote = ["Play", "Pause", "Stop", "Next", "Prev"];
         ctx.http.fetch = async r => {
             const text = value => ({ok:true,text:value});
             const reply = value => ({ok:true,json:()=>({result:[value]})});
             switch (r.path) {
                 case "/query/device-info": return text("<device-info><power-mode>PowerOn</power-mode></device-info>");
-                case "/query/apps": case "/query/active-app": return text("");
+                case "/query/apps": return text("");
+                case "/query/active-app": return text('<app id="'+inputId+'">Source</app>');
+                case "/launch/tvinput.hdmi1": inputId = "tvinput.hdmi1"; break;
                 case "/query/audio-device": return text("<volume>"+volume+"</volume><mute>"+mute+"</mute>");
                 case "/query/media-player":
                     return text('<player state="'+(state==="playing"?"play":state==="paused"?"pause":"stop")+'"><title>'+title+'</title></player>');
@@ -4083,7 +4085,8 @@ async fn tv_media_commands_require_matching_readback_on_both_protocols() {
                         case "getVolumeInformation": return reply([{target:"speaker",volume,mute}]);
                         case "setAudioVolume": volume = Number(r.body.params[0].volume); return reply({});
                         case "setAudioMute": mute = r.body.params[0].status; return reply({});
-                        case "getPlayingContentInfo": return reply({title,state});
+                        case "getPlayingContentInfo": return reply({title,state,uri:inputId});
+                        case "setPlayContent": inputId = r.body.params[0].uri; return reply({});
                         case "getContentList": return reply([]);
                         default: throw Error("unexpected request");
                     }
@@ -4105,7 +4108,8 @@ async fn tv_media_commands_require_matching_readback_on_both_protocols() {
             0.24
         );
         for payload in [
-            json!({"action":"set_volume","volume":0.26}),
+            json!({"action":"set_volume","volume":0.58}),
+            json!({"action":"select_source","source":if brand == "roku" { "tvinput.hdmi1" } else { "extInput:hdmi?port=1" }}),
             json!({"action":"set_volume","volume":0.24}),
             json!({"action":"mute"}),
             json!({"action":"mute"}),

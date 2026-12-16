@@ -28,6 +28,10 @@ function input(id, name) {
 }
 
 const keys = ["Rewind", "FastForward", "Next", "Previous", "Up", "Down", "Left", "Right", "Select", "Back", "Back", "Play", "", "", "", "Info", "Home"];
+function volumeKeys(steps) {
+  return Array(Math.abs(steps)).fill("/keypress/" + (steps > 0 ? "VolumeUp" : "VolumeDown"));
+}
+
 function rokuKeys(p, player) {
   switch (p.action) {
     case "power_on": return ["/keypress/PowerOn"];
@@ -44,14 +48,11 @@ function rokuKeys(p, player) {
       const level = p.volume ?? p.level;
       if (!Number.isFinite(level) || level < 0 || level > 1 || !Number.isFinite(player.volume)) return null;
       const steps = Math.round(level * 100) - Math.round(player.volume * 100);
-      if (!steps) return [];
-      // Apply the same burst limit as an explicit volume_step request.
-      if (Math.abs(steps) > 20) return null;
-      return rokuKeys({ action: "volume_step", steps }, player);
+      return volumeKeys(steps);
     }
   }
   if (p.action === "volume_step" && Number.isInteger(p.steps) && Math.abs(p.steps) <= 20 && p.steps)
-    return Array(Math.abs(p.steps)).fill("/keypress/" + (p.steps > 0 ? "VolumeUp" : "VolumeDown"));
+    return volumeKeys(p.steps);
   if (p.action === "remote_key") {
     const key = Number.isInteger(p.remote_key) ? keys[p.remote_key] : p.remote_key;
     if ([...keys, "VolumeUp", "VolumeDown", "VolumeMute", "Power", "PowerOff", "Options", "InstantReplay", "ChannelUp", "ChannelDown"].includes(key) && key)
@@ -217,12 +218,21 @@ export async function run(ctx) {
       } else {
         // Never toggle mute or adjust volume from a stale or unknown state.
         const audio = ["set_volume", "mute", "unmute"].includes(p.action);
-        const paths = rokuKeys(p, audio ? await rokuAudio() : (cmd.current ?? {}));
+        const player = audio ? await rokuAudio() : (cmd.current ?? {});
+        const paths = rokuKeys(p, player);
         if (!paths) {
           await ctx.bus.refuse("unsupported_capability");
           continue;
         }
-        for (const path of paths) await fetch(path, "POST");
+        for (let i = 0; i < paths.length; i++) {
+          // Check the actual step size before sending another burst. An
+          // external volume change or a lost key must stop the adjustment.
+          if (i && i % 20 === 0) {
+            const expected = Math.round(player.volume * 100) + (paths[i] === "/keypress/VolumeUp" ? i : -i);
+            if (Math.round((await rokuAudio()).volume * 100) !== expected) break;
+          }
+          await fetch(paths[i], "POST");
+        }
       }
       await read();
       await ctx.bus.refuse();
