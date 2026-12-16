@@ -4143,6 +4143,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn brightness_put_reaches_a_native_owner_under_home_safety() {
+        let h = harness().await;
+        wrath_adapter_sdk::schemas::install_home_safety(&h.bus);
+        let brightness = schema("brightness@1");
+        let id = h
+            .bus
+            .paths()
+            .register(
+                Path::new("/rooms/test/lamp").unwrap(),
+                vec![brightness.clone()],
+                vec![brightness.clone()],
+            )
+            .unwrap();
+        h.state.submit(Command::Refresh).await.unwrap();
+        let (aid, iid) = h
+            .state
+            .snapshot
+            .borrow()
+            .mapper
+            .find_characteristic(id, hap_uuid::BRIGHTNESS)
+            .unwrap();
+        h.store
+            .put_pairing(admin_controller(b"controller", 1))
+            .unwrap();
+        let owner_id = PrincipalId::new("/adapters/lamp").unwrap();
+        h.bus.grants().register_principal(
+            owner_id.clone(),
+            PrincipalKind::Adapter,
+            SubscriberClass::Standard,
+        );
+        for action in [BusAction::Receive, BusAction::Emit] {
+            h.bus
+                .grants()
+                .add_grant(Grant::new(
+                    owner_id.clone(),
+                    action,
+                    GrantTarget::Thing(id),
+                    SchemaPattern::Exact(brightness.clone()),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ))
+                .unwrap();
+        }
+        let sub = h.bus.subscribe(wrath_core::Route::new(
+            owner_id.clone(),
+            SubscriberClass::Standard,
+            RouteFilter::new(
+                GrantTarget::Thing(id),
+                SchemaPattern::Exact(brightness.clone()),
+            ),
+            DeliveryClass::Latest { capacity: 1 },
+        ));
+        let owner = async {
+            let request = sub.recv().await.unwrap().event;
+            assert_eq!(request.payload, json!({"level": 0.5}));
+            h.bus
+                .emit(Event::response_to(
+                    &request,
+                    brightness,
+                    request.payload.clone(),
+                    owner_id,
+                    Origin::Adapter,
+                ))
+                .unwrap();
+        };
+        let put = put_request(
+            serde_json::to_vec(&json!({
+                "characteristics": [{"aid": aid, "iid": iid, "value": 50}]
+            }))
+            .unwrap(),
+        );
+        let controller = verified_admin(b"controller");
+        let cancel = CancellationToken::new();
+        let write =
+            handle_put_characteristics(&put, Uuid::now_v7(), &controller, &h.state, &cancel);
+        let (response, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(write, owner) })
+                .await
+                .unwrap();
+        assert_eq!(response.status, 204);
+        assert_eq!(
+            h.state
+                .snapshot
+                .borrow()
+                .mapper
+                .read_characteristic(aid, iid),
+            Ok(json!(50))
+        );
+    }
+
+    #[tokio::test]
     async fn successful_response_still_updates_the_value_and_notifies_others() {
         let (http_status, body, before, after, frames) =
             scripted_response_scenario("switch@1", json!({ "on": true })).await;

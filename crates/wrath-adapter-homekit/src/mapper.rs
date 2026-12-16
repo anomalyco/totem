@@ -1896,11 +1896,10 @@ fn extract_brightness(v: &Value) -> Option<Value> {
 /// Clamps rather than rejects: a percentage level is a continuous quantity, so an
 /// out-of-range HAP write is pinned to the nearest valid level.
 ///
-/// Always emits the **percentage** form (`{"level": 0..=100}`), unchanged: the encoder side of
-/// the compatibility shim described on [`extract_brightness`] is deliberately one-way.
+/// HAP uses whole percentages. Wrath brightness commands use a fraction in 0.0..=1.0.
 fn encode_brightness(v: &Value) -> Option<Value> {
     let level = as_number(Some(v))?;
-    Some(json!({ "level": round_clamp_u8(level, 0.0, 100.0) }))
+    Some(json!({ "level": f64::from(round_clamp_u8(level, 0.0, 100.0)) / 100.0 }))
 }
 
 fn extract_hue(v: &Value) -> Option<Value> {
@@ -2096,8 +2095,8 @@ fn extract_thermo_current_temp(v: &Value) -> Option<Value> {
     traits::THERMOSTAT.read_f64(v, thermostat::CURRENT_C).map(|t| json!(t))
 }
 
-/// HomeKit uses the same Celsius range for target and threshold temperatures.
-pub(crate) const HAP_SETPOINT: Bounds = Bounds { min: 10., max: 38. };
+/// Intersection of the HAP setpoint range (10..=38 C) and home safety (5..=35 C).
+pub(crate) const HAP_SETPOINT: Bounds = Bounds { min: 10., max: 35. };
 
 fn extract_thermo_target_temp(v: &Value) -> Option<Value> {
     let temp = traits::THERMOSTAT.read_f64(v, thermostat::TARGET_C)?;
@@ -3769,8 +3768,8 @@ mod tests {
         ] {
             let (aid, iid) = mapper.find_characteristic(id, kind).unwrap();
             let (_, _, ch) = mapper.characteristic(aid, iid).unwrap();
-            assert_eq!((ch.min_value, ch.max_value, ch.min_step), (Some(10.), Some(38.), Some(0.1)));
-            for (input, expected) in [(-1., 10.), (36.7, 36.7), (60., 38.)] {
+            assert_eq!((ch.min_value, ch.max_value, ch.min_step), (Some(10.), Some(35.), Some(0.1)));
+            for (input, expected) in [(-1., 10.), (32.7, 32.7), (38., 35.), (60., 35.)] {
                 assert_eq!(write_payload(&mapper, id, kind, json!(input)), json!({key: expected}));
             }
         }
@@ -4685,6 +4684,125 @@ mod tests {
         );
     }
 
+    fn write_samples(ch: &CharacteristicRule) -> Vec<Value> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        match ch.format {
+            HapFormat::Bool => vec![json!(false), json!(true)],
+            HapFormat::Tlv8 => {
+                let bytes = match ch.hap_type.as_str() {
+                    hap_uuid::LOCK_CONTROL_POINT => vec![1, 1, 0],
+                    hap_uuid::SETUP_ENDPOINTS => crate::tlv8::camera::SetupEndpointsRequest {
+                        session_id: [1; 16],
+                        controller_address: None,
+                        video_srtp: None,
+                        audio_srtp: None,
+                    }
+                    .encode(),
+                    hap_uuid::CHARACTERISTIC_VALUE_TRANSITION_CONTROL => {
+                        crate::adaptive_lighting::TransitionControl::ReadCurrent {
+                            characteristic_iid: 9,
+                        }
+                        .encode()
+                    }
+                    other => panic!("missing TLV8 sample for {other}"),
+                };
+                vec![json!(STANDARD.encode(bytes))]
+            }
+            _ => {
+                let min = ch.min_value.expect("numeric write minimum");
+                let max = ch.max_value.expect("numeric write maximum");
+                [min, min.midpoint(max), max]
+                    .into_iter()
+                    .map(|n| match ch.format {
+                        HapFormat::Float => json!(n),
+                        _ => json!(n.round() as i64),
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    fn assert_safe_write(
+        safety: &wrath_core::safety::SafetyState,
+        name: &SchemaName,
+        payload: &Value,
+    ) {
+        use wrath_core::safety::{ActionGate, ActuationInputs, HazardClass};
+        use wrath_core::{Event, GrantDecision, Origin, PrincipalId, PrincipalKind, Schema};
+
+        let schema = if let Some(spec) = traits::lookup(name.family()) {
+            for field in spec.fields {
+                if let (Some(bounds), Some(value)) = (field.bounds(), payload.get(field.canonical))
+                {
+                    assert!(
+                        value
+                            .as_f64()
+                            .is_some_and(|n| (bounds.min..=bounds.max).contains(&n)),
+                        "{name}: {payload} violates {field:?}"
+                    );
+                }
+            }
+            spec.to_schema()
+        } else {
+            Schema::new(name.clone(), json!({"type": "object"}))
+        };
+        let event = Event::request(
+            ThingId::mint(),
+            Path::new("/rooms/test/device").unwrap(),
+            name.clone(),
+            payload.clone(),
+            1000,
+            PrincipalId::root(),
+            Origin::Adapter,
+        );
+        let plan = safety.plan_actuation(
+            ActuationInputs {
+                schema: &schema,
+                intrinsic: HazardClass::Normal,
+                kind: PrincipalKind::Adapter,
+                rule: None,
+                grant: &GrantDecision::Allow {
+                    grant_id: uuid::Uuid::nil(),
+                    constraints: Default::default(),
+                },
+                policy_active: false,
+                budget: Ok(None),
+                now_ms: 0,
+                expected: None,
+            },
+            &event,
+        );
+        assert_eq!(plan.gate, ActionGate::Allow, "{name}: {payload}");
+    }
+
+    #[test]
+    fn builtin_writes_respect_trait_bounds_and_home_safety_clamps() {
+        let mut safety = wrath_core::safety::SafetyState::default();
+        safety.install(
+            wrath_adapter_sdk::schemas::home_safety::COMMAND_RANGES,
+            &[],
+            &[],
+        );
+        for rule in ProjectionRegistry::with_builtins().rules() {
+            for ch in &rule.characteristics {
+                let Some(encode) = &ch.encode_write else {
+                    continue;
+                };
+                let request = ch.request_schema.as_ref().expect("writable schema");
+                for sample in write_samples(ch) {
+                    let payload = encode(&sample).unwrap_or_else(|| {
+                        panic!("{} {} rejected {sample}", rule.name, ch.hap_type)
+                    });
+                    // Owners can accept the native schema or a separate request
+                    // schema. The latter can have a wider range.
+                    assert_safe_write(&safety, &ch.state_schema, &payload);
+                    assert_safe_write(&safety, request, &payload);
+                }
+            }
+        }
+    }
+
     #[test]
     fn encoders_reject_out_of_range_hap_values() {
         // Strict enum / range encoders: out-of-range HAP values must be rejected so
@@ -4709,12 +4827,12 @@ mod tests {
         // Brightness and thermostat setpoint clamp instead: both are continuous
         // quantities where pinning to the nearest valid value is the correct
         // semantic (see `encode_brightness` / `encode_thermo_target_temp`).
-        assert_eq!(encode_brightness(&json!(150)), Some(json!({ "level": 100 })));
-        assert_eq!(encode_brightness(&json!(-5)), Some(json!({ "level": 0 })));
+        assert_eq!(encode_brightness(&json!(150)), Some(json!({ "level": 1.0 })));
+        assert_eq!(encode_brightness(&json!(-5)), Some(json!({ "level": 0.0 })));
         assert_eq!(encode_brightness(&json!("nope")), None);
         assert_eq!(
             encode_thermo_target_temp(&json!(100.0)),
-            Some(json!({ "target_celsius": 38.0 }))
+            Some(json!({ "target_celsius": 35.0 }))
         );
         assert_eq!(encode_thermo_target_temp(&json!("nope")), None);
 
@@ -4785,7 +4903,7 @@ mod tests {
         assert_eq!(extract_occupancy(&json!({})), None);
         assert_eq!(extract_detected(&json!({ "detected": false })), Some(json!(0)));
 
-        // brightness@1 level is a PERCENT 0..=100: floats accepted, rounded, clamped.
+        // Legacy percentage reports are rounded and clamped.
         assert_eq!(extract_brightness(&json!({ "level": 42.6 })), Some(json!(43)));
         assert_eq!(extract_brightness(&json!({ "level": 250 })), Some(json!(100)));
         assert_eq!(extract_brightness(&json!({ "level": -3.2 })), Some(json!(0)));
@@ -4946,10 +5064,25 @@ mod tests {
         assert_eq!(extract_brightness(&json!({ "level": true })), None);
         assert_eq!(extract_brightness(&json!({ "level": null })), None);
         assert_eq!(extract_brightness(&json!({})), None);
+    }
 
-        // The encoder still emits the percentage form, unchanged.
-        assert_eq!(encode_brightness(&json!(75)), Some(json!({ "level": 75 })));
-        assert_eq!(encode_brightness(&json!(0.75)), Some(json!({ "level": 1 })));
+    #[test]
+    fn brightness_writes_round_whole_percent_then_normalize() {
+        for (percent, level) in [
+            (0.0_f64, 0.),
+            (0.75, 0.01),
+            (10., 0.1),
+            (50., 0.5),
+            (75., 0.75),
+            (100., 1.),
+        ] {
+            let payload = encode_brightness(&json!(percent)).expect("valid HAP percent");
+            assert_eq!(payload, json!({ "level": level }));
+            assert_eq!(
+                extract_brightness(&payload),
+                Some(json!(percent.round() as u8))
+            );
+        }
     }
 
     #[test]

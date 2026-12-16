@@ -324,8 +324,8 @@ impl Adapter for DemoHomeThingsAdapter {
                             );
                             let _ = ctx.emit(resp);
                         } else if ev.schema == schema("brightness.request@1") {
-                            let level = ev.payload.get("level").and_then(Value::as_u64).unwrap_or(0);
-                            self.lamp_brightness.store(level, Ordering::SeqCst);
+                            let level = ev.payload["level"].as_f64().expect("normalized brightness");
+                            self.lamp_brightness.store(level.to_bits(), Ordering::SeqCst);
                             let resp = Event::response_to(
                                 &ev,
                                 schema("brightness@1"),
@@ -858,7 +858,7 @@ async fn accessories_put_request_and_live_event_1_0_push_notifications_inner() {
         .unwrap();
     assert_eq!(put_status, 204);
     assert!(demo.lamp_on.load(Ordering::SeqCst));
-    assert_eq!(demo.lamp_brightness.load(Ordering::SeqCst), 75);
+    assert_eq!(f64::from_bits(demo.lamp_brightness.load(Ordering::SeqCst)), 0.75);
     assert_eq!(demo.requests_received.load(Ordering::SeqCst), 2);
 
     // Verify GET /characteristics reads back updated values.

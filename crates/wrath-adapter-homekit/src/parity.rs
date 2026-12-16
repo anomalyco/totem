@@ -1627,6 +1627,47 @@ fn register_thermostat_extras(reg: &mut ProjectionRegistry) {
     }
 }
 
+/// Wrath stores both tilt axes as fractions; HAP uses -90 to 90 degrees.
+fn tilt_angle(
+    hap_type: &str,
+    state: &SchemaName,
+    request: Option<&SchemaName>,
+    field: &'static str,
+    legacy_degrees: &'static [&'static str],
+) -> CharacteristicRule {
+    CharacteristicRule {
+        hap_type: hap_type.to_string(),
+        format: HapFormat::Float,
+        perms: if request.is_some() {
+            perms_rw_ev()
+        } else {
+            perms_r_ev()
+        },
+        unit: Some(HapUnit::Arcdegrees),
+        min_value: Some(-90.0),
+        max_value: Some(90.0),
+        min_step: Some(0.1),
+        default_value: json!(0.0),
+        state_schema: state.clone(),
+        request_schema: request.cloned(),
+        extract_state: Arc::new(move |payload| {
+            let degrees = match as_number(payload.get(field)) {
+                Some(fraction) if (0.0..=1.0).contains(&fraction) => fraction * 180.0 - 90.0,
+                // Earlier vertical tilt reports used the same keys for degrees.
+                Some(degrees) => degrees,
+                None => first_number(payload, legacy_degrees)?,
+            };
+            Some(json!(degrees.clamp(-90.0, 90.0)))
+        }),
+        encode_write: request.map(|_| -> crate::mapper::WriteEncoder {
+            Arc::new(move |value| {
+                let degrees = as_number(Some(value))?.clamp(-90.0, 90.0);
+                Some(json!({ field: (degrees + 90.0) / 180.0 }))
+            })
+        }),
+    }
+}
+
 /// Extra `Window Covering` (`8C`) characteristics: hold position, both tilt axes and
 /// obstruction.
 fn register_window_covering_extras(reg: &mut ProjectionRegistry) {
@@ -1656,45 +1697,33 @@ fn register_window_covering_extras(reg: &mut ProjectionRegistry) {
                     Some(json!({ "hold_position": hold }))
                 }),
             ),
-            ro_float(
+            tilt_angle(
                 hap_uuid::CURRENT_HORIZONTAL_TILT_ANGLE,
                 &state,
+                None,
+                "tilt",
                 &["horizontal_tilt", "current_horizontal_tilt"],
-                -90.0,
-                90.0,
-                Some(HapUnit::Arcdegrees),
-                0.0,
             ),
-            rw_float(
+            tilt_angle(
                 hap_uuid::TARGET_HORIZONTAL_TILT_ANGLE,
                 &state,
-                &request,
-                |v| first_number(v, &["target_horizontal_tilt"]),
-                "target_horizontal_tilt",
-                -90.0,
-                90.0,
-                Some(HapUnit::Arcdegrees),
-                0.0,
+                Some(&request),
+                "target_tilt",
+                &["target_horizontal_tilt"],
             ),
-            ro_float(
+            tilt_angle(
                 hap_uuid::CURRENT_VERTICAL_TILT_ANGLE,
                 &state,
-                &["vertical_tilt", "current_vertical_tilt"],
-                -90.0,
-                90.0,
-                Some(HapUnit::Arcdegrees),
-                0.0,
+                None,
+                "vertical_tilt",
+                &["current_vertical_tilt"],
             ),
-            rw_float(
+            tilt_angle(
                 hap_uuid::TARGET_VERTICAL_TILT_ANGLE,
                 &state,
-                &request,
-                |v| first_number(v, &["target_vertical_tilt"]),
+                Some(&request),
                 "target_vertical_tilt",
-                -90.0,
-                90.0,
-                Some(HapUnit::Arcdegrees),
-                0.0,
+                &[],
             ),
             ro_bool(
                 hap_uuid::OBSTRUCTION_DETECTED,
@@ -2224,6 +2253,28 @@ mod tests {
             hap_uuid::CHARACTERISTIC_VALUE_ACTIVE_TRANSITION_COUNT,
         ] {
             assert!(types.contains(&norm_hap_type(expected)), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn blind_tilt_round_trips_both_axes_in_native_units() {
+        let reg = registry();
+        let extras = rule(&reg, "window_covering_extras");
+        for (kind, field) in [
+            (hap_uuid::TARGET_HORIZONTAL_TILT_ANGLE, "target_tilt"),
+            (hap_uuid::TARGET_VERTICAL_TILT_ANGLE, "target_vertical_tilt"),
+        ] {
+            let ch = extras
+                .characteristics
+                .iter()
+                .find(|ch| ch.hap_type == kind)
+                .unwrap();
+            let encode = ch.encode_write.as_ref().unwrap();
+            for (degrees, fraction) in [(-90., 0.), (0., 0.5), (90., 1.)] {
+                let payload = encode(&json!(degrees)).unwrap();
+                assert_eq!(payload, json!({ field: fraction }));
+                assert_eq!((ch.extract_state)(&payload), Some(json!(degrees)));
+            }
         }
     }
 
