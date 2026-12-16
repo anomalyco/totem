@@ -46,13 +46,25 @@ function message(channel, p, sent_at) {
   return wire;
 }
 
+function channelId(name) {
+  if (/^[A-Za-z0-9._-]{1,64}$/.test(name) && name !== "." && name !== "..") return name;
+  const stem = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 47).replace(/^-|-$/g, "");
+  return (stem || "channel") + "-" + ctx.crypto.sha256(name).slice(0, 16);
+}
+
 export async function run(ctx) {
   const buckets = new Map(), delivered = new Map();
   let serial = 0;
   for (const channel of ctx.settings.channels) {
-    await ctx.bus.mount({ id: "channels/" + channel.name, name: channel.name, profile: "channel", data: channel });
-    if (channel.name === (ctx.settings.default_channel ?? ctx.settings.channels[0].name))
-      await ctx.bus.mount({ id: "send", name: channel.name, profile: "channel", data: channel });
+    try {
+      const record = { name: channel.name, profile: "channel", data: channel };
+      await ctx.bus.mount({ ...record, id: "channels/" + channelId(channel.name) });
+      if (channel.name === (ctx.settings.default_channel ?? ctx.settings.channels[0].name))
+        await ctx.bus.mount({ ...record, id: "send" });
+    } catch {
+      // A rejected channel must not prevent delivery to the remaining ones.
+      continue;
+    }
   }
   while (true) {
     try {

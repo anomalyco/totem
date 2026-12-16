@@ -3843,6 +3843,130 @@ async fn declared_media_players_stay_mounted_when_the_first_snapshot_fails() {
 }
 
 #[tokio::test]
+async fn notification_paths_are_stable_and_keep_the_display_name() {
+    let long = "a".repeat(200);
+    let names = [format!("{long} !"), format!("{long} ?")];
+    let mut paths = Vec::new();
+    for order in [[0, 1], [1, 0]] {
+        let source = script_source("notify")
+            + r#"
+            const mount = ctx.bus.mount;
+            ctx.bus.mount = async record => {
+                if (record.name === "bad") throw Error("failed mount");
+                return mount(record);
+            };
+        "#;
+        let hub = mount_script(
+            &source,
+            vault_broker("notify", &[]),
+            json!({"channels":[
+                {"name":"bad","kind":"mock"},
+                {"name":names[order[0]],"kind":"mock"}, {"name":names[order[1]],"kind":"mock"}
+            ]}),
+        )
+        .await;
+        for index in order {
+            let fact = hub
+                .next_fact_matching("/notify/channels/**", hub::schema("name@1"), WAIT)
+                .await
+                .unwrap();
+            assert_eq!(fact.payload["name"], names[index]);
+            let path = fact.path.as_str();
+            assert!(path.rsplit('/').next().unwrap().len() <= 64);
+            paths.push(path.to_owned());
+        }
+        hub.shutdown();
+    }
+    assert_ne!(paths[0], paths[1]);
+    assert_eq!(paths[0], paths[3]);
+    assert_eq!(paths[1], paths[2]);
+}
+
+#[tokio::test]
+async fn tv_media_commands_require_matching_readback_on_both_protocols() {
+    let source = script_source("tv")
+        + r#"
+        let volume = 24, mute = false, title = "One", state = "playing";
+        const remote = ["Play", "Pause", "Stop", "Next", "Prev"];
+        ctx.http.fetch = async r => {
+            const text = value => ({ok:true,text:value});
+            const reply = value => ({ok:true,json:()=>({result:[value]})});
+            switch (r.path) {
+                case "/query/device-info": return text("<device-info><power-mode>PowerOn</power-mode></device-info>");
+                case "/query/apps": case "/query/active-app": return text("");
+                case "/query/audio-device": return text("<volume>"+volume+"</volume><mute>"+mute+"</mute>");
+                case "/query/media-player":
+                    return text('<player state="'+(state==="playing"?"play":state==="paused"?"pause":"stop")+'"><title>'+title+'</title></player>');
+                case "/keypress/VolumeUp": volume++; break;
+                case "/keypress/VolumeDown": volume--; break;
+                case "/keypress/VolumeMute": mute = !mute; break;
+                case "/keypress/Back": state = "idle"; break;
+                case "/keypress/Play": state = state === "playing" ? "paused" : "playing"; break;
+                case "/keypress/Fwd": title = "Two"; break;
+                case "/keypress/Rev": title = "One"; break;
+                case "/sony/IRCC": {
+                    const n = remote.findIndex((_, i) => r.body.includes("<IRCCCode>AAA"+i+"</IRCCCode>"));
+                    if (n < 0 || !r.headers.SOAPAction) throw Error("invalid code");
+                    if (n < 3) state = ["playing","paused","idle"][n];
+                    else title = n === 3 ? "Two" : "One";
+                    break;
+                }
+                default:
+                    switch (r.body.method) {
+                        case "getPowerStatus": return reply({status:"active"});
+                        case "getRemoteControllerInfo": return {ok:true,json:()=>({result:[{},remote.map((name,i)=>({name,value:"AAA"+i}))]})};
+                        case "getVolumeInformation": return reply([{target:"speaker",volume,mute}]);
+                        case "setAudioVolume": volume = Number(r.body.params[0].volume); return reply({});
+                        case "setAudioMute": mute = r.body.params[0].status; return reply({});
+                        case "getPlayingContentInfo": return reply({title,state});
+                        case "getContentList": return reply([]);
+                        default: throw Error("unexpected request");
+                    }
+            }
+            if (r.method !== "POST") throw Error("expected POST");
+            return text("");
+        };
+    "#;
+    for brand in ["roku", "bravia"] {
+        let hub = mount_script(
+            &source,
+            vault_broker("tv", &[]),
+            json!({"devices":[{"name":"Screen","host":"127.0.0.1","brand":brand}]}),
+        )
+        .await;
+        let path = "/tv/tvs/screen";
+        assert_eq!(
+            first_fact(&hub, path, "media_player@1").await["volume"],
+            0.24
+        );
+        for payload in [
+            json!({"action":"set_volume","volume":0.26}),
+            json!({"action":"set_volume","volume":0.24}),
+            json!({"action":"mute"}),
+            json!({"action":"mute"}),
+            json!({"action":"unmute"}),
+            json!({"action":"next"}),
+            json!({"action":"previous"}),
+            json!({"action":"pause"}),
+            json!({"action":"play"}),
+            json!({"action":"stop"}),
+        ] {
+            let reply = hub
+                .request(path, hub::schema("media_player@1"), payload.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                reply.schema,
+                hub::schema("media_player@1"),
+                "{brand} {payload}: {}",
+                reply.payload
+            );
+        }
+        hub.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn bundled_tv_encodes_roku_keypress_and_reports_the_new_app() {
     let source = script_source("tv")
         + r#"
@@ -3871,6 +3995,16 @@ async fn bundled_tv_encodes_roku_keypress_and_reports_the_new_app() {
     );
     let state = first_fact(&hub, path, "tv@1").await;
     assert_eq!(state["inputs"][0]["input_name"], "HDMI");
+    let unsupported = hub
+        .request(
+            path,
+            hub::schema("media_player@1"),
+            json!({"action":"mute"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsupported.schema, hub::schema("adapter.error@1"));
+    assert_eq!(unsupported.payload["code"], "unsupported_capability");
     let reply = hub
         .request(
             path,

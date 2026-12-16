@@ -2,7 +2,7 @@
 //! versions, safety classes, causality and response identities stay in Rust.
 
 use super::{error, invoke, methods, milliseconds, text, Call, Op, V};
-use crate::engine::{normalise_command, progress, Progress, MAX_DEVICES, MAX_SLUG_LEN};
+use crate::engine::{codes, normalise_command, progress, Progress, MAX_DEVICES, MAX_SLUG_LEN};
 use crate::manifest::{Derived, ADAPTER_ERROR_SCHEMA};
 use crate::traits::{is_retained_trait, StandardProfile};
 use psychoscript::{HostFunction, HostResult};
@@ -215,7 +215,7 @@ impl<'a> Devices<'a> {
     pub(super) fn call(&mut self, op: Op, args: &[V]) -> HostResult {
         match op {
             Op::Command(event) => {
-                self.refuse()?;
+                self.refuse(false)?;
                 let id = event
                     .path
                     .as_str()
@@ -275,11 +275,13 @@ impl<'a> Devices<'a> {
                     .map_err(|_| error("ack failed"))?;
                 Ok(V::Null)
             }
-            _ => self.refuse(),
+            _ => {
+                self.refuse(args.first().and_then(V::as_str) == Some(codes::UNSUPPORTED_CAPABILITY))
+            }
         }
     }
 
-    fn refuse(&mut self) -> HostResult {
+    fn refuse(&mut self, unsupported: bool) -> HostResult {
         if let Some(request) = self.pending.take() {
             // A device already known to be offline is unreachable. For physical
             // controls keep the uncertain outcome: the write may have taken effect.
@@ -291,7 +293,9 @@ impl<'a> Devices<'a> {
                         .get("availability")
                         .is_some_and(|v| v["status"] == "down")
             });
-            let payload = if offline {
+            let payload = if unsupported {
+                json!({"ok":false,"code":codes::UNSUPPORTED_CAPABILITY,"message":"The device does not support this command"})
+            } else if offline {
                 json!({"ok":false,"code":"offline","message":"The device did not answer"})
             } else {
                 json!({"ok":false,"code":"not_confirmed","message":"No matching state was reported"})
