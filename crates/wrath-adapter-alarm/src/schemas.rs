@@ -14,7 +14,7 @@
 //! This module is pure: no clock, no I/O, no locks and no async.
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", test))]
 use serde_json::json;
 #[cfg(feature = "host")]
 use wrath_adapter_sdk::wrath_core::{SafetyClass, Schema, SchemaName};
@@ -683,6 +683,7 @@ impl wrath_adapter_sdk::TypedSchema for NotifyMessage {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "host")]
     #[test]
     fn security_state_and_control_are_critical() {
         assert_eq!(security_system_schema().safety, SafetyClass::Critical);
@@ -693,6 +694,7 @@ mod tests {
         assert_eq!(alarm_control_schema().safety, SafetyClass::Critical);
     }
 
+    #[cfg(feature = "host")]
     #[test]
     fn sensor_and_event_schemas_are_standard() {
         for schema in [
@@ -709,6 +711,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "host")]
     #[test]
     fn state_and_sensor_schemas_are_retained_but_requests_are_not() {
         assert!(security_system_schema().retained);

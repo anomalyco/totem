@@ -29,6 +29,7 @@ wrath-adapter-sdk = { path = "../wrath-adapter-sdk", default-features = false }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
+serde_json.workspace = true
 wrath-core = { path = "../wrath-core" }
 tokio.workspace = true
 
