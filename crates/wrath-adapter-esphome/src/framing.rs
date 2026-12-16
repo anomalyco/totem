@@ -378,12 +378,11 @@ fn hkdf_expand(ck: &[u8; 32], ikm: &[u8], count: usize) -> SdkResult<Vec<[u8; 32
     Ok(out)
 }
 
-/// Noise `SymmetricState`: chaining key, handshake hash and optional cipher key.
-#[derive(Zeroize, ZeroizeOnDrop)]
+/// Chaining key and handshake hash. Each mix yields its cipher directly.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct SymmetricState {
     ck: [u8; 32],
     h: [u8; 32],
-    cipher: Option<CipherState>,
 }
 
 impl SymmetricState {
@@ -391,11 +390,7 @@ impl SymmetricState {
         let mut hasher = Sha256::new();
         hasher.update(NOISE_PROTOCOL_NAME);
         let h: [u8; 32] = hasher.finalize().into();
-        let mut state = Self {
-            ck: h,
-            h,
-            cipher: None,
-        };
+        let mut state = Self { ck: h, h };
         state.mix_hash(NOISE_PROLOGUE);
         state
     }
@@ -407,49 +402,70 @@ impl SymmetricState {
         self.h = hasher.finalize().into();
     }
 
-    fn mix_key(&mut self, ikm: &[u8]) -> SdkResult<()> {
+    fn mix_key(&mut self, ikm: &[u8]) -> SdkResult<CipherState> {
         let okm = hkdf_expand(&self.ck, ikm, 2)?;
         self.ck = okm[0];
-        self.cipher = Some(CipherState::new(okm[1]));
-        Ok(())
+        Ok(CipherState::new(okm[1]))
     }
 
     fn mix_key_and_hash(&mut self, ikm: &[u8]) -> SdkResult<()> {
         let okm = hkdf_expand(&self.ck, ikm, 3)?;
         self.ck = okm[0];
         self.mix_hash(&okm[1]);
-        self.cipher = Some(CipherState::new(okm[2]));
         Ok(())
     }
 
-    fn encrypt_and_hash(&mut self, plaintext: &[u8]) -> SdkResult<Vec<u8>> {
-        if let Some(cipher) = self.cipher.as_mut() {
-            let ciphertext = cipher.encrypt(&self.h, plaintext)?;
-            self.mix_hash(&ciphertext);
-            Ok(ciphertext)
-        } else {
-            self.mix_hash(plaintext);
-            Ok(plaintext.to_vec())
-        }
+    fn ephemeral(&mut self, public: &PublicKey) -> SdkResult<CipherState> {
+        // NNpsk0 mixes every ephemeral into both the hash and chaining key.
+        self.mix_hash(public.as_bytes());
+        self.mix_key(public.as_bytes())
     }
 
-    fn decrypt_and_hash(&mut self, ciphertext: &[u8]) -> SdkResult<Vec<u8>> {
-        if let Some(cipher) = self.cipher.as_mut() {
-            let plaintext = cipher.decrypt(&self.h, ciphertext)?;
-            self.mix_hash(ciphertext);
-            Ok(plaintext)
-        } else if ciphertext.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(protocol(
-                "noise handshake sent ciphertext before a key was established",
-            ))
+    fn exchange(&mut self, local: &StaticSecret, remote: &PublicKey) -> SdkResult<CipherState> {
+        let shared = local.diffie_hellman(remote);
+        if !shared.was_contributory() {
+            return Err(protocol(
+                "noise handshake rejected a non-contributory X25519 shared secret",
+            ));
         }
+        self.mix_key(shared.as_bytes())
     }
 
-    fn split(&mut self) -> SdkResult<(CipherState, CipherState)> {
-        let okm = hkdf_expand(&self.ck, &[], 2)?;
-        Ok((CipherState::new(okm[0]), CipherState::new(okm[1])))
+    fn write(&mut self, public: &PublicKey, mut cipher: CipherState) -> SdkResult<Vec<u8>> {
+        let mut message = Vec::with_capacity(HASH_LEN + TAG_LEN);
+        message.extend_from_slice(public.as_bytes());
+        let tag = cipher.encrypt(&self.h, &[])?;
+        self.mix_hash(&tag);
+        message.extend_from_slice(&tag);
+        Ok(message)
+    }
+
+    fn read(&mut self, message: &HandshakeMessage<'_>, mut cipher: CipherState) -> SdkResult<()> {
+        let payload = cipher.decrypt(&self.h, message.ciphertext)?;
+        self.mix_hash(message.ciphertext);
+        if !payload.is_empty() {
+            tracing::debug!(len = payload.len(), "ignoring noise handshake payload");
+        }
+        Ok(())
+    }
+}
+
+struct HandshakeMessage<'a> {
+    public: PublicKey,
+    ciphertext: &'a [u8],
+}
+
+impl<'a> TryFrom<&'a [u8]> for HandshakeMessage<'a> {
+    type Error = SdkError;
+    fn try_from(bytes: &'a [u8]) -> SdkResult<Self> {
+        let (key, ciphertext) = bytes
+            .split_first_chunk::<HASH_LEN>()
+            .filter(|(_, rest)| rest.len() >= TAG_LEN)
+            .ok_or_else(|| protocol("noise handshake message is too short"))?;
+        Ok(Self {
+            public: checked_public_key(key)?,
+            ciphertext,
+        })
     }
 }
 
@@ -484,19 +500,93 @@ fn checked_public_key(bytes: &[u8; 32]) -> SdkResult<PublicKey> {
 ///
 /// `NNpsk0` has no static keys: message one is `psk, e`, message two is `e, ee`.
 /// Both messages carry empty encrypted payloads in the ESPHome protocol.
-pub struct NoiseHandshake {
-    role: NoiseRole,
-    symmetric: SymmetricState,
-    psk: NoisePsk,
-    local_ephemeral: Option<StaticSecret>,
-    remote_ephemeral: Option<PublicKey>,
-    /// Deterministic ephemeral seed used only by unit tests that need byte-exact
-    /// handshake transcripts.
-    #[cfg(test)]
-    test_ephemeral: Option<[u8; 32]>,
+pub enum NoiseHandshake {
+    /// Waiting to write the first message.
+    #[non_exhaustive]
+    InitiatorStart(HandshakeStart),
+    /// Waiting for the peer's authenticated response.
+    #[non_exhaustive]
+    InitiatorSentM1(InitiatorTranscript),
+    /// Authenticated initiator transport keys.
+    #[non_exhaustive]
+    InitiatorDone(TransportKeys),
+    /// Waiting for the peer's first message.
+    #[non_exhaustive]
+    ResponderStart(HandshakeStart),
+    /// An authenticated first message is required to reply.
+    #[non_exhaustive]
+    ResponderReadM1(ResponderTranscript),
+    /// Responder transport keys after writing the reply.
+    #[non_exhaustive]
+    ResponderSentM2(TransportKeys),
 }
 
-fn generate_ephemeral() -> SdkResult<StaticSecret> {
+/// Opaque initial handshake material.
+pub struct HandshakeStart {
+    psk: NoisePsk,
+    #[cfg(test)]
+    seed: Option<[u8; 32]>,
+}
+
+impl HandshakeStart {
+    fn new(psk: &NoisePsk) -> Self {
+        Self {
+            psk: psk.clone(),
+            #[cfg(test)]
+            seed: None,
+        }
+    }
+
+    fn begin(&self) -> SdkResult<SymmetricState> {
+        let mut state = SymmetricState::new();
+        state.mix_key_and_hash(self.psk.as_bytes())?;
+        Ok(state)
+    }
+}
+
+/// Initiator transcript after sending the local key.
+pub struct InitiatorTranscript {
+    symmetric: SymmetricState,
+    local: StaticSecret,
+}
+
+/// Responder transcript after authenticating the peer key.
+pub struct ResponderTranscript {
+    symmetric: SymmetricState,
+    remote: PublicKey,
+    #[cfg(test)]
+    seed: Option<[u8; 32]>,
+}
+
+/// Opaque directional keys of a completed handshake.
+pub struct TransportKeys {
+    send: CipherState,
+    recv: CipherState,
+}
+
+impl TransportKeys {
+    fn derive(state: SymmetricState, role: NoiseRole) -> SdkResult<Self> {
+        let okm = hkdf_expand(&state.ck, &[], 2)?;
+        let first = CipherState::new(okm[0]);
+        let second = CipherState::new(okm[1]);
+        Ok(match role {
+            NoiseRole::Initiator => Self {
+                send: first,
+                recv: second,
+            },
+            NoiseRole::Responder => Self {
+                send: second,
+                recv: first,
+            },
+        })
+    }
+}
+
+fn generate_ephemeral(#[cfg(test)] seed: Option<[u8; 32]>) -> SdkResult<StaticSecret> {
+    #[cfg(test)]
+    if let Some(seed) = seed {
+        return Ok(StaticSecret::from(seed));
+    }
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|err| protocol(format!("OS CSPRNG failure: {err}")))?;
     let secret = StaticSecret::from(bytes);
@@ -507,169 +597,94 @@ fn generate_ephemeral() -> SdkResult<StaticSecret> {
 impl NoiseHandshake {
     /// Creates an initiator handshake (client side).
     pub fn initiator(psk: &NoisePsk) -> Self {
-        Self {
-            role: NoiseRole::Initiator,
-            symmetric: SymmetricState::new(),
-            psk: psk.clone(),
-            local_ephemeral: None,
-            remote_ephemeral: None,
-            #[cfg(test)]
-            test_ephemeral: None,
-        }
+        Self::InitiatorStart(HandshakeStart::new(psk))
     }
 
     /// Creates a responder handshake (node side).
     pub fn responder(psk: &NoisePsk) -> Self {
-        Self {
-            role: NoiseRole::Responder,
-            symmetric: SymmetricState::new(),
-            psk: psk.clone(),
-            local_ephemeral: None,
-            remote_ephemeral: None,
-            #[cfg(test)]
-            test_ephemeral: None,
-        }
+        Self::ResponderStart(HandshakeStart::new(psk))
     }
 
-    /// Pins the next local ephemeral to `seed` so a test can replay an exact
-    /// transcript. Nothing outside `#[cfg(test)]` can reach this.
     #[cfg(test)]
     fn with_local_ephemeral_for_test(mut self, seed: [u8; 32]) -> Self {
-        self.test_ephemeral = Some(seed);
+        match &mut self {
+            Self::InitiatorStart(start) | Self::ResponderStart(start) => start.seed = Some(seed),
+            _ => panic!("test seed must precede the handshake"),
+        }
         self
     }
 
-    fn next_ephemeral(&mut self) -> SdkResult<StaticSecret> {
-        #[cfg(test)]
-        if let Some(seed) = self.test_ephemeral.take() {
-            return Ok(StaticSecret::from(seed));
-        }
-        generate_ephemeral()
-    }
-
-    /// Writes handshake message one (initiator only).
+    /// Writes message one exactly once.
     pub fn write_message_1(&mut self) -> SdkResult<Vec<u8>> {
-        if self.role != NoiseRole::Initiator {
-            return Err(protocol("only the initiator writes noise message 1"));
-        }
-        if self.local_ephemeral.is_some() {
-            return Err(protocol("noise message 1 already written"));
-        }
-        self.symmetric.mix_key_and_hash(self.psk.as_bytes())?;
-
-        let secret = self.next_ephemeral()?;
-        let public = PublicKey::from(&secret);
-        let mut out = Vec::with_capacity(HASH_LEN + TAG_LEN);
-        out.extend_from_slice(public.as_bytes());
-        // Noise spec 9.2: in a PSK handshake every `e` token calls
-        // MixHash(e.public_key) and then MixKey(e.public_key). Skipping the
-        // MixKey leaves the first cipher key shared across sessions that reuse
-        // the PSK, which would reuse Poly1305 keys.
-        self.symmetric.mix_hash(public.as_bytes());
-        self.symmetric.mix_key(public.as_bytes())?;
-        let payload = self.symmetric.encrypt_and_hash(&[])?;
-        out.extend_from_slice(&payload);
-        self.local_ephemeral = Some(secret);
-        Ok(out)
+        let Self::InitiatorStart(start) = self else {
+            return Err(protocol("unexpected noise message 1 write"));
+        };
+        let mut symmetric = start.begin()?;
+        let local = generate_ephemeral(
+            #[cfg(test)]
+            start.seed,
+        )?;
+        let public = PublicKey::from(&local);
+        let cipher = symmetric.ephemeral(&public)?;
+        let message = symmetric.write(&public, cipher)?;
+        *self = Self::InitiatorSentM1(InitiatorTranscript { symmetric, local });
+        Ok(message)
     }
 
-    /// Reads handshake message one (responder only).
-    pub fn read_message_1(&mut self, message: &[u8]) -> SdkResult<()> {
-        if self.role != NoiseRole::Responder {
-            return Err(protocol("only the responder reads noise message 1"));
-        }
-        if message.len() < HASH_LEN + TAG_LEN {
-            return Err(protocol("noise message 1 is too short"));
-        }
-        self.symmetric.mix_key_and_hash(self.psk.as_bytes())?;
-
-        let mut public_bytes = [0u8; 32];
-        public_bytes.copy_from_slice(&message[..HASH_LEN]);
-        let remote = checked_public_key(&public_bytes)?;
-        self.symmetric.mix_hash(&message[..HASH_LEN]);
-        self.symmetric.mix_key(&public_bytes)?;
-        let payload = self.symmetric.decrypt_and_hash(&message[HASH_LEN..])?;
-        if !payload.is_empty() {
-            // Future protocol revisions may carry a handshake payload; ignore it.
-            tracing::debug!(len = payload.len(), "ignoring noise message 1 payload");
-        }
-        self.remote_ephemeral = Some(remote);
+    /// Authenticates message one before retaining any peer state.
+    pub fn read_message_1(&mut self, bytes: &[u8]) -> SdkResult<()> {
+        let Self::ResponderStart(start) = self else {
+            return Err(protocol("unexpected noise message 1 read"));
+        };
+        let message = HandshakeMessage::try_from(bytes)?;
+        let mut symmetric = start.begin()?;
+        let cipher = symmetric.ephemeral(&message.public)?;
+        symmetric.read(&message, cipher)?;
+        *self = Self::ResponderReadM1(ResponderTranscript {
+            symmetric,
+            remote: message.public,
+            #[cfg(test)]
+            seed: start.seed,
+        });
         Ok(())
     }
 
-    /// Writes handshake message two (responder only).
+    /// Writes message two after authenticating message one.
     pub fn write_message_2(&mut self) -> SdkResult<Vec<u8>> {
-        if self.role != NoiseRole::Responder {
-            return Err(protocol("only the responder writes noise message 2"));
-        }
-        if self.local_ephemeral.is_some() {
-            return Err(protocol("noise message 2 already written"));
-        }
-        let remote = *self
-            .remote_ephemeral
-            .as_ref()
-            .ok_or_else(|| protocol("noise message 1 has not been read yet"))?;
-
-        let secret = self.next_ephemeral()?;
-        let public = PublicKey::from(&secret);
-        let mut out = Vec::with_capacity(HASH_LEN + TAG_LEN);
-        out.extend_from_slice(public.as_bytes());
-        self.symmetric.mix_hash(public.as_bytes());
-        self.symmetric.mix_key(public.as_bytes())?;
-
-        let shared = secret.diffie_hellman(&remote);
-        if !shared.was_contributory() {
-            return Err(protocol(
-                "noise handshake rejected a non-contributory X25519 shared secret",
-            ));
-        }
-        self.symmetric.mix_key(shared.as_bytes())?;
-        let payload = self.symmetric.encrypt_and_hash(&[])?;
-        out.extend_from_slice(&payload);
-        self.local_ephemeral = Some(secret);
-        Ok(out)
+        let Self::ResponderReadM1(transcript) = self else {
+            return Err(protocol("unexpected noise message 2 write"));
+        };
+        let mut symmetric = transcript.symmetric.clone();
+        let local = generate_ephemeral(
+            #[cfg(test)]
+            transcript.seed,
+        )?;
+        let public = PublicKey::from(&local);
+        symmetric.ephemeral(&public)?;
+        let cipher = symmetric.exchange(&local, &transcript.remote)?;
+        let message = symmetric.write(&public, cipher)?;
+        *self = Self::ResponderSentM2(TransportKeys::derive(symmetric, NoiseRole::Responder)?);
+        Ok(message)
     }
 
-    /// Reads handshake message two (initiator only).
-    pub fn read_message_2(&mut self, message: &[u8]) -> SdkResult<()> {
-        if self.role != NoiseRole::Initiator {
-            return Err(protocol("only the initiator reads noise message 2"));
-        }
-        if message.len() < HASH_LEN + TAG_LEN {
-            return Err(protocol("noise message 2 is too short"));
-        }
-        let local = self
-            .local_ephemeral
-            .as_ref()
-            .ok_or_else(|| protocol("noise message 1 has not been written yet"))?;
-
-        let mut public_bytes = [0u8; 32];
-        public_bytes.copy_from_slice(&message[..HASH_LEN]);
-        let remote = checked_public_key(&public_bytes)?;
-        self.symmetric.mix_hash(&message[..HASH_LEN]);
-        self.symmetric.mix_key(&public_bytes)?;
-
-        let shared = local.diffie_hellman(&remote);
-        if !shared.was_contributory() {
-            return Err(protocol(
-                "noise handshake rejected a non-contributory X25519 shared secret",
-            ));
-        }
-        self.symmetric.mix_key(shared.as_bytes())?;
-        let payload = self.symmetric.decrypt_and_hash(&message[HASH_LEN..])?;
-        if !payload.is_empty() {
-            tracing::debug!(len = payload.len(), "ignoring noise message 2 payload");
-        }
-        self.remote_ephemeral = Some(remote);
+    /// Failed authentication leaves the prior transcript intact.
+    pub fn read_message_2(&mut self, bytes: &[u8]) -> SdkResult<()> {
+        let Self::InitiatorSentM1(transcript) = self else {
+            return Err(protocol("unexpected noise message 2 read"));
+        };
+        let message = HandshakeMessage::try_from(bytes)?;
+        let mut symmetric = transcript.symmetric.clone();
+        symmetric.ephemeral(&message.public)?;
+        let cipher = symmetric.exchange(&transcript.local, &message.public)?;
+        symmetric.read(&message, cipher)?;
+        *self = Self::InitiatorDone(TransportKeys::derive(symmetric, NoiseRole::Initiator)?);
         Ok(())
     }
 
-    /// Splits into `(send_cipher, recv_cipher)` for this role.
-    fn split(mut self) -> SdkResult<(CipherState, CipherState)> {
-        let (first, second) = self.symmetric.split()?;
-        match self.role {
-            NoiseRole::Initiator => Ok((first, second)),
-            NoiseRole::Responder => Ok((second, first)),
+    fn split(self) -> SdkResult<(CipherState, CipherState)> {
+        match self {
+            Self::InitiatorDone(keys) | Self::ResponderSentM2(keys) => Ok((keys.send, keys.recv)),
+            _ => Err(protocol("noise handshake is incomplete")),
         }
     }
 }
@@ -1700,9 +1715,25 @@ mod tests {
     }
 
     #[test]
-    fn hkdf_split_produces_independent_keys() {
-        let mut state = SymmetricState::new();
-        let (send, recv) = state.split().unwrap();
+    fn handshake_rejects_reordering_replays_and_premature_split() {
+        let psk = NoisePsk::from_bytes([0x42; 32]);
+        assert!(NoiseHandshake::initiator(&psk).split().is_err());
+        let mut client = NoiseHandshake::initiator(&psk);
+        let mut server = NoiseHandshake::responder(&psk);
+        assert!(client.read_message_2(&[]).is_err());
+        assert!(server.write_message_2().is_err());
+        let m1 = client.write_message_1().unwrap();
+        assert!(client.write_message_1().is_err());
+        server.read_message_1(&m1).unwrap();
+        assert!(server.read_message_1(&m1).is_err());
+        let m2 = server.write_message_2().unwrap();
+        assert!(server.write_message_2().is_err());
+        let mut invalid = m2.clone();
+        invalid[HASH_LEN] ^= 1;
+        assert!(client.read_message_2(&invalid).is_err());
+        client.read_message_2(&m2).unwrap();
+        assert!(client.read_message_2(&m2).is_err());
+        let (send, recv) = client.split().unwrap();
         assert_ne!(send.key, recv.key);
         assert_ne!(send.key, [0u8; 32]);
     }
