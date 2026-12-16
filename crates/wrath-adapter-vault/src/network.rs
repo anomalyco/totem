@@ -50,12 +50,8 @@ impl<'a> VerifiedTarget<'a> {
             });
         };
         for candidate in addrs {
-            if candidate.port() != port {
-                return Err(VaultError::DnsResolutionFailed {
-                    host: host.into(),
-                    reason: "resolver returned a different port".into(),
-                });
-            }
+            // A host resolver can map the service to a different socket port.
+            // Every returned address must still pass the same IP policy.
             validate_resolved_ip(&manifest.sandbox, host, candidate.ip())?;
         }
         Ok(Self { url, host, addr })
@@ -440,14 +436,14 @@ mod tests {
             "sandbox":[SandboxCapability::Egress(EgressRule::HostPattern { hosts: vec!["example.org".into()] })]
         })).unwrap().validate_into().unwrap();
         let url = Url::parse("https://example.org/path").unwrap();
-        let good = "8.8.8.8:443".parse().unwrap();
+        // A host-selected transport port never changes the URL authority.
+        let good = "8.8.8.8:8443".parse().unwrap();
         let pin = VerifiedTarget::resolve(&url, &manifest, &Answers(vec![good])).await.unwrap();
         assert_eq!(pin.addr(), good);
         assert_eq!(pin.url(), &url);
         for addrs in [
             vec![],
             vec![good, "127.0.0.1:443".parse().unwrap()],
-            vec!["8.8.8.8:80".parse().unwrap()],
         ] {
             assert!(VerifiedTarget::resolve(&url, &manifest, &Answers(addrs)).await.is_err());
         }
