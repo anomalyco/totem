@@ -599,42 +599,6 @@ const CAST_ITEMS: &[FieldSpec] = &[
     host("Address", "The device's address, for example 192.168.1.93."),
 ];
 
-const TV_ITEMS: &[FieldSpec] = &[
-    DEVICE_NAME,
-    host("Address", "The TV's address, for example 192.168.1.94."),
-    select(
-        "brand",
-        "Brand",
-        "LG and Samsung TVs ask you to accept the hub on the TV screen the first time. A Hisense TV shows a code to pair with.",
-        &[
-            ("webos", "LG"),
-            ("tizen", "Samsung"),
-            ("bravia", "Sony"),
-            ("roku", "Roku"),
-            ("vidaa", "Hisense / Vidaa"),
-        ],
-    ),
-    secret(
-        "key",
-        "Pre-shared key",
-        "Only for Sony TVs: the key set on the TV under Network, IP control. Saved in the hub's vault.",
-    )
-    .only_when("brand", "bravia"),
-    secret(
-        "tls",
-        "Certificates",
-        "Only for a Hisense TV that needs an encrypted connection: the JSON document with the TV's certificate and, for newer models, your client certificate and key. Saved in the hub's vault.",
-    )
-    .only_when("brand", "vidaa"),
-];
-
-/// The brand of TV that is paired after it is added, with a code on its screen.
-const TV_PAIRED_BRAND: &str = "vidaa";
-/// Where such a TV's pairing is kept, as a secret value key: `devices.<id>.pairing`. It is not
-/// a field of the form. The hub writes it when the TV is paired, and it stays through every
-/// change to the TV's settings until the TV is taken off the list or given another brand.
-const TV_PAIRING_SLOT: &str = "pairing";
-
 const FRIGATE_ITEMS: &[FieldSpec] = &[
     DEVICE_NAME,
     host("Address", "The Frigate server's or camera's address."),
@@ -723,7 +687,6 @@ const BAMBU_FIELDS: &[FieldSpec] = device_group!(
 );
 const APPLETV_FIELDS: &[FieldSpec] = device_group!(APPLETV_ITEMS, "One entry per Apple TV.");
 const CAST_FIELDS: &[FieldSpec] = device_group!(CAST_ITEMS, "One entry per speaker or screen.");
-const TV_FIELDS: &[FieldSpec] = device_group!(TV_ITEMS, "One entry per TV.");
 const FRIGATE_FIELDS: &[FieldSpec] = device_group!(FRIGATE_ITEMS, "One entry per recorder or camera.");
 const EV_FIELDS: &[FieldSpec] = device_group!(EV_ITEMS, "One entry per OpenEVSE charger.");
 const CAMERA_FIELDS: &[FieldSpec] = &[group(
@@ -742,32 +705,6 @@ const UNIFI_FIELDS: &[FieldSpec] = &[
         "Create one on the console under Settings, Control Plane, Integrations. Saved in the hub's vault.",
     )
     .required(),
-];
-
-const MEDIA_FIELDS: &[FieldSpec] = &[
-    host("Server address", "The media server's address, for example 192.168.1.79."),
-    port(80.0, "The port of its web control page."),
-    secret(
-        "token",
-        "Access token",
-        "Only if the server asks for one. With a token the hub uses a secure connection. Saved in the hub's vault.",
-    ),
-];
-
-const CALENDAR_FIELDS: &[FieldSpec] = &[
-    host("Server address", "The computer that serves the calendar, for example 192.168.1.81."),
-    port(443.0, "It is usually 443."),
-    text(
-        "feed_path",
-        "Calendar address on the server",
-        "The part after the server, starting with /, like /calendars/home.ics.",
-    )
-    .required(),
-    secret(
-        "token",
-        "Access token",
-        "Only if the server asks for one. Saved in the hub's vault.",
-    ),
 ];
 
 const HUE_STEPS: &[StepSpec] = &[StepSpec {
@@ -892,8 +829,6 @@ pub fn spec(id: &str) -> Option<Spec> {
                 | "http"
                 | "presence"
                 | "energy"
-                | "notify"
-                | "calendar"
                 | "unifi"
                 | "ble"
                 | "frigate"
@@ -906,7 +841,6 @@ pub fn spec(id: &str) -> Option<Spec> {
     let (engine, fields, steps): (Engine, &'static [FieldSpec], &'static [StepSpec]) = match id {
         "alarm" => (Engine::Generic, household::ALARM, &[]),
         "energy" => (Engine::Generic, household::ENERGY, &[]),
-        "notify" => (Engine::Generic, household::NOTIFY, &[]),
         "presence" => (Engine::Generic, household::PRESENCE, &[]),
         "weather" | "sun" => (Engine::Generic, LOCATION_FIELDS, &[]),
         "zwave" => (Engine::Generic, ZWAVE_FIELDS, &[]),
@@ -918,12 +852,9 @@ pub fn spec(id: &str) -> Option<Spec> {
         "camera" => (Engine::Generic, CAMERA_FIELDS, &[]),
         "appletv" => (Engine::Generic, APPLETV_FIELDS, &[]),
         "cast" => (Engine::Generic, CAST_FIELDS, &[]),
-        "tv" => (Engine::Generic, TV_FIELDS, &[]),
         "frigate" => (Engine::Generic, FRIGATE_FIELDS, &[]),
         "ev" => (Engine::Generic, EV_FIELDS, &[]),
         "unifi" => (Engine::Generic, UNIFI_FIELDS, &[]),
-        "media" => (Engine::Generic, MEDIA_FIELDS, &[]),
-        "calendar" => (Engine::Generic, CALENDAR_FIELDS, &[]),
         "adaptive_lighting" => (Engine::Generic, ADAPTIVE_LIGHTING_FIELDS, &[]),
         "helpers" => (Engine::Generic, HELPERS_FIELDS, &[]),
         "ha_bridge" => (Engine::Flow(SetupFlowKind::HomeAssistantMirror), HA_FIELDS, &[]),
@@ -978,11 +909,8 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "zwave" => ("zwave", "hubs", "Z-Wave devices through a Z-Wave JS server."),
         "matter" => ("matter", "hubs", "Matter devices through a Matter server."),
         "aladdin" => ("aladdin", "security", "Garage doors with Genie Aladdin Connect."),
-        "notify" => ("notify", "other", "Send notifications to your phone."),
         "presence" => ("presence", "sensors", "Who is home, from phones and webhooks."),
         "energy" => ("energy", "energy", "Energy use and prices."),
-        "media" => ("media", "media", "Media players with a web control page."),
-        "calendar" => ("calendar", "other", "Events from a calendar feed on your network."),
         "camera" => ("camera", "security", "A camera that supports ONVIF."),
         "voice" => ("voice", "other", "Talk to the hub through a voice satellite."),
         "zigbee" => ("zigbee", "hubs", "Zigbee devices through Zigbee2MQTT."),
@@ -991,7 +919,6 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "cast" => ("cast", "media", "Google Cast speakers and screens."),
         "unifi" => ("unifi", "security", "UniFi network and camera status."),
         "ble" => ("ble", "sensors", "Bluetooth temperature and humidity sensors, heard through ESPHome Bluetooth proxies."),
-        "tv" => ("tv", "media", "Smart TVs from LG, Samsung, Sony, Hisense and Roku."),
         "frigate" => ("frigate", "security", "Motion and person alerts from Frigate."),
         "ev" => ("ev", "energy", "EV chargers."),
         "alarm" => ("alarm", "security", "A home alarm with codes and sirens."),
@@ -1160,7 +1087,7 @@ pub fn validate_values(
         check_field(field, sent, current.get(field.key), saved_secrets, ctx, field.key, &mut out)?;
     }
     check_needs(spec.fields, |key| key.to_string(), saved_secrets, &out).map_err(|field| FieldError::invalid(field, PASSWORD_NEEDS_USER_MESSAGE))?;
-    household::check(spec.id, &mut out, current, saved_secrets, ctx)?;
+    household::check(spec.id, &mut out, saved_secrets, ctx)?;
     Ok(out)
 }
 
@@ -1837,14 +1764,10 @@ fn shared_adapter_name(id: &str) -> Option<&'static str> {
     Some(match id {
         "alarm" => "alarm",
         "presence" => "presence",
-        "notify" => "notify",
         "sonos" => "sonos",
         "appletv" => "appletv",
         "cast" => "cast",
-        "tv" => "tv",
         "unifi" => "unifi",
-        "media" => "media",
-        "calendar" => "calendar",
         "ble" => "ble",
         _ => return None,
     })
@@ -1947,10 +1870,8 @@ pub fn secret_in_use(key: &str, values: &Validated) -> bool {
     }
     let mut parts = key.splitn(3, '.');
     match (parts.next(), parts.next(), parts.next()) {
-        (Some(group), Some(item), Some(field)) => values.items(group).iter().any(|entry| {
+        (Some(group), Some(item), Some(_)) => values.items(group).iter().any(|entry| {
             entry.get("name").and_then(Value::as_str) == Some(item)
-                // A TV's pairing is only good for the brand that issued it.
-                && (field != TV_PAIRING_SLOT || entry.get("brand").and_then(Value::as_str) == Some(TV_PAIRED_BRAND))
         }),
         _ => true,
     }
@@ -1991,7 +1912,7 @@ pub fn build_section(
     };
     let handle = |key: &str| handles.get(key).cloned();
     match id {
-        "alarm" | "energy" | "notify" | "presence" => return household::section(id, values, handles, enabled),
+        "alarm" | "energy" | "presence" => return household::section(id, values, handles, enabled),
         "weather" | "sun" => {
             if id == "weather" {
                 put_str(&mut table, "provider", "metno".into());
@@ -2132,23 +2053,7 @@ pub fn build_section(
             }
             table.insert("input_booleans".into(), toml::Value::Array(switches));
         }
-        "media" | "calendar" => {
-            let token = handle("token");
-            let scheme = if token.is_some() { "https" } else { "http" };
-            put_str(&mut table, "name", id.to_string());
-            let origin = format!("{scheme}://{}:{}", url_host(&host), port?);
-            if id == "media" {
-                put_str(&mut table, "base_url", origin);
-            } else {
-                put_str(&mut table, "api_base_url", origin);
-                put_str(&mut table, "feed_path", values.str("feed_path")?.to_string());
-            }
-            if let Some(token) = token {
-                put_str(&mut table, "secret_handle", token);
-            }
-            pin(&mut table);
-        }
-        "sonos" | "appletv" | "cast" | "tv" => {
+        "sonos" | "appletv" | "cast" => {
             let devices = values.items("devices");
             if devices.is_empty() {
                 return None;
@@ -2159,44 +2064,15 @@ pub fn build_section(
                 let device_host = device.get("host")?.as_str()?.to_string();
                 let mut entry = toml::Table::new();
                 // Sonos speakers carry their own ID; the others are named by the person.
-                let (id_value, name) = match id {
-                    "sonos" => (device.get("speaker_id")?.as_str()?.to_string(), ""),
-                    _ => {
-                        let name = device.get("name")?.as_str()?;
-                        (name.to_string(), name)
-                    }
-                };
+                let id_field = if id == "sonos" { "speaker_id" } else { "name" };
+                let id_value = device.get(id_field)?.as_str()?.to_string();
                 entry.insert("id".into(), toml::Value::String(id_value));
                 entry.insert("host".into(), toml::Value::String(device_host));
-                if id == "tv" {
-                    entry.insert(
-                        "dialect".into(),
-                        toml::Value::String(device.get("brand")?.as_str()?.to_string()),
-                    );
-                    entry.insert("friendly_name".into(), toml::Value::String(name.to_string()));
-                    // A Hisense TV is paired later, with the code on its screen. What the TV
-                    // issues then is kept in a place of its own, not under the key a person
-                    // types for a Sony TV, so no change to the settings takes it away.
-                    let key = if device.get("brand").and_then(Value::as_str) == Some(TV_PAIRED_BRAND) {
-                        let pairing = format!("devices.{name}.{TV_PAIRING_SLOT}");
-                        handle(&pairing).or_else(|| secret_target(id, &pairing).map(|place| place.handle))
-                    } else {
-                        handle(&format!("devices.{name}.key"))
-                    };
-                    if let Some(key) = key {
-                        entry.insert("secret_handle".into(), toml::Value::String(key));
-                    }
-                    if let Some(key) = handle(&format!("devices.{name}.tls")) {
-                        entry.insert("tls_secret_handle".into(), toml::Value::String(key));
-                        entry.insert("secure".into(), toml::Value::Boolean(true));
-                    }
-                }
                 entries.push(toml::Value::Table(entry));
             }
             let list_key = match id {
                 "sonos" => "speakers",
                 "cast" => "receivers",
-                "tv" => "televisions",
                 _ => "devices",
             };
             table.insert(list_key.into(), toml::Value::Array(entries));
@@ -2540,7 +2416,7 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
     let mut secrets: Vec<(String, Option<String>)> = Vec::new();
     let mut items: Vec<Value> = Vec::new();
     let enabled = match id {
-        "alarm" | "energy" | "notify" | "presence" => household::settings(id, config, values, &mut secrets)?,
+        "alarm" | "energy" | "presence" => household::settings(id, config, values, &mut secrets)?,
         "weather" => {
             let section = config.weather.as_ref()?;
             put(values, "latitude", number_value(section.latitude));
@@ -2650,12 +2526,6 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             secrets.push(("api_key".into(), section.secret_handle.clone()));
             section.enabled
         }
-        "media" => {
-            let section = config.media.as_ref()?;
-            host_port(values, &section.base_url, true);
-            secrets.push(("token".into(), section.secret_handle.clone()));
-            section.enabled
-        }
         "adaptive_lighting" => {
             let section = config.adaptive_lighting.as_ref()?;
             for zone in &section.zones {
@@ -2679,13 +2549,6 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             put(values, "switches", Value::Array(std::mem::take(&mut items)));
             section.enabled
         }
-        "calendar" => {
-            let section = config.calendar.as_ref()?;
-            host_port(values, &section.api_base_url, true);
-            put(values, "feed_path", Value::from(section.feed_path.clone()));
-            secrets.push(("token".into(), section.secret_handle.clone()));
-            section.enabled
-        }
         "sonos" => {
             let section = config.sonos.as_ref()?;
             for speaker in &section.speakers {
@@ -2706,19 +2569,6 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             let section = config.cast.as_ref()?;
             for receiver in &section.receivers {
                 items.push(serde_json::json!({"name": receiver.id, "host": receiver.host}));
-            }
-            put(values, "devices", Value::Array(std::mem::take(&mut items)));
-            section.enabled
-        }
-        "tv" => {
-            let section = config.tv.as_ref()?;
-            for television in &section.televisions {
-                items.push(serde_json::json!({
-                    "name": television.id, "host": television.host, "brand": television.dialect,
-                }));
-                let slot = if television.dialect.trim() == TV_PAIRED_BRAND { TV_PAIRING_SLOT } else { "key" };
-                secrets.push((format!("devices.{}.{slot}", television.id), television.secret_handle.clone()));
-                secrets.push((format!("devices.{}.tls", television.id), television.tls_secret_handle.clone()));
             }
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
             section.enabled
@@ -2788,7 +2638,7 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
         let kept_by_the_hub = matches!(
             key.as_str(),
             "application_key" | "pinned_ca" | "ca_cert" | "client_cert" | "client_key"
-        ) || key.rsplit('.').next() == Some(TV_PAIRING_SLOT);
+        );
         if !kept_by_the_hub {
             saved.secrets.insert(key.clone(), value.is_some());
         }
@@ -2856,106 +2706,9 @@ mod tests {
         check_with(id, raw, &BTreeMap::new(), &BTreeSet::new())
     }
 
-    /// A Hisense TV is paired after it is added, so its section already names where the hub
-    /// keeps what the TV issues then; a TV with certificates is reached encrypted.
-    #[test]
-    fn a_hisense_tv_names_where_its_pairing_is_kept() {
-        let checked = check(
-            "tv",
-            json!({"devices": [{"name": "Den", "host": "192.168.1.95", "brand": "vidaa"}]}),
-        )
-        .expect("a Hisense TV needs no key to be added");
-        let table =
-            build_section("tv", &checked, &BTreeMap::new(), true, &ctx(false)).expect("section");
-        let text = toml::to_string(&table).expect("toml");
-        let expected = secret_target("tv", "devices.den.pairing").expect("a vault place").handle;
-        assert_eq!(expected, "secret://tv-den-pairing");
-        assert!(text.contains("dialect = \"vidaa\""), "{text}");
-        assert!(text.contains(&format!("secret_handle = \"{expected}\"")), "{text}");
-        assert!(!text.contains("secure"), "{text}");
-
-        let handles: BTreeMap<String, String> =
-            [("devices.den.tls".to_string(), "secret://tv-den-tls".to_string())].into();
-        let table = build_section("tv", &checked, &handles, true, &ctx(false)).expect("section");
-        let text = toml::to_string(&table).expect("toml");
-        assert!(text.contains("tls_secret_handle = \"secret://tv-den-tls\""), "{text}");
-        assert!(text.contains("secure = true"), "{text}");
-
-        // Another brand is given no pairing place it would never write to.
-        let lg = check(
-            "tv",
-            json!({"devices": [{"name": "Den", "host": "192.168.1.95", "brand": "webos"}]}),
-        )
-        .expect("valid");
-        let table = build_section("tv", &lg, &BTreeMap::new(), true, &ctx(false)).expect("section");
-        assert!(!toml::to_string(&table).expect("toml").contains("secret_handle"));
-    }
-
-    /// A Hisense TV's pairing is the hub's own to keep. It is not listed with the settings,
-    /// and renaming the TV or changing its address neither drops it nor moves it; only taking
-    /// the TV off the list or giving it another brand lets it go.
-    #[test]
-    fn a_hisense_tv_keeps_its_pairing_through_every_change_to_its_settings() {
-        let slot = "devices.den.pairing";
-        let checked = check(
-            "tv",
-            json!({"devices": [{"name": "Den", "host": "192.168.1.95", "brand": "vidaa"}]}),
-        )
-        .expect("valid");
-        let (saved, section) = saved_again("tv", &checked);
-        let handle = saved.handles.get(slot).cloned().expect("the settings know where the pairing is");
-        assert_eq!(handle, "secret://tv-den-pairing");
-        assert!(!saved.handles.contains_key("devices.den.key"), "a pairing is not a typed key: {:?}", saved.handles);
-        assert!(saved.secrets.keys().all(|key| key != slot), "the pairing is listed as a setting: {:?}", saved.secrets);
-
-        // Once paired, every saved secret the settings report is passed back with a change.
-        let secrets: BTreeSet<String> = saved.secrets.iter().filter(|(_, saved)| **saved).map(|(key, _)| key.clone()).collect();
-        let listed = saved.values["devices"].as_array().unwrap().clone();
-        let change = |edit: &dyn Fn(&mut Value)| {
-            let mut sent = listed.clone();
-            edit(&mut sent[0]);
-            check_with("tv", json!({"devices": sent}), &saved.values, &secrets).expect("valid")
-        };
-        let unchanged = check_with("tv", json!({}), &saved.values, &secrets).expect("valid");
-        let renamed = change(&|tv| tv["name"] = json!("Family Room"));
-        let moved = change(&|tv| tv["host"] = json!("192.168.1.96"));
-        for (what, after) in [("no change", &unchanged), ("a rename", &renamed), ("a new address", &moved)] {
-            assert!(after.dropped_secrets.is_empty(), "{what} dropped {:?}", after.dropped_secrets);
-            assert!(secret_in_use(slot, after), "{what} let go of the pairing");
-            let kept: BTreeMap<String, String> =
-                saved.handles.iter().filter(|(key, _)| secret_in_use(key, after)).map(|(k, v)| (k.clone(), v.clone())).collect();
-            let (again, after_section) = saved_again_with("tv", after, &kept);
-            assert_eq!(again.handles.get(slot), Some(&handle), "{what} moved the pairing");
-            assert_eq!(
-                after_section["televisions"][0]["secret_handle"],
-                section["televisions"][0]["secret_handle"],
-                "{what} changed where the TV looks for its pairing"
-            );
-        }
-        assert_eq!(renamed.names["devices.den"], "Family Room");
-
-        // Another brand's TV has no use for it, and a TV taken off the list takes it along.
-        let sony = check_with(
-            "tv",
-            json!({"devices": [{"id": "den", "name": "Den", "host": "192.168.1.95", "brand": "bravia", "key": "0000"}]}),
-            &saved.values,
-            &secrets,
-        )
-        .expect("valid");
-        assert!(!secret_in_use(slot, &sony));
-        let other = check_with(
-            "tv",
-            json!({"devices": [{"name": "Loft", "host": "192.168.1.97", "brand": "vidaa"}]}),
-            &saved.values,
-            &secrets,
-        )
-        .expect("valid");
-        assert!(!secret_in_use(slot, &other));
-    }
-
     #[test]
     fn household_forms_save_handles_and_restore_settings_without_credentials() {
-        for id in ["energy", "alarm", "presence", "notify"] {
+        for id in ["energy", "alarm", "presence"] {
             let checked = check(id, sample(id)).unwrap_or_else(|err| panic!("{id}: {err:?}"));
             let (saved, table) = saved_again(id, &checked);
             let file = render_managed_file(id, table.clone(), &checked.names);
@@ -3002,18 +2755,10 @@ mod tests {
             ("alarm", "entry_secs", json!(1.5)),
             ("alarm", "users", json!([{"name":"Guest","pin":"12"}])),
             ("presence", "people", json!([{"name":"Guest","wifi_macs":"bad"}])),
-            ("notify", "allowed_cidrs", json!("0.0.0.0/0")),
-            ("notify", "allowed_cidrs", json!("192.168.2.0/24")),
-            ("notify", "channels", json!([{"name":"Door","kind":"webhook","url":"http://192.168.1.20"}])),
         ] {
             let mut raw = sample(id);
             raw[key] = bad;
             assert!(check(id, raw).is_err(), "{id}.{key}");
-        }
-        for url in ["https://example.org", "http://192.168.1.10/?token=x", "http://u:p@192.168.1.10"] {
-            let mut raw = sample("notify");
-            raw["channels"][0]["url"] = json!(url);
-            assert!(check("notify", raw).is_err());
         }
     }
 
@@ -3028,10 +2773,6 @@ mod tests {
             "presence" => json!({"people":[{"name":"Guest","wifi_macs":"00:11:22:33:44:55",
                 "webhook_secret":"example-location-signing-key-12345"}],
                 "zones":[{"name":"Home","latitude":51.5,"longitude":0,"radius_m":150}]}),
-            "notify" => json!({"channels":[{"name":"Alerts","kind":"ntfy","url":"http://192.168.1.10",
-                "topic":"house","secret":"example-topic-token"},{"name":"Events","kind":"webhook",
-                "url":"http://192.168.1.11/notify","secret":"example-webhook-signing-key-12345"}],
-                "allowed_cidrs":"192.168.1.0/24"}),
             "weather" | "sun" => json!({"latitude": 52.37, "longitude": 4.9}),
             "zwave" => json!({"host": "192.168.1.30"}),
             "zigbee" => json!({"host": "192.168.1.31", "username": "wrath", "password": "pw"}),
@@ -3051,14 +2792,11 @@ mod tests {
                 {"name": "Garden", "host": "192.168.1.81", "port": 2020}]}),
             "appletv" => json!({"devices": [{"name": "Living room", "host": "192.168.1.92"}]}),
             "cast" => json!({"devices": [{"name": "Kitchen speaker", "host": "192.168.1.93"}]}),
-            "tv" => json!({"devices": [{"name": "Living room", "host": "192.168.1.94", "brand": "bravia", "key": "0000"}]}),
             "frigate" => json!({"devices": [
                 {"name": "NVR", "host": "192.168.1.97", "backend": "frigate"},
                 {"name": "Door", "host": "192.168.1.98", "backend": "reolink", "username": "admin", "password": "pw"}]}),
             "ev" => json!({"devices": [{"name": "Driveway", "host": "192.168.1.75"}]}),
             "unifi" => json!({"host": "192.168.1.1", "api_key": "k"}),
-            "media" => json!({"host": "192.168.1.79", "token": "t"}),
-            "calendar" => json!({"host": "192.168.1.81", "feed_path": "/calendars/home.ics"}),
             "adaptive_lighting" => json!({"rooms": [{"name": "Gästrum"}, {"name": "Kitchen"}]}),
             "helpers" => json!({"switches": [{"name": "Guest mode"}, {"name": "Porch light"}]}),
             other => panic!("no sample for {other}"),
@@ -3480,8 +3218,6 @@ mod tests {
 
     #[test]
     fn secrets_are_sealed_where_their_adapter_looks_and_in_the_shape_it_reads() {
-        let tv = secret_target("tv", "devices.living-room.key").unwrap();
-        assert_eq!((tv.owner.as_str(), tv.handle.as_str()), ("/adapters/tv", "secret://tv-living-room-key"));
         let unifi = secret_target("unifi", "api_key").unwrap();
         assert_eq!((unifi.owner.as_str(), unifi.handle.as_str()), ("/adapters/unifi", "secret://unifi-api_key"));
         let zigbee = secret_target("zigbee", "password").unwrap();
@@ -3647,9 +3383,6 @@ mod tests {
                         }
                     }
                     let mut form = sample(id);
-                    if id == "notify" && *option == "webhook" {
-                        item.insert("secret".into(), json!("test-signing-key"));
-                    }
                     if id == "alarm" && matches!(*option, "smoke" | "leak" | "co") {
                         item.insert("zone".into(), json!("twenty_four_hour_safety"));
                     }
@@ -3668,11 +3401,7 @@ mod tests {
                 }
             }
         }
-        for id in ["frigate", "tv"] {
-            assert!(typed.contains(&id), "{id} was not walked: {typed:?}");
-        }
-        let only = |id: &str, key: &str| spec(id).unwrap().field_at(&format!("devices.x.{key}")).unwrap().only_when;
-        assert_eq!(only("tv", "key"), Some(("brand", "bravia")));
+        assert!(typed.contains(&"frigate"), "frigate was not walked: {typed:?}");
     }
 
     /// A password that only works with a user name is never taken alone and dropped: in every

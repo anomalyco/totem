@@ -502,7 +502,9 @@ fn check_value(
             let local = text
                 .parse::<Ipv4Addr>()
                 .is_ok_and(|ip| wrath_core::ipv4_in_cidrs(ip, &derived.lan_cidrs));
-            if !local {
+            let named =
+                matches!(derived.id.as_str(), "calendar" | "media") && bundled::dns_name(text);
+            if !local && !named {
                 return problem(
                     key,
                     format!(
@@ -516,7 +518,13 @@ fn check_value(
             Some(n)
                 if matches!(
                     derived.id.as_str(),
-                    "tuya" | "vacuum" | "hvac" | "irrigation" | "solar"
+                    "tv" | "calendar"
+                        | "media"
+                        | "tuya"
+                        | "vacuum"
+                        | "hvac"
+                        | "irrigation"
+                        | "solar"
                 ) =>
             {
                 if n.fract() != 0. || !(0.0..=65535.0).contains(&n) {
@@ -640,6 +648,7 @@ pub fn check_form(
             return problem(&spec.key, format!("{} needs {}.", derived.name, spec.label));
         }
     }
+    digest::check_service(derived, &mut checked, saved, sealed)?;
     digest::check_devices(derived, &checked, sealed)?;
     if derived.id == "kasa"
         && checked.values.get("tcp") == Some(&Value::Bool(true))
@@ -662,6 +671,14 @@ pub fn check_form(
 
 /// The addresses a secret may be sent to: the declared API hosts or the addresses entered on the form.
 pub fn secret_hosts(derived: &Derived, values: &Map<String, Value>) -> Vec<String> {
+    if matches!(derived.id.as_str(), "media" | "calendar") {
+        return values
+            .get("host")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+    }
     match &derived.transport {
         Transport::CloudHttp { host, .. } => derived
             .capabilities
@@ -733,11 +750,15 @@ impl IntegrationDriver for Installed {
     }
 
     fn validate(&self, settings: &DriverSettings) -> Result<PluginSettings, String> {
+        if legacy::unsupported_service(self.id(), &settings.fields) {
+            return Err(format!("{} includes a service that the bundled integration cannot connect to. Review its settings.", self.derived.name));
+        }
         let mut fields = settings.fields.clone();
         if let Some(value) = fields.remove("field-enabled") {
             fields.insert("enabled".into(), value);
         }
         let mut secrets = BTreeSet::new();
+        let mut legacy_names = BTreeMap::new();
         let keys = if digest::grouped(&self.derived) {
             digest::keys(&self.derived, &fields).collect()
         } else {
@@ -747,6 +768,17 @@ impl IntegrationDriver for Installed {
             if let Some(value) = fields.remove(key) {
                 let handle = format!("secret://{key}");
                 if value != handle {
+                    if matches!(self.id(), "tv" | "notify" | "calendar" | "media") {
+                        if let Some(name) = value
+                            .as_str()
+                            .and_then(|v| v.strip_prefix("secret://"))
+                            .filter(|name| wrath_adapter_vault::is_valid_secret_name(name))
+                        {
+                            legacy_names.insert(key.clone(), name.to_owned());
+                            secrets.insert(key.clone());
+                            continue;
+                        }
+                    }
                     return Err(format!(
                         "Use {handle} for {key} and save the secret in the vault."
                     ));
@@ -763,6 +795,7 @@ impl IntegrationDriver for Installed {
             enabled: settings.enabled,
             values: checked.values,
             secrets: secrets.into_iter().collect(),
+            legacy_names,
         })
     }
 
@@ -783,8 +816,8 @@ impl IntegrationDriver for Installed {
                 section: self.id().to_owned(),
                 setting: key.to_string(),
                 owner: self.derived.principal().to_string(),
-                name: key.to_string(),
-                handle: format!("secret://{key}"),
+                name: settings.secret_name(key).to_string(),
+                handle: format!("secret://{}", settings.secret_name(key)),
                 host: if digest::grouped(&self.derived) {
                     digest::host(&settings.values, key)
                 } else {
@@ -835,6 +868,29 @@ impl IntegrationDriver for Installed {
                 digest::adapter(script, &settings, vault, ctx.mqtt).await?,
             ]);
         }
+        let scoped;
+        let vault = if matches!(self.id(), "calendar" | "media") && !settings.secrets.is_empty() {
+            scoped = Arc::new(VaultStore::in_memory());
+            let host = settings.values["host"]
+                .as_str()
+                .ok_or("Enter a server address.")?;
+            let mut entry = vault
+                .ok_or("Turn on the vault.")?
+                .get(&derived.principal(), settings.secret_name("token"))
+                .map_err(|e| e.to_string())?
+                .ok_or("Secret not found in vault")?;
+            if !entry.metadata.allows_host(host)
+                || entry.metadata.kind != wrath_adapter_vault::SecretKind::StaticToken
+            {
+                return Err("Save the access token again for this server.".into());
+            }
+            entry.metadata.secret_name = "token".into();
+            entry.metadata.allowed_hosts = vec![host.to_owned()];
+            scoped.put(entry).map_err(|e| e.to_string())?;
+            Some(&scoped)
+        } else {
+            vault
+        };
         let broker = Arc::new(match vault {
             Some(store) => EgressBroker::with_http_oauth(Arc::clone(store)),
             None => EgressBroker::new(Arc::new(VaultStore::in_memory())),
@@ -878,6 +934,8 @@ impl IntegrationDriver for Installed {
             Program::Script(script) => {
                 let package = if self.id() == "kasa" && values["tcp"] == true {
                     bundled::kasa_tcp(ranges(ctx.network).as_deref())?
+                } else if matches!(self.id(), "media" | "calendar") {
+                    bundled::instance(script, &values, !settings.secrets.is_empty())?
                 } else {
                     (**script).clone()
                 };

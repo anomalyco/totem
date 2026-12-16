@@ -172,6 +172,7 @@ pub enum AuthDecl {
     Bearer { secret: String },
     OAuth2(Box<OAuthDecl>),
     SignedMd5 { secret: String },
+    HmacSha256 { secret: String },
     EncryptedCbc { secret: String },
 }
 
@@ -367,6 +368,7 @@ pub struct StreamPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyAuth {
     SignedMd5,
+    HmacSha256,
     EncryptedCbc,
 }
 
@@ -475,7 +477,7 @@ impl Derived {
         let mut set: BTreeSet<SchemaName> = self
             .profiles
             .values()
-            .flat_map(DeviceProfile::emits)
+            .flat_map(DeviceProfile::published)
             .collect();
         set.insert(SchemaName::parse(ADAPTER_ERROR_SCHEMA).expect("static schema is valid"));
         set.into_iter().collect()
@@ -1274,6 +1276,10 @@ fn http_transport(
     let mut oauth = None;
     let mut body_auth = None;
     let auth = match &section.auth {
+        Some(AuthDecl::HmacSha256 { secret }) => {
+            body_auth = Some((BodyAuth::HmacSha256, checked_secret(secret)?));
+            None
+        }
         Some(AuthDecl::SignedMd5 { secret }) => {
             body_auth = Some((BodyAuth::SignedMd5, checked_secret(secret)?));
             None

@@ -42,10 +42,6 @@ fn ok<E: std::fmt::Debug>(result: Result<Vec<Schema>, E>, what: &str) -> Vec<Sch
     result.unwrap_or_else(|err| panic!("{what} could not build its schemas: {err:?}"))
 }
 
-fn one<E: std::fmt::Debug>(result: Result<Schema, E>, what: &str) -> Schema {
-    result.unwrap_or_else(|err| panic!("{what} could not build a schema: {err:?}"))
-}
-
 /// Every definition every built-in integration registers at the hub's default settings.
 fn sources() -> Vec<Source> {
     sources_with(wrath_daemon::config::DaemonSection::default().camera_event_history())
@@ -113,12 +109,7 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             "Bluetooth",
             wrath_adapter_ble::schemas::ble_schemas(),
         ),
-        source("wrath-adapter-calendar", "calendar", {
-            vec![
-                one(wrath_adapter_calendar::calendar_event_schema(), "calendar"),
-                one(wrath_adapter_calendar::calendar_feed_schema(), "calendar"),
-            ]
-        }),
+        source("wrath-adapter-media", "shared player vocabulary", vec![sdk::media_player_schema()]),
         source("wrath-adapter-camera", "camera", {
             let mut all = wrath_adapter_camera::schemas::camera_schemas_with_history(history);
             all.push(wrath_adapter_camera::schemas::availability_schema());
@@ -256,12 +247,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             all.extend(wrath_adapter_matter::native::native_matter_schemas());
             all
         }),
-        source("wrath-adapter-media", "media", {
-            vec![
-                one(wrath_adapter_media::media_player_schema(), "media"),
-                one(wrath_adapter_media::media_status_schema(), "media"),
-            ]
-        }),
         source(
             "wrath-adapter-mqtt",
             "MQTT",
@@ -272,10 +257,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             "Nest",
             wrath_adapter_nest::adapter::nest_schemas_with_history(history),
         ),
-        source("wrath-adapter-notify", "notifications", {
-            use wrath_adapter_notify::schemas as s;
-            vec![s::notify_send_request_schema(), s::notify_delivery_schema()]
-        }),
         source(
             "wrath-adapter-powercalc",
             "power estimates",
@@ -322,11 +303,6 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
                 wrath_adapter_sun::host::sun_transition_schema(),
             ]
         }),
-        source(
-            "wrath-adapter-tv",
-            "TV",
-            ok(wrath_adapter_tv::host_tv_schemas(), "TV"),
-        ),
         source(
             "wrath-adapter-unifi",
             "UniFi Protect",

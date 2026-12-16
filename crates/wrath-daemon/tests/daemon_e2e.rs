@@ -238,6 +238,10 @@ definitions = []
 /// Registers a schema directly on the bus, bypassing Adapter grants (the test
 /// acts as the operator bootstrapping fixture Schemas).
 fn register_schema(bus: &EventBus, name: &SchemaName, safety: SafetyClass) {
+    if let Some(registered) = bus.schemas().get(name) {
+        assert_eq!(registered.safety, safety);
+        return;
+    }
     bus.schemas()
         .register(Schema::new(name.clone(), json!({ "type": "object" })).with_safety(safety))
         .expect("fixture Schema registration");
@@ -654,8 +658,18 @@ enabled = false
     )
 }
 
-/// Configuration for Scenario 9: a local webhook Notify channel whose HMAC key is
-/// resolved from the encrypted Vault.
+fn local_plugins() -> wrath_daemon::runtime::DaemonOptions {
+    wrath_daemon::runtime::DaemonOptions {
+        plugin_network: Some(wrath_daemon::plugins::PluginNetwork {
+            lan_ranges: vec!["127.0.0.1/32".into()],
+            bind: std::net::Ipv4Addr::LOCALHOST,
+            broadcast: std::net::Ipv4Addr::LOCALHOST,
+        }),
+        ..Default::default()
+    }
+}
+
+/// Configuration for a local webhook whose HMAC key is in the encrypted vault.
 fn notify_vault_config_toml(dir: &FsPath, handle: &str) -> String {
     let dir = dir.display();
     format!(
@@ -682,7 +696,7 @@ allowed_cidrs = ["127.0.0.1/32"]
 [[notify.channels]]
 name = "hook"
 kind = "webhook"
-url = "http://127.0.0.1:9/wrath-hook"
+url = "http://127.0.0.1:9876/wrath-hook"
 secret_handle = "{handle}"
 "#
     )
@@ -2324,7 +2338,7 @@ async fn notify_local_webhook_resolves_hmac_key_from_vault_and_fails_closed_when
         fixture_env,
     )
     .expect("the Vault-backed Notify configuration parses and validates");
-    let daemon = DaemonRuntime::start(config)
+    let daemon = DaemonRuntime::start_with_options(config, local_plugins())
         .await
         .expect("the Notify Adapter resolves its HMAC key from the Vault");
     assert!(
@@ -2342,7 +2356,7 @@ async fn notify_local_webhook_resolves_hmac_key_from_vault_and_fails_closed_when
         fixture_env,
     )
     .expect("the missing-secret configuration still parses");
-    let daemon = DaemonRuntime::start(missing)
+    let daemon = DaemonRuntime::start_with_options(missing, local_plugins())
         .await
         .expect("a broken integration never aborts the hub");
     assert!(
@@ -2697,7 +2711,7 @@ owned_prefix = "/adapters/diagnostics"
 enabled = true
 name = "calendar"
 owned_prefix = "/calendar"
-api_base_url = "https://127.0.0.1:9"
+api_base_url = "https://127.0.0.1:9876"
 feed_path = "/calendar.ics"
 allowed_cidrs = ["127.0.0.1/32"]
 clock_glob = "/adapters/clock/**"
@@ -2719,7 +2733,7 @@ async fn side_by_side_readonly_accepts_diagnostics_and_calendar_and_boots() {
         SafetyProfile::SideBySideReadonly
     );
 
-    let daemon = DaemonRuntime::start(config)
+    let daemon = DaemonRuntime::start_with_options(config, local_plugins())
         .await
         .expect("daemon boots read-only with diagnostics and calendar enabled");
     assert_eq!(daemon.safety_profile(), SafetyProfile::SideBySideReadonly);

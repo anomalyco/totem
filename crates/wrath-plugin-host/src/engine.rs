@@ -1206,7 +1206,10 @@ impl EngineCore {
     /// now or after a restart. The device stays mounted and read, and learns again from the
     /// next answer that confirms it. No answer at all is no evidence, and drops nothing.
     fn unlearn(&mut self, id: &str) {
-        let known = self.by_id.get(id).and_then(|slug| self.devices.get_mut(slug));
+        let known = self
+            .by_id
+            .get(id)
+            .and_then(|slug| self.devices.get_mut(slug));
         let Some(entry) = known.filter(|entry| !entry.device.data.is_null()) else {
             return;
         };
@@ -1453,8 +1456,7 @@ impl EngineCore {
                     // A service that is polled reports the same press in every reply until it
                     // ages out. The codec names the press, and a press already published is
                     // not published again. The name never leaves the host.
-                    if let Some(event) = payload.as_object_mut().and_then(|o| o.remove(EVENT_KEY))
-                    {
+                    if let Some(event) = payload.as_object_mut().and_then(|o| o.remove(EVENT_KEY)) {
                         let Some(event) = event
                             .as_str()
                             .filter(|id| !id.is_empty() && id.len() <= MAX_EVENT_ID_BYTES)
@@ -1929,6 +1931,32 @@ pub fn progress(
     let word = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
     let number = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64);
     match trait_name {
+        "media_player" if requested.get("action").is_some() => {
+            let confirmed = match requested["action"].as_str() {
+                Some("play") => reported["state"] == "playing",
+                Some("pause") => reported["state"] == "paused",
+                Some("stop") => {
+                    matches!(reported["state"].as_str(), Some("idle" | "off" | "paused"))
+                }
+                Some("next" | "previous") => {
+                    previous.is_some_and(|v| v["title"] != reported["title"])
+                }
+                Some("mute") => reported["muted"] == true,
+                Some("unmute") => reported["muted"] == false,
+                Some("set_volume") => number(requested, "volume")
+                    .zip(number(reported, "volume"))
+                    .is_some_and(|(a, b)| (a - b).abs() <= 0.01),
+                Some("select_source") => {
+                    requested["source"].is_string() && requested["source"] == reported["source"]
+                }
+                _ => false,
+            };
+            if confirmed {
+                Progress::AtTarget
+            } else {
+                Progress::NotMoving
+            }
+        }
         "thermostat"
             if ["mode", "target_celsius", "heat_celsius", "cool_celsius"]
                 .iter()

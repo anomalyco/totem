@@ -13,16 +13,6 @@
 //! `oneOf`: a state object and a command object. A schema that described only the state would
 //! make every valid command violate the adapter's own declaration.
 //!
-//! # The adapter's own status
-//!
-//! `media_player@1` describes *players*. It says nothing about the adapter itself, so a source
-//! that exhausts the adapter's lifetime player budget, or a transport that keeps failing, was
-//! invisible on the bus. [`media_status_json_schema`] and [`MediaStatusState`] are the second
-//! schema this module owns, `media.status@1`: **the adapter's own view of its transport, not a
-//! player**. It carries no vendor text at all — only counts and booleans the codec computed
-//! itself — and it is what makes the budget and the transport health observable (if a
-//! feature does something, it emits an event saying so).
-//!
 //! # Untrusted text is data
 //!
 //! A title, an artist, an app name or a source name arrives from a player, a cloud endpoint
@@ -37,8 +27,6 @@
 //! consumer downstream. Out-of-range *commands* are rejected instead of clamped, so an
 //! ambiguous request never actuates a speaker at a level nobody asked for.
 //!
-//! The schema this module describes is the normalized one Wrath flows see; vendor dialects
-//! live in [`super::codec`].
 
 use serde::{Deserialize, Serialize};
 
@@ -46,13 +34,6 @@ use wrath_adapter_sdk::pure::AlgebraError;
 
 /// Canonical schema tag every player thing advertises and every command uses.
 pub const MEDIA_PLAYER_SCHEMA_TAG: &str = "media_player@1";
-
-/// Canonical schema tag of the adapter's own status thing.
-///
-/// This is deliberately a *different* schema from [`MEDIA_PLAYER_SCHEMA_TAG`]: a player thing
-/// describes one player, while `media.status@1` describes this adapter's view of its own
-/// transport and of the budget it spends mounting players.
-pub const MEDIA_STATUS_SCHEMA_TAG: &str = "media.status@1";
 
 /// Maximum length, in characters, of any free-text field copied from a player.
 ///
@@ -157,139 +138,6 @@ pub fn media_player_json_schema() -> serde_json::Value {
             }
         ]
     })
-}
-
-/// Returns the JSON Schema describing a `media.status@1` payload.
-///
-/// This schema describes **the adapter's own view of its transport, not a player**. Nothing in
-/// it is vendor text: every field is a count or a boolean the codec computed for itself, so a
-/// hostile player cannot write into it.
-///
-/// Every property is required and no other property is allowed, so a consumer can rely on the
-/// whole picture being present:
-///
-/// - `snapshot_players`, `published_players` and `skipped_players` describe the frame this
-///   status was folded from — how many players the transport reported, how many became
-///   `media_player@1` facts, and how many ids were refused (unsafe, duplicate, past the
-///   per-snapshot cap or past the lifetime budget);
-/// - `lifetime_players` and `lifetime_budget` expose how much of the lifetime budget is spent,
-///   and `budget_exhausted` says whether it is spent entirely — the signal that turns "new
-///   players are being dropped" from silence into a fact;
-/// - `consecutive_failures`, `last_snapshot_ok` and `degraded` expose the transport health the
-///   host observed, so a failing endpoint is visible on the bus instead of looking like a
-///   quiet one.
-///
-/// As with [`media_player_json_schema`], the schema is a plain [`serde_json::Value`] so this
-/// module stays pure; the bus-facing flags live in the host module.
-#[must_use]
-pub fn media_status_json_schema() -> serde_json::Value {
-    serde_json::json!({
-        "type": "object",
-        "title": MEDIA_STATUS_SCHEMA_TAG,
-        "description": "The media adapter's own view of its transport and player budget; not a player",
-        "required": [
-            "snapshot_players",
-            "published_players",
-            "skipped_players",
-            "lifetime_players",
-            "lifetime_budget",
-            "budget_exhausted",
-            "consecutive_failures",
-            "last_snapshot_ok",
-            "degraded"
-        ],
-        "additionalProperties": false,
-        "properties": {
-            "snapshot_players": {
-                "description": "Players the transport reported in this frame; zero for a health-only frame",
-                "type": "integer",
-                "minimum": 0
-            },
-            "published_players": {
-                "description": "Players this frame published as media_player@1 facts",
-                "type": "integer",
-                "minimum": 0
-            },
-            "skipped_players": {
-                "description": "Ids this frame refused: not one safe segment, duplicate, past a cap or past the lifetime budget",
-                "type": "integer",
-                "minimum": 0
-            },
-            "lifetime_players": {
-                "description": "Distinct player ids this run has ever mounted",
-                "type": "integer",
-                "minimum": 0
-            },
-            "lifetime_budget": {
-                "description": "Most distinct player ids this run will ever mount",
-                "type": "integer",
-                "minimum": 1
-            },
-            "budget_exhausted": {
-                "description": "True once the lifetime budget is fully spent, so no new id can ever be mounted",
-                "type": "boolean"
-            },
-            "consecutive_failures": {
-                "description": "Snapshot attempts that failed in a row since the last success",
-                "type": "integer",
-                "minimum": 0
-            },
-            "last_snapshot_ok": {
-                "description": "Whether the most recent snapshot attempt succeeded",
-                "type": "boolean"
-            },
-            "degraded": {
-                "description": "True while the transport is failing or has failed since the last success",
-                "type": "boolean"
-            }
-        }
-    })
-}
-
-/// One `media.status@1` payload: this adapter's view of its own transport.
-///
-/// It is a value like [`MediaPlayerState`]: built by the pure codec from a frame plus the
-/// state it already keeps, and serialized by [`MediaStatusState::to_value`]. It never carries
-/// a title, an artist or any other string a player could write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MediaStatusState {
-    /// Players the transport reported in this frame.
-    ///
-    /// Zero for a health-only frame: no snapshot was obtained, so nothing was reported.
-    pub snapshot_players: usize,
-    /// Players this frame published as `media_player@1` facts.
-    pub published_players: usize,
-    /// Ids this frame refused — not one safe segment, duplicate, past the per-snapshot cap, or
-    /// past the lifetime budget.
-    pub skipped_players: usize,
-    /// Distinct player ids this run has ever mounted.
-    pub lifetime_players: usize,
-    /// Most distinct player ids this run will ever mount.
-    pub lifetime_budget: usize,
-    /// Whether the lifetime budget is fully spent, so no unseen id can ever be mounted.
-    pub budget_exhausted: bool,
-    /// Snapshot attempts that failed in a row since the last success.
-    pub consecutive_failures: usize,
-    /// Whether the most recent snapshot attempt succeeded.
-    pub last_snapshot_ok: bool,
-    /// Whether the transport is currently failing.
-    pub degraded: bool,
-}
-
-impl MediaStatusState {
-    /// Serializes the payload as the JSON value a `media.status@1` fact carries.
-    ///
-    /// # Errors
-    ///
-    /// [`AlgebraError::Encode`] if the value cannot be represented as JSON. Every field is a
-    /// count or a boolean, so it always can; the error path exists so no serialization failure
-    /// can panic.
-    pub fn to_value(&self) -> Result<serde_json::Value, AlgebraError> {
-        serde_json::to_value(self).map_err(|err| AlgebraError::Encode {
-            message: err.to_string(),
-        })
-    }
 }
 
 /// Normalized playback state of a player.
@@ -792,128 +640,6 @@ mod tests {
         assert!(rendered.contains("\"muted\""), "{rendered}");
         assert!(rendered.contains("\"action\""), "{rendered}");
         assert!(rendered.contains("set_volume"), "{rendered}");
-    }
-
-    #[test]
-    fn the_status_schema_declares_every_field_the_codec_publishes() {
-        let schema = media_status_json_schema();
-        assert_eq!(schema["type"], "object");
-        assert_eq!(schema["title"], MEDIA_STATUS_SCHEMA_TAG);
-        assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(
-            schema["required"],
-            serde_json::json!([
-                "snapshot_players",
-                "published_players",
-                "skipped_players",
-                "lifetime_players",
-                "lifetime_budget",
-                "budget_exhausted",
-                "consecutive_failures",
-                "last_snapshot_ok",
-                "degraded"
-            ]),
-            "every field is required, so a consumer always sees the whole picture"
-        );
-        for property in [
-            "snapshot_players",
-            "published_players",
-            "skipped_players",
-            "lifetime_players",
-            "lifetime_budget",
-            "budget_exhausted",
-            "consecutive_failures",
-            "last_snapshot_ok",
-            "degraded",
-        ] {
-            assert!(
-                schema["properties"].get(property).is_some(),
-                "the status schema must document {property}"
-            );
-        }
-        assert_eq!(schema["properties"]["budget_exhausted"]["type"], "boolean");
-        assert_eq!(schema["properties"]["lifetime_budget"]["type"], "integer");
-    }
-
-    #[test]
-    fn the_status_payload_matches_its_own_schema_and_carries_no_vendor_text() {
-        let status = MediaStatusState {
-            snapshot_players: 3,
-            published_players: 2,
-            skipped_players: 1,
-            lifetime_players: 7,
-            lifetime_budget: 256,
-            budget_exhausted: false,
-            consecutive_failures: 0,
-            last_snapshot_ok: true,
-            degraded: false,
-        };
-        let value = status.to_value().expect("serializes");
-        let schema = media_status_json_schema();
-        let required = schema["required"].as_array().expect("required list");
-        for field in required {
-            let field = field.as_str().expect("field name");
-            assert!(
-                value.get(field).is_some(),
-                "the payload must carry {field}: {value}"
-            );
-        }
-        for (field, _) in value.as_object().expect("an object") {
-            assert!(
-                schema["properties"].get(field).is_some(),
-                "the payload must not name {field}, which the schema does not document"
-            );
-        }
-        assert_eq!(value["snapshot_players"], 3);
-        assert_eq!(value["skipped_players"], 1);
-        assert_eq!(value["budget_exhausted"], false);
-
-        // Nothing a player wrote can appear here: the payload is counts and booleans only.
-        for field in value.as_object().expect("an object").values() {
-            assert!(
-                field.is_number() || field.is_boolean(),
-                "a status field must be a count or a flag: {field}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_status_payload_round_trips_and_rejects_unknown_fields() {
-        let status = MediaStatusState {
-            snapshot_players: 1,
-            published_players: 1,
-            skipped_players: 0,
-            lifetime_players: 1,
-            lifetime_budget: 256,
-            budget_exhausted: true,
-            consecutive_failures: 4,
-            last_snapshot_ok: false,
-            degraded: true,
-        };
-        let value = status.to_value().expect("serializes");
-        let decoded: MediaStatusState =
-            serde_json::from_value(value).expect("the status payload deserializes");
-        assert_eq!(decoded, status);
-        assert!(
-            serde_json::from_str::<MediaStatusState>(r#"{"snapshot_players":1}"#).is_err(),
-            "a partial status payload must not deserialize"
-        );
-        assert!(
-            serde_json::from_value::<MediaStatusState>(serde_json::json!({
-                "snapshot_players": 1,
-                "published_players": 1,
-                "skipped_players": 0,
-                "lifetime_players": 1,
-                "lifetime_budget": 256,
-                "budget_exhausted": false,
-                "consecutive_failures": 0,
-                "last_snapshot_ok": true,
-                "degraded": false,
-                "title": "vendor text"
-            }))
-            .is_err(),
-            "an unknown field must not deserialize into a status payload"
-        );
     }
 
     #[test]

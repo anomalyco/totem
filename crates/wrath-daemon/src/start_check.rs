@@ -32,10 +32,6 @@ fn ok<E>(result: Result<Vec<Schema>, E>) -> Vec<Schema> {
     result.unwrap_or_default()
 }
 
-fn one<E>(result: Result<Schema, E>) -> Vec<Schema> {
-    result.map(|schema| vec![schema]).unwrap_or_default()
-}
-
 /// The message definitions integration `id` registers when it starts with `config`, or `None`
 /// for an id this list does not know (a test keeps it complete).
 #[allow(clippy::too_many_lines)]
@@ -59,11 +55,6 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
         }
         "bambu" => wrath_adapter_bambu::schemas::bambu_schemas(),
         "ble" => wrath_adapter_ble::schemas::ble_schemas(),
-        "calendar" => {
-            let mut all = one(wrath_adapter_calendar::calendar_event_schema());
-            all.extend(one(wrath_adapter_calendar::calendar_feed_schema()));
-            all
-        }
         "camera" => {
             let mut all = wrath_adapter_camera::schemas::camera_schemas_with_history(history);
             all.push(wrath_adapter_camera::schemas::availability_schema());
@@ -167,17 +158,8 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
             }
             _ => wrath_adapter_matter::schemas::matter_schemas(),
         },
-        "media" => {
-            let mut all = one(wrath_adapter_media::media_player_schema());
-            all.extend(one(wrath_adapter_media::media_status_schema()));
-            all
-        }
         "mqtt" => wrath_adapter_mqtt::schemas::all_mqtt_schemas(),
         "nest" => wrath_adapter_nest::adapter::nest_schemas_with_history(history),
-        "notify" => {
-            use wrath_adapter_notify::schemas as s;
-            vec![s::notify_send_request_schema(), s::notify_delivery_schema()]
-        }
         "powercalc" => wrath_adapter_powercalc::schemas::all_schemas(),
         "presence" => {
             use wrath_adapter_presence::schemas as s;
@@ -193,7 +175,6 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
         "setup" => wrath_adapter_setup::schemas::all_setup_schemas(),
         "sonos" => ok(wrath_adapter_sonos::sonos_schemas()),
         "sun" => vec![sdk::sun_schema(), wrath_adapter_sun::host::sun_transition_schema()],
-        "tv" => ok(wrath_adapter_tv::host_tv_schemas()),
         "unifi" => wrath_adapter_unifi::schemas::unifi_schemas_with_history(history),
         "voice" => wrath_adapter_voice::schemas::voice_schemas(),
         "weather" => vec![wrath_adapter_weather::host::weather_schema()],

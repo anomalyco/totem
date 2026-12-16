@@ -4360,18 +4360,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wrath-adapter-calendar"
-version = "0.1.0"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "tokio",
- "wrath-adapter-sdk",
- "wrath-adapter-vault",
-]
-
-[[package]]
 name = "wrath-adapter-camera"
 version = "0.1.0"
 dependencies = [
@@ -4817,13 +4805,9 @@ dependencies = [
 name = "wrath-adapter-media"
 version = "0.1.0"
 dependencies = [
- "async-trait",
- "axum",
  "serde",
  "serde_json",
- "tokio",
  "wrath-adapter-sdk",
- "wrath-adapter-vault",
 ]
 
 [[package]]
@@ -4858,28 +4842,6 @@ dependencies = [
  "wrath-adapter-camera",
  "wrath-adapter-sdk",
  "wrath-adapter-vault",
-]
-
-[[package]]
-name = "wrath-adapter-notify"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "chrono",
- "hmac 0.12.1",
- "parking_lot",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "url",
- "wrath-adapter-sdk",
- "zeroize",
 ]
 
 [[package]]
@@ -5068,26 +5030,6 @@ dependencies = [
  "wrath-adapter-aladdin",
  "wrath-adapter-clock",
  "wrath-adapter-flow",
- "wrath-adapter-sdk",
- "wrath-adapter-vault",
-]
-
-[[package]]
-name = "wrath-adapter-tv"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "futures-util",
- "md-5",
- "rcgen",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "wrath-adapter-media",
  "wrath-adapter-sdk",
  "wrath-adapter-vault",
 ]
@@ -5351,7 +5293,6 @@ dependencies = [
  "wrath-adapter-backup",
  "wrath-adapter-bambu",
  "wrath-adapter-ble",
- "wrath-adapter-calendar",
  "wrath-adapter-camera",
  "wrath-adapter-cast",
  "wrath-adapter-clock",
@@ -5374,10 +5315,8 @@ dependencies = [
  "wrath-adapter-insteon",
  "wrath-adapter-lutron",
  "wrath-adapter-matter",
- "wrath-adapter-media",
  "wrath-adapter-mqtt",
  "wrath-adapter-nest",
- "wrath-adapter-notify",
  "wrath-adapter-powercalc",
  "wrath-adapter-presence",
  "wrath-adapter-recorder",
@@ -5388,7 +5327,6 @@ dependencies = [
  "wrath-adapter-sonos",
  "wrath-adapter-state",
  "wrath-adapter-sun",
- "wrath-adapter-tv",
  "wrath-adapter-unifi",
  "wrath-adapter-vault",
  "wrath-adapter-voice",

@@ -113,7 +113,6 @@ macro_rules! single_sections {
 single_sections! {
     "alarm" => alarm,
     "energy" => energy,
-    "notify" => notify,
     "presence" => presence,
     "weather" => weather,
     "sun" => sun,
@@ -134,12 +133,9 @@ single_sections! {
     "camera" => camera,
     "appletv" => appletv,
     "cast" => cast,
-    "tv" => tv,
     "frigate" => frigate,
     "ev" => ev,
     "unifi" => unifi,
-    "media" => media,
-    "calendar" => calendar,
     "helpers" => helpers,
 }
 

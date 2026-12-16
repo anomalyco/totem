@@ -15,8 +15,6 @@ enum Reports {
     RuntimeHelper,
     /// It runs on the SDK's poll interpreter, which reports every poll.
     PollInterpreter,
-    /// Its stream transport takes the interpreter's connection report.
-    StreamTransport,
     /// It is a hand-built adapter that folds its own status into the shared tracker.
     SharedTracker,
     /// It publishes `adapter.health@1` itself from its broker connection.
@@ -33,7 +31,6 @@ const TABLE: &[(&str, Reports)] = &[
     ("backup", Reports::NoConnection("a hub part that writes backups")),
     ("bambu", Reports::RuntimeHelper),
     ("ble", Reports::RuntimeHelper),
-    ("calendar", Reports::PollInterpreter),
     ("camera", Reports::RuntimeHelper),
     ("cast", Reports::RuntimeHelper),
     ("clock", Reports::NoConnection("a hub part that ticks")),
@@ -56,10 +53,9 @@ const TABLE: &[(&str, Reports)] = &[
     ("insteon", Reports::RuntimeHelper),
     ("lutron", Reports::RuntimeHelper),
     ("matter", Reports::RuntimeHelper),
-    ("media", Reports::StreamTransport),
+    ("media", Reports::NoConnection("shared player vocabulary only")),
     ("mqtt", Reports::OwnHealthFact),
     ("nest", Reports::RuntimeHelper),
-    ("notify", Reports::NoConnection("it sends when asked, and a failed send answers that request")),
     ("powercalc", Reports::NoConnection("it estimates from devices other integrations reach")),
     ("presence", Reports::NoConnection("it is worked out from other integrations")),
     ("recorder", Reports::NoConnection("a hub part that keeps activity history")),
@@ -70,7 +66,6 @@ const TABLE: &[(&str, Reports)] = &[
     ("sonos", Reports::RuntimeHelper),
     ("state", Reports::NoConnection("a hub part that keeps state")),
     ("sun", Reports::NoConnection("it works sunrise and sunset out from your location")),
-    ("tv", Reports::RuntimeHelper),
     ("unifi", Reports::RuntimeHelper),
     ("vault", Reports::NoConnection("a hub part that keeps secrets")),
     ("voice", Reports::NoConnection("speech services are reached per request, and a failure answers it")),
@@ -120,7 +115,6 @@ fn reports_through(source: &str, how: Reports) -> bool {
         .iter()
         .any(|call| source.contains(call)),
         Reports::PollInterpreter => source.contains("PollInterpreter"),
-        Reports::StreamTransport => source.contains("fn report_connection("),
         Reports::SharedTracker => {
             source.contains("HealthTracker") && source.contains("publish_health_quietly")
         }
@@ -180,7 +174,8 @@ fn every_device_integration_reads_as_not_answering_within_its_own_time() {
     let mut left_out = Vec::new();
     for (name, how) in TABLE {
         let id = integration_id(name);
-        let reaches = !matches!(how, Reports::NoConnection(_));
+        // The media crate holds vocabulary only. Its bundled script reaches the server.
+        let reaches = id == "media" || !matches!(how, Reports::NoConnection(_));
         let added = INTEGRATION_IDS.contains(&id.as_str());
         match (reaches, added, first_answer_within(&id)) {
             (true, true, Some(within)) => {

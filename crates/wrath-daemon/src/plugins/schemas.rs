@@ -15,7 +15,13 @@ pub fn descriptor(name: &str) -> Option<Schema> {
     if name == sdk::traits::AVAILABILITY.name {
         return Some(sdk::traits::AVAILABILITY.to_schema());
     }
-    wrath_plugin_host::traits::standard_trait(name).map(|spec| spec.to_schema())
+    wrath_plugin_host::traits::standard_trait(name)
+        .map(|spec| spec.to_schema())
+        .or_else(|| {
+            wrath_plugin_host::traits::service_schemas()
+                .into_iter()
+                .find(|schema| schema.name.family() == name)
+        })
 }
 
 /// Every definition a plugin's Things may use: the standard and extended traits, the host's
@@ -26,6 +32,7 @@ pub fn hub_schemas() -> Vec<Schema> {
         .map(|spec| spec.to_schema())
         .chain(HOST_TRAITS.iter().copied().filter_map(descriptor))
         .collect();
+    all.extend(wrath_plugin_host::traits::service_schemas());
     all.push(sdk::adapter_error_schema());
     all
 }
@@ -66,7 +73,8 @@ mod tests {
             assert!(
                 standard_trait(&family).is_some()
                     || HOST_TRAITS.contains(&family.as_str())
-                    || family == "adapter.error",
+                    || family == "adapter.error"
+                    || descriptor(&family).is_some(),
                 "{family} is not a supported plugin trait"
             );
         }
@@ -101,6 +109,16 @@ mod tests {
         for name in HOST_TRAITS {
             assert_eq!(descriptor(name).unwrap().safety, SafetyClass::Standard);
         }
+    }
+
+    #[test]
+    fn services_share_the_other_integrations_descriptors() {
+        let bus = EventBus::new("service-schemas");
+        bus.schemas()
+            .register(wrath_adapter_alarm::notify_send_request_schema())
+            .unwrap();
+        bus.schemas().register(sdk::media_player_schema()).unwrap();
+        register(&bus).unwrap();
     }
 
     #[test]

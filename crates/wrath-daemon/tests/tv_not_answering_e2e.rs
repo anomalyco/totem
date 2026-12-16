@@ -64,7 +64,14 @@ async fn call(daemon: &RunningDaemon, method: reqwest::Method, path: &str, body:
 async fn a_sony_tv_that_does_not_answer_is_told_as_not_answering_never_as_bad_settings() {
     let dir = TempDir(std::env::temp_dir().join(format!("wrath-tv-e2e-{}", uuid::Uuid::now_v7())));
     std::fs::create_dir_all(&dir.0).expect("temporary directory");
-    let daemon = DaemonRuntime::start(load(&dir.0)).await.expect("hub starts");
+    let daemon = DaemonRuntime::start_with_options(load(&dir.0), wrath_daemon::runtime::DaemonOptions {
+        plugin_network: Some(wrath_daemon::plugins::PluginNetwork {
+            lan_ranges: vec!["127.0.0.1/32".into()],
+            bind: std::net::Ipv4Addr::LOCALHOST,
+            broadcast: std::net::Ipv4Addr::LOCALHOST,
+        }),
+        ..Default::default()
+    }).await.expect("hub starts");
     // Nothing listens on this computer's port 80.
     let (status, body) = call(
         &daemon,

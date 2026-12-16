@@ -95,6 +95,7 @@ fn seal(
     installed: &Installed,
     key: &str,
     value: &str,
+    kind: SecretKind,
     hosts: &[String],
 ) -> AdminResult<()> {
     if is_oauth_input(installed, key) {
@@ -105,7 +106,7 @@ fn seal(
             principal(installed),
             key,
             hosts.to_vec(),
-            SecretKind::StaticToken,
+            kind,
             SecretValue::from_utf8(value),
             None,
         ))
@@ -383,6 +384,7 @@ pub(crate) async fn add(
             installed,
             key,
             value,
+            digest::secret_kind(&checked.values, key),
             bound.as_deref().unwrap_or(&hosts),
         ) {
             forget_secrets(vault.as_ref(), installed, &sealed);
@@ -394,6 +396,7 @@ pub(crate) async fn add(
         enabled: true,
         values: checked.values,
         secrets: sealed.clone(),
+        ..Default::default()
     };
     let result = apply(runtime, books, installed, &settings, &checked.secrets).await;
     if result.is_err() {
@@ -456,7 +459,9 @@ pub(crate) async fn change(
                 }
             }
         } else {
-            rebind(store, installed, &unchanged, &hosts)?;
+            if !matches!(installed.id(), "calendar" | "media") {
+                rebind(store, installed, &unchanged, &hosts)?;
+            }
         }
         for (key, value) in &checked.secrets {
             let bound = digest::host(&checked.values, key).map(|host| vec![host]);
@@ -465,12 +470,16 @@ pub(crate) async fn change(
                 installed,
                 key,
                 value,
+                digest::secret_kind(&checked.values, key),
                 bound.as_deref().unwrap_or(&hosts),
             )?;
             secrets.insert(key.clone());
         }
         for key in &request.clear_secrets {
-            if !secrets.contains(key) && !is_oauth_input(installed, key) {
+            if !secrets.contains(key)
+                && !is_oauth_input(installed, key)
+                && !saved.legacy_names.contains_key(key)
+            {
                 store.delete(&principal(installed), key).map_err(not_kept)?;
             }
         }
@@ -478,6 +487,11 @@ pub(crate) async fn change(
     let settings = PluginSettings {
         enabled,
         values: checked.values,
+        legacy_names: saved
+            .legacy_names
+            .into_iter()
+            .filter(|(k, _)| secrets.contains(k) && !checked.secrets.contains_key(k))
+            .collect(),
         secrets: secrets.into_iter().collect(),
     };
     apply(runtime, books, installed, &settings, &checked.secrets).await
@@ -513,7 +527,12 @@ pub(crate) async fn remove(
     config.integrations.remove(installed.id());
     config.typed_names.remove(installed.id());
     runtime.swap_config(config).await;
-    forget_secrets(runtime.vault(), installed, &saved.secrets);
+    let owned: Vec<_> = saved
+        .secrets
+        .into_iter()
+        .filter(|k| !saved.legacy_names.contains_key(k))
+        .collect();
+    forget_secrets(runtime.vault(), installed, &owned);
     runtime.forget(installed.id()).await;
     tracing::info!(
         "the plugin {} was removed from the app or the wrath command",
@@ -543,7 +562,7 @@ pub(crate) fn settings(
             let handle = if is_oauth_input(installed, key) {
                 OAUTH_ACCESS
             } else {
-                key
+                saved.secret_name(key)
             };
             let usable = saved.secrets.contains(key)
                 && runtime.vault().is_some_and(|vault| {

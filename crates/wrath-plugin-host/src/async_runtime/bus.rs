@@ -175,6 +175,7 @@ pub(super) struct Devices<'a> {
     mounted: HashMap<String, Device>,
     schemas: HashMap<String, Value>,
     pending: Option<Event>,
+    health: wrath_adapter_sdk::health::HealthTracker,
 }
 
 impl<'a> Devices<'a> {
@@ -182,6 +183,8 @@ impl<'a> Devices<'a> {
         let mut schemas: HashMap<_, _> = schemas::common_schemas()
             .into_iter()
             .chain(schemas::shared_reading_schemas())
+            .chain(crate::traits::service_schemas())
+            .chain([schemas::media_player_schema()])
             .map(|s| (s.name.family().to_owned(), s.json_schema))
             .collect();
         for (name, key, kind) in [
@@ -199,6 +202,7 @@ impl<'a> Devices<'a> {
             mounted: HashMap::new(),
             schemas,
             pending: None,
+            health: wrath_adapter_sdk::health::HealthTracker::new(derived.id.clone()),
         }
     }
 
@@ -206,7 +210,12 @@ impl<'a> Devices<'a> {
         match op {
             Op::Command(event) => {
                 self.refuse()?;
-                let id = event.path.as_str().rsplit('/').next().unwrap_or_default();
+                let id = event
+                    .path
+                    .as_str()
+                    .strip_prefix(self.derived.owned_prefix().as_str())
+                    .unwrap_or_default()
+                    .trim_start_matches('/');
                 let device = self
                     .mounted
                     .get(id)
@@ -220,7 +229,7 @@ impl<'a> Devices<'a> {
                     return Err(error("command outside profile"));
                 }
                 let cmd = normalise_command(self.derived, name, &event.payload);
-                let result = json!({"id":id,"trait":name,"payload":cmd.payload,"current":device.retained.get(name),"data":device.data});
+                let result = json!({"id":id,"principal":event.emitter.as_str(),"trait":name,"payload":cmd.payload,"current":device.retained.get(name),"data":device.data});
                 self.pending = Some(*event);
                 Ok(V::from_json(&result))
             }
@@ -282,12 +291,27 @@ impl<'a> Devices<'a> {
     fn mount(&mut self, record: &V) -> HostResult {
         let id = text(record.get("id"))?;
         let profile = text(record.get("profile"))?;
-        if id.is_empty()
-            || id == "connection"
-            || id.len() > MAX_SLUG_LEN
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        let nested = id.split_once('/').is_some_and(|(group, key)| {
+            matches!(
+                (self.derived.id.as_str(), group),
+                ("calendar", "events")
+                    | ("media", "players")
+                    | ("tv", "tvs")
+                    | ("notify", "channels")
+            ) && !key.is_empty()
+                && key.len() <= if group == "events" { 81 } else { 64 }
+                && !matches!(key, "." | "..")
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        });
+        if !nested
+            && (id.is_empty()
+                || id == "connection"
+                || id.len() > MAX_SLUG_LEN
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
         {
             return Err(error("invalid device id"));
         }
@@ -309,12 +333,17 @@ impl<'a> Devices<'a> {
             }
             old.data = data;
         } else {
-            if self.mounted.len() >= MAX_DEVICES {
+            let limit = match self.derived.id.as_str() {
+                "calendar" => 4097,
+                "media" => MAX_DEVICES + 1,
+                _ => MAX_DEVICES,
+            };
+            if self.mounted.len() >= limit {
                 return Err(error("device limit"));
             }
             let path = Path::new(format!("/{}/{id}", self.derived.id))
                 .map_err(|_| error("invalid path"))?;
-            let mut emits = p.emits();
+            let mut emits = p.published();
             emits.push(SchemaName::parse(ADAPTER_ERROR_SCHEMA).expect("static schema"));
             let thing = self
                 .ctx
@@ -351,7 +380,7 @@ impl<'a> Devices<'a> {
                     .is_none_or(|s| s.is_empty() || s.len() > 256),
                 "availability" => !matches!(payload["status"].as_str(), Some("up" | "down")),
                 _ => {
-                    !profile.has(name)
+                    !profile.published().iter().any(|tag| tag.family() == name)
                         || (name == "energy_price"
                             && serde_json::from_value::<schemas::EnergyPrice>(payload.clone())
                                 .is_err())
@@ -365,12 +394,19 @@ impl<'a> Devices<'a> {
             return Err(error("fact outside profile or invalid payload"));
         }
         let schema = SchemaName::parse(format!("{name}@1")).map_err(|_| error("invalid schema"))?;
-        let request = self
-            .pending
-            .as_ref()
-            .filter(|r| r.thing_id == device.thing && r.schema == schema);
+        let request = self.pending.as_ref().filter(|r| {
+            r.thing_id == device.thing
+                && (r.schema == schema
+                    || matches!(
+                        (r.schema.family(), name),
+                        ("notify.send.request", "notify.delivery") | ("tv.request", "tv")
+                    ))
+        });
         let previous = device.retained.get(name);
         let confirmed = request.is_some_and(|r| {
+            if matches!(name, "notify.delivery" | "tv") {
+                return true;
+            }
             progress(
                 name,
                 &normalise_command(self.derived, name, &r.payload).payload,
@@ -378,8 +414,28 @@ impl<'a> Devices<'a> {
                 previous,
             ) != Progress::NotMoving
         });
+        if (name == "availability" && matches!(self.derived.id.as_str(), "tv" | "calendar"))
+            || name == "media.status"
+        {
+            let report = if payload["status"] == "down" || payload["last_snapshot_ok"] == false {
+                self.health.failed("No device answered")
+            } else {
+                self.health.succeeded()
+            };
+            if let Some(report) = report {
+                wrath_adapter_sdk::health::publish_health_quietly(&self.ctx, &report);
+            }
+        }
         if previous != Some(&payload) {
             let principal = self.ctx.principal().clone();
+            let origin = if matches!(
+                name,
+                "tv" | "media_player" | "calendar.event" | "calendar.feed" | "notify.delivery"
+            ) {
+                Origin::ExternalUntrusted
+            } else {
+                Origin::Adapter
+            };
             let fact = match request {
                 Some(r) => Event::derived_from(
                     r,
@@ -389,7 +445,7 @@ impl<'a> Devices<'a> {
                     payload.clone(),
                     EventKind::Fact,
                     principal,
-                    Origin::Adapter,
+                    origin,
                 ),
                 None => Event::fact(
                     device.thing,
@@ -397,7 +453,7 @@ impl<'a> Devices<'a> {
                     schema.clone(),
                     payload.clone(),
                     principal,
-                    Origin::Adapter,
+                    origin,
                 ),
             };
             self.ctx.emit(fact).map_err(|_| error("fact refused"))?;

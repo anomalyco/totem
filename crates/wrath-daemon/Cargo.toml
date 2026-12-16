@@ -63,7 +63,6 @@ wrath-adapter-zwave = { path = "../wrath-adapter-zwave" }
 wrath-adapter-matter = { path = "../wrath-adapter-matter" }
 wrath-matter = { path = "../wrath-matter" }
 wrath-adapter-aladdin = { path = "../wrath-adapter-aladdin" }
-wrath-adapter-notify = { path = "../wrath-adapter-notify" }
 wrath-adapter-presence = { path = "../wrath-adapter-presence" }
 wrath-adapter-energy = { path = "../wrath-adapter-energy" }
 wrath-adapter-weather = { path = "../wrath-adapter-weather" }
@@ -74,8 +73,6 @@ wrath-adapter-config = { path = "../wrath-adapter-config" }
 wrath-adapter-backup = { path = "../wrath-adapter-backup" }
 wrath-adapter-diagnostics = { path = "../wrath-adapter-diagnostics" }
 wrath-adapter-helpers = { path = "../wrath-adapter-helpers" }
-wrath-adapter-media = { path = "../wrath-adapter-media" }
-wrath-adapter-calendar = { path = "../wrath-adapter-calendar" }
 wrath-adapter-camera = { path = "../wrath-adapter-camera" }
 wrath-adapter-voice = { path = "../wrath-adapter-voice" }
 wrath-adapter-zigbee = { path = "../wrath-adapter-zigbee" }
@@ -84,7 +81,6 @@ wrath-adapter-appletv = { path = "../wrath-adapter-appletv" }
 wrath-adapter-cast = { path = "../wrath-adapter-cast" }
 wrath-adapter-unifi = { path = "../wrath-adapter-unifi" }
 wrath-adapter-ble = { path = "../wrath-adapter-ble" }
-wrath-adapter-tv = { path = "../wrath-adapter-tv" }
 wrath-adapter-frigate = { path = "../wrath-adapter-frigate" }
 wrath-adapter-ev = { path = "../wrath-adapter-ev" }
 wrath-adapter-alarm = { path = "../wrath-adapter-alarm" }

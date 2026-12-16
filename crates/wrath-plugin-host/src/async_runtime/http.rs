@@ -203,7 +203,7 @@ pub(super) async fn fetch(
         script,
         args.first().ok_or_else(|| error("expected request"))?,
     )?;
-    let auth = envelope::seal(script, broker, &mut req)?;
+    let auth = envelope::seal(script, broker, &mut req).await?;
     let mut response = if let Some(tls) = script
         .tls
         .as_ref()

@@ -16,7 +16,7 @@ fn invalid() -> V {
     error("invalid authenticated JSON")
 }
 
-pub(super) fn seal(
+pub(super) async fn seal(
     script: &ScriptPackage,
     broker: &EgressBroker,
     req: &mut EgressRequest,
@@ -26,6 +26,30 @@ pub(super) fn seal(
         return Ok(None);
     };
     let host = url::Url::parse(&req.url).map_err(|_| invalid())?;
+    if *mode == BodyAuth::HmacSha256 {
+        if req.headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("x-wrath-timestamp")
+                || k.eq_ignore_ascii_case("x-wrath-signature")
+        }) {
+            return Err(invalid());
+        }
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let mut payload = format!("{timestamp}.").into_bytes();
+        payload.extend_from_slice(req.body.as_deref().ok_or_else(invalid)?);
+        let mac = broker
+            .sign_hmac_sha256(
+                &script.manifest,
+                field,
+                host.host_str().ok_or_else(invalid)?,
+                &payload,
+            )
+            .await
+            .map_err(|_| invalid())?;
+        let signature = format!("sha256={}", crate::psychoscript::hex_of(&mac));
+        req.headers.push(("x-wrath-timestamp".into(), timestamp));
+        req.headers.push(("x-wrath-signature".into(), signature));
+        return Ok(None);
+    }
     let Some(entry) = broker
         .store()
         .get(&d.principal(), field)
@@ -86,6 +110,7 @@ impl Envelope {
 
     fn protect(&self, json: &mut Value) -> Result<(), V> {
         match self.mode {
+            BodyAuth::HmacSha256 => return Err(invalid()),
             BodyAuth::SignedMd5 => json["header"]["sign"] = self.signature(&json["header"])?.into(),
             BodyAuth::EncryptedCbc => {
                 if !json["data"].is_object() {
@@ -108,6 +133,7 @@ impl Envelope {
     pub(super) fn open(&self, body: &[u8]) -> Result<Vec<u8>, V> {
         let mut json: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
         match self.mode {
+            BodyAuth::HmacSha256 => return Err(invalid()),
             BodyAuth::SignedMd5 => {
                 let header = &json["header"];
                 let signed = header["sign"].as_str().ok_or_else(invalid)?;

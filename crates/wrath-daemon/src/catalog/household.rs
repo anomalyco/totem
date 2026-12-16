@@ -223,22 +223,10 @@ pub(super) const PRESENCE: &[FieldSpec] = &[
     ], presence::MAX_ZONES as u32)},
 ];
 
-pub(super) const NOTIFY: &[FieldSpec] = &[
-    group("channels", "Channels", "The first channel receives alerts by default.", &[
-        text("name", "Name", "For example, Door alerts.").required(),
-        select("kind", "Service", "Choose how to deliver alerts.", &[("ntfy", "ntfy"), ("webhook", "Signed webhook")]),
-        text("url", "Local URL", "Enter an HTTP or HTTPS address on your home network without sign-in details. HTTP is unencrypted.").required(),
-        text("topic", "Topic", "Enter the ntfy topic to publish to.").required().only_when("kind", "ntfy"),
-        secret("secret", "Token or signing key", "Required for a webhook. Optional for ntfy. Saved in the hub's vault."),
-    ], MAX_DEVICES),
-    text("allowed_cidrs", "Allowed networks", "Optional. Enter local ranges separated by commas, like 192.168.1.0/24. Leave blank to use the channel addresses."),
-];
-
 // Cross-field checks run before the admin actor touches the vault or disk.
 pub(super) fn check(
     id: &str,
     values: &mut Validated,
-    current: &BTreeMap<String, Value>,
     saved: &BTreeSet<String>,
     ctx: &FormContext<'_>,
 ) -> Result<(), FieldError> {
@@ -382,133 +370,12 @@ pub(super) fn check(
                 )?;
             }
         }
-        "notify" => check_channels(values, current, saved, ctx)?,
         _ => {}
     }
     Ok(())
 }
 
 // A narrower range is safe only when its containing home range also covers its prefix.
-fn local_range(cidr: &str, home: &[String]) -> bool {
-    let Some((ip, bits)) = cidr.split_once('/') else {
-        return false;
-    };
-    let (Ok(ip), Ok(bits)) = (ip.parse::<IpAddr>(), bits.parse::<u8>()) else {
-        return false;
-    };
-    wrath_core::is_strictly_local_cidr(cidr)
-        && home.iter().any(|range| {
-            range
-                .split_once('/')
-                .and_then(|(_, n)| n.parse::<u8>().ok())
-                .is_some_and(|n| n <= bits)
-                && wrath_adapter_vault::network::ip_in_cidrs(ip, std::slice::from_ref(range))
-        })
-}
-
-fn check_channels(
-    values: &mut Validated,
-    current: &BTreeMap<String, Value>,
-    saved: &BTreeSet<String>,
-    ctx: &FormContext<'_>,
-) -> Result<(), FieldError> {
-    let ranges: Vec<_> = values
-        .str("allowed_cidrs")
-        .into_iter()
-        .flat_map(|s| s.split(','))
-        .map(|s| s.trim().to_owned())
-        .collect();
-    if !ranges.iter().all(|r| local_range(r, ctx.local_cidrs)) {
-        return Err(FieldError::invalid(
-            "allowed_cidrs",
-            "Use home network ranges only, like 192.168.1.0/24.",
-        ));
-    }
-    let mut hosts = Vec::new();
-    for (i, channel) in values.items("channels").iter().enumerate() {
-        let invalid = |field: &str, msg: &str| FieldError::invalid(field, msg).at("channels", i);
-        let name = channel["name"].as_str().unwrap_or_default();
-        wrath_adapter_notify::validate_channel_name(name)
-            .map_err(|_| invalid("name", "Choose a shorter channel name."))?;
-        let raw = channel["url"].as_str().unwrap_or_default();
-        let url = url::Url::parse(raw)
-            .ok()
-            .filter(|url| {
-                matches!(url.scheme(), "http" | "https")
-                    && url.host_str().is_some()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-                    && !raw.contains(['@', '\\'])
-            })
-            .ok_or_else(|| {
-                invalid(
-                    "url",
-                    "Enter an HTTP or HTTPS address without credentials, a query or a fragment.",
-                )
-            })?;
-        let host = check_host(
-            &text("url", "", ""),
-            url.host_str().unwrap_or_default(),
-            ctx.local_cidrs,
-        )
-        .map_err(|err| err.at("channels", i))?;
-        if !ranges.is_empty()
-            && host
-                .parse()
-                .is_ok_and(|ip| !wrath_adapter_vault::network::ip_in_cidrs(ip, &ranges))
-        {
-            return Err(invalid("url", "Use an address in the allowed networks."));
-        }
-        hosts.push(host);
-        if let Some(topic) = channel.get("topic").and_then(Value::as_str) {
-            if topic.len() > 64
-                || !topic
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            {
-                return Err(invalid(
-                    "topic",
-                    "Use up to 64 letters, digits, underscores or hyphens.",
-                ));
-            }
-        }
-        let key = format!("channels.{name}.secret");
-        if !values.secrets.contains_key(&key) {
-            if saved.contains(&key) {
-                let prior = current
-                    .get("channels")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .find(|old| old.get(ITEM_ID_KEY).unwrap_or(&old["name"]) == name);
-                if prior.is_none_or(|old| {
-                    old["kind"] != channel["kind"]
-                        || old["url"] != channel["url"]
-                        || old.get("topic") != channel.get("topic")
-                }) {
-                    return Err(invalid(
-                        "secret",
-                        "Replace or forget the saved key when changing the destination.",
-                    ));
-                }
-            } else if channel["kind"] == "webhook" {
-                return Err(invalid("secret", "Enter the webhook signing key."));
-            }
-        }
-    }
-    let ranges = if ranges.is_empty() {
-        pinned_all(hosts.iter().map(String::as_str), ctx.local_cidrs)
-    } else {
-        ranges
-    };
-    values
-        .values
-        .insert("allowed_cidrs".into(), json!(ranges.join(", ")));
-    Ok(())
-}
-
 // Only checked, public fields enter this table. Credentials come exclusively from handles.
 pub(super) fn section(
     id: &str,
@@ -580,28 +447,6 @@ pub(super) fn section(
                     zone.insert(setting.into(), coordinate);
                 }
             }
-        }
-        "notify" => {
-            let channels = table.get_mut("channels")?.as_array_mut()?;
-            let default = channels.first()?.get("name")?.clone();
-            for channel in channels {
-                let channel = channel.as_table_mut()?;
-                let key = format!("channels.{}.secret", channel.get("name")?.as_str()?);
-                if let Some(handle) = handles.get(&key) {
-                    channel.insert("secret_handle".into(), handle.clone().into());
-                }
-            }
-            table.insert("default_channel".into(), default);
-            table.insert(
-                "allowed_cidrs".into(),
-                strings(
-                    values
-                        .str("allowed_cidrs")?
-                        .split(',')
-                        .map(|s| s.trim().to_owned())
-                        .collect(),
-                ),
-            );
         }
         _ => return None,
     }
@@ -676,29 +521,6 @@ pub(super) fn settings(
             (
                 s.enabled,
                 json!({"people":people,"zones":zones,"webhook_bind":s.webhook_bind}),
-            )
-        }
-        "notify" => {
-            let s = config.notify.as_ref()?;
-            let channels: Vec<_> = s
-                .channels
-                .iter()
-                .map(|channel| {
-                    secrets.push((
-                        format!("channels.{}.secret", channel.name),
-                        channel.secret_handle.clone(),
-                    ));
-                    let mut item =
-                        json!({"name":channel.name,"kind":channel.kind,"url":channel.url});
-                    if let Some(topic) = &channel.topic {
-                        item["topic"] = json!(topic);
-                    }
-                    item
-                })
-                .collect();
-            (
-                s.enabled,
-                json!({"channels":channels,"allowed_cidrs":s.allowed_cidrs.join(", ")}),
             )
         }
         _ => return None,

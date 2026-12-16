@@ -97,18 +97,6 @@ fn hub_resolved(rest: &str, default_owner: &str) -> (String, String) {
     }
 }
 
-/// Notifications read `secret://<name>` as `/adapters/notify`, `secret://<scope>/<name>` as
-/// `/adapters/<scope>` and `secret://adapters/<owner>/<name>` as `/adapters/<owner>`.
-fn notify_owner(rest: &str) -> (String, String) {
-    if let Some((owner, name)) = rest.strip_prefix("adapters/").and_then(|a| a.split_once('/')) {
-        return (format!("/adapters/{}", owner.trim_matches('/')), name.to_string());
-    }
-    match rest.split_once('/') {
-        Some((scope, name)) => (format!("/adapters/{}", scope.trim_matches('/')), name.to_string()),
-        None => ("/adapters/notify".to_string(), rest.to_string()),
-    }
-}
-
 struct Collector(Vec<SecretUse>);
 
 impl Collector {
@@ -246,28 +234,6 @@ pub(crate) fn inspect(config: &DaemonConfig) -> (Vec<SecretUse>, Vec<(String, St
             c.hub("presence", &format!("webhook_secrets.{person}"), Some(key), "/adapters/presence");
         }
     }
-    if let Some(s) = on!(notify) {
-        for channel in &s.channels {
-            for (label, value) in [
-                ("secret_handle", channel.secret_handle.as_deref()),
-                ("user_secret_handle", channel.user_secret_handle.as_deref()),
-            ] {
-                let Some(handle) = value.map(str::trim).filter(|v| v.starts_with("secret://")) else {
-                    continue;
-                };
-                let (owner, name) = notify_owner(handle.trim_start_matches("secret://"));
-                c.0.push(SecretUse {
-                    section: "notify".into(),
-                    setting: format!("{} {label}", quoted("channels", &channel.name)),
-                    handle: handle.to_string(),
-                    owner,
-                    name,
-                    host: None,
-                    saved_as: SavedAs::Secret,
-                });
-            }
-        }
-    }
     if let Some(s) = on!(camera) {
         for camera in &s.cameras {
             let adapter = camera.adapter_name();
@@ -294,12 +260,6 @@ pub(crate) fn inspect(config: &DaemonConfig) -> (Vec<SecretUse>, Vec<(String, St
     per_device!(frigate, sources, "sources", secret_handle);
     per_device!(ev, chargers, "chargers", secret_handle);
     per_device!(bambu, printers, "printers", access_code_handle);
-    if let Some(s) = on!(media) {
-        c.flat("media", "secret_handle".into(), s.secret_handle.as_deref(), &s.name, None);
-    }
-    if let Some(s) = on!(calendar) {
-        c.flat("calendar", "secret_handle".into(), s.secret_handle.as_deref(), &s.name, None);
-    }
     if let Some(s) = on!(unifi) {
         c.flat("unifi", "secret_handle".into(), s.secret_handle.as_deref(), &s.name, None);
     }
@@ -309,18 +269,6 @@ pub(crate) fn inspect(config: &DaemonConfig) -> (Vec<SecretUse>, Vec<(String, St
     if let Some(s) = on!(appletv) {
         for device in &s.devices {
             c.flat("appletv", format!("{} secret_handle", quoted("devices", &device.host)), device.secret_handle.as_deref(), &s.name, Some(device.host.trim()));
-        }
-    }
-    if let Some(s) = on!(tv) {
-        for television in &s.televisions {
-            // A Vidaa television's pairing is written by the hub when the television is paired,
-            // so it is not something to save beforehand.
-            let paired_later = wrath_adapter_tv::TvDialect::from_word(television.dialect.trim())
-                == Some(wrath_adapter_tv::TvDialect::Vidaa);
-            if !paired_later {
-                c.flat("tv", format!("{} secret_handle", quoted("televisions", &television.host)), television.secret_handle.as_deref(), &s.name, Some(television.host.trim()));
-            }
-            c.flat("tv", format!("{} tls_secret_handle", quoted("televisions", &television.host)), television.tls_secret_handle.as_deref(), &s.name, Some(television.host.trim()));
         }
     }
     if let Some(s) = on!(alarm) {
@@ -519,22 +467,5 @@ mod tests {
             ("pinned_ca_secret", "/adapters/hue", "hue.hue.bridge_cert_pem")
         );
         assert_eq!(hub_resolved("adapters/other/k", "/adapters/hue"), ("/adapters/other".into(), "k".into()));
-        assert_eq!(notify_owner("k"), ("/adapters/notify".into(), "k".into()));
-        assert_eq!(notify_owner("mail/k"), ("/adapters/mail".into(), "k".into()));
-    }
-    /// A Vidaa television's pairing is written when it is paired; its certificates are saved
-    /// beforehand like any other secret.
-    #[test]
-    fn a_vidaa_pairing_is_not_a_secret_to_save_beforehand() {
-        let config = config(
-            "[tv]\nenabled = true\nallowed_cidrs = [\"192.168.1.94/32\"]\n\
-             [[tv.televisions]]\nid = \"den\"\ndialect = \"vidaa\"\nhost = \"192.168.1.94\"\n\
-             secure = true\nsecret_handle = \"secret://tv-den-pairing\"\n\
-             tls_secret_handle = \"secret://tv-den-tls\"\n\
-             [[tv.televisions]]\nid = \"lounge\"\ndialect = \"bravia\"\nhost = \"192.168.1.94\"\n\
-             secret_handle = \"secret://tv-lounge-key\"\n",
-        );
-        let names: Vec<String> = secret_uses(&config).into_iter().map(|used| used.name).collect();
-        assert_eq!(names, ["tv-den-tls", "tv-lounge-key"]);
     }
 }

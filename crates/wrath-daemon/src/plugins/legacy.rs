@@ -3,7 +3,11 @@ use crate::config::{require_strictly_local_cidrs, ConfigError};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-pub(crate) const IDS: [(&str, &str); 14] = [
+pub(crate) const IDS: [(&str, &str); 18] = [
+    ("calendar", "calendar"),
+    ("media", "media"),
+    ("tv", "tv"),
+    ("notify", "notify"),
     ("shelly", "shelly"),
     ("wiz", "wiz"),
     ("govee", "govee"),
@@ -152,10 +156,213 @@ fn device_settings(key: &str, old: &Value, section: &mut Value) -> Result<(), Co
     Ok(())
 }
 
+fn service_settings(
+    id: &str,
+    old: &Value,
+    section: &mut Value,
+    names: &mut std::collections::HashSet<String>,
+) -> Result<(), ConfigError> {
+    use crate::config;
+    let invalid = |field: &str| {
+        ConfigError::Validation(format!(
+            "{id}.{field} is not supported by the bundled integration. Check its settings."
+        ))
+    };
+    let enabled = old["enabled"] == true;
+    let ranges: Vec<String> = old
+        .get("allowed_cidrs")
+        .map(|r| serde_json::from_value(r.clone()))
+        .transpose()
+        .map_err(|_| invalid("allowed_cidrs"))?
+        .unwrap_or_default();
+    let allowed = |host: &str| {
+        if let Some(hosts) = old["allowed_hosts"]
+            .as_array()
+            .filter(|hosts| !hosts.is_empty())
+        {
+            return hosts
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|pattern| wrath_adapter_vault::secret::host_matches_pattern(pattern, host));
+        }
+        ranges.is_empty()
+            || host
+                .parse()
+                .is_ok_and(|ip| wrath_core::ipv4_in_cidrs(ip, &ranges))
+    };
+    match id {
+        "calendar" | "media" => {
+            let (address, token) = if id == "calendar" {
+                let item: config::CalendarSection =
+                    serde_json::from_value(old.clone()).map_err(|_| invalid("settings"))?;
+                config::validate_calendar_section(&item, names)?;
+                section["feed_path"] = Value::from(item.feed_path);
+                (item.api_base_url, item.secret_handle)
+            } else {
+                let item: config::MediaSection =
+                    serde_json::from_value(old.clone()).map_err(|_| invalid("settings"))?;
+                config::validate_media_section(&item, names)?;
+                section["snapshot_period_secs"] = Value::from(item.snapshot_period_secs);
+                (item.base_url, item.secret_handle)
+            };
+            if !enabled && address.is_empty() {
+                return Ok(());
+            }
+            let url = url::Url::parse(&address).map_err(|_| invalid("host"))?;
+            let host = url.host_str().ok_or_else(|| invalid("host"))?;
+            if enabled && !allowed(host) {
+                return Err(invalid("allowed_hosts or allowed_cidrs"));
+            }
+            section["host"] = Value::from(host);
+            section["scheme"] = Value::from(url.scheme());
+            section["port"] =
+                Value::from(url.port_or_known_default().ok_or_else(|| invalid("port"))?);
+            if url.path() != "/" {
+                if id == "calendar" {
+                    section["feed_path"] = Value::from(format!(
+                        "{}{}",
+                        url.path().trim_end_matches('/'),
+                        section["feed_path"].as_str().unwrap_or_default()
+                    ));
+                } else {
+                    section["path"] = Value::from(url.path());
+                }
+            }
+            if let Some(token) = token {
+                section["token"] = Value::from(token);
+            }
+        }
+        "notify" => {
+            let item: config::NotifySection =
+                serde_json::from_value(old.clone()).map_err(|_| invalid("channels"))?;
+            config::validate_notify_section(&item)?;
+            if enabled && !ranges.is_empty() {
+                require_strictly_local_cidrs("notify.allowed_cidrs", &item.allowed_cidrs)?;
+            }
+            let mut channels = Vec::new();
+            if !ranges.is_empty() {
+                section["allowed_cidrs"] = Value::from(ranges.join(", "));
+            }
+            for channel in item.channels {
+                if enabled
+                    && !item.allowed_hosts.is_empty()
+                    && channel
+                        .url
+                        .as_deref()
+                        .and_then(|v| url::Url::parse(v).ok())
+                        .is_some_and(|u| u.host_str().is_none_or(|host| !allowed(host)))
+                {
+                    return Err(invalid("allowed_hosts"));
+                }
+                let mut row = json!({"name":channel.name, "kind":channel.kind});
+                if let Some(url) = channel.url {
+                    row["url"] = Value::from(url);
+                }
+                if let Some(topic) = channel.topic {
+                    row["topic"] = Value::from(topic);
+                }
+                if let Some(token) = channel.secret_handle {
+                    let key =
+                        super::digest::key(&row, "secret").ok_or_else(|| invalid("channels"))?;
+                    let token = token
+                        .replace("secret://adapters/notify/", "secret://")
+                        .replace("secret://notify/", "secret://");
+                    section[key] = Value::from(token);
+                }
+                if channel.name == item.default_channel {
+                    channels.insert(0, row);
+                } else {
+                    channels.push(row);
+                }
+            }
+            section["channels"] = Value::Array(channels);
+        }
+        "tv" => {
+            let mut devices = Vec::new();
+            for (index, tv) in old["televisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let bad = |field: &str| invalid(&format!("televisions[{index}].{field}"));
+                let name = tv["id"].as_str().ok_or_else(|| bad("id"))?;
+                let host = tv["host"].as_str().ok_or_else(|| bad("host"))?;
+                if enabled && !allowed(host) {
+                    return Err(bad("host"));
+                }
+                let dialect = tv["dialect"]
+                    .as_str()
+                    .ok_or_else(|| bad("dialect"))?
+                    .trim()
+                    .to_ascii_lowercase();
+                let brand = match dialect.as_str() {
+                    "roku" => "roku",
+                    "bravia" | "sony" => "bravia",
+                    "webos" | "lg" => "webos",
+                    "tizen" | "samsung" => "tizen",
+                    "vidaa" | "hisense" => "vidaa",
+                    _ => return Err(bad("dialect")),
+                };
+                let secure = tv["secure"].as_bool().unwrap_or(false);
+                let cert = tv.get("tls_secret_handle");
+                if !tv["secure"].is_null() && !tv["secure"].is_boolean()
+                    || secure && matches!(brand, "roku" | "bravia")
+                {
+                    return Err(bad("secure"));
+                }
+                if brand == "vidaa" && secure {
+                    let handle = cert
+                        .and_then(Value::as_str)
+                        .filter(|v| {
+                            v.strip_prefix("secret://")
+                                .is_some_and(wrath_adapter_vault::is_valid_secret_name)
+                        })
+                        .ok_or_else(|| bad("tls_secret_handle"))?;
+                    section[format!("devices.{name}.tls")] = Value::from(handle);
+                } else if cert.is_some() {
+                    return Err(ConfigError::Validation("tv.televisions[].tls_secret_handle is only used by a secure vidaa television".into()));
+                }
+                if !tv["pairing_code"].is_null() {
+                    return Err(bad("pairing_code"));
+                }
+                // Preserve the selected protocol and its trust settings. Unsupported
+                // sets fail at driver validation without blocking unrelated integrations.
+                let mut row = json!({"name":name,"host":host,"brand":brand});
+                if secure {
+                    row["secure"] = Value::Bool(true);
+                }
+                if let Some(port) = tv.get("port").filter(|port| **port != 0) {
+                    row["port"] = port.clone();
+                }
+                if let Some(handle) = tv.get("secret_handle") {
+                    if !handle
+                        .as_str()
+                        .and_then(|v| v.strip_prefix("secret://"))
+                        .is_some_and(wrath_adapter_vault::is_valid_secret_name)
+                    {
+                        return Err(bad("secret_handle"));
+                    }
+                    let slot = super::digest::key(&row, "key").ok_or_else(|| bad("id"))?;
+                    section[slot] = handle.clone();
+                }
+                devices.push(row);
+            }
+            if enabled && devices.is_empty() {
+                return Err(invalid("televisions"));
+            }
+            section["devices"] = Value::Array(devices);
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 pub(crate) fn translate(root: &mut toml::Value) -> Result<(), ConfigError> {
     let Some(table) = root.as_table_mut() else {
         return Ok(());
     };
+    let mut names = std::collections::HashSet::new();
     for (key, id) in IDS {
         let Some(toml::Value::Table(old)) = table.get(key) else {
             continue;
@@ -173,7 +380,7 @@ pub(crate) fn translate(root: &mut toml::Value) -> Result<(), ConfigError> {
             tracing::warn!(%key, %id, "Using the new integration settings instead of the old table");
             continue;
         }
-        if old["enabled"] == true {
+        if old["enabled"] == true && key != "notify" {
             for node in
                 std::iter::once(&old).chain(old[device_list(key)].as_array().into_iter().flatten())
             {
@@ -188,7 +395,9 @@ pub(crate) fn translate(root: &mut toml::Value) -> Result<(), ConfigError> {
             }
         }
         let mut section = json!({"enabled": old["enabled"] == true});
-        if matches!(key, "tuya" | "hvac" | "solar" | "irrigation" | "vacuum") {
+        if matches!(key, "tv" | "media" | "calendar" | "notify") {
+            service_settings(key, &old, &mut section, &mut names)?;
+        } else if matches!(key, "tuya" | "hvac" | "solar" | "irrigation" | "vacuum") {
             device_settings(key, &old, &mut section)?;
         } else if key == "ups" {
             section["devices"] = old["targets"]
@@ -299,10 +508,10 @@ pub(crate) fn translate(root: &mut toml::Value) -> Result<(), ConfigError> {
                 .map(|(host, name)| json!({"host": host, "name": name}))
                 .collect();
         }
-        tracing::warn!(%key, %id, "Using the bundled integration. Review its devices in Settings > Integrations. Custom network ranges, device paths and polling intervals no longer apply.");
-        if let Ok(value) = toml::Value::try_from(section) {
-            sections.insert(id.into(), value);
-        }
+        tracing::warn!(%key, %id, "Using the bundled integration. Review its devices and settings in Settings > Integrations.");
+        let value = toml::Value::try_from(section)
+            .map_err(|_| ConfigError::Validation(format!("Check the {id} settings.")))?;
+        sections.insert(id.into(), value);
     }
     Ok(())
 }
@@ -367,6 +576,14 @@ pub(crate) fn migrate_saved(
                     migrate_credential(store, id, device, section)?;
                 }
             }
+            if matches!(id, "calendar" | "media" | "tv" | "notify") {
+                if unsupported_service(id, &section.fields) {
+                    return Err(std::io::Error::other(
+                        "this service still needs its original settings",
+                    ));
+                }
+                migrate_service_secrets(vault, id, section)?;
+            }
             // Keep the original beside the replacement for rollback, including
             // unsupported transport options and old secret references.
             let contents = section.render(id, &names)?;
@@ -381,6 +598,99 @@ pub(crate) fn migrate_saved(
             tracing::warn!(%id, %error, "Could not upgrade the saved integration. The old file was kept.");
         }
     }
+}
+
+pub(super) fn unsupported_service(id: &str, fields: &serde_json::Map<String, Value>) -> bool {
+    let (list, field, choices): (_, _, &[&str]) = match id {
+        "tv" => ("devices", "brand", &["webos", "tizen", "vidaa"]),
+        "notify" => ("channels", "kind", &["pushover"]),
+        _ => return false,
+    };
+    fields
+        .get(list)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|item| {
+            item[field]
+                .as_str()
+                .is_some_and(|choice| choices.contains(&choice))
+        })
+}
+
+/// The old forms saved flat names under the same owner. Copy only the
+/// exact slots those forms generated and bind each copy to its destination.
+fn migrate_service_secrets(
+    vault: Option<&wrath_adapter_vault::VaultStore>,
+    id: &str,
+    section: &mut crate::driver::DriverSettings,
+) -> std::io::Result<()> {
+    use std::io::Error;
+    use wrath_adapter_vault::SecretKind;
+    let invalid = || Error::other("check the saved credential and service address");
+    let owner = wrath_core::PrincipalId::new(format!("/adapters/{id}")).map_err(Error::other)?;
+    let fields = &mut section.fields;
+    let mut copies = Vec::new();
+    for (slot, handle) in fields.iter() {
+        let Some(name) = handle.as_str().and_then(|v| v.strip_prefix("secret://")) else {
+            continue;
+        };
+        if slot == name {
+            continue;
+        }
+        let (expected, host) = match id {
+            "calendar" | "media" if slot == "token" => (
+                format!("{id}-token"),
+                fields
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            ),
+            "tv" | "notify" => {
+                let (_, tail) = slot.split_once('.').ok_or_else(invalid)?;
+                (
+                    format!("{id}-{}", tail.replace('.', "-")),
+                    super::digest::host(fields, slot),
+                )
+            }
+            _ => return Err(invalid()),
+        };
+        let host = host.ok_or_else(invalid)?;
+        if name != expected {
+            return Err(invalid());
+        }
+        let store = vault.ok_or_else(invalid)?;
+        let mut entry = store
+            .get(&owner, name)
+            .map_err(Error::other)?
+            .ok_or_else(invalid)?;
+        let kind = super::digest::secret_kind(fields, slot);
+        if entry.metadata.kind != SecretKind::StaticToken && entry.metadata.kind != kind
+            || !(entry.metadata.allows_host(&host)
+                || id == "notify" && entry.metadata.allowed_hosts.is_empty())
+        {
+            return Err(invalid());
+        }
+        entry.metadata.allowed_hosts = vec![host];
+        entry.metadata.kind = kind;
+        entry.metadata.secret_name = slot.clone();
+        if let Some(prior) = store.get(&owner, slot).map_err(Error::other)? {
+            if prior.metadata.allowed_hosts != entry.metadata.allowed_hosts
+                || prior.metadata.kind != entry.metadata.kind
+                || prior.metadata.expires_at != entry.metadata.expires_at
+                || prior.value.as_bytes() != entry.value.as_bytes()
+            {
+                return Err(Error::other("a different credential is already saved"));
+            }
+        } else {
+            store.put(entry).map_err(Error::other)?;
+        }
+        copies.push(slot.clone());
+    }
+    for slot in copies {
+        fields[&slot] = Value::from(format!("secret://{slot}"));
+    }
+    Ok(())
 }
 
 fn migrate_credential(
@@ -523,6 +833,64 @@ pub(crate) fn channel_alias(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_tables_keep_their_origin_and_do_not_expose_credentials() {
+        use crate::driver::IntegrationDriver;
+        let mut doc: toml::Value = toml::from_str(
+            r#"
+            [calendar]
+            enabled = true
+            api_base_url = "https://cal.example.org:8443/home"
+            allowed_hosts = ["cal.example.org"]
+            feed_path = "/family.ics"
+            secret_handle = "secret://family-token"
+
+            [media]
+            enabled = true
+            base_url = "http://192.168.1.22:8080/v2"
+            allowed_cidrs = ["192.168.1.22/32"]
+            snapshot_period_secs = 12
+
+            [tv]
+            enabled = true
+            allowed_cidrs = ["192.168.1.0/24"]
+            [[tv.televisions]]
+            id = "office"
+            dialect = "bravia"
+            host = "192.168.1.11"
+            secret_handle = "secret://sony"
+        "#,
+        )
+        .unwrap();
+        let mut wrong = doc.clone();
+        wrong["calendar"]["allowed_hosts"] =
+            toml::Value::Array(vec!["unrelated.example.org".into()]);
+        assert!(translate(&mut wrong).is_err());
+        translate(&mut doc).unwrap();
+        let plugins = super::super::bundled::catalog(None);
+        let load = |id: &str| {
+            let section = doc["integrations"][id].clone().try_into().unwrap();
+            let settings = plugins[id].validate(&section).unwrap();
+            let uses = plugins[id].secret_uses(&settings);
+            assert!(!serde_json::to_string(&settings.values)
+                .unwrap()
+                .contains("secret://"));
+            (settings.values, uses)
+        };
+        let (calendar, tokens) = load("calendar");
+        assert_eq!(calendar["port"], 8443);
+        assert_eq!(calendar["feed_path"], "/home/family.ics");
+        assert_eq!(tokens[0].name, "family-token");
+        assert_eq!(tokens[0].host.as_deref(), Some("cal.example.org"));
+        let (media, _) = load("media");
+        assert_eq!(media["snapshot_period_secs"], 12);
+        assert_eq!(media["path"], "/v2");
+        let (tv, keys) = load("tv");
+        assert_eq!(tv["devices"][0]["brand"], "bravia");
+        assert_eq!(keys[0].host.as_deref(), Some("192.168.1.11"));
+        assert_eq!(keys[0].name, "sony");
+    }
 
     #[test]
     fn aliases_cover_only_configured_devices_and_known_channels() {

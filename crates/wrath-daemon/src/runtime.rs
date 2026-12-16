@@ -34,7 +34,6 @@ use wrath_adapter_bambu::{
     BambuTransportError,
 };
 use wrath_adapter_ble::{BleAdapter, BleAdapterConfig, BleAdvertisementSource, RawAdvertisement};
-use wrath_adapter_calendar::{build_calendar_adapter, CalendarConfig};
 use wrath_adapter_camera::{
     CameraAdapter, CameraAdapterConfig, CameraBackend, OnvifBackend, OnvifConfig,
     UnavailableCameraBackend,
@@ -93,18 +92,11 @@ use wrath_adapter_lutron::{build_lutron_tls_adapter, leap_tls_config, LutronConf
 use wrath_adapter_matter::{
     build_matter_adapter, MatterConfig, NativeMatterAdapter, NativeMatterConfig,
 };
-use wrath_adapter_media::{
-    build_media_http_adapter, HttpJsonMediaTransport, HttpMediaAuth, MediaConfig, MediaEgress,
-};
 use wrath_adapter_mqtt::{
     MqttAdapter, MqttAdapterConfig, MqttMessage, MqttTransport, MqttTransportEvent, QoS,
     RumqttcConfig, RumqttcTransport,
 };
 use wrath_adapter_nest::{build_nest_adapter_with_broker, NestConfig};
-use wrath_adapter_notify::{
-    build_notify_adapter, MockSink, NotifyAdapterConfig, NotifySink, NtfySink, PushoverSink,
-    SignedWebhookSink, DEFAULT_PUSHOVER_API_URL,
-};
 use wrath_adapter_powercalc::build_adapter as build_powercalc_adapter;
 use wrath_adapter_presence::{FusionConfig, PresenceAdapter, PresenceAdapterConfig, ZoneConfig};
 use wrath_adapter_recorder::{
@@ -113,7 +105,7 @@ use wrath_adapter_recorder::{
 use wrath_adapter_room_presence::RoomPresenceAdapter;
 use wrath_adapter_scheduler::build_scheduler_adapter;
 use wrath_adapter_sdk::tls_pin::PinnedBridgeCertVerifier;
-use wrath_adapter_sdk::{EgressPolicy, HttpClient, HttpClientConfig};
+use wrath_adapter_sdk::EgressPolicy;
 use wrath_adapter_setup::{SetupAdapter, SetupAdapterConfig};
 use wrath_adapter_sonos::{build_sonos_adapter, SonosConfig, SpeakerEndpoint};
 use wrath_adapter_state::{
@@ -121,7 +113,6 @@ use wrath_adapter_state::{
     StateConfig, StateStorage, StateStore,
 };
 use wrath_adapter_sun::{build_sun_adapter, SolarCoordinates, SunConfig};
-use wrath_adapter_tv::{build_tv_adapter, TvConfig, TvDialect, TvEndpoint};
 use wrath_adapter_unifi::{
     UnifiAdapter, UnifiAdapterConfig, UnifiAuthKind, UnifiCredential, UnifiError,
     UnifiSecretResolver,
@@ -151,7 +142,7 @@ use tower::limit::ConcurrencyLimitLayer;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::config::{DaemonConfig, NotifyChannelKind, SafetyProfile};
+use crate::config::{DaemonConfig, SafetyProfile};
 use crate::ha_readonly::ReadOnlyHaBridgeAdapter;
 use crate::integrations::{IntegrationState, IntegrationStatus};
 use crate::supervise::{
@@ -963,7 +954,6 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "zwave" => on!(zwave),
         "matter" => on!(matter),
         "aladdin" => on!(aladdin),
-        "notify" => on!(notify),
         "presence" => on!(presence),
         "energy" => on!(energy),
         "weather" => on!(weather),
@@ -971,8 +961,6 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "backup" => on!(backup),
         "diagnostics" => on!(diagnostics),
         "helpers" => on!(helpers),
-        "media" => on!(media),
-        "calendar" => on!(calendar),
         "camera" => on!(camera),
         "voice" => on!(voice),
         "zigbee" => on!(zigbee),
@@ -981,7 +969,6 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "cast" => on!(cast),
         "unifi" => on!(unifi),
         "ble" => on!(ble),
-        "tv" => on!(tv),
         "frigate" => on!(frigate),
         "ev" => on!(ev),
         "alarm" => on!(alarm),
@@ -1206,7 +1193,6 @@ async fn start_integration(
             )
             .await
         }
-        "notify" => start_notify_adapter(supervisor, grants, section!(notify), vault),
         "presence" => start_presence_adapter(supervisor, grants, section!(presence), vault),
         "energy" => {
             let home = config.daemon.home_zone().unwrap_or_default();
@@ -1232,8 +1218,6 @@ async fn start_integration(
             start_helpers_adapter(supervisor, grants, section!(helpers), &config.daemon.data_dir)
                 .await
         }
-        "media" => start_media_adapter(supervisor, grants, section!(media), vault).await,
-        "calendar" => start_calendar_adapter(supervisor, grants, section!(calendar), vault).await,
         "camera" => {
             let section = section!(camera);
             let keep: Vec<PrincipalId> = section
@@ -1267,7 +1251,6 @@ async fn start_integration(
             start_unifi_adapter(supervisor, grants, section!(unifi), config.presence.as_ref(), vault, history).await
         }
         "ble" => start_ble_adapter(supervisor, grants, section!(ble)).await,
-        "tv" => start_tv_adapter(supervisor, grants, section!(tv), vault).await,
         "frigate" => {
             let history = config.daemon.camera_event_history();
             start_frigate_adapters(supervisor, grants, section!(frigate), vault, history).await
@@ -1794,7 +1777,13 @@ impl DaemonRuntime {
                     };
                     let config = context.config.borrow().clone();
                     let names = Arc::new(wrath_adapter_sdk::names::TypedNames::new(
-                        config.typed_names.get(id).cloned().unwrap_or_default(),
+                        config.typed_names.get(id).filter(|names| !names.is_empty()).cloned().or_else(|| {
+                            let devices = config.integrations.get(id)?.fields.get("devices")?.as_array()?;
+                            Some(devices.iter().filter_map(|row| {
+                                let name = row["name"].as_str()?;
+                                Some((crate::catalog::slug(name)?, name.to_string()))
+                            }).collect())
+                        }).unwrap_or_default(),
                     ));
                     let result = STARTED_PRINCIPALS
                         .scope(
@@ -3239,207 +3228,6 @@ async fn start_matter_adapter(
     }
 }
 
-fn start_notify_adapter(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    notify: &crate::config::NotifySection,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    let egress_rule = if !notify.allowed_cidrs.is_empty() {
-        EgressRule::LocalOnly {
-            cidrs: notify.allowed_cidrs.clone(),
-        }
-    } else if !notify.allowed_hosts.is_empty() {
-        EgressRule::HostPattern {
-            hosts: notify.allowed_hosts.clone(),
-        }
-    } else {
-        EgressRule::None
-    };
-
-    // S1-09: an internet-facing sink must never receive the literal
-    // `x-wrath-secret-handle` header. Without an egress broker proxy to inject the
-    // real credential, refuse the whole Adapter instead of leaking or signing badly.
-    if matches!(&egress_rule, EgressRule::HostPattern { .. })
-        && notify.channels.iter().any(|channel| {
-            notify_secret_handle(&channel.secret_handle).is_some()
-                || notify_secret_handle(&channel.user_secret_handle).is_some()
-        })
-    {
-        return Err(adapter_failed(
-            "notify",
-            "internet-facing notify secret handles require an egress broker proxy; use LocalOnly egress with Vault or a mock sink",
-        ));
-    }
-
-    let client = if matches!(&egress_rule, EgressRule::None) {
-        None
-    } else {
-        let config = HttpClientConfig::new(EgressPolicy::from_rule(egress_rule.clone()));
-        Some(HttpClient::new(config).map_err(|err| adapter_failed("notify", err))?)
-    };
-    let require_client = || {
-        client
-            .clone()
-            .ok_or_else(|| adapter_failed("notify", "network channel requires an egress rule"))
-    };
-
-    let mut config = NotifyAdapterConfig::new(egress_rule.clone())
-        .with_owned_prefix(notify.owned_prefix.clone())
-        .with_default_channel(notify.default_channel.clone());
-
-    for channel in &notify.channels {
-        let sink: Arc<dyn NotifySink> = match channel.kind {
-            NotifyChannelKind::Mock => Arc::new(MockSink::new(256)),
-            NotifyChannelKind::Ntfy => {
-                let client = require_client()?;
-                let url = channel.url.as_deref().unwrap_or_default();
-                let topic = channel.topic.as_deref().unwrap_or_default();
-                let sink = match notify_secret_handle(&channel.secret_handle) {
-                    Some(handle) => {
-                        let secret = resolve_notify_vault_secret(vault_store, handle)?;
-                        NtfySink::with_direct_token(url, topic, secret.as_str(), client)
-                    }
-                    None => NtfySink::new(url, topic, None, client),
-                }
-                .map_err(|err| adapter_failed("notify", err))?;
-                Arc::new(sink)
-            }
-            NotifyChannelKind::Pushover => {
-                let client = require_client()?;
-                let app_handle = notify_secret_handle(&channel.secret_handle).ok_or_else(|| {
-                    adapter_failed("notify", "pushover channel requires a secret_handle")
-                })?;
-                let user_handle =
-                    notify_secret_handle(&channel.user_secret_handle).ok_or_else(|| {
-                        adapter_failed("notify", "pushover channel requires a user_secret_handle")
-                    })?;
-                let app_token = resolve_notify_vault_secret(vault_store, app_handle)?;
-                let user_key = resolve_notify_vault_secret(vault_store, user_handle)?;
-                let sink = PushoverSink::with_api_url(
-                    DEFAULT_PUSHOVER_API_URL,
-                    app_token.as_str(),
-                    user_key.as_str(),
-                    channel.device.clone(),
-                    client,
-                )
-                .map_err(|err| adapter_failed("notify", err))?;
-                Arc::new(sink)
-            }
-            NotifyChannelKind::Webhook => {
-                let client = require_client()?;
-                let url = channel.url.as_deref().unwrap_or_default();
-                let handle = notify_secret_handle(&channel.secret_handle).ok_or_else(|| {
-                    adapter_failed("notify", "webhook channel requires a secret_handle")
-                })?;
-                let secret = resolve_notify_vault_secret(vault_store, handle)?;
-                let sink = SignedWebhookSink::new(url, secret.as_str(), client)
-                    .map_err(|err| adapter_failed("notify", err))?;
-                Arc::new(sink)
-            }
-        };
-        config = config
-            .with_channel(channel.name.clone(), sink)
-            .map_err(|err| adapter_failed("notify", err))?;
-    }
-
-    let app = build_notify_adapter(config).map_err(|err| adapter_failed("notify", err))?;
-    start_guarded_root_adapter(supervisor, grants, app as Arc<dyn Adapter>)?;
-    Ok(())
-}
-
-fn notify_secret_handle(handle: &Option<String>) -> Option<&str> {
-    handle
-        .as_deref()
-        .map(str::trim)
-        .filter(|handle| !handle.is_empty())
-}
-
-/// Parses `secret://<scope>/<name>` into a Vault owner principal and secret name.
-///
-/// Supported forms:
-/// - `secret://adapters/<adapter>/<name>` → owner `/adapters/<adapter>`.
-/// - `secret://notify/<name>` (or any other single scope) → owner `/adapters/<scope>`.
-/// - `secret://<name>` → owner `/adapters/notify`.
-fn parse_notify_secret_handle(rest: &str) -> Option<(String, &str)> {
-    if let Some(after) = rest.strip_prefix("adapters/") {
-        let (adapter, name) = after.split_once('/')?;
-        if adapter.is_empty() || name.is_empty() {
-            return None;
-        }
-        return Some((format!("/adapters/{}", adapter.trim_matches('/')), name));
-    }
-    if let Some((scope, name)) = rest.split_once('/') {
-        if scope.is_empty() || name.is_empty() {
-            return None;
-        }
-        let owner = if scope == "notify" {
-            "/adapters/notify".to_string()
-        } else {
-            format!("/adapters/{}", scope.trim_matches('/'))
-        };
-        return Some((owner, name));
-    }
-    if rest.is_empty() {
-        None
-    } else {
-        Some(("/adapters/notify".to_string(), rest))
-    }
-}
-
-/// Resolves a Notify `secret://` handle from the Vault and fails closed otherwise (S1-09).
-///
-/// The returned bytes are wrapped in [`Zeroizing`] so the in-process credential is wiped
-/// when the sink has copied it into its own zeroizing auth material.
-fn resolve_notify_vault_secret(
-    vault: Option<&Arc<VaultStore>>,
-    handle: &str,
-) -> Result<Zeroizing<String>, DaemonError> {
-    let vault = vault.ok_or_else(|| {
-        adapter_failed(
-            "notify",
-            "notify secret_handle requires [vault] enabled = true",
-        )
-    })?;
-
-    let handle = handle.trim();
-    let rest = handle.strip_prefix("secret://").ok_or_else(|| {
-        adapter_failed(
-            "notify",
-            format!("notify secret handle '{handle}' is not a secret:// reference"),
-        )
-    })?;
-    let (owner, name) = parse_notify_secret_handle(rest).ok_or_else(|| {
-        adapter_failed(
-            "notify",
-            format!("notify secret handle '{handle}' has an invalid Vault scope"),
-        )
-    })?;
-    let owner = PrincipalId::new(&owner).map_err(|_| {
-        adapter_failed(
-            "notify",
-            format!("notify secret handle '{handle}' has an invalid Vault scope"),
-        )
-    })?;
-
-    let entry = vault
-        .get(&owner, name)
-        .map_err(|err| adapter_failed("notify", err))?
-        .ok_or_else(|| {
-            adapter_failed(
-                "notify",
-                format!("notify secret handle '{handle}' not found in Vault"),
-            )
-        })?;
-    let secret = String::from_utf8(entry.value.as_bytes().to_vec()).map_err(|_| {
-        adapter_failed(
-            "notify",
-            format!("notify secret handle '{handle}' is not valid UTF-8"),
-        )
-    })?;
-    Ok(Zeroizing::new(secret))
-}
-
 fn start_presence_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
@@ -4070,73 +3858,6 @@ async fn start_helpers_adapter(
     Ok(())
 }
 
-async fn start_media_adapter(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::MediaSection,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    let broker = egress_broker(vault_store);
-    let mut transport = HttpJsonMediaTransport::new(section.base_url.trim(), broker)
-        .map_err(|err| adapter_failed("media", err))?;
-    if let Some(handle) = section
-        .secret_handle
-        .as_deref()
-        .map(str::trim)
-        .filter(|handle| !handle.is_empty())
-    {
-        transport = transport
-            .with_auth(HttpMediaAuth::Bearer {
-                secret_handle: handle.to_string(),
-            })
-            .map_err(|err| adapter_failed("media", err))?;
-    }
-    let period = Duration::from_secs(section.snapshot_period_secs.max(1));
-    let mut media_config = MediaConfig::new()
-        .with_name(section.name.trim())
-        .with_owned_prefix(section.owned_prefix.trim())
-        .with_snapshot_period(period);
-    if !section.initial_players.is_empty() {
-        media_config = media_config
-            .with_initial_players(section.initial_players.iter().map(|player| player.trim()))
-            .map_err(|err| adapter_failed("media", err))?;
-    }
-    let bindings = media_config
-        .into_stream_bindings()
-        .map_err(|err| adapter_failed("media", err))?;
-    let mut egress = MediaEgress::new(egress_rule_from(
-        &section.allowed_hosts,
-        &section.allowed_cidrs,
-    ));
-    if let Some(handle) = section
-        .secret_handle
-        .as_deref()
-        .map(str::trim)
-        .filter(|handle| !handle.is_empty())
-    {
-        egress = egress.with_secret_handle(handle);
-    }
-    let adapter = Arc::new(
-        build_media_http_adapter(transport, bindings, egress, period)
-            .map_err(|err| adapter_failed("media", err))?,
-    );
-    let principal =
-        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
-    wait_adapter_ready(
-        supervisor,
-        &principal,
-        async {
-            adapter
-                .wait_ready()
-                .await
-                .map_err(|err| CoreError::Adapter(err.to_string()))
-        },
-        "media",
-    )
-    .await?;
-    Ok(())
-}
-
 /// A [`ZigbeeTransport`] over the MQTT client the daemon already owns.
 ///
 /// The Zigbee adapter is a pure codec that expects a host-owned broker
@@ -4736,156 +4457,6 @@ async fn start_ble_adapter(
         &principal,
         async { app.wait_ready().await.map_err(CoreError::from) },
         "ble",
-    )
-    .await?;
-    Ok(())
-}
-
-async fn start_tv_adapter(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::TvSection,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    // A television that names a pairing credential needs a Vault to resolve it; without one the
-    // pure validator refuses the configuration rather than building an adapter that can never
-    // authenticate.
-    fn handle_of(value: Option<&str>) -> Option<&str> {
-        value.map(str::trim).filter(|handle| !handle.is_empty())
-    }
-    let needs_vault = section
-        .televisions
-        .iter()
-        .any(|television| {
-            handle_of(television.secret_handle.as_deref()).is_some()
-                || handle_of(television.tls_secret_handle.as_deref()).is_some()
-        });
-    if needs_vault && vault_store.is_none() {
-        return Err(adapter_failed(
-            "tv",
-            "tv.televisions[].secret_handle requires [vault] enabled = true",
-        ));
-    }
-
-    let mut televisions: Vec<TvEndpoint> = Vec::with_capacity(section.televisions.len());
-    for television in &section.televisions {
-        let dialect = TvDialect::from_word(television.dialect.trim()).ok_or_else(|| {
-            adapter_failed(
-                "tv",
-                format!("unsupported tv dialect '{}'", television.dialect.trim()),
-            )
-        })?;
-        let mut endpoint = TvEndpoint::new(television.id.trim(), dialect, television.host.trim())
-            .map_err(|err| adapter_failed("tv", err))?;
-        // Port `0` in configuration means "the dialect's default port", which `TvEndpoint::new`
-        // has already applied.
-        if television.port != 0 {
-            endpoint = endpoint.with_port(television.port);
-        }
-        endpoint = endpoint.with_secure(television.secure);
-        if let Some(mac) = television
-            .mac
-            .as_deref()
-            .map(str::trim)
-            .filter(|mac| !mac.is_empty())
-        {
-            endpoint = endpoint
-                .with_mac(mac)
-                .map_err(|err| adapter_failed("tv", err))?;
-        }
-        if let Some(name) = television
-            .friendly_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            endpoint = endpoint.with_friendly_name(name);
-        }
-        if let Some(handle) = handle_of(television.secret_handle.as_deref()) {
-            endpoint = endpoint.with_secret_handle(handle);
-        }
-        if let Some(handle) = handle_of(television.tls_secret_handle.as_deref()) {
-            endpoint = endpoint.with_tls_secret_handle(handle);
-        }
-        televisions.push(endpoint);
-    }
-
-    // A television with a saved key is configured together with the vault that keeps it.
-    let config = match vault_store {
-        Some(vault) => TvConfig::with_vault_for(televisions, Arc::clone(vault)),
-        None => TvConfig::new(televisions),
-    };
-    let config = config
-        .map_err(|err| adapter_failed("tv", err))?
-        .with_name(section.name.trim())
-        .with_owned_prefix(section.owned_prefix.trim())
-        .with_poll_interval(Duration::from_secs(section.poll_interval_secs.max(1)))
-        .with_request_timeout(Duration::from_secs(section.request_timeout_secs.max(1)))
-        .with_egress_cidrs(
-            section
-                .allowed_cidrs
-                .iter()
-                .map(|cidr| cidr.trim().to_string()),
-        )
-        .with_broadcast(section.broadcast_host.trim(), section.broadcast_port)
-        .map_err(|err| adapter_failed("tv", err))?;
-
-    let adapter = Arc::new(build_tv_adapter(config).map_err(|err| adapter_failed("tv", err))?);
-    let principal =
-        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
-    wait_adapter_ready(
-        supervisor,
-        &principal,
-        async { adapter.wait_ready().await.map_err(CoreError::from) },
-        "tv",
-    )
-    .await?;
-    Ok(())
-}
-
-async fn start_calendar_adapter(
-    supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
-    section: &crate::config::CalendarSection,
-    vault_store: Option<&Arc<VaultStore>>,
-) -> Result<(), DaemonError> {
-    let broker = egress_broker(vault_store);
-    let mut config = CalendarConfig::new(
-        section.api_base_url.trim(),
-        egress_rule_from(&section.allowed_hosts, &section.allowed_cidrs),
-    )
-    .map_err(|err| adapter_failed("calendar", err))?
-    .with_feed_path(section.feed_path.trim())
-    .map_err(|err| adapter_failed("calendar", err))?
-    .with_name(section.name.trim())
-    .with_owned_prefix(section.owned_prefix.trim())
-    .with_clock_glob(section.clock_glob.trim())
-    .with_request_timeout(Duration::from_secs(section.request_timeout_secs.max(1)));
-    if let Some(handle) = section
-        .secret_handle
-        .as_deref()
-        .map(str::trim)
-        .filter(|handle| !handle.is_empty())
-    {
-        config = config
-            .with_secret_handle(handle)
-            .map_err(|err| adapter_failed("calendar", err))?;
-    }
-    let adapter = Arc::new(
-        build_calendar_adapter(config, broker).map_err(|err| adapter_failed("calendar", err))?,
-    );
-    let principal =
-        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
-    wait_adapter_ready(
-        supervisor,
-        &principal,
-        async {
-            adapter
-                .wait_ready()
-                .await
-                .map_err(|err| CoreError::Adapter(err.to_string()))
-        },
-        "calendar",
     )
     .await?;
     Ok(())

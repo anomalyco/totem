@@ -6,9 +6,12 @@ use wrath_adapter_vault::egress::HttpAuth;
 use wrath_core::Adapter;
 
 pub(super) fn grouped(d: &Derived) -> bool {
-    (matches!(d.id.as_str(), "tuya" | "hvac" | "solar" | "irrigation")
-        && d.discovery.targets.as_deref() == Some("devices")
-        && d.secret_fields == [credential_name(&d.id)])
+    (d.id == "notify" && d.secret_fields == ["secret"])
+        || (matches!(
+            d.id.as_str(),
+            "tv" | "tuya" | "hvac" | "solar" | "irrigation"
+        ) && d.discovery.targets.as_deref() == Some("devices")
+            && d.secret_fields == [credential_name(&d.id)])
         || (d.id == "shelly"
             && matches!(&d.http.auth, Some(HttpAuth::Digest { secret, .. }) if secret == "password")
             && d.discovery.targets.as_deref() == Some("devices")
@@ -27,7 +30,16 @@ pub(super) fn credential_name(id: &str) -> &'static str {
         "shelly" | "irrigation" => "password",
         "tuya" => "local_key",
         "solar" => "token",
+        "notify" => "secret",
         _ => "key",
+    }
+}
+
+fn group(field: &str) -> &'static str {
+    if field == "secret" {
+        "channels"
+    } else {
+        "devices"
     }
 }
 
@@ -42,7 +54,7 @@ pub(super) fn fields(d: &Derived) -> Vec<FormField> {
             let credential = fields.remove(i);
             if let Some(items) = fields
                 .iter_mut()
-                .find(|f| f.key == "devices")
+                .find(|f| f.key == group(field(d)))
                 .and_then(|f| f.fields.as_mut())
             {
                 if let Some(kind) = items
@@ -63,6 +75,11 @@ pub(super) fn fields(d: &Derived) -> Vec<FormField> {
                 items.push(credential);
                 for item in items {
                     let (field, value) = match (d.id.as_str(), item.key.as_str()) {
+                        ("tv", "key") => ("brand", "bravia"),
+                        ("notify", "topic") => {
+                            item.required = true;
+                            ("kind", "ntfy")
+                        }
                         ("solar", "transport") => ("dialect", "dsmr"),
                         ("solar", "host" | "port") => {
                             item.required = item.key == "host";
@@ -94,7 +111,7 @@ pub(super) fn fields(d: &Derived) -> Vec<FormField> {
 
 pub(super) fn key(device: &Value, field: &str) -> Option<String> {
     let slug = slug(device["name"].as_str()?)?;
-    Some(format!("devices.{slug}.{field}"))
+    Some(format!("{}.{slug}.{field}", group(field)))
 }
 
 pub(super) fn keys<'a>(
@@ -103,23 +120,42 @@ pub(super) fn keys<'a>(
 ) -> impl Iterator<Item = String> + 'a {
     let field = field(d);
     values
-        .get("devices")
+        .get(group(field))
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(move |item| key(item, field))
 }
 
+pub(super) fn secret_kind(
+    values: &Map<String, Value>,
+    target: &str,
+) -> wrath_adapter_vault::SecretKind {
+    use wrath_adapter_vault::SecretKind;
+    if values
+        .get("channels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|c| c["kind"] == "webhook" && key(c, "secret").as_deref() == Some(target))
+    {
+        SecretKind::HmacSigningKey
+    } else {
+        SecretKind::StaticToken
+    }
+}
+
 pub(super) fn host(values: &Map<String, Value>, target: &str) -> Option<String> {
     let field = target.rsplit('.').next()?;
-    values
-        .get("devices")?
+    let item = values
+        .get(group(field))?
         .as_array()?
         .iter()
-        .find(|item| key(item, field).as_deref() == Some(target))?
-        .get("host")?
-        .as_str()
-        .map(str::to_owned)
+        .find(|item| key(item, field).as_deref() == Some(target))?;
+    if field == "secret" {
+        return channel_url(item)?.host_str().map(str::to_owned);
+    }
+    item.get("host")?.as_str().map(str::to_owned)
 }
 
 pub(super) fn extract(
@@ -131,25 +167,26 @@ pub(super) fn extract(
     if values.contains_key(field) {
         return problem("devices", "Enter each credential beside its device.");
     }
-    let Some(devices) = values.get_mut("devices").and_then(Value::as_array_mut) else {
+    let Some(devices) = values.get_mut(group(field)).and_then(Value::as_array_mut) else {
         return Ok(());
     };
     let Some(spec) = derived.fields.iter().find(|spec| spec.key == field) else {
         return problem("devices", "Check the credential field.");
     };
     let mut names = std::collections::BTreeSet::new();
+    let group = group(field);
     for (i, device) in devices.iter_mut().enumerate() {
         let Some(id) = key(device, field) else {
-            return problem(&format!("devices.{i}.name"), "Enter a device name.");
+            return problem(&format!("{group}.{i}.name"), "Enter a device name.");
         };
         if !names.insert(id.clone()) {
             return problem(
-                &format!("devices.{i}.name"),
+                &format!("{group}.{i}.name"),
                 "Choose a different device name.",
             );
         }
         if let Some(credential) = device.as_object_mut().and_then(|d| d.remove(field)) {
-            let path = format!("devices.{i}.{field}");
+            let path = format!("{group}.{i}.{field}");
             if let Some(Value::String(credential)) =
                 super::check_value(derived, spec, &path, &credential)?
             {
@@ -187,6 +224,171 @@ pub(super) fn extract(
     Ok(())
 }
 
+fn channel_url(device: &Value) -> Option<url::Url> {
+    let raw = device["url"].as_str()?;
+    let url = url::Url::parse(raw).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && !raw.contains(['@', '\\'])
+        && !url.path().starts_with("//")
+        && url.host_str()?.parse::<std::net::Ipv4Addr>().is_ok())
+    .then_some(url)
+}
+
+pub(super) fn check_service(
+    d: &Derived,
+    checked: &mut super::Checked,
+    saved: &Map<String, Value>,
+    sealed: &std::collections::BTreeSet<String>,
+) -> Result<(), FormProblem> {
+    let values = &mut checked.values;
+    let port_ok = |port: u64| matches!(port, 80 | 443 | 1024..=65535);
+    if matches!(d.id.as_str(), "calendar" | "media") {
+        if values
+            .get("port")
+            .is_some_and(|n| !n.as_u64().is_some_and(port_ok))
+        {
+            return problem("port", "Choose port 80, 443 or one from 1024 to 65535.");
+        }
+        if values
+            .get("host")
+            .and_then(Value::as_str)
+            .is_some_and(super::bundled::dns_name)
+            && values.get("scheme").and_then(Value::as_str) != Some("https")
+        {
+            return problem("scheme", "Choose HTTPS to use a server name.");
+        }
+        let token = sealed.contains("token") || checked.secrets.contains_key("token");
+        if token && values.get("scheme").and_then(Value::as_str) == Some("http") {
+            return problem("scheme", "Choose HTTPS to send an access token.");
+        }
+        if sealed.contains("token")
+            && !checked.secrets.contains_key("token")
+            && !saved.is_empty()
+            && ["host", "port", "scheme"]
+                .iter()
+                .any(|key| saved.get(*key) != values.get(*key))
+        {
+            return problem("token", "Enter the token again for the new address.");
+        }
+        for key in ["feed_path", "path"] {
+            if values.get(key).and_then(Value::as_str).is_some_and(|p| {
+                !p.starts_with('/')
+                    || p.starts_with("//")
+                    || p.contains(['?', '#', '\\'])
+                    || p.chars().any(char::is_control)
+            }) {
+                return problem(
+                    key,
+                    "Enter a path starting with / without a query or fragment.",
+                );
+            }
+        }
+        if values
+            .get("snapshot_period_secs")
+            .is_some_and(|n| !n.as_u64().is_some_and(|n| (1..=3600).contains(&n)))
+        {
+            return problem(
+                "snapshot_period_secs",
+                "Choose an interval from 1 to 3600 seconds.",
+            );
+        }
+    }
+    if d.id == "notify" {
+        let ranges = values
+            .get("allowed_cidrs")
+            .and_then(Value::as_str)
+            .into_iter()
+            .flat_map(|v| v.split(','))
+            .map(|v| v.trim().to_owned())
+            .collect::<Vec<_>>();
+        if !ranges.is_empty()
+            && crate::config::require_strictly_local_cidrs("allowed_cidrs", &ranges).is_err()
+        {
+            return problem("allowed_cidrs", "Enter home network ranges only.");
+        }
+        let Some(channels) = values.get_mut("channels").and_then(Value::as_array_mut) else {
+            return problem("channels", "Add a channel.");
+        };
+        for (index, channel) in channels.iter_mut().enumerate() {
+            let Some(name) = channel["name"]
+                .as_str()
+                .and_then(slug)
+                .filter(|s| s.len() <= 64)
+            else {
+                return problem("channels", "Choose a shorter channel name.");
+            };
+            channel["name"] = Value::from(name);
+            let slot = key(channel, "secret").ok_or_else(|| FormProblem {
+                field: "channels".into(),
+                message: "Choose a channel name.".into(),
+            })?;
+            let credential = checked.secrets.contains_key(&slot) || sealed.contains(&slot);
+            if channel["kind"] == "mock" {
+                if credential {
+                    return problem("channels", "A test channel needs no key.");
+                }
+                continue;
+            }
+            let Some(url) = channel_url(channel) else {
+                return problem("channels","Enter a local HTTP or HTTPS address without credentials, a query or a fragment.");
+            };
+            let ip = url
+                .host_str()
+                .and_then(|s| s.parse().ok())
+                .expect("validated IPv4 address");
+            if !wrath_core::ipv4_in_cidrs(ip, &d.lan_cidrs)
+                || (!ranges.is_empty() && !wrath_core::ipv4_in_cidrs(ip, &ranges))
+                || !url
+                    .port_or_known_default()
+                    .is_some_and(|p| port_ok(u64::from(p)))
+            {
+                return problem(
+                    "channels",
+                    "Use an address and web port on the allowed networks.",
+                );
+            }
+            channel["url"] = Value::from(url.as_str());
+            if channel["kind"] == "ntfy"
+                && !channel["topic"].as_str().is_some_and(|v| {
+                    (1..=64).contains(&v.len())
+                        && v.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+            {
+                return problem(
+                    "channels",
+                    "Enter a topic with up to 64 letters, digits, hyphens or underscores.",
+                );
+            }
+            if channel["kind"] == "webhook" && !credential {
+                return problem(&format!("channels.{index}.secret"), "Enter a signing key.");
+            }
+            if sealed.contains(&slot)
+                && !checked.secrets.contains_key(&slot)
+                && saved.contains_key("channels")
+            {
+                let prior = saved["channels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|v| key(v, "secret").as_ref() == Some(&slot));
+                if prior.is_none_or(|v| ["kind", "url", "topic"].iter().any(|k| v[k] != channel[k]))
+                {
+                    return problem(
+                        &format!("channels.{index}.secret"),
+                        "Replace or forget the saved key when changing the destination.",
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_devices(
     derived: &Derived,
     checked: &super::Checked,
@@ -194,7 +396,7 @@ pub(super) fn check_devices(
 ) -> Result<(), FormProblem> {
     if matches!(
         derived.id.as_str(),
-        "hvac" | "tuya" | "vacuum" | "irrigation" | "solar"
+        "tv" | "hvac" | "tuya" | "vacuum" | "irrigation" | "solar"
     ) {
         let mut names = std::collections::BTreeSet::new();
         for device in checked
@@ -240,7 +442,7 @@ pub(super) fn check_devices(
                     "solar" if device["dialect"] == "envoy" && device["scheme"] != "http" => 443,
                     "solar" if device["dialect"] == "envoy" => 80,
                     "hvac" if device["kind"] == "venstar" => 80,
-                    "irrigation" | "vacuum" => 80,
+                    "tv" | "irrigation" | "vacuum" => 80,
                     _ => 0,
                 };
                 if port
@@ -252,6 +454,9 @@ pub(super) fn check_devices(
                         "Choose the usual device port or one from 1024 to 65535.",
                     );
                 }
+            }
+            if derived.id == "tv" && present && device["brand"] != "bravia" {
+                return problem("devices", "Only a Sony TV can use a pre-shared key.");
             }
             if derived.id == "hvac"
                 && (device["kind"] == "midea" && device["midea_version"] == "2") != present
@@ -323,23 +528,25 @@ pub(super) async fn adapter(
 ) -> Result<Arc<dyn Adapter>, String> {
     let mut instances = Vec::new();
     let principal = script.derived().principal();
-    for device in settings.values["devices"]
-        .as_array()
-        .ok_or("Enter a device.")?
-    {
+    let group = group(field(script.derived()));
+    let targets = settings.values[group].as_array().ok_or("Enter a device.")?;
+    for device in targets {
         let field = field(script.derived());
         let key = key(device, field).ok_or("Enter a device name.")?;
         let scoped = Arc::new(super::VaultStore::in_memory());
         if settings.secrets.contains(&key) {
             let mut entry = vault
                 .ok_or("Turn on the vault.")?
-                .get(&principal, &key)
+                .get(&principal, settings.secret_name(&key))
                 .map_err(|e| e.to_string())?
-                .ok_or("Save the device credential again.")?;
-            let host = device["host"].as_str().ok_or("Enter the device address.")?;
-            if entry.metadata.kind != wrath_adapter_vault::SecretKind::StaticToken
-                || !entry.metadata.allows_host(host)
-            {
+                .ok_or("Secret not found in vault")?;
+            let address = host(&settings.values, &key).ok_or("Enter the device address.")?;
+            let host = address.as_str();
+            let kind = secret_kind(&settings.values, &key);
+            let legacy_signer = settings.legacy_names.contains_key(&key)
+                && kind == wrath_adapter_vault::SecretKind::HmacSigningKey
+                && entry.metadata.allowed_hosts.is_empty();
+            if entry.metadata.kind != kind || !(legacy_signer || entry.metadata.allows_host(host)) {
                 return Err("Save the credential again for the new address.".into());
             }
             if script.derived().id == "irrigation"
@@ -353,11 +560,17 @@ pub(super) async fn adapter(
             scoped.put(entry).map_err(|e| e.to_string())?;
         }
         let broker = Arc::new(super::EgressBroker::new(scoped));
+        let mut target = device.clone();
+        if script.derived().id == "tv" {
+            target["id"] = Value::from(
+                slug(device["name"].as_str().unwrap_or_default()).ok_or("Choose a device name.")?,
+            );
+        }
         let adapter = super::ScriptAdapter::new(
             super::bundled::instance(script, device, settings.secrets.contains(&key))?,
             broker,
             Arc::new(wrath_plugin_host::MemoryKv::new()),
-            serde_json::json!({"devices": [device]}),
+            serde_json::json!({(group): [target], "default_channel":targets[0]["name"]}),
         );
         instances.push(
             if script.derived().id == "solar" && device["transport"] == "mqtt" {
@@ -463,6 +676,36 @@ mod tests {
     use wrath_plugin_host::ScriptPackage;
 
     #[test]
+    fn channels_require_local_destinations_and_a_new_key_when_rerouted() {
+        let plugins = super::super::bundled::catalog(None);
+        let d = &plugins["notify"].derived;
+        let check =
+            |v: Value, saved: &Map<String, Value>, keys: &std::collections::BTreeSet<String>| {
+                super::super::check_form(d, v.as_object().unwrap(), saved, keys)
+            };
+        let mut input = json!({"channels":[{"name":"Door","kind":"webhook","url":"http://192.168.1.20/events"}]});
+        let empty = Default::default();
+        assert!(check(input.clone(), &Map::new(), &empty).is_err());
+        input["channels"][0]["secret"] = json!("signing key");
+        let saved = check(input.clone(), &Map::new(), &empty).unwrap();
+        assert_eq!(saved.secrets["channels.door.secret"], "signing key");
+        assert!(saved.values["channels"][0].get("secret").is_none());
+        let sealed = saved.secrets.keys().cloned().collect();
+        let mut edit = Value::Object(saved.values.clone());
+        edit["channels"][0]["url"] = json!("http://192.168.1.20/other");
+        assert!(check(edit, &saved.values, &sealed).is_err());
+        for url in [
+            "http://127.0.0.1/events",
+            "https://192.168.1.10/#token",
+            "http://8.8.8.8/",
+            "http://user@192.168.1.10",
+        ] {
+            input["channels"][0]["url"] = json!(url);
+            assert!(check(input.clone(), &Map::new(), &empty).is_err());
+        }
+    }
+
+    #[test]
     fn grouped_credentials_and_limits_are_checked_before_saving() {
         let plugins = super::super::bundled::catalog(None);
         let check = |id: &str, device: Value| {
@@ -529,6 +772,7 @@ mod tests {
             enabled: true,
             values: settings.fields.clone(),
             secrets: vec![],
+            ..Default::default()
         };
         let instance = adapter(&script, &values, None, None).await.unwrap();
         let hub = wrath_adapter_sdk::TestHarness::new();

@@ -118,7 +118,8 @@ fn rename(map: &mut Map<String, Value>, key: &str, dest: &str) -> Result<(), Plu
     Ok(())
 }
 
-fn check_host(host: &str) -> Result<(), PluginProblem> {
+/// Validate a single HTTPS destination before including it in a bundled manifest.
+pub fn check_host(host: &str) -> Result<(), PluginProblem> {
     if host.len() > 253
         || !host.contains('.')
         || host.split('.').any(|part| {

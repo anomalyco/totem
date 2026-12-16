@@ -827,8 +827,6 @@ pub struct DaemonConfig {
     pub zwave: Option<ZwaveSection>,
     /// Optional Matter WebSocket Adapter section.
     pub matter: Option<MatterSection>,
-    /// Optional notification Adapter section.
-    pub notify: Option<NotifySection>,
     /// Optional presence Adapter section.
     pub presence: Option<PresenceSection>,
     /// Optional energy Adapter section.
@@ -841,10 +839,6 @@ pub struct DaemonConfig {
     pub diagnostics: Option<DiagnosticsSection>,
     /// Optional helpers Adapter section (input helpers, groups, meters, aggregates).
     pub helpers: Option<HelpersSection>,
-    /// Optional HTTP/JSON media-player Adapter section.
-    pub media: Option<MediaSection>,
-    /// Optional read-only calendar Adapter section.
-    pub calendar: Option<CalendarSection>,
     /// Optional ONVIF/RTSP camera Adapter section.
     pub camera: Option<CameraSection>,
     /// Optional four-stage voice pipeline section.
@@ -861,8 +855,6 @@ pub struct DaemonConfig {
     pub unifi: Option<UnifiSection>,
     /// Optional passive Bluetooth Low Energy sensor decoder Adapter section.
     pub ble: Option<BleSection>,
-    /// Optional Smart TV (webOS / Tizen / Bravia / Roku) Adapter section.
-    pub tv: Option<TvSection>,
     /// Optional read-only Frigate NVR / Reolink camera Adapter section.
     pub frigate: Option<FrigateSection>,
     /// Optional local EV charger (OCPP 1.6J / OpenEVSE) Adapter section.
@@ -1704,87 +1696,6 @@ max_active_candidates = 128
             }
         }
 
-        if let Some(notify) = &self.notify {
-            // Secret handles and URL hygiene are checked even when the Adapter is
-            // disabled: a literal credential (or one smuggled into a URL) must
-            // never be able to sit in the file and reach a log line via `Debug`.
-            for channel in &notify.channels {
-                require_secret_handle(
-                    channel.secret_handle.as_deref(),
-                    "notify.channels[].secret_handle",
-                )?;
-                require_secret_handle(
-                    channel.user_secret_handle.as_deref(),
-                    "notify.channels[].user_secret_handle",
-                )?;
-                require_url_hygiene(channel.url.as_deref(), "notify.channels[].url")?;
-            }
-
-            if notify.enabled {
-                require_path_prefix(&notify.owned_prefix, "notify.owned_prefix")?;
-                require_non_empty(&notify.default_channel, "notify.default_channel")?;
-                if !notify.allowed_cidrs.is_empty() && !notify.allowed_hosts.is_empty() {
-                    return Err(ConfigError::Validation(
-                        "notify may set allowed_cidrs or allowed_hosts, not both".to_string(),
-                    ));
-                }
-                if notify.channels.is_empty() {
-                    return Err(ConfigError::Validation(
-                        "notify.channels must not be empty when the Adapter is enabled".to_string(),
-                    ));
-                }
-                let mut seen_channels: HashSet<&str> = HashSet::new();
-                for channel in &notify.channels {
-                    require_non_empty(&channel.name, "notify.channels[].name")?;
-                    if !seen_channels.insert(channel.name.as_str()) {
-                        return Err(ConfigError::Validation(format!(
-                            "duplicate notify channel name '{}'",
-                            channel.name
-                        )));
-                    }
-                    match channel.kind {
-                        NotifyChannelKind::Ntfy => {
-                            require_non_empty_option(
-                                channel.url.as_deref(),
-                                "notify.channels[].url",
-                            )?;
-                            require_non_empty_option(
-                                channel.topic.as_deref(),
-                                "notify.channels[].topic",
-                            )?;
-                        }
-                        NotifyChannelKind::Webhook => {
-                            require_non_empty_option(
-                                channel.url.as_deref(),
-                                "notify.channels[].url",
-                            )?;
-                            require_non_empty_option(
-                                channel.secret_handle.as_deref(),
-                                "notify.channels[].secret_handle",
-                            )?;
-                        }
-                        NotifyChannelKind::Pushover => {
-                            require_non_empty_option(
-                                channel.secret_handle.as_deref(),
-                                "notify.channels[].secret_handle",
-                            )?;
-                            require_non_empty_option(
-                                channel.user_secret_handle.as_deref(),
-                                "notify.channels[].user_secret_handle",
-                            )?;
-                        }
-                        NotifyChannelKind::Mock => {}
-                    }
-                }
-                if !seen_channels.contains(notify.default_channel.as_str()) {
-                    return Err(ConfigError::Validation(format!(
-                        "notify.default_channel '{}' does not match any configured channel",
-                        notify.default_channel
-                    )));
-                }
-            }
-        }
-
         if let Some(presence) = &self.presence {
             if presence.enabled {
                 require_path_prefix(&presence.owned_prefix, "presence.owned_prefix")?;
@@ -1896,14 +1807,6 @@ max_active_candidates = 128
             validate_helpers_section(section, &mut adapter_names)?;
         }
 
-        if let Some(section) = &self.media {
-            validate_media_section(section, &mut adapter_names)?;
-        }
-
-        if let Some(section) = &self.calendar {
-            validate_calendar_section(section, &mut adapter_names)?;
-        }
-
         if let Some(section) = &self.http {
             validate_http_section(section, &mut adapter_names)?;
         }
@@ -1939,10 +1842,6 @@ max_active_candidates = 128
 
         if let Some(section) = &self.ble {
             validate_ble_section(section, &mut adapter_names)?;
-        }
-
-        if let Some(section) = &self.tv {
-            validate_tv_section(section, &mut adapter_names)?;
         }
 
         if let Some(section) = &self.frigate {
@@ -2005,14 +1904,15 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
         return Ok(());
     }
     let mut declared: Vec<&'static str> = Vec::new();
-    if let Some(section) = config.media.as_ref().filter(|section| section.enabled) {
-        if secret_handle_of(section.secret_handle.as_deref()).is_some() {
-            declared.push("media.secret_handle");
-        }
-    }
-    if let Some(section) = config.calendar.as_ref().filter(|section| section.enabled) {
-        if secret_handle_of(section.secret_handle.as_deref()).is_some() {
-            declared.push("calendar.secret_handle");
+    for (id, label) in [
+        ("media", "media.secret_handle"),
+        ("calendar", "calendar.secret_handle"),
+        ("tv", "tv.televisions[].secret_handle"),
+    ] {
+        if config.integrations.get(id).is_some_and(|s| {
+            s.enabled && s.fields.values().any(|v| v.as_str().is_some_and(is_vault_handle))
+        }) {
+            declared.push(label);
         }
     }
     if let Some(section) = config.camera.as_ref().filter(|section| section.enabled) {
@@ -2052,15 +1952,6 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
     if let Some(section) = config.unifi.as_ref().filter(|section| section.enabled) {
         if secret_handle_of(section.secret_handle.as_deref()).is_some() {
             declared.push("unifi.secret_handle");
-        }
-    }
-    if let Some(section) = config.tv.as_ref().filter(|section| section.enabled) {
-        if section
-            .televisions
-            .iter()
-            .any(|television| secret_handle_of(television.secret_handle.as_deref()).is_some())
-        {
-            declared.push("tv.televisions[].secret_handle");
         }
     }
     if let Some(section) = config.frigate.as_ref().filter(|section| section.enabled) {
@@ -2995,7 +2886,89 @@ fn validate_helpers_proxy_cycles(section: &HelpersSection) -> Result<(), ConfigE
         .map_err(|err| ConfigError::Validation(format!("helpers.proxies: {err}")))
 }
 
-fn validate_media_section(
+pub(crate) fn validate_notify_section(notify: &NotifySection) -> Result<(), ConfigError> {
+    // Secret handles and URL hygiene are checked even when the Adapter is
+    // disabled: a literal credential (or one smuggled into a URL) must
+    // never be able to sit in the file and reach a log line via `Debug`.
+    for channel in &notify.channels {
+        require_secret_handle(
+            channel.secret_handle.as_deref(),
+            "notify.channels[].secret_handle",
+        )?;
+        require_secret_handle(
+            channel.user_secret_handle.as_deref(),
+            "notify.channels[].user_secret_handle",
+        )?;
+        require_url_hygiene(channel.url.as_deref(), "notify.channels[].url")?;
+    }
+
+    if notify.enabled {
+        require_path_prefix(&notify.owned_prefix, "notify.owned_prefix")?;
+        require_non_empty(&notify.default_channel, "notify.default_channel")?;
+        if !notify.allowed_cidrs.is_empty() && !notify.allowed_hosts.is_empty() {
+            return Err(ConfigError::Validation(
+                "notify may set allowed_cidrs or allowed_hosts, not both".to_string(),
+            ));
+        }
+        if notify.channels.is_empty() {
+            return Err(ConfigError::Validation(
+                "notify.channels must not be empty when the Adapter is enabled".to_string(),
+            ));
+        }
+        let mut seen_channels: HashSet<&str> = HashSet::new();
+        for channel in &notify.channels {
+            require_non_empty(&channel.name, "notify.channels[].name")?;
+            if !seen_channels.insert(channel.name.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate notify channel name '{}'",
+                    channel.name
+                )));
+            }
+            match channel.kind {
+                NotifyChannelKind::Ntfy => {
+                    require_non_empty_option(
+                        channel.url.as_deref(),
+                        "notify.channels[].url",
+                    )?;
+                    require_non_empty_option(
+                        channel.topic.as_deref(),
+                        "notify.channels[].topic",
+                    )?;
+                }
+                NotifyChannelKind::Webhook => {
+                    require_non_empty_option(
+                        channel.url.as_deref(),
+                        "notify.channels[].url",
+                    )?;
+                    require_non_empty_option(
+                        channel.secret_handle.as_deref(),
+                        "notify.channels[].secret_handle",
+                    )?;
+                }
+                NotifyChannelKind::Pushover => {
+                    require_non_empty_option(
+                        channel.secret_handle.as_deref(),
+                        "notify.channels[].secret_handle",
+                    )?;
+                    require_non_empty_option(
+                        channel.user_secret_handle.as_deref(),
+                        "notify.channels[].user_secret_handle",
+                    )?;
+                }
+                NotifyChannelKind::Mock => {}
+            }
+        }
+        if !seen_channels.contains(notify.default_channel.as_str()) {
+            return Err(ConfigError::Validation(format!(
+                "notify.default_channel '{}' does not match any configured channel",
+                notify.default_channel
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_media_section(
     section: &MediaSection,
     adapter_names: &mut HashSet<String>,
 ) -> Result<(), ConfigError> {
@@ -3485,111 +3458,7 @@ fn validate_ble_section(
     Ok(())
 }
 
-fn validate_tv_section(
-    section: &TvSection,
-    adapter_names: &mut HashSet<String>,
-) -> Result<(), ConfigError> {
-    let mut tv_ids: HashSet<String> = HashSet::new();
-    for (index, television) in section.televisions.iter().enumerate() {
-        let field = format!("tv.televisions[{index}]");
-        require_flat_secret_handle(
-            television.secret_handle.as_deref(),
-            &format!("{field}.secret_handle"),
-        )?;
-        require_flat_secret_handle(
-            television.tls_secret_handle.as_deref(),
-            &format!("{field}.tls_secret_handle"),
-        )?;
-        if !section.enabled {
-            continue;
-        }
-        let dialect = wrath_adapter_tv::TvDialect::from_word(television.dialect.trim())
-            .ok_or_else(|| {
-                ConfigError::Validation(format!(
-                    "{field}.dialect must be one of webos, tizen, bravia, roku, vidaa"
-                ))
-            })?;
-        wrath_adapter_tv::validate_tv_id(television.id.trim()).map_err(|err| {
-            ConfigError::Validation(format!("{field}.id is not a usable television id: {err}"))
-        })?;
-        if !tv_ids.insert(television.id.trim().to_string()) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.id duplicates another declared television"
-            )));
-        }
-        wrath_adapter_tv::validate_host(television.host.trim()).map_err(|err| {
-            ConfigError::Validation(format!("{field}.host must be a local address: {err}"))
-        })?;
-        // Port `0` means "the dialect's default port", which the shell applies.
-        if television.port != 0 {
-            wrath_adapter_tv::validate_port(television.port).map_err(|err| {
-                ConfigError::Validation(format!("{field}.port is not usable: {err}"))
-            })?;
-        }
-        // A dialect with no TLS port cannot be reached over `wss://`, so asking for one would
-        // only fail at Adapter build time.
-        if television.secure && dialect.secure_port().is_none() {
-            return Err(ConfigError::Validation(format!(
-                "{field}.secure is not available for the {} dialect",
-                dialect.as_str()
-            )));
-        }
-        if let Some(mac) = television.mac.as_deref() {
-            wrath_adapter_tv::parse_mac(mac).map_err(|err| {
-                ConfigError::Validation(format!("{field}.mac is not a usable MAC address: {err}"))
-            })?;
-        }
-        if dialect == wrath_adapter_tv::TvDialect::Vidaa
-            && television.secure
-            && television.tls_secret_handle.is_none()
-        {
-            return Err(ConfigError::Validation(format!(
-                "{field}.secure needs {field}.tls_secret_handle, the vault secret holding this television's certificate"
-            )));
-        }
-        if television.tls_secret_handle.is_some()
-            && (dialect != wrath_adapter_tv::TvDialect::Vidaa || !television.secure)
-        {
-            return Err(ConfigError::Validation(format!(
-                "{field}.tls_secret_handle is only used by a secure vidaa television"
-            )));
-        }
-    }
-    if !section.enabled {
-        return Ok(());
-    }
-    require_adapter_name(&section.name, "tv.name", adapter_names)?;
-    require_owned_prefix_outside_reserved(&section.owned_prefix, "tv.owned_prefix")?;
-    require_wrath_path(&section.owned_prefix, "tv.owned_prefix")?;
-    if section.televisions.is_empty() {
-        return Err(ConfigError::Validation(
-            "tv.televisions must not be empty when the TV Adapter is enabled".to_string(),
-        ));
-    }
-    if section.televisions.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "tv.televisions must declare at most {MAX_DECLARED_DEVICES} televisions"
-        )));
-    }
-    if section.poll_interval_secs == 0 || section.request_timeout_secs == 0 {
-        return Err(ConfigError::Validation(
-            "tv poll_interval_secs and request_timeout_secs must both be greater than zero"
-                .to_string(),
-        ));
-    }
-    wrath_adapter_tv::validate_wol_destination(section.broadcast_host.trim()).map_err(|err| {
-        ConfigError::Validation(format!(
-            "tv.broadcast_host is not a local destination: {err}"
-        ))
-    })?;
-    wrath_adapter_tv::validate_port(section.broadcast_port).map_err(|err| {
-        ConfigError::Validation(format!("tv.broadcast_port is not usable: {err}"))
-    })?;
-    require_strictly_local_cidrs("tv.allowed_cidrs", &section.allowed_cidrs)?;
-    Ok(())
-}
-
-fn validate_calendar_section(
+pub(crate) fn validate_calendar_section(
     section: &CalendarSection,
     adapter_names: &mut HashSet<String>,
 ) -> Result<(), ConfigError> {
@@ -4166,7 +4035,7 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
 
     // Keep early configuration diagnostics for the migrated write-capable sections.
     // The registry checks every driver's declared capabilities again at startup.
-    for id in ["hvac", "irrigation", "tuya", "vacuum"] {
+    for id in ["hvac", "irrigation", "tuya", "vacuum", "media", "tv"] {
         if config.integrations.get(id).is_some_and(|section| section.enabled) {
             return Some(id);
         }
@@ -4213,7 +4082,6 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
             "helpers",
             config.helpers.as_ref().is_some_and(|s| s.enabled),
         ),
-        ("media", config.media.as_ref().is_some_and(|s| s.enabled)),
         ("camera", config.camera.as_ref().is_some_and(|s| s.enabled)),
         ("voice", config.voice.as_ref().is_some_and(|s| s.enabled)),
         ("zigbee", config.zigbee.as_ref().is_some_and(|s| s.enabled)),
@@ -4223,7 +4091,6 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
             config.appletv.as_ref().is_some_and(|s| s.enabled),
         ),
         ("cast", config.cast.as_ref().is_some_and(|s| s.enabled)),
-        ("tv", config.tv.as_ref().is_some_and(|s| s.enabled)),
         ("ev", config.ev.as_ref().is_some_and(|s| s.enabled)),
         ("alarm", config.alarm.as_ref().is_some_and(|s| s.enabled)),
         (
@@ -6866,89 +6733,6 @@ impl Default for BleSection {
             dedup_retransmissions: true,
             hardware_capabilities: Vec::new(),
         }
-    }
-}
-
-/// One television the Adapter may reach.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct TvTelevision {
-    /// The television identifier, which is also its thing key segment.
-    pub id: String,
-    /// Which protocol family it speaks: `webos`, `tizen`, `bravia` or `roku`.
-    pub dialect: String,
-    /// The television's host: loopback, an RFC 1918 literal, or a local name.
-    pub host: String,
-    /// The port its dialect is reached on; `0` means the dialect's default port.
-    pub port: u16,
-    /// Whether the WebSocket channel is TLS-protected, where the dialect has a TLS port.
-    pub secure: bool,
-    /// Optional hardware address a Wake-on-LAN magic packet is sent to.
-    pub mac: Option<String>,
-    /// Optional name the household gave the television.
-    pub friendly_name: Option<String>,
-    /// Optional opaque `secret://` handle holding this television's pairing credential.
-    pub secret_handle: Option<String>,
-    /// Optional opaque `secret://` handle holding the TLS bundle a secure Vidaa television needs.
-    pub tls_secret_handle: Option<String>,
-}
-
-/// Smart TV Adapter settings: one Adapter for every declared television.
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct TvSection {
-    /// Whether the Adapter is started.
-    pub enabled: bool,
-    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
-    pub name: String,
-    /// Path prefix this Adapter owns on the Wrath tree.
-    pub owned_prefix: String,
-    /// The televisions this Adapter talks to.
-    pub televisions: Vec<TvTelevision>,
-    /// Interval between poll rounds in seconds.
-    pub poll_interval_secs: u64,
-    /// Per-request timeout in seconds.
-    pub request_timeout_secs: u64,
-    /// Where a Wake-on-LAN magic packet is sent.
-    pub broadcast_host: String,
-    /// Which UDP port a magic packet is sent to.
-    pub broadcast_port: u16,
-    /// Strictly local CIDRs the televisions may be reached on.
-    pub allowed_cidrs: Vec<String>,
-}
-
-impl Default for TvSection {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            name: wrath_adapter_tv::DEFAULT_NAME.to_string(),
-            owned_prefix: wrath_adapter_tv::DEFAULT_OWNED_PREFIX.to_string(),
-            televisions: Vec::new(),
-            poll_interval_secs: wrath_adapter_tv::DEFAULT_POLL_INTERVAL.as_secs(),
-            request_timeout_secs: wrath_adapter_tv::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-            broadcast_host: wrath_adapter_tv::LIMITED_BROADCAST_HOST.to_string(),
-            broadcast_port: wrath_adapter_tv::DEFAULT_BROADCAST_PORT,
-            allowed_cidrs: wrath_adapter_tv::DEFAULT_DEVICE_CIDRS
-                .iter()
-                .map(|cidr| (*cidr).to_string())
-                .collect(),
-        }
-    }
-}
-
-impl fmt::Debug for TvSection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TvSection")
-            .field("enabled", &self.enabled)
-            .field("name", &self.name)
-            .field("owned_prefix", &self.owned_prefix)
-            .field("televisions", &self.televisions)
-            .field("poll_interval_secs", &self.poll_interval_secs)
-            .field("request_timeout_secs", &self.request_timeout_secs)
-            .field("broadcast_host", &self.broadcast_host)
-            .field("broadcast_port", &self.broadcast_port)
-            .field("allowed_cidrs", &self.allowed_cidrs)
-            .finish()
     }
 }
 
@@ -10124,9 +9908,10 @@ owned_prefix = "/adapters/ha-bridge"
                     );
                 }
                 "tv" => {
-                    let tv = config.tv.expect("tv section");
-                    assert_eq!(tv.televisions.len(), 1);
-                    assert!(tv.televisions[0].secure);
+                    let tv = &config.integrations["tv"].fields;
+                    assert_eq!(tv["devices"][0]["brand"], "webos");
+                    assert_eq!(tv["devices"][0]["secure"], true);
+                    assert_eq!(tv["devices.unit-tv.key"], "secret://tv-unit");
                 }
                 other => panic!("unhandled section {other}"),
             }
@@ -11143,9 +10928,9 @@ user_secret_handle = "secret://notify/pushover-user"
         );
         let config =
             DaemonConfig::from_toml_str_with_env(&valid, |_| None).expect("valid notify config");
-        let notify = config.notify.expect("notify section");
-        assert_eq!(notify.channels.len(), 2);
-        assert_eq!(notify.default_channel, "alerts");
+        let notify = &config.integrations["notify"].fields;
+        assert_eq!(notify["channels"].as_array().unwrap().len(), 2);
+        assert_eq!(notify["channels"][0]["name"], "alerts");
 
         let duplicate = minimal_toml(
             "[notify]\nenabled = true\ndefault_channel = \"a\"\n\n[[notify.channels]]\nname = \"a\"\nkind = \"ntfy\"\nurl = \"https://192.0.2.20\"\ntopic = \"t\"\n\n[[notify.channels]]\nname = \"a\"\nkind = \"ntfy\"\nurl = \"https://192.0.2.20\"\ntopic = \"t\"\n",

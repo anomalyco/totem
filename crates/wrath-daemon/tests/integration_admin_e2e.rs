@@ -323,7 +323,7 @@ async fn household_forms_start_with_vault_secrets_and_keep_them_on_edit() {
         ("energy", json!({"bindings":[{"glob":"/meter/**","role":"solar"}]}), "", ""),
         ("alarm", json!({"users":[{"name":"Resident","pin":"762918"}],"require_pin_to_disarm":true}), "762918", "alarm-resident-pin"),
         ("presence", json!({"people":[{"name":"Resident","webhook_secret":key}],"webhook_bind":"127.0.0.1:0"}), key, "presence-resident-webhook_secret"),
-        ("notify", json!({"channels":[{"name":"Alerts","kind":"webhook","url":"http://127.0.0.1:9876/events","secret":"test-alert-key"}]}), "test-alert-key", "notify-alerts-secret"),
+        ("notify", json!({"channels":[{"name":"Alerts","kind":"webhook","url":"http://192.168.1.12:9876/events","secret":"test-alert-key"}]}), "test-alert-key", "channels.alerts.secret"),
     ] {
         let endpoint = format!("/v1/integrations/{id}");
         let (status, response) = api.post(&endpoint, json!({"values":input})).await;
@@ -1290,71 +1290,25 @@ async fn removing_an_integration_forgets_the_names_and_rooms_given_to_its_device
     daemon.shutdown().await.expect("clean shutdown");
 }
 
-/// A Hisense TV is paired after it is added, and what it issued then is the hub's to keep:
-/// renaming the TV or changing its address must not take it out of the vault. It leaves with
-/// the TV.
 #[tokio::test]
-async fn a_tv_pairing_stays_in_the_vault_through_changes_to_its_settings_and_leaves_with_the_tv() {
-    use wrath_adapter_vault::{SecretEntry, SecretKind, SecretValue};
-
+async fn tv_keys_stay_bound_to_the_saved_set_and_leave_with_it() {
     let dir = tempfile::tempdir().unwrap();
-    let daemon = DaemonRuntime::start(load(dir.path())).await.expect("hub starts");
+    let daemon = DaemonRuntime::start(load(dir.path())).await.unwrap();
     let api = Api::new(&daemon, ROOT_TOKEN);
-    let tv = |name: &str, host: &str| json!({"values":{"devices":[{"id":"den","name":name,"host":host,"brand":"vidaa"}]}});
-
-    // Nothing answers on loopback: the TV is added, and never paired by the hub itself.
-    let (status, added) = api
-        .post("/v1/integrations/tv", json!({"values":{"devices":[{"name":"Den","host":"127.0.0.1","brand":"vidaa"}]}}))
-        .await;
+    let endpoint = "/v1/integrations/tv";
+    let (status, added) = api.post(endpoint, json!({"values":{"devices":[{"name":"Den","host":"192.168.1.15","brand":"bravia","key":"1234"}]}})).await;
     assert_eq!(status, StatusCode::CREATED, "{added}");
-    let file = dir.path().join("integrations/tv.toml");
-    let handle_in = |text: &str| {
-        text.lines()
-            .find_map(|line| line.trim().strip_prefix("secret_handle = \"secret://"))
-            .map(|rest| rest.trim_end_matches('"').to_string())
-            .unwrap_or_else(|| panic!("no place for the pairing in:\n{text}"))
-    };
-    let name = handle_in(&std::fs::read_to_string(&file).expect("saved file"));
-
-    // What the TV issues when its code is answered, written where the TV's settings point.
-    let vault = daemon.vault_store().expect("vault");
+    let vault = daemon.vault_store().unwrap();
     let owner = PrincipalId::new("/adapters/tv").unwrap();
-    vault
-        .put(SecretEntry::new(
-            owner.clone(),
-            &name,
-            vec!["127.0.0.1".to_string()],
-            SecretKind::RadioKey { protocol: "vidaa-mqtt".to_string() },
-            SecretValue::from_utf8("e2e-issued-pairing"),
-            None,
-        ))
-        .expect("pairing kept");
-    let pairing = || vault.get(&owner, &name).expect("vault reads");
-
-    // The settings do not list it: it is nothing a person typed, and nothing they can clear.
+    let saved = || vault.get(&owner,"devices.den.key").unwrap();
+    assert!(saved().unwrap().metadata.allows_host("192.168.1.15"));
     let (_, settings) = api.get("/v1/integrations/tv/settings").await;
-    assert_eq!(settings["values"]["devices"][0]["id"], "den", "{settings}");
-    assert!(
-        settings["secrets"].as_object().unwrap().keys().all(|key| !key.ends_with(".pairing")),
-        "{settings}"
-    );
-
-    for (what, name_now, host) in [
-        ("saving the settings unchanged", "Den", "127.0.0.1"),
-        ("a rename", "Family Room", "127.0.0.1"),
-        ("a new address", "Family Room", "127.0.0.2"),
-    ] {
-        let (status, changed) = api.call(reqwest::Method::PATCH, "/v1/integrations/tv", Some(tv(name_now, host))).await;
-        assert_eq!(status, StatusCode::OK, "{what}: {changed}");
-        let kept = pairing().unwrap_or_else(|| panic!("{what} took the pairing out of the vault"));
-        assert_eq!(kept.value.as_str().unwrap(), "e2e-issued-pairing", "{what}");
-        // The TV still looks for it in the same place, and may use it at its address.
-        assert_eq!(handle_in(&std::fs::read_to_string(&file).expect("saved file")), name, "{what}");
-        assert!(kept.metadata.allows_host(host), "{what}: the pairing cannot be used at {host}");
-    }
-
-    let (status, removed) = api.call(reqwest::Method::DELETE, "/v1/integrations/tv", None).await;
-    assert_eq!(status, StatusCode::OK, "{removed}");
-    assert!(pairing().is_none(), "the pairing outlived the TV");
-    daemon.shutdown().await.expect("clean shutdown");
+    assert!(!settings.to_string().contains("1234"));
+    let mut values = settings["values"].clone();
+    values["devices"][0]["host"] = json!("192.168.1.16");
+    let (status, _) = api.call(reqwest::Method::PATCH, endpoint, Some(json!({"values": values}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(api.call(reqwest::Method::DELETE, endpoint, None).await.0, StatusCode::OK);
+    assert!(saved().is_none());
+    daemon.shutdown().await.unwrap();
 }

@@ -483,20 +483,22 @@ async fn a_double_press_reads_the_same_from_every_integration() {
 
 #[tokio::test]
 async fn a_paused_player_at_thirty_five_percent_reads_the_same_from_every_integration() {
-    use wrath_adapter_media::{MediaDialect, PlaybackState};
-
     let hub = Hub::start(vec![wrath_adapter_sdk::schemas::media_player_schema()]).await;
 
-    // The generic media integration, reading a TV that counts volume in percent.
-    let media = wrath_adapter_media::player_state_from_raw(
-        &MediaDialect::Tv,
-        &json!({ "power": "paused", "volume": 35, "mute": true }),
+    // Decode a real snapshot with the bundled script before reading it over HTTP.
+    wrath_daemon::plugins::schemas::register(&hub.bus).unwrap();
+    let source = format!(r#"{}
+        ctx.http.fetch = async () => ({{ok:true,json:()=>[
+            {{id:"player",dialect:"tv",power:"paused",volume:35,mute:true}}
+        ]}});
+    "#, include_str!("../../../integrations/media/index.js"));
+    let player = wrath_plugin_host::ScriptAdapter::new(
+        wrath_plugin_host::ScriptPackage::compile(&source, None).unwrap(),
+        Arc::new(wrath_adapter_vault::EgressBroker::new(Arc::new(wrath_adapter_vault::VaultStore::in_memory()))),
+        Arc::new(wrath_plugin_host::MemoryKv::new()),
+        json!({"host":"192.168.1.50"}),
     );
-    hub.report(
-        "/home/media/player",
-        "media_player@1",
-        media.to_value().expect("media payload"),
-    );
+    hub.supervisor.start_root_adapter(Arc::new(player)).unwrap();
 
     // Sonos: `GetTransportInfo` says PAUSED_PLAYBACK and `GetVolume` says 35 (percent).
     let mut speaker = wrath_adapter_sonos::SpeakerState::new("RINCON_000E58000001");
@@ -512,7 +514,7 @@ async fn a_paused_player_at_thirty_five_percent_reads_the_same_from_every_integr
     // Cast: a receiver status carries the level as a fraction.
     let receiver = wrath_adapter_cast::DeviceState {
         id: "cast-1".to_string(),
-        playback: PlaybackState::Paused,
+        playback: wrath_adapter_sonos::playback_from_transport_word("PAUSED_PLAYBACK"),
         volume: Some(0.35),
         muted: Some(true),
         ..Default::default()
@@ -526,7 +528,7 @@ async fn a_paused_player_at_thirty_five_percent_reads_the_same_from_every_integr
     // Apple TV: the AirPlay volume is a fraction.
     let apple_tv = wrath_adapter_appletv::DeviceState {
         id: "AABBCCDDEEFF".to_string(),
-        playback: PlaybackState::Paused,
+        playback: wrath_adapter_sonos::playback_from_transport_word("PAUSED_PLAYBACK"),
         volume: Some(0.35),
         muted: true,
         ..Default::default()
@@ -535,17 +537,6 @@ async fn a_paused_player_at_thirty_five_percent_reads_the_same_from_every_integr
         "/home/appletv/player",
         "media_player@1",
         wrath_adapter_appletv::device_payload(&apple_tv).expect("Apple TV payload"),
-    );
-
-    // TV: the set reports its volume in percent.
-    let mut tv = wrath_adapter_tv::TvState::new(wrath_adapter_tv::TvDialect::Roku);
-    tv.transport = PlaybackState::Paused;
-    tv.volume = Some(35);
-    tv.muted = Some(true);
-    hub.report(
-        "/home/tv/player",
-        "media_player@1",
-        wrath_adapter_tv::player_payload(&tv),
     );
 
     // HomeKit `Television`: `CurrentMediaState` (E0) 1 is paused, `Volume` (119) is percent.
@@ -565,15 +556,22 @@ async fn a_paused_player_at_thirty_five_percent_reads_the_same_from_every_integr
         ),
     );
 
-    let states = hub.device_states().await;
+    let states = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let states = hub.device_states().await;
+            if states.get("/media/players/player").is_some_and(|v| v["state"] == "paused") {
+                return states;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("the media snapshot reached the device list");
     same_reading(
         &states,
         &[
-            "/home/media/player",
+            "/media/players/player",
             "/home/sonos/player",
             "/home/cast/player",
             "/home/appletv/player",
-            "/home/tv/player",
             "/home/homekit/player",
         ],
         &json!({ "state": "paused", "volume": 0.35, "muted": true }),

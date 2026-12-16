@@ -1999,3 +1999,48 @@ fn old_lan_tables_translate_without_overwriting_new_settings() {
     assert!(!settings["kasa"].enabled);
     assert!(!Value::Object(settings["kasa"].fields.clone()).to_string().contains("secret://"));
 }
+
+#[tokio::test]
+async fn old_notification_form_upgrades_its_signing_key_and_keeps_the_default_channel() {
+    use wrath_adapter_vault::{SecretEntry, SecretKind, SecretValue, VaultStore};
+    let dir = tempfile::tempdir().unwrap();
+    let owner = PrincipalId::new("/adapters/notify").unwrap();
+    {
+        let store = VaultStore::encrypted_file(dir.path().join("vault.bin"), VAULT_KEY.as_bytes()).unwrap();
+        store.put(SecretEntry::new(owner.clone(), "notify-door-secret", vec![],
+            SecretKind::StaticToken, SecretValue::from_utf8("old signing key"), None)).unwrap();
+    }
+    let path = dir.path().join("integrations/notify.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, r#"
+        [notify]
+        enabled = true
+        default_channel = "alerts"
+        allowed_cidrs = ["192.168.1.7/32"]
+        [[notify.channels]]
+        name = "door"
+        kind = "webhook"
+        url = "http://192.168.1.7/events"
+        secret_handle = "secret://notify-door-secret"
+        [[notify.channels]]
+        name = "alerts"
+        kind = "mock"
+    "#).unwrap();
+    for _ in 0..2 {
+        let hub = DaemonRuntime::start(hub_config(dir.path())).await.unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("secret://channels.door.secret"), "{saved}");
+        assert!(!saved.contains("old signing key"));
+        let entry = hub.vault_store().unwrap().get(&owner, "channels.door.secret").unwrap().unwrap();
+        assert_eq!(entry.metadata.allowed_hosts, ["192.168.1.7"]);
+        assert_eq!(entry.metadata.kind, SecretKind::HmacSigningKey);
+        let api = Api { client: reqwest::Client::new(), addr: hub.http_addr() };
+        api.device("/notify/send").await;
+        api.device("/notify/channels/door").await;
+        let (kind, body) = api.request(ROOT_TOKEN, "/notify/send", "notify.send.request@1",
+            json!({"body":"Ready", "channel":"alerts"})).await;
+        assert_eq!(kind, "response", "{body}");
+        assert!(body.to_string().contains("mock-1"), "{body}");
+        hub.shutdown().await.unwrap();
+    }
+}

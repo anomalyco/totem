@@ -4,8 +4,8 @@ What each integration connects and how to add it. In the `wrath.toml` examples, 
 like `192.168.1.11` are placeholders for your own network.
 
 Open **Settings > Integrations > Add an integration** and search by name. The hub includes
-the [25 integrations below](#bundled-integrations) and the integrations in the
-[configuration reference](#all-integrations). Of those with a `wrath.toml` section, 29 are
+the [29 integrations below](#bundled-integrations) and the integrations in the
+[configuration reference](#all-integrations). Of those with a `wrath.toml` section, 25 are
 added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 8
 need settings in `wrath.toml`, such as rules or a cloud sign-in (see
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file)).
@@ -24,6 +24,7 @@ the hub's vault first if the form asks for a password, key or token.
 | --- | --- | --- |
 | [August and Yale Access](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | US August access token and API key |
 | [Battery backup (UPS)](#battery-backup-ups) | Home network | Network UPS Tools server address |
+| [Calendar](#calendar) | Home network | iCalendar feed address |
 | [CAME Connect](#came-connect) | Cloud | Client ID, client secret, username and password |
 | [Ecobee](#ecobee) | Cloud | Existing developer API key and refresh token |
 | Govee Cloud | Cloud | API key from Govee Home under **Profile > Settings > Apply for API Key** |
@@ -31,13 +32,16 @@ the hub's vault first if the form asks for a password, key or token.
 | [Heating and cooling](#heating-and-cooling) | Home network | Venstar or Midea controller address |
 | [Irrigation](#irrigation) | Home network | OpenSprinkler address and password |
 | [LIFX](#lifx) | Home network | Bulbs or strips on your network |
+| [Media players](#media-players) | Home network | JSON media server address |
 | [Meross](#meross) | Home network | Address and local key of each device |
+| [Notifications](#notifications) | Home network | ntfy topic or webhook URL and signing key |
 | Nuki | Home network | Bridge address and token from **Manage Bridge > HTTP API** in the Nuki app |
 | [Rachio](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | API key from **Profile** in the Rachio app |
 | [Ring](#ring) | Cloud | Refresh token and matching hardware ID |
 | [Robot vacuums](#robot-vacuums) | Home network | Valetudo robot address |
 | [Schlage Encode](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | Allegion access token and API key |
 | [Shelly](#shelly) | Home network | Address of each relay, dimmer or shutter and its password if set |
+| [Smart TVs](#smart-tvs) | Home network | Roku or Sony TV address |
 | [Solar and smart meters](#solar-and-smart-meters) | Home network | Gateway or meter address |
 | Somfy TaHoma | Home network | Hub address and local API token from Developer Mode |
 | [Sonoff](#sonoff) | Home network | Address, device ID and optional key |
@@ -55,8 +59,8 @@ the hub keeps its files and uses its form.
 ### Moving from the old device settings
 
 The hub reads old `[shelly]`, `[wiz]`, `[govee]`, `[tplink]`, `[wled]`, `[lifx]`,
-`[meross]`, `[sonoff]`, `[ups]`, `[tuya]`, `[irrigation]`, `[solar]`, `[hvac]` and
-`[vacuum]` tables at startup.
+`[meross]`, `[sonoff]`, `[ups]`, `[tuya]`, `[irrigation]`, `[solar]`, `[hvac]`,
+`[vacuum]`, `[tv]`, `[calendar]`, `[media]` and `[notify]` tables at startup.
 Review their devices in **Settings > Integrations**. The hub leaves `wrath.toml`
 alone. When you edit that file, use `[integrations.<id>]` as shown below.
 The new table takes precedence. Use `kasa` for `tplink`. Use private IPv4 addresses.
@@ -144,6 +148,71 @@ color. Live WebSocket updates, presets, effects and palettes are unavailable.
 ```toml
 [integrations.wled]
 devices = [{ name = "Shelf", host = "192.168.1.91" }]
+```
+
+### Smart TVs
+
+Add a Roku TV with external control enabled, or a Sony Bravia with IP control.
+Use the TV's local IPv4 address. Enter the Sony pre-shared key in the app if
+the TV requires one. It crosses your home network unencrypted. Roku supports
+remote keys and app launches. Sony supports power, mute and volume.
+The bundled version does not support webOS, Tizen, Vidaa, or Wake-on-LAN.
+A TV list that includes an unsupported set cannot start. Keep the old file
+and move the supported sets to `[integrations.tv]` before upgrading.
+
+```toml
+[[integrations.tv.devices]]
+name = "Living room"
+host = "192.168.1.94"
+brand = "roku"
+```
+
+### Media players
+
+Use a local IPv4 address or an HTTPS server name. The server lists players
+at `GET /players` and returns the updated player from
+`POST /players/<id>/command`. Set `path`
+for a server mounted under a base path. Use HTTPS for an access token.
+The hub checks for new players every 30 seconds by default.
+
+```toml
+[integrations.media]
+host = "192.168.1.79"
+port = 8080
+scheme = "http"
+snapshot_period_secs = 30
+```
+
+### Calendar
+
+Enter a local IPv4 address or an HTTPS server name and a path starting with `/`.
+The hub reads the iCalendar feed once a minute. It leaves recurring events
+as written and keeps previous events after an incomplete read. Use HTTPS
+for an access token. Custom clock triggers and CalDAV queries are unavailable.
+
+```toml
+[integrations.calendar]
+host = "192.168.1.81"
+scheme = "https"
+feed_path = "/home.ics"
+```
+
+### Notifications
+
+Add one channel per local ntfy topic or signed webhook. The first channel
+receives requests to `/notify/send`. Address a specific channel at
+`/notify/channels/<name>`. Use a local IPv4 URL without a query or sign-in
+details. On HTTP an ntfy token is sent in clear text. Save a webhook
+signing key in the app. The signature is HMAC-SHA256 over the timestamp,
+a period and the exact request body. Internet destinations and Pushover are
+unavailable.
+
+```toml
+[[integrations.notify.channels]]
+name = "alerts"
+kind = "ntfy"
+url = "http://192.168.1.82"
+topic = "home"
 ```
 
 ### LIFX
@@ -347,13 +416,9 @@ checks this table against the hub's own list.
 | [Weather](#weather) | `weather` | Sensors | Form | Real equipment |
 | [Apple TV](#apple-tv) | `appletv` | Media | Form | Simulated devices |
 | [Google Cast](#google-cast) | `cast` | Media | Form | Simulated devices |
-| [Media players](#media-players) | `media` | Media | Form | Simulated devices |
-| [Smart TVs](#smart-tvs) | `tv` | Media | Form | Simulated devices |
 | [Sonos](#sonos) | `sonos` | Media | Form | Simulated devices |
 | [Bambu Lab printers](#bambu-lab-printers) | `bambu` | Other | Form | Simulated devices |
-| [Calendar](#calendar) | `calendar` | Other | Form | Simulated devices |
 | [Helpers](#helpers) | `helpers` | Other | Form | Simulated devices |
-| [Notifications](#notifications) | `notify` | Other | Form | Simulated devices |
 | [Schedules](#schedules) | `scheduler` | Other | Config file | Simulated devices |
 | [Sunrise and sunset](#sunrise-and-sunset) | `sun` | Other | Form | Real equipment |
 | [Voice control](#voice-control) | `voice` | Other | Config file | Simulated devices |
@@ -1384,128 +1449,6 @@ host = "192.168.1.93"
 | --- | --- | --- |
 | `receivers` | none | Each device's `id` (a short name) and `host`. |
 
-### Smart TVs
-
-`[tv]`. Controls LG webOS, Samsung Tizen, Sony Bravia, Hisense Vidaa and Roku televisions on
-your home network, and turns them on with Wake-on-LAN.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Smart TVs**. It
-asks for each TV's name, address and brand, the pre-shared key for Sony, and the certificates of
-a Hisense TV that needs them. Select **Add another device** for each one after the first. The
-configuration file below is the alternative.
-
-**You need:** each TV's address and brand. LG and Samsung TVs ask you to accept the hub on the TV
-screen the first time; Sony needs a pre-shared key. A Hisense TV running Vidaa is paired with a
-four-digit code it shows on its screen; [Hisense TVs](#hisense-tvs) below has the steps.
-
-**Devices that appear:** each TV as a media player with power, volume, input and playback, once
-it has answered. A TV that does not answer is not listed, and Smart TVs shows as not working.
-
-```toml
-[tv]
-enabled = true
-allowed_cidrs = ["192.168.1.94/32"]
-
-[[tv.televisions]]
-id = "living-room"
-dialect = "roku"
-host = "192.168.1.94"
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `dialect` | none | `"webos"`, `"tizen"`, `"bravia"`, `"roku"` or `"vidaa"`. |
-| `host` | none | The TV's address. |
-| `mac` | none | The TV's hardware address, to turn it on. |
-| `secret_handle` | none | The TV's pairing key from the vault. For a Hisense TV, where the hub keeps its pairing. |
-| `secure` | `false` | Reach the TV over its encrypted port. A Hisense TV then needs `tls_secret_handle`. |
-| `tls_secret_handle` | none | Only for a Hisense TV: the vault secret with the TV's certificate and, if your model needs them, your client certificate and key. |
-
-#### Hisense TVs
-
-A Hisense TV running Vidaa is controlled over the small message server it runs on port 36669:
-power off, volume, inputs, apps and remote keys, and it reports its power state, volume and
-input. To turn it on, give it a `mac` so the hub can send a Wake-on-LAN packet. Support for
-these TVs has so far been tested only against a simulated TV.
-
-Add it to the televisions of the `[tv]` section, and list its address in `allowed_cidrs`:
-
-```toml
-[[tv.televisions]]
-id = "den"
-dialect = "vidaa"
-host = "192.168.1.94"
-secure = true
-secret_handle = "secret://tv-den-pairing"
-tls_secret_handle = "secret://tv-den-tls"
-```
-
-`secret_handle` names where the hub keeps what the TV issues when it is paired. You do not save
-anything there yourself, and a TV added from the app gets one automatically. Leave out `secure`
-and `tls_secret_handle` for an older TV that does not encrypt the connection.
-
-**Pair it once.** Ask the TV to show its code, then answer with the four digits on its screen:
-
-```sh
-wrath dev request --path /tv/tvs/den --schema tv.request@1 --payload '{"action":"pair"}'
-wrath dev request --path /tv/tvs/den --schema tv.request@1 --payload '{"action":"pair","code":"1234"}'
-```
-
-A wrong code is refused and nothing is kept; ask for a new code and try again. Until the TV is
-paired the hub tells you nothing about its state.
-
-**TVs that need an encrypted connection.** Many models only accept TLS, and newer ones also ask
-the remote control for a client certificate. The hub connects only to the certificate you saved
-for the TV, and Wrath does not ship a client certificate: if your model asks for one, you need
-your own. Save the TV's certificate once:
-
-```sh
-openssl s_client -connect 192.168.1.94:36669 </dev/null 2>/dev/null \
-  | openssl x509 -outform PEM > hisense-tv.pem
-```
-
-Put it in a JSON document, with the client certificate and key if your model needs them, and
-save that document in the vault:
-
-```json
-{
-  "server_cert_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
-  "client_cert_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
-  "client_key_pem": "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
-}
-```
-
-```sh
-wrathd vault seal-secret --adapter /adapters/tv --name tv-den-tls \
-  --kind api-key --allowed-host 192.168.1.94
-```
-
-### Media players
-
-`[media]`. Controls a media server or player that offers a simple web control interface.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Media players**.
-It asks for the server's address, and its port and access token if it needs them. The
-configuration file below is the alternative.
-
-**You need:** the server's address, and its password if it has one.
-
-**Devices that appear:** each player you list, with play, pause, volume and what is playing.
-
-```toml
-[media]
-enabled = true
-base_url = "http://192.168.1.70:8080"
-allowed_cidrs = ["192.168.1.70/32"]
-initial_players = ["living-room"]
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `base_url` | none | The server's address. |
-| `initial_players` | none | The players to show. |
-| `secret_handle` | none | The password from the vault. |
-
 ## People and presence
 
 ### Presence
@@ -1816,34 +1759,6 @@ payload = { on = false }
 | `schedules.slots` | none | Time blocks with `days` (like `"mon-fri"`), `start`, `end` and the `actions` to run. |
 | `waste_schedules` | none | Collection days and reminders. |
 
-### Calendar
-
-`[calendar]`. Reads a calendar feed (an `.ics` address or CalDAV), so routines can follow your
-calendar. It only reads.
-
-**Add it:** in the app: **Settings > Integrations > Add an integration**, then **Calendar**. It
-asks for the server's address, the calendar's address on that server, and an access token if it
-needs one. The configuration file below is the alternative.
-
-**You need:** the calendar's address, and its password if it has one, saved in the vault.
-
-**Devices that appear:** one calendar with its upcoming events.
-
-```toml
-[calendar]
-enabled = true
-api_base_url = "https://calendar.example.com"
-feed_path = "/family.ics"
-allowed_hosts = ["calendar.example.com"]
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `api_base_url` | none | The calendar server's address. `http://` only for a server on your home network. |
-| `feed_path` | `"/calendar.ics"` | The rest of the calendar's address. |
-| `allowed_hosts` | none | The server's host name. For a server at home, use `allowed_cidrs` instead. |
-| `secret_handle` | none | The calendar password from the vault. |
-
 ### Home health
 
 `[health]`. Keeps track of what needs attention: batteries running low, devices that have gone
@@ -1912,43 +1827,6 @@ allowed_cidrs = ["127.0.0.1/32"]
 ```
 
 ## Notifications and web
-
-### Notifications
-
-`[notify]`. Sends notifications to your phone through ntfy, Pushover or a signed web request.
-
-**Add it:** in **Settings > Integrations > Notifications**, add a local ntfy server and topic
-or a webhook URL and HMAC signing key. The first channel is the default. The hub saves keys
-and optional ntfy tokens in the vault. Use HTTPS to protect messages and tokens in transit.
-
-**You need:** a receiver on your home network. You can restrict delivery to smaller local
-network ranges. For Pushover or a public ntfy server, use the configuration file.
-
-**Devices that appear:** a notification target per channel, for routines and the alarm.
-
-```toml
-[notify]
-enabled = true
-default_channel = "phones"
-allowed_cidrs = ["192.168.1.25/32"]
-
-[[notify.channels]]
-name = "phones"
-kind = "ntfy"
-url = "http://192.168.1.25"
-topic = "home-alerts"
-```
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `channels` | none | Each channel's `name`, `kind` (`ntfy`, `pushover` or `webhook`), `url` and `topic`. |
-| `channels.secret_handle` | none | The channel's password or token from the vault. |
-| `default_channel` | `"default"` | Used when a message names no channel. |
-| `allowed_cidrs`, `allowed_hosts` | none | Where messages may go. Set one of the two. |
-
-Pushover is on the internet and needs its keys from the vault. With the current security rules
-the hub refuses to start a channel that combines internet hosts with a saved key, so use a
-local ntfy server instead.
 
 ### Webhooks and web polling
 

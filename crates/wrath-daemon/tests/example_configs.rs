@@ -309,7 +309,7 @@ fn readme_popular_integrations_are_in_the_catalog_and_added_as_it_says() {
     // The README counts the original config sections under their current integration names.
     let dir = tempfile::tempdir().unwrap();
     let plugins = wrath_daemon::plugins::Plugins::new(dir.path(), None);
-    let migrated = ["shelly", "wiz", "govee", "kasa", "wled", "lifx", "meross", "sonoff", "ups", "tuya", "solar", "hvac", "irrigation", "vacuum"].map(|id| {
+    let migrated = ["shelly", "wiz", "govee", "kasa", "wled", "lifx", "meross", "sonoff", "ups", "tuya", "solar", "hvac", "irrigation", "vacuum", "media", "calendar", "notify", "tv"].map(|id| {
         let plugin = plugins.get(id).unwrap_or_else(|| panic!("missing bundled integration: {id}"));
         plugin.derived.name.clone()
     });

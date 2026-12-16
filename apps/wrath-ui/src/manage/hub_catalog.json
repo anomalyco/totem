@@ -428,93 +428,6 @@
    "steps": []
   },
   {
-   "id": "notify",
-   "name": "Notifications",
-   "category": "other",
-   "summary": "Send notifications to your phone.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "channels",
-     "label": "Channels",
-     "kind": "group",
-     "required": true,
-     "help": "The first channel receives alerts by default.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "For example, Door alerts.",
-       "default": null
-      },
-      {
-       "key": "kind",
-       "label": "Service",
-       "kind": "select",
-       "required": true,
-       "help": "Choose how to deliver alerts.",
-       "default": "ntfy",
-       "options": [
-        {
-         "value": "ntfy",
-         "label": "ntfy"
-        },
-        {
-         "value": "webhook",
-         "label": "Signed webhook"
-        }
-       ]
-      },
-      {
-       "key": "url",
-       "label": "Local URL",
-       "kind": "text",
-       "required": true,
-       "help": "Enter an HTTP or HTTPS address on your home network without sign-in details. HTTP is unencrypted.",
-       "default": null
-      },
-      {
-       "key": "topic",
-       "label": "Topic",
-       "kind": "text",
-       "required": true,
-       "help": "Enter the ntfy topic to publish to.",
-       "default": null,
-       "only_when": {
-        "field": "kind",
-        "value": "ntfy"
-       }
-      },
-      {
-       "key": "secret",
-       "label": "Token or signing key",
-       "kind": "secret",
-       "required": false,
-       "help": "Required for a webhook. Optional for ntfy. Saved in the hub's vault.",
-       "default": null
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another channel"
-    },
-    {
-     "key": "allowed_cidrs",
-     "label": "Allowed networks",
-     "kind": "text",
-     "required": false,
-     "help": "Optional. Enter local ranges separated by commas, like 192.168.1.0/24. Leave blank to use the channel addresses.",
-     "default": null
-    }
-   ],
-   "steps": []
-  },
-  {
    "id": "presence",
    "name": "Presence",
    "category": "sensors",
@@ -780,88 +693,6 @@
      ],
      "max_items": 32,
      "add_label": "Add another device"
-    }
-   ],
-   "steps": []
-  },
-  {
-   "id": "media",
-   "name": "Media players",
-   "category": "media",
-   "summary": "Media players with a web control page.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "host",
-     "label": "Server address",
-     "kind": "host",
-     "required": true,
-     "help": "The media server's address, for example 192.168.1.79.",
-     "default": null
-    },
-    {
-     "key": "port",
-     "label": "Port",
-     "kind": "number",
-     "required": false,
-     "help": "The port of its web control page.",
-     "default": 80
-    },
-    {
-     "key": "token",
-     "label": "Access token",
-     "kind": "secret",
-     "required": false,
-     "help": "Only if the server asks for one. With a token the hub uses a secure connection. Saved in the hub's vault.",
-     "default": null
-    }
-   ],
-   "steps": []
-  },
-  {
-   "id": "calendar",
-   "name": "Calendar",
-   "category": "other",
-   "summary": "Events from a calendar feed on your network.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "host",
-     "label": "Server address",
-     "kind": "host",
-     "required": true,
-     "help": "The computer that serves the calendar, for example 192.168.1.81.",
-     "default": null
-    },
-    {
-     "key": "port",
-     "label": "Port",
-     "kind": "number",
-     "required": false,
-     "help": "It is usually 443.",
-     "default": 443
-    },
-    {
-     "key": "feed_path",
-     "label": "Calendar address on the server",
-     "kind": "text",
-     "required": true,
-     "help": "The part after the server, starting with /, like /calendars/home.ics.",
-     "default": null
-    },
-    {
-     "key": "token",
-     "label": "Access token",
-     "kind": "secret",
-     "required": false,
-     "help": "Only if the server asks for one. Saved in the hub's vault.",
-     "default": null
     }
    ],
    "steps": []
@@ -1159,101 +990,6 @@
    "state": "not_added",
    "allowed": true,
    "fields": [],
-   "steps": []
-  },
-  {
-   "id": "tv",
-   "name": "Smart TVs",
-   "category": "media",
-   "summary": "Smart TVs from LG, Samsung, Sony, Hisense and Roku.",
-   "connection": "local",
-   "add": "form",
-   "state": "not_added",
-   "allowed": true,
-   "fields": [
-    {
-     "key": "devices",
-     "label": "Devices",
-     "kind": "group",
-     "required": true,
-     "help": "One entry per TV.",
-     "default": null,
-     "fields": [
-      {
-       "key": "name",
-       "label": "Name",
-       "kind": "text",
-       "required": true,
-       "help": "A short name, like Kitchen. Each device needs its own.",
-       "default": null
-      },
-      {
-       "key": "host",
-       "label": "Address",
-       "kind": "host",
-       "required": true,
-       "help": "The TV's address, for example 192.168.1.94.",
-       "default": null
-      },
-      {
-       "key": "brand",
-       "label": "Brand",
-       "kind": "select",
-       "required": true,
-       "help": "LG and Samsung TVs ask you to accept the hub on the TV screen the first time. A Hisense TV shows a code to pair with.",
-       "default": "webos",
-       "options": [
-        {
-         "value": "webos",
-         "label": "LG"
-        },
-        {
-         "value": "tizen",
-         "label": "Samsung"
-        },
-        {
-         "value": "bravia",
-         "label": "Sony"
-        },
-        {
-         "value": "roku",
-         "label": "Roku"
-        },
-        {
-         "value": "vidaa",
-         "label": "Hisense / Vidaa"
-        }
-       ]
-      },
-      {
-       "key": "key",
-       "label": "Pre-shared key",
-       "kind": "secret",
-       "required": false,
-       "help": "Only for Sony TVs: the key set on the TV under Network, IP control. Saved in the hub's vault.",
-       "default": null,
-       "only_when": {
-        "field": "brand",
-        "value": "bravia"
-       }
-      },
-      {
-       "key": "tls",
-       "label": "Certificates",
-       "kind": "secret",
-       "required": false,
-       "help": "Only for a Hisense TV that needs an encrypted connection: the JSON document with the TV's certificate and, for newer models, your client certificate and key. Saved in the hub's vault.",
-       "default": null,
-       "only_when": {
-        "field": "brand",
-        "value": "vidaa"
-       }
-      }
-     ],
-     "max_items": 32,
-     "add_label": "Add another device"
-    }
-   ],
    "steps": []
   },
   {
@@ -1806,6 +1542,69 @@
    "steps": []
   },
   {
+   "id": "calendar",
+   "name": "Calendar",
+   "category": "other",
+   "summary": "Read events from a calendar feed on your network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Server address",
+     "kind": "host",
+     "required": true,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "scheme",
+     "label": "Connection",
+     "kind": "select",
+     "required": false,
+     "help": "",
+     "default": null,
+     "options": [
+      {
+       "value": "http",
+       "label": "http"
+      },
+      {
+       "value": "https",
+       "label": "https"
+      }
+     ]
+    },
+    {
+     "key": "feed_path",
+     "label": "Calendar path",
+     "kind": "text",
+     "required": true,
+     "help": "For example, /calendar.ics.",
+     "default": null
+    },
+    {
+     "key": "token",
+     "label": "Access token",
+     "kind": "secret",
+     "required": false,
+     "help": "Requires HTTPS.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "came-connect",
    "name": "CAME Connect",
    "category": "security",
@@ -2236,6 +2035,77 @@
    "steps": []
   },
   {
+   "id": "media",
+   "name": "Media players",
+   "category": "media",
+   "summary": "Control players through a local media server.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "host",
+     "label": "Server address",
+     "kind": "host",
+     "required": true,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "scheme",
+     "label": "Connection",
+     "kind": "select",
+     "required": false,
+     "help": "",
+     "default": null,
+     "options": [
+      {
+       "value": "http",
+       "label": "http"
+      },
+      {
+       "value": "https",
+       "label": "https"
+      }
+     ]
+    },
+    {
+     "key": "path",
+     "label": "Base path",
+     "kind": "text",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "snapshot_period_secs",
+     "label": "Update interval in seconds",
+     "kind": "number",
+     "required": false,
+     "help": "",
+     "default": null
+    },
+    {
+     "key": "token",
+     "label": "Access token",
+     "kind": "secret",
+     "required": false,
+     "help": "Requires HTTPS.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "meross",
    "name": "Meross",
    "category": "lights",
@@ -2314,6 +2184,97 @@
      ],
      "max_items": 32,
      "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "notify",
+   "name": "Notifications",
+   "category": "other",
+   "summary": "Send alerts through ntfy or a signed webhook.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "channels",
+     "label": "Channels",
+     "kind": "group",
+     "required": true,
+     "help": "The first channel receives alerts by default.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "kind",
+       "label": "Service",
+       "kind": "select",
+       "required": true,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "ntfy",
+         "label": "ntfy"
+        },
+        {
+         "value": "webhook",
+         "label": "webhook"
+        },
+        {
+         "value": "mock",
+         "label": "mock"
+        }
+       ]
+      },
+      {
+       "key": "url",
+       "label": "Local URL",
+       "kind": "text",
+       "required": false,
+       "help": "Enter a local HTTP or HTTPS address. HTTP is unencrypted.",
+       "default": null
+      },
+      {
+       "key": "topic",
+       "label": "Topic",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null,
+       "only_when": {
+        "field": "kind",
+        "value": "ntfy"
+       }
+      },
+      {
+       "key": "secret",
+       "label": "Token or signing key",
+       "kind": "secret",
+       "required": false,
+       "help": "Required for a webhook. An ntfy token sent over HTTP crosses your network unencrypted.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    },
+    {
+     "key": "allowed_cidrs",
+     "label": "Allowed networks",
+     "kind": "text",
+     "required": false,
+     "help": "Optional. Separate local ranges with commas.",
+     "default": null
     }
    ],
    "steps": []
@@ -2974,6 +2935,85 @@
        "required": true,
        "help": "Enter the 16 characters shown on the Tuya developer site.",
        "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
+   "id": "tv",
+   "name": "Smart TVs",
+   "category": "media",
+   "summary": "Control Roku and Sony TVs on your network.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "devices",
+     "label": "Televisions",
+     "kind": "group",
+     "required": true,
+     "help": "",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "brand",
+       "label": "Brand",
+       "kind": "select",
+       "required": true,
+       "help": "",
+       "default": null,
+       "options": [
+        {
+         "value": "roku",
+         "label": "roku"
+        },
+        {
+         "value": "bravia",
+         "label": "bravia"
+        }
+       ]
+      },
+      {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
+       "required": false,
+       "help": "",
+       "default": null
+      },
+      {
+       "key": "key",
+       "label": "Pre-shared key",
+       "kind": "secret",
+       "required": false,
+       "help": "Pre-shared key crosses your network unencrypted.",
+       "default": null,
+       "only_when": {
+        "field": "brand",
+        "value": "bravia"
+       }
       }
      ],
      "max_items": 32,

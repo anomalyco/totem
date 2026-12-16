@@ -50,13 +50,21 @@ pub struct ValidatedSettings {
     pub values: Map<String, Value>,
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// Same-owner vault names from earlier versions. Never included in guest settings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub legacy_names: BTreeMap<String, String>,
 }
 
 impl ValidatedSettings {
+    pub(crate) fn secret_name<'a>(&'a self, key: &'a str) -> &'a str {
+        self.legacy_names.get(key).map_or(key, String::as_str)
+    }
+
     pub(crate) fn section(&self) -> DriverSettings {
         let mut fields = self.values.clone();
         for key in &self.secrets {
-            fields.insert(key.clone(), Value::String(format!("secret://{key}")));
+            let name = self.secret_name(key);
+            fields.insert(key.clone(), Value::String(format!("secret://{name}")));
         }
         // "enabled" switches the integration itself. A manifest may also have
         // its own field with that name; a dash is never legal in a field key.

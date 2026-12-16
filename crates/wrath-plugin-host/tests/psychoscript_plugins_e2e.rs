@@ -75,6 +75,10 @@ fn first_party_specs_have_valid_authority_and_profiles() {
                 | "solar"
                 | "tuya"
                 | "vacuum"
+                | "media"
+                | "tv"
+                | "calendar"
+                | "notify"
         ) {
             let legacy = load_plugin(&example(id), None).unwrap().derived;
             assert_eq!(derived.secret_fields, legacy.secret_fields, "{id}");
@@ -106,7 +110,7 @@ fn first_party_specs_have_valid_authority_and_profiles() {
         count += 1;
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
-    assert_eq!(count, 25);
+    assert_eq!(count, 29);
 }
 
 fn script_source(id: &str) -> String {
@@ -130,6 +134,12 @@ async fn mount_script(
         wrath_adapter_sdk::schemas::valve_schema(),
         wrath_adapter_sdk::schemas::blind_schema(),
     ] {
+        harness.register_schema(schema).unwrap();
+    }
+    for schema in wrath_plugin_host::traits::service_schemas()
+        .into_iter()
+        .chain([wrath_adapter_sdk::schemas::media_player_schema()])
+    {
         harness.register_schema(schema).unwrap();
     }
     harness.mount_adapter(Arc::new(adapter)).await.unwrap();
@@ -3702,4 +3712,238 @@ fn incomplete_readings_and_invalid_commands_never_imply_an_action() {
             "{id}"
         );
     }
+}
+
+#[tokio::test]
+async fn bundled_media_server_normalizes_players_and_posts_checked_commands() {
+    let source = script_source("media")
+        + r#"
+        let volume = 35;
+        ctx.http.fetch = async r => {
+            const row = () => ({id:"tv.1",dialect:"tv",volume,mute:true,power:"paused"});
+            if (r.path === "/api/players") return {ok:true,json:()=>[row(), {id:".."}]};
+            if (r.path !== "/api/players/tv.1/command" || r.method !== "POST" ||
+                r.body.action !== "set_volume" || r.body.volume !== 0.48) throw Error("unexpected write");
+            volume = 48;
+            return {ok:true,json:row};
+        };
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("media", &[]),
+        json!({"host":"127.0.0.1","path":"/api"}),
+    )
+    .await;
+    let path = "/media/players/tv.1";
+    assert_eq!(
+        first_fact(&hub, path, "media_player@1").await,
+        json!({"state":"paused","volume":0.35,"muted":true})
+    );
+    assert_eq!(
+        first_fact(&hub, "/media/status", "media.status@1").await["skipped_players"],
+        1
+    );
+    let reply = hub
+        .request(
+            path,
+            hub::schema("media_player@1"),
+            json!({"action":"set_volume","volume":0.48}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.payload["volume"], 0.48);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_calendar_unfolds_text_and_keeps_nested_alarms_out() {
+    let source = script_source("calendar")
+        + r#"
+        ctx.http.fetch = async r => {
+            if (r.path !== "/feed.ics" || r.headers.Accept !== "text/calendar") throw Error("bad request");
+            return { ok:true, text:'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:holiday\r\nDTSTART;VALUE=DATE:20261225\r\nSUMMARY:One\\, tw\r\n o\r\nBEGIN:VALARM\r\nDESCRIPTION:alarm\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n' };
+        };
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("calendar", &[]),
+        json!({"host":"127.0.0.1","feed_path":"/feed.ics"}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/calendar/events/holiday", "calendar.event@1").await,
+        json!({"uid":"holiday","summary":"One, two","start":"2026-12-25","all_day":true})
+    );
+    assert_eq!(
+        first_fact(&hub, "/calendar/feed", "calendar.feed@1").await["events"],
+        1
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_tv_encodes_roku_keypress_and_reports_the_new_app() {
+    let source = script_source("tv")
+        + r#"
+        let app = "Home";
+        ctx.http.fetch = async r => {
+            if (r.path === "/launch/42" && r.method === "POST") app = "Films";
+            const text = {
+                "/query/device-info":"<device-info><power-mode>PowerOn</power-mode></device-info>",
+                "/query/apps":'<apps><app id="tvinput.hdmi1">HDMI</app></apps>',
+                "/query/active-app":'<active-app><app id="42">'+app+'</app></active-app>',
+                "/query/media-player":'<player state="pause"/>',
+            }[r.path];
+            return {ok:!!text || app==="Films",text};
+        };
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("tv", &[]),
+        json!({"devices":[{"name":"Den","brand":"roku","host":"127.0.0.1"}]}),
+    )
+    .await;
+    let path = "/tv/tvs/den";
+    assert_eq!(
+        first_fact(&hub, path, "media_player@1").await["app"],
+        "Home"
+    );
+    let state = first_fact(&hub, path, "tv@1").await;
+    assert_eq!(state["inputs"][0]["input_name"], "HDMI");
+    let reply = hub
+        .request(
+            path,
+            hub::schema("tv.request@1"),
+            json!({"action":"launch_app","app":"42"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.schema, hub::schema("tv@1"));
+    assert_eq!(
+        first_fact(&hub, path, "media_player@1").await["app"],
+        "Films"
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_notify_posts_to_the_default_channel_and_deduplicates_success() {
+    let source = script_source("notify")
+        + r#"
+        let calls = 0;
+        ctx.http.fetch = async r => {
+            if (++calls !== 1 || r.host!=="127.0.0.1" || r.path!=="/send" || r.method!=="POST" ||
+                r.body.topic!=="house" || r.body.message!=="Ready" || r.body.priority!==4) throw Error("bad delivery");
+            return {ok:true,status:200,json:()=>({id:"first"})};
+        };
+    "#;
+    let hub = mount_script(&source,vault_broker("notify",&[]),json!({"channels":[{"name":"alerts","kind":"ntfy","topic":"house","url":"http://127.0.0.1/send"}]})).await;
+    let path = "/notify/send";
+    first_fact(&hub, path, "name@1").await;
+    let body = json!({"body":"Ready","priority":"high","dedup_key":"once"});
+    for duplicate in [false, true] {
+        let result = hub
+            .request(path, hub::schema("notify.send.request@1"), body.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            result.schema,
+            hub::schema("notify.delivery@1"),
+            "{:?}",
+            result.payload
+        );
+        assert_eq!(result.payload["delivered"], true);
+        assert_eq!(result.payload["deduplicated"], duplicate);
+    }
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn signed_notification_authenticates_exactly_the_posted_bytes() {
+    const KEY: &str = "test signing key";
+    async fn receive(headers: HeaderMap, body: axum::body::Bytes) -> StatusCode {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(KEY.as_bytes()).unwrap();
+        mac.update(headers["x-wrath-timestamp"].as_bytes());
+        mac.update(b".");
+        mac.update(&body);
+        let expected = format!("sha256={:x}", mac.finalize().into_bytes());
+        assert_eq!(headers["x-wrath-signature"], expected);
+        assert_eq!(headers["x-wrath-channel"], "door");
+        let event: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(event["body"], "Open");
+        assert!(!event.to_string().contains(KEY));
+        StatusCode::NO_CONTENT
+    }
+    let port = listen(Router::new().route("/event", post(receive))).await;
+    let source = script_source("notify").replacen("port: 80", &format!("port: {port}"), 1);
+    let broker = vault_broker("notify", &[]);
+    broker
+        .store()
+        .put(SecretEntry::new(
+            PrincipalId::new("/adapters/notify").unwrap(),
+            "secret",
+            vec!["127.0.0.1".to_owned()],
+            SecretKind::HmacSigningKey,
+            SecretValue::from_utf8(KEY),
+            None,
+        ))
+        .unwrap();
+    let hub = mount_script(&source,broker,json!({"channels":[{"name":"door","kind":"webhook","url":format!("http://127.0.0.1:{port}/event")}]})).await;
+    first_fact(&hub, "/notify/send", "name@1").await;
+    let result = hub
+        .request(
+            "/notify/channels/door",
+            hub::schema("notify.send.request@1"),
+            json!({"body":"Open"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.payload["status_code"], 204, "{:?}", result.payload);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn sony_tv_reports_speaker_volume_and_refuses_ambiguous_writes() {
+    let source = script_source("tv")
+        + r#"
+        let volume = 24;
+        ctx.http.fetch = async r => {
+            if (r.method !== "POST" || r.body.version !== "1.0") throw Error("bad protocol");
+            const reply = value => ({ok:true,json:()=>({result:[value]})});
+            switch (r.path + "/" + r.body.method) {
+                case "/sony/system/getPowerStatus": return reply({status:"active"});
+                case "/sony/audio/getVolumeInformation": return reply([{target:"speaker", volume, mute:false}]);
+                case "/sony/avContent/getContentList": return reply([]);
+                case "/sony/audio/setAudioVolume":
+                    if (r.body.params[0].volume !== "58") throw Error("wrong volume");
+                    volume = 58;
+                    return reply({});
+                default: throw Error("unexpected request");
+            }
+        };
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("tv", &[]),
+        json!({"devices":[{"name":"Office","host":"127.0.0.1","brand":"bravia"}]}),
+    )
+    .await;
+    let path = "/tv/tvs/office";
+    assert_eq!(first_fact(&hub, path, "tv@1").await["level"], 0.24);
+    let reply = hub
+        .request(
+            path,
+            hub::schema("tv.request@1"),
+            json!({"action":"set_volume","level":0.58,"on":false}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.schema, hub::schema("adapter.error@1"));
+    let reply = hub
+        .request(path, hub::schema("tv.request@1"), json!({"level":0.58}))
+        .await
+        .unwrap();
+    assert_eq!(reply.payload["level"], 0.58);
+    hub.shutdown();
 }
