@@ -56,7 +56,8 @@ use crate::push::PushFrame;
 use crate::traits::{is_retained_trait, standard_trait, StandardProfile};
 use crate::transport::{Reply, Transport, TransportError, Wire};
 use wrath_adapter_sdk::health::{HealthReport, HealthStatus, HealthTracker};
-use wrath_adapter_sdk::schemas::{parse_color_str, traits::thermostat_fields as thermostat};
+use wrath_adapter_sdk::schemas::{parse_color_str, traits as wrath_traits};
+use wrath_traits::{FieldSpec, FieldType, HueDegrees, TraitId, TraitSpec, Unit, UnitFloat};
 
 /// The stable codes a refused request carries.
 pub mod codes {
@@ -1842,12 +1843,45 @@ fn has_internal_jargon(text: &str) -> bool {
             .any(|word| WORDS.contains(&word))
 }
 
-fn canonicalise_thermostat(object: &mut serde_json::Map<String, Value>) {
-    for field in thermostat::FIELDS.iter().filter(|f| f.writable) {
+/// Commands use canonical writable names. Keep device-specific extensions intact.
+fn normalise_fields(
+    spec: &TraitSpec,
+    object: &mut serde_json::Map<String, Value>,
+    derived: &Derived,
+) {
+    for field in spec.fields.iter().filter(|f| f.writable) {
         for &alias in field.aliases {
+            // Some compatibility spellings are fields in their own right. Keep
+            // both when supplied so a codec can reject conflicting valve writes.
+            if spec.field(alias).is_some() && object.contains_key(field.canonical) {
+                continue;
+            }
             if let Some(value) = object.remove(alias) {
                 object.entry(field.canonical).or_insert(value);
             }
+        }
+        let (Some(bounds), Some(value)) = (field.bounds(), object.get_mut(field.canonical)) else {
+            continue;
+        };
+        let Some(n) = value.as_f64() else { continue };
+        if field.step() == Some(1.) {
+            // Preserve integer wire types. A fractional channel is invalid.
+            if n.fract() == 0. {
+                *value = json!(bounds.clamp(n) as i64);
+            }
+        } else if bounds == UnitFloat::BOUNDS {
+            let level = UnitFloat::clamped(n);
+            // WiZ reserves zero for off and dims in whole percentages.
+            *value = if derived.id == "wiz" && spec.id == TraitId::Brightness && level.as_f64() > 0.
+            {
+                json!(UnitFloat::from_percent(
+                    level.to_percent_u8().max(10).into()
+                ))
+            } else {
+                json!(level)
+            };
+        } else {
+            *value = json!(bounds.clamp(n));
         }
     }
 }
@@ -1856,9 +1890,10 @@ fn canonicalise_thermostat(object: &mut serde_json::Map<String, Value>) {
 /// and positions clamped to 0..1. The engine and `tests/replies.toml` both use it.
 pub fn normalise_command(derived: &Derived, trait_name: &str, payload: &Value) -> Command {
     let mut payload = payload.clone();
-    if let Some(object) = payload.as_object_mut() {
-        match trait_name {
-            "color_temp" => {
+    if let (Some(spec), Some(object)) = (wrath_traits::lookup(trait_name), payload.as_object_mut())
+    {
+        match spec.id {
+            TraitId::ColorTemp => {
                 let kelvin = object.get("kelvin").and_then(Value::as_f64).or_else(|| {
                     object
                         .get("mireds")
@@ -1873,7 +1908,7 @@ pub fn normalise_command(derived: &Derived, trait_name: &str, payload: &Value) -
                     object.remove("mireds");
                 }
             }
-            "color" => {
+            TraitId::Color => {
                 // Keep the actual channels, including intensity, for RGB read-back.
                 if let Some(rgb) = object
                     .get("hex")
@@ -1886,29 +1921,9 @@ pub fn normalise_command(derived: &Derived, trait_name: &str, payload: &Value) -
                     object.insert("b".into(), rgb.b.into());
                 }
             }
-            "thermostat" => canonicalise_thermostat(object),
-            "brightness" | "cover" | "blind" | "fan" => {
-                if let Some(spec) = standard_trait(trait_name) {
-                    for field in spec.fields.iter().filter(|f| f.writable) {
-                        let Some(bounds) = field.bounds() else {
-                            continue;
-                        };
-                        let Some(value) = object.get_mut(field.canonical) else {
-                            continue;
-                        };
-                        if let Some(n) = value.as_f64() {
-                            let mut level = bounds.clamp(n);
-                            // WiZ reserves zero for off and dims in whole percentages.
-                            if derived.id == "wiz" && field.canonical == "level" && level > 0.0 {
-                                level = (level * 100.0).round().max(10.0) / 100.0;
-                            }
-                            *value = json!(level);
-                        }
-                    }
-                }
-            }
             _ => {}
         }
+        normalise_fields(spec, object, derived);
     }
     Command {
         current: None,
@@ -1917,39 +1932,65 @@ pub fn normalise_command(derived: &Derived, trait_name: &str, payload: &Value) -
     }
 }
 
-fn tolerance(key: &str) -> f64 {
-    match key {
-        "kelvin" => 50.0,
-        "mireds" => 5.0,
-        "hue" => 2.0,
+fn tolerance(field: &FieldSpec) -> f64 {
+    let FieldType::Number { unit, bounds, .. } = field.ty else {
+        return 0.;
+    };
+    match unit {
+        Unit::Kelvin => 50.,
         // A thermostat may round to the nearest half degree.
-        thermostat::TARGET_C | thermostat::HEAT_SETPOINT_C | thermostat::COOL_SETPOINT_C => 0.25,
-        "celsius" | "target" => 2.0,
+        Unit::Celsius if field.writable => 0.25,
+        Unit::Celsius => 2.,
+        Unit::Percent => 0.02 * wrath_traits::Percent::BOUNDS.max,
+        _ if bounds == Some(HueDegrees::BOUNDS) => 2.,
+        _ if bounds == Some(UnitFloat::BOUNDS) && field.canonical == "volume" => 0.01,
+        _ if bounds == Some(UnitFloat::BOUNDS) => 0.02,
+        _ if field.canonical == "mireds" => 5.,
+        _ if field.step().is_some() => 0.,
         _ => 0.02,
     }
 }
 
-/// Whether `reported` shows what `requested` asked: every key both have agrees (words and
-/// booleans exactly, numbers within a tolerance), and at least one key is shared.
+/// Whether every key shared by both payloads agrees and at least one is shared.
 pub fn matches_request(requested: &Value, reported: &Value) -> bool {
+    matches_fields(None, requested, reported)
+}
+
+fn matches_fields(spec: Option<&TraitSpec>, requested: &Value, reported: &Value) -> bool {
     let (Some(req), Some(rep)) = (requested.as_object(), reported.as_object()) else {
         return requested == reported;
     };
-    let mut compared = 0;
+    let mut compared = false;
     for (key, want) in req {
-        let Some(got) = rep.get(key) else {
+        let field = match spec {
+            Some(s) => s
+                .fields
+                .iter()
+                .find(|f| f.canonical == key || f.aliases.contains(&key.as_str())),
+            None => wrath_traits::ALL_TRAITS.iter().find_map(|s| s.field(key)),
+        };
+        let got = match (spec, field) {
+            (Some(_), Some(f)) => f.read(reported, Some).map(|(_, v)| v),
+            _ => rep.get(key),
+        };
+        let Some(got) = got else {
+            if field.is_some_and(|f| f.writable)
+                && spec.is_some_and(|s| matches!(s.id, TraitId::Thermostat | TraitId::Fan))
+            {
+                return false;
+            }
             continue;
         };
-        compared += 1;
+        compared = true;
         let same = match (want.as_f64(), got.as_f64()) {
-            (Some(w), Some(g)) => (w - g).abs() <= tolerance(key),
+            (Some(w), Some(g)) => (w - g).abs() <= field.map_or(0.02, tolerance),
             _ => want == got,
         };
         if !same {
             return false;
         }
     }
-    compared > 0
+    compared
 }
 
 /// Where something that moves is, relative to what was asked.
@@ -1960,6 +2001,78 @@ pub enum Progress {
     NotMoving,
 }
 
+/// Only an observed axis can confirm motion. A reported target can be an
+/// immediate echo, even while the blind is stationary.
+fn cover_progress(
+    spec: &TraitSpec,
+    requested: &Value,
+    reported: &Value,
+    previous: Option<&Value>,
+) -> Progress {
+    let action = requested["action"].as_str();
+    let state = reported["state"].as_str();
+    if action == Some("stop") {
+        return if matches!(state, Some("stopped" | "open" | "closed")) {
+            Progress::AtTarget
+        } else {
+            Progress::NotMoving
+        };
+    }
+    let mut result = None;
+    for field in spec
+        .fields
+        .iter()
+        .filter(|f| f.writable && f.bounds() == Some(UnitFloat::BOUNDS))
+    {
+        let axis = field
+            .canonical
+            .strip_prefix("target_")
+            .unwrap_or(field.canonical);
+        let target = field
+            .read_f64(requested)
+            .or(match (field.canonical, action) {
+                ("position", Some("open")) => Some(UnitFloat::BOUNDS.max),
+                ("position", Some("close")) => Some(UnitFloat::BOUNDS.min),
+                _ => None,
+            });
+        let Some(target) = target else { continue };
+        let current = spec.read_f64(reported, axis);
+        let before = previous.and_then(|p| spec.read_f64(p, axis));
+        let close = |n: f64| (n - target).abs() <= tolerance(field);
+        // Only the lift axis has named end stops and travel directions.
+        let direction = if axis == "position" { state } else { None };
+        let progress = match (action, direction) {
+            (Some("open"), Some("opening")) | (Some("close"), Some("closing")) => Progress::Moving,
+            (Some("open"), Some("closing")) | (Some("close"), Some("opening")) => {
+                return Progress::NotMoving
+            }
+            _ if current.is_some_and(close)
+                || direction == Some("open") && close(UnitFloat::BOUNDS.max)
+                || direction == Some("closed") && close(UnitFloat::BOUNDS.min) =>
+            {
+                Progress::AtTarget
+            }
+            (_, Some("opening")) if current.or(before).is_none_or(|n| target > n) => {
+                Progress::Moving
+            }
+            (_, Some("closing")) if current.or(before).is_none_or(|n| target < n) => {
+                Progress::Moving
+            }
+            _ if current
+                .zip(before)
+                .is_some_and(|(n, old)| (target - n).abs() + 0.005 < (target - old).abs()) =>
+            {
+                Progress::Moving
+            }
+            _ => return Progress::NotMoving,
+        };
+        if result != Some(Progress::Moving) {
+            result = Some(progress);
+        }
+    }
+    result.unwrap_or(Progress::NotMoving)
+}
+
 /// Whether an actuating trait is at the target, moving toward it, or neither.
 pub fn progress(
     trait_name: &str,
@@ -1967,10 +2080,9 @@ pub fn progress(
     reported: &Value,
     previous: Option<&Value>,
 ) -> Progress {
-    let word = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
-    let number = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64);
-    match trait_name {
-        "media_player" if requested.get("action").is_some() => {
+    let spec = wrath_traits::lookup(trait_name);
+    match spec.map(|s| s.id) {
+        Some(TraitId::MediaPlayer) if requested.get("action").is_some() => {
             let confirmed = match requested["action"].as_str() {
                 Some("play") => reported["state"] == "playing",
                 Some("pause") => reported["state"] == "paused",
@@ -1982,9 +2094,15 @@ pub fn progress(
                 }
                 Some("mute") => reported["muted"] == true,
                 Some("unmute") => reported["muted"] == false,
-                Some("set_volume") => number(requested, "volume")
-                    .zip(number(reported, "volume"))
-                    .is_some_and(|(a, b)| (a - b).abs() <= 0.01),
+                Some("set_volume") => {
+                    let volume = wrath_traits::MEDIA_PLAYER
+                        .field("volume")
+                        .expect("catalog volume");
+                    volume
+                        .read_f64(requested)
+                        .zip(volume.read_f64(reported))
+                        .is_some_and(|(a, b)| (a - b).abs() <= tolerance(volume))
+                }
                 Some("select_source") => {
                     requested["source"].is_string() && requested["source"] == reported["source"]
                 }
@@ -1996,110 +2114,43 @@ pub fn progress(
                 Progress::NotMoving
             }
         }
-        "thermostat" => {
-            let mut state = reported.clone();
-            if let Some(fields) = state.as_object_mut() {
-                canonicalise_thermostat(fields);
-            }
-            let missing = thermostat::FIELDS
-                .iter()
-                .filter(|f| f.writable)
-                .any(|f| requested.get(f.canonical).is_some() && state.get(f.canonical).is_none());
-            if !missing && matches_request(requested, &state) {
-                Progress::AtTarget
-            } else {
-                Progress::NotMoving
-            }
+        Some(id @ (TraitId::Cover | TraitId::Blind)) => {
+            cover_progress(id.spec(), requested, reported, previous)
         }
-        "cover" | "blind" => {
-            let target = number(requested, "position").or_else(|| {
-                match word(requested, "action").as_deref() {
-                    Some("open") => Some(1.0),
-                    Some("close") => Some(0.0),
-                    _ => None,
-                }
-            });
-            let Some(target) = target else {
-                return if requested["action"] == "stop"
-                    && matches!(
-                        reported["state"].as_str(),
-                        Some("stopped" | "open" | "closed")
-                    ) {
-                    Progress::AtTarget
-                } else {
-                    Progress::NotMoving
-                };
-            };
-            let state = word(reported, "state");
-            let position = number(reported, "position");
-            // While moving, the last position can still be the previous end stop.
-            if let Some(action) = requested["action"].as_str() {
-                match (action, state.as_deref()) {
-                    ("open", Some("opening")) | ("close", Some("closing")) => {
-                        return Progress::Moving
-                    }
-                    ("open", Some("closing")) | ("close", Some("opening")) => {
-                        return Progress::NotMoving
-                    }
-                    _ => {}
-                }
-            }
-            if position.is_some_and(|p| (p - target).abs() <= 0.02)
-                || (state.as_deref() == Some("open") && target >= 0.98)
-                || (state.as_deref() == Some("closed") && target <= 0.02)
-            {
-                return Progress::AtTarget;
-            }
-            let from = position.or_else(|| previous.and_then(|p| number(p, "position")));
-            match state.as_deref() {
-                Some("opening") if from.is_none_or(|f| target > f) => return Progress::Moving,
-                Some("closing") if from.is_none_or(|f| target < f) => return Progress::Moving,
-                _ => {}
-            }
-            let before = previous.and_then(|p| number(p, "position"));
-            match (before, position) {
-                (Some(b), Some(p)) if (target - p).abs() + 0.005 < (target - b).abs() => {
-                    Progress::Moving
-                }
-                _ => Progress::NotMoving,
-            }
-        }
-        "lock" => {
+        Some(TraitId::Lock) => {
             let Some(want) = requested.get("locked").and_then(Value::as_bool) else {
                 return Progress::NotMoving;
             };
             if reported.get("locked").and_then(Value::as_bool) == Some(want) {
                 return Progress::AtTarget;
             }
-            match word(reported, "state").as_deref() {
+            match reported["state"].as_str() {
                 Some("locking") if want => Progress::Moving,
                 Some("unlocking") if !want => Progress::Moving,
                 _ => Progress::NotMoving,
             }
         }
-        "valve" => {
-            for key in ["active", "on"] {
-                if let Some(want) = requested.get(key) {
-                    return if reported.get(key) == Some(want) {
-                        Progress::AtTarget
-                    } else {
-                        Progress::NotMoving
-                    };
-                }
+        Some(TraitId::Valve) => {
+            let read = |v| wrath_traits::VALVE.read_bool(v, "active");
+            if read(requested).is_some_and(|want| read(reported) == Some(want)) {
+                Progress::AtTarget
+            } else {
+                Progress::NotMoving
             }
-            Progress::NotMoving
         }
-        "security_system" => {
-            let Some(want) = word(requested, "target_state").or_else(|| word(requested, "state"))
+        Some(TraitId::SecuritySystem) => {
+            let Some(want) = requested["target_state"]
+                .as_str()
+                .or_else(|| requested["state"].as_str())
             else {
                 return Progress::NotMoving;
             };
-            if word(reported, "state").as_deref() == Some(want.as_str()) {
+            if reported["state"].as_str() == Some(want) {
                 return Progress::AtTarget;
             }
-            let arming = ["arming", "pending"];
-            let shows_arming = word(reported, "mode").is_some_and(|m| arming.contains(&m.as_str()))
-                || word(reported, "state").is_some_and(|m| arming.contains(&m.as_str()));
+            let shows_arming = ["mode", "state"]
+                .iter()
+                .any(|key| matches!(reported[key].as_str(), Some("arming" | "pending")));
             if want != "disarmed" && shows_arming {
                 Progress::Moving
             } else {
@@ -2107,7 +2158,7 @@ pub fn progress(
             }
         }
         _ => {
-            if matches_request(requested, reported) {
+            if matches_fields(spec, requested, reported) {
                 Progress::AtTarget
             } else {
                 Progress::NotMoving
@@ -2924,6 +2975,107 @@ mod tests {
     use crate::kv::MemoryKv;
     use crate::manifest::PluginManifest;
     use crate::psychoscript::PsychoScriptCodec;
+
+    #[test]
+    fn commands_follow_writable_catalog_bounds_and_aliases() {
+        let derived = PluginManifest::parse(include_str!("../tests/fixtures/shelly/plugin.toml"))
+            .unwrap()
+            .derive()
+            .unwrap();
+        let command = |name, value| normalise_command(&derived, name, &value).payload;
+        for spec in wrath_traits::PLUGIN_PROFILES {
+            for field in spec
+                .fields
+                .iter()
+                .filter(|f| f.writable && f.bounds() == Some(UnitFloat::BOUNDS))
+            {
+                for (input, expected) in [(-1., 0.), (0.6, 0.6), (2., 1.)] {
+                    let result = command(spec.name, json!({(field.canonical):input}));
+                    assert_eq!(
+                        field.read_f64(&result),
+                        Some(expected),
+                        "{}.{}",
+                        spec.name,
+                        field.canonical
+                    );
+                }
+            }
+        }
+        assert_eq!(command("fan", json!({"speed":120})), json!({"speed":100.0}));
+        assert_eq!(command("fan", json!({"speed":42})), json!({"speed":42.0}));
+        assert_eq!(
+            command(
+                "thermostat",
+                json!({"heat_celsius":19, "cool_celsius":25, "target_mode":"auto"})
+            ),
+            json!({"heat_setpoint_celsius":19, "cool_setpoint_celsius":25, "mode":"auto"})
+        );
+        assert_eq!(
+            command("color", json!({"r":300,"g":2,"b":-5})),
+            json!({"r":255,"g":2,"b":0})
+        );
+        assert_eq!(command("custom", json!({"level":42})), json!({"level":42}));
+    }
+
+    #[test]
+    fn blind_confirmation_tracks_the_observed_axis_for_each_target() {
+        for (key, axis) in [
+            ("target_position", "position"),
+            ("target_tilt", "tilt"),
+            ("vertical_tilt", "vertical_tilt"),
+            ("target_vertical_tilt", "vertical_tilt"),
+        ] {
+            let request = json!({(key):0.7});
+            let check = |value| {
+                progress(
+                    "blind",
+                    &request,
+                    &json!({(axis):value}),
+                    Some(&json!({(axis):0.2})),
+                )
+            };
+            assert_eq!(check(0.69), Progress::AtTarget);
+            assert_eq!(check(0.4), Progress::Moving);
+            assert_eq!(check(0.1), Progress::NotMoving);
+        }
+        let request = json!({"target_position":1, "target_tilt":0.3});
+        assert_eq!(
+            progress(
+                "blind",
+                &request,
+                &json!({"position":1,"target_tilt":0.3}),
+                None
+            ),
+            Progress::NotMoving
+        );
+    }
+
+    #[test]
+    fn read_back_uses_the_field_units_and_requires_requested_setpoints() {
+        let check = |family, request, state| progress(family, &request, &state, None);
+        assert_eq!(
+            check("fan", json!({"speed":50}), json!({"speed":51})),
+            Progress::AtTarget
+        );
+        assert_eq!(
+            check("fan", json!({"speed":50}), json!({"speed":53})),
+            Progress::NotMoving
+        );
+        let request = json!({"heat_celsius":19.25, "cool_setpoint_celsius":25});
+        for (report, expected) in [
+            (
+                json!({"heat_setpoint_celsius":19, "cooling_threshold":25}),
+                Progress::AtTarget,
+            ),
+            (
+                json!({"heat_celsius":19, "cool_celsius":25.26}),
+                Progress::NotMoving,
+            ),
+            (json!({"heat_celsius":19}), Progress::NotMoving),
+        ] {
+            assert_eq!(check("thermostat", request.clone(), report), expected);
+        }
+    }
 
     #[test]
     fn push_only_http_stream_skips_poll_without_error() {

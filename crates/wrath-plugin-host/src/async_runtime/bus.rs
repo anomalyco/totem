@@ -174,6 +174,81 @@ struct Device {
     retained: HashMap<String, Value>,
 }
 
+// Build the wire schemas once per host. Alias spellings have the same type
+// and limits as their canonical field, even when extra properties are allowed.
+fn payload_schemas() -> HashMap<String, Value> {
+    let catalog = schemas::traits::ALL_TRAITS.iter().map(|spec| {
+        let mut schema = spec.to_schema();
+        if let Some(properties) = schema
+            .json_schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            for field in spec.fields {
+                for &alias in field.aliases {
+                    if let Some(definition) = properties.get(field.canonical).cloned() {
+                        properties.entry(alias).or_insert(definition);
+                    }
+                }
+            }
+        }
+        schema
+    });
+    catalog
+        .chain(crate::traits::service_schemas())
+        .map(|s| (s.name.family().to_owned(), s.json_schema))
+        .collect()
+}
+
+// Services with distinct request schemas can validate commands directly.
+// Other services share a name but describe only their readings.
+fn valid_command(name: &str, schema: &Value, payload: &Value) -> bool {
+    use schemas::traits::{self, FieldType, ThermostatSetpointC, Unit};
+
+    let Some(spec) = traits::lookup(name) else {
+        return !name.ends_with(".request") || valid(schema, payload);
+    };
+    if let Some(options) = schema["oneOf"].as_array() {
+        return options
+            .iter()
+            .any(|option| option["title"] == "command" && valid(option, payload));
+    }
+    // Device readings can exceed the safe write range. Only apply setpoint
+    // limits to writable temperatures and never silently change a thermostat.
+    valid(schema, payload)
+        && spec
+            .fields
+            .iter()
+            .filter(|f| f.writable)
+            .all(|field| match field.ty {
+                FieldType::Number {
+                    unit: Unit::Celsius,
+                    ..
+                } => ThermostatSetpointC::read(payload, *field).is_ok(),
+                _ => true,
+            })
+}
+
+// Guest conversion maps non-finite numbers to null, which would silently
+// pass nullable fields. Check before converting, including nested values.
+fn fact_payload(value: &V) -> Option<Value> {
+    fn finite(v: &V, depth: usize) -> bool {
+        if depth > 128 {
+            return false;
+        }
+        match v {
+            V::Number(n) => n.is_finite(),
+            V::Array(items) => items.iter().flatten().all(|v| finite(v, depth + 1)),
+            V::Object(entries) => entries.iter().all(|(_, v)| finite(v, depth + 1)),
+            _ => true,
+        }
+    }
+    if !finite(value, 0) {
+        return None;
+    }
+    value.to_json()
+}
+
 pub(super) struct Devices<'a> {
     ctx: AdapterContext,
     derived: &'a Derived,
@@ -185,22 +260,7 @@ pub(super) struct Devices<'a> {
 
 impl<'a> Devices<'a> {
     pub(super) fn new(ctx: AdapterContext, derived: &'a Derived) -> Self {
-        let mut schemas: HashMap<_, _> = schemas::common_schemas()
-            .into_iter()
-            .chain(schemas::shared_reading_schemas())
-            .chain(crate::traits::service_schemas())
-            .chain([schemas::media_player_schema()])
-            .map(|s| (s.name.family().to_owned(), s.json_schema))
-            .collect();
-        for (name, key, kind) in [
-            ("number", "value", "number"),
-            ("select", "option", "string"),
-        ] {
-            schemas.insert(
-                name.into(),
-                json!({"type":"object","required":[key],"properties":{(key):{"type":kind}}}),
-            );
-        }
+        let schemas = payload_schemas();
         let health = wrath_adapter_sdk::health::HealthTracker::new(ctx.manifest().name.clone());
         Self {
             ctx,
@@ -235,6 +295,14 @@ impl<'a> Devices<'a> {
                     return Err(error("command outside profile"));
                 }
                 let cmd = normalise_command(self.derived, name, &event.payload);
+                if !self
+                    .schemas
+                    .get(name)
+                    .is_some_and(|schema| valid_command(name, schema, &cmd.payload))
+                {
+                    self.pending = Some(*event);
+                    return self.refuse(true);
+                }
                 let result = json!({"id":id,"principal":event.emitter.as_str(),"trait":name,"payload":cmd.payload,"current":device.retained.get(name),"data":device.data});
                 self.pending = Some(*event);
                 Ok(V::from_json(&result))
@@ -255,7 +323,7 @@ impl<'a> Devices<'a> {
             Op::Method("emit") => {
                 let payload = args
                     .get(2)
-                    .and_then(V::to_json)
+                    .and_then(fact_payload)
                     .ok_or_else(|| error("expected fact payload"))?;
                 self.emit(text(args.first())?, text(args.get(1))?, payload)
             }
@@ -432,9 +500,9 @@ impl<'a> Devices<'a> {
                 "name" => payload["name"]
                     .as_str()
                     .is_none_or(|s| s.is_empty() || s.len() > 256),
-                "availability" => !matches!(payload["status"].as_str(), Some("up" | "down")),
                 _ => {
-                    !profile.published().iter().any(|tag| tag.family() == name)
+                    (name != "availability"
+                        && !profile.published().iter().any(|tag| tag.family() == name))
                         || (name == "energy_price"
                             && serde_json::from_value::<schemas::EnergyPrice>(payload.clone())
                                 .is_err())
@@ -551,12 +619,33 @@ impl<'a> Devices<'a> {
     }
 }
 
-// Check the keywords used by the standard SDK fact descriptors.
+// JSON Schema compares numeric values independently of their wire spelling.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) if x.is_f64() || y.is_f64() => {
+            x.as_f64() == y.as_f64()
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same_value(a, b))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, a)| y.get(k).is_some_and(|b| same_value(a, b)))
+        }
+        _ => a == b,
+    }
+}
+
+// The JSON Schema subset used by catalog and service descriptors.
 fn valid(schema: &Value, v: &Value) -> bool {
+    if let Some(allowed) = schema.as_bool() {
+        return allowed;
+    }
     let has_type = |t: &str| match t {
         "boolean" => v.is_boolean(),
         "number" => v.is_number(),
-        "integer" => v.is_i64() || v.is_u64(),
+        "integer" => v.as_f64().is_some_and(|n| n.fract() == 0.),
         "string" => v.is_string(),
         "object" => v.is_object(),
         "array" => v.is_array(),
@@ -572,29 +661,43 @@ fn valid(schema: &Value, v: &Value) -> bool {
             return false;
         }
     }
-    if let Some(options) = schema["oneOf"].as_array() {
-        return options
-            .iter()
-            .filter(|s| s["title"] != "command" && valid(s, v))
-            .count()
-            == 1;
-    }
-    if schema["enum"]
-        .as_array()
-        .is_some_and(|items| !items.contains(v))
+    if schema
+        .get("const")
+        .is_some_and(|expected| !same_value(expected, v))
+        || schema["enum"]
+            .as_array()
+            .is_some_and(|items| !items.iter().any(|item| same_value(item, v)))
+        || schema["oneOf"].as_array().is_some_and(|options| {
+            options
+                .iter()
+                .filter(|s| s["title"] != "command" && valid(s, v))
+                .count()
+                != 1
+        })
     {
         return false;
     }
-    if let Some(n) = v.as_f64() {
-        return schema["minimum"].as_f64().is_none_or(|low| n >= low)
-            && schema["maximum"].as_f64().is_none_or(|high| n <= high);
+    if v.is_number() {
+        return v.as_f64().is_some_and(|n| {
+            n.is_finite()
+                && schema["minimum"].as_f64().is_none_or(|low| n >= low)
+                && schema["maximum"].as_f64().is_none_or(|high| n <= high)
+        });
     }
     if let Some(s) = v.as_str() {
-        return schema["maxLength"]
-            .as_u64()
-            .is_none_or(|max| s.chars().count() <= max as usize)
+        let len = s.chars().count() as u64;
+        return schema["minLength"].as_u64().is_none_or(|min| len >= min)
+            && schema["maxLength"].as_u64().is_none_or(|max| len <= max)
             && (schema["pattern"] != "^[A-Z]{3}$"
                 || s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase()));
+    }
+    if let Some(values) = v.as_array() {
+        let len = values.len() as u64;
+        return schema["minItems"].as_u64().is_none_or(|min| len >= min)
+            && schema["maxItems"].as_u64().is_none_or(|max| len <= max)
+            && schema
+                .get("items")
+                .is_none_or(|item| values.iter().all(|v| valid(item, v)));
     }
     if let Some(obj) = v.as_object() {
         if schema["required"].as_array().is_some_and(|keys| {
@@ -604,10 +707,92 @@ fn valid(schema: &Value, v: &Value) -> bool {
         }) {
             return false;
         }
-        return obj.iter().all(|(k, v)| match schema["properties"].get(k) {
-            Some(s) => valid(s, v),
-            None => schema["additionalProperties"] != false,
+        return obj.iter().all(|(k, v)| {
+            schema["properties"]
+                .get(k)
+                .or_else(|| schema.get("additionalProperties"))
+                .is_none_or(|s| valid(s, v))
         });
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facts_use_catalog_types_ranges_and_aliases() {
+        let schemas = payload_schemas();
+        for (name, payload) in [
+            ("blind", json!({"target_position":1.1})),
+            ("blind", json!({"target_tilt":-0.1})),
+            ("blind", json!({"vertical_tilt":"0.2"})),
+            ("blind", json!({"target_vertical_tilt":2})),
+            ("fan", json!({"speed":101})),
+            ("thermostat", json!({"heat_celsius":"20"})),
+            ("thermostat", json!({"cool_setpoint_celsius":false})),
+            ("thermostat", json!({"display_units":"other"})),
+            ("number", json!({"value":1, "min":"low"})),
+            ("select", json!({"option":"one","options":["one",2]})),
+            ("security_system", json!({"open_sensors":[null]})),
+            ("scene", json!({"action":"stop"})),
+            ("media_player", json!({"action":"play"})),
+        ] {
+            assert!(!valid(&schemas[name], &payload), "{name} {payload}");
+        }
+        assert!(valid(&schemas["scene"], &json!({"action":"activate"})));
+        assert!(valid(
+            &schemas["select"],
+            &json!({"option":"one","options":["one"]})
+        ));
+        assert!(valid(
+            &schemas["blind"],
+            &json!({"target_position":0,"target_tilt":1,"vertical_tilt":0.5})
+        ));
+        assert!(valid(&schemas["fan"], &json!({"speed":100})));
+    }
+
+    #[test]
+    fn commands_have_distinct_write_limits_and_shapes() {
+        let schemas = payload_schemas();
+        let accepts = |name: &str, v| valid_command(name, &schemas[name], &v);
+        assert!(accepts("media_player", json!({"action":"play"})));
+        assert!(!accepts("media_player", json!({"state":"playing"})));
+        assert!(accepts(
+            "thermostat",
+            json!({"heat_celsius":5,"cool_celsius":35})
+        ));
+        let outside = json!({"target_celsius":36});
+        assert!(valid(&schemas["thermostat"], &outside));
+        assert!(!accepts("thermostat", outside));
+        assert!(!accepts("thermostat", json!({"heat_celsius":4})));
+        assert!(!accepts("fan", json!({"speed":"50"})));
+        assert!(!accepts("notify.send.request", json!({"body":""})));
+        assert!(!accepts(
+            "notify.send.request",
+            json!({"body":"ok","tags":[1]})
+        ));
+    }
+
+    #[test]
+    fn schema_constraints_compose_inside_arrays() {
+        let schema = json!({"type":"array","items":{"type":"string","minLength":1,"maxLength":2,"enum":["","a","é界","abc"]}});
+        assert!(valid(&schema, &json!(["a", "é界"])));
+        for bad in ["", "abc", "b"] {
+            assert!(!valid(&schema, &json!(["a", bad])));
+        }
+        let schema = json!({"oneOf":[{"type":"number"},{"type":"null"}],"const":1});
+        assert!(valid(&schema, &json!(1.0)));
+        assert!(!valid(&schema, &Value::Null));
+        assert!(!valid(&schema, &json!(2)));
+    }
+
+    #[test]
+    fn non_finite_guest_numbers_cannot_become_nullable_facts() {
+        for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let payload = V::object([("readings", V::array([V::Number(n)]))]);
+            assert!(fact_payload(&payload).is_none());
+        }
+    }
 }
