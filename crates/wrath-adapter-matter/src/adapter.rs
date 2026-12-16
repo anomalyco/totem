@@ -378,15 +378,13 @@ pub fn build_matter_adapter_with_transport(
     let prefix = config.owned_prefix.trim_end_matches('/').to_string();
     let endpoint_glob = format!("{prefix}/node/*/ep/*");
 
-    let (status_tx, status_rx) = watch::channel(MatterLinkState::Idle);
-    let command_slot: Arc<RwLock<Option<mpsc::Sender<CommandJob>>>> = Arc::new(RwLock::new(None));
+    let (status_tx, status_rx) = watch::channel((Uuid::nil(), MatterLink::Idle));
 
     let shared = Arc::new(MatterShared {
         config: config.clone(),
         topology: RwLock::new(MatterTopology::default()),
         diagnostics: Arc::clone(&config.diagnostics),
         commands: CommandClient {
-            tx: Arc::clone(&command_slot),
             status: status_rx,
             timeout: config.request_timeout,
         },
@@ -445,15 +443,12 @@ pub fn build_matter_adapter_with_transport(
     let run_shared = Arc::clone(&shared);
     let run_config = config.clone();
     let run_transport = Arc::clone(&transport);
-    let run_slot = Arc::clone(&command_slot);
-    let run_status = status_tx.clone();
     builder = builder.on_run(move |rt| {
         let shared = Arc::clone(&run_shared);
         let config = run_config.clone();
         let transport = Arc::clone(&run_transport);
-        let slot = Arc::clone(&run_slot);
-        let status = run_status.clone();
-        async move { run_matter(rt, config, shared, transport, slot, status).await }
+        let status = status_tx.clone();
+        async move { run_matter(rt, config, shared, transport, status).await }
     });
 
     Ok(Arc::new(builder.build()?))
@@ -461,19 +456,11 @@ pub fn build_matter_adapter_with_transport(
 
 #[derive(Clone)]
 struct CommandClient {
-    /// The runner publishes a fresh sender for every (re)start here.
-    tx: Arc<RwLock<Option<mpsc::Sender<CommandJob>>>>,
-    status: watch::Receiver<MatterLinkState>,
+    status: watch::Receiver<(Uuid, MatterLink)>,
     timeout: Duration,
 }
 
 impl CommandClient {
-    fn sender(&self) -> SdkResult<mpsc::Sender<CommandJob>> {
-        self.tx.read().clone().ok_or_else(|| {
-            SdkError::Disconnected("Matter sidecar runner is not running".to_string())
-        })
-    }
-
     async fn send_device(&self, args: DeviceCommandArgs) -> SdkResult<Answered> {
         self.send(Outbound::Device(args)).await
     }
@@ -483,30 +470,24 @@ impl CommandClient {
     }
 
     async fn send(&self, outbound: Outbound) -> SdkResult<Answered> {
-        let generation = {
-            let state = self.status.borrow();
-            match &*state {
-                MatterLinkState::Synced { generation } => Some(*generation),
-                _ => None,
+        let sender = match &self.status.borrow().1 {
+            MatterLink::Synced { tx } => tx.clone(),
+            _ => {
+                return Err(SdkError::Disconnected(
+                    "Matter sidecar link is not synced".to_string(),
+                ))
             }
-        };
-        let Some(generation) = generation else {
-            return Err(SdkError::Disconnected(
-                "Matter sidecar link is not synced".to_string(),
-            ));
         };
 
         let timeout = self.timeout.max(Duration::from_millis(1));
         let deadline = tokio::time::Instant::now() + timeout;
         let (reply_tx, reply_rx) = oneshot::channel();
         let job = CommandJob {
-            generation,
             deadline,
             outbound,
             reply: reply_tx,
         };
 
-        let sender = self.sender()?;
         // Bound the enqueue: a saturated queue must surface as a timeout, never as an
         // unbounded await that outlives the caller's deadline.
         match tokio::time::timeout(timeout, sender.send(job)).await {
@@ -543,7 +524,6 @@ enum Outbound {
 }
 
 struct CommandJob {
-    generation: u64,
     deadline: tokio::time::Instant,
     outbound: Outbound,
     reply: oneshot::Sender<SdkResult<Answered>>,
@@ -1501,39 +1481,21 @@ async fn run_matter(
     config: MatterConfig,
     shared: Arc<MatterShared>,
     transport: Arc<dyn WsTransport>,
-    command_slot: Arc<RwLock<Option<mpsc::Sender<CommandJob>>>>,
-    status_tx: watch::Sender<MatterLinkState>,
+    status: watch::Sender<(Uuid, MatterLink)>,
 ) -> SdkResult<()> {
     let mut shutdown = rt.shutdown();
-    // A fresh channel per run: restarting the same `Arc<AdapterApp>` never reuses an
-    // already-consumed receiver, and the freshly published sender replaces the old one.
-    let (command_tx, mut receiver) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
-    *command_slot.write() = Some(command_tx.clone());
+    let link = LinkPublisher::start(status);
     let mut backoff = Backoff::new(config.initial_backoff, config.max_backoff);
     let mut attempt: u32 = 0;
-    let mut generation: u64 = 0;
 
     loop {
-        if *shutdown.borrow() {
-            publish_status(
-                &command_slot,
-                &command_tx,
-                &status_tx,
-                MatterLinkState::Idle,
-            );
+        if *shutdown.borrow() || !link.publish(MatterLink::Connecting) {
             return Ok(());
         }
-        publish_status(
-            &command_slot,
-            &command_tx,
-            &status_tx,
-            MatterLinkState::Connecting,
-        );
 
         let connect_result = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    publish_status(&command_slot, &command_tx, &status_tx, MatterLinkState::Idle);
                     return Ok(());
                 }
                 continue;
@@ -1552,23 +1514,8 @@ async fn run_matter(
                     "The Matter controller did not answer; trying again"
                 );
                 rt.not_connected(&err);
-                publish_status(
-                    &command_slot,
-                    &command_tx,
-                    &status_tx,
-                    MatterLinkState::Disconnected {
-                        attempt,
-                        last_error: err.to_string(),
-                    },
-                );
-                drain_queued(&mut receiver, "Matter sidecar is reconnecting");
+                link.publish(MatterLink::Disconnected);
                 if wait_or_shutdown(delay, &mut shutdown).await {
-                    publish_status(
-                        &command_slot,
-                        &command_tx,
-                        &status_tx,
-                        MatterLinkState::Idle,
-                    );
                     return Ok(());
                 }
             }
@@ -1576,13 +1523,12 @@ async fn run_matter(
                 rt.connected();
                 attempt = 0;
                 backoff.reset();
-                generation = generation.wrapping_add(1);
-                publish_status(
-                    &command_slot,
-                    &command_tx,
-                    &status_tx,
-                    MatterLinkState::Synced { generation },
-                );
+                // A sender can only target this connection. Even a delayed enqueue
+                // cannot cross the next synchronization boundary.
+                let (tx, mut receiver) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
+                if !link.publish(MatterLink::Synced { tx }) {
+                    return Ok(());
+                }
                 info!(
                     sdk_version = %server_info.sdk_version,
                     schema_version = server_info.schema_version,
@@ -1606,12 +1552,6 @@ async fn run_matter(
                             let Some(job) = job else {
                                 break "Matter command queue closed".to_string();
                             };
-                            if job.generation != generation {
-                                let _ = job.reply.send(Err(SdkError::Disconnected(
-                                    "Matter command belonged to an earlier connection".to_string(),
-                                )));
-                                continue;
-                            }
                             // Never actuate a command whose caller has already given up: the
                             // reply channel is closed or the deadline has passed while queued.
                             if job.reply.is_closed()
@@ -1694,6 +1634,8 @@ async fn run_matter(
                     }
                 };
 
+                receiver.close();
+                link.publish(MatterLink::Disconnected);
                 fail_pending(&mut pending, &disconnect_reason);
                 if !*shutdown.borrow() {
                     rt.not_connected(&disconnect_reason);
@@ -1703,27 +1645,12 @@ async fn run_matter(
 
                 attempt = attempt.saturating_add(1);
                 let delay = backoff.next_delay();
-                publish_status(
-                    &command_slot,
-                    &command_tx,
-                    &status_tx,
-                    MatterLinkState::Disconnected {
-                        attempt,
-                        last_error: disconnect_reason.clone(),
-                    },
-                );
                 debug!(
                     reason = %disconnect_reason,
                     delay_ms = delay.as_millis(),
                     "Matter sidecar disconnected; reconnecting"
                 );
                 if wait_or_shutdown(delay, &mut shutdown).await {
-                    publish_status(
-                        &command_slot,
-                        &command_tx,
-                        &status_tx,
-                        MatterLinkState::Idle,
-                    );
                     return Ok(());
                 }
             }
@@ -1731,26 +1658,38 @@ async fn run_matter(
     }
 }
 
-/// True while `tx` is still the sender published for the current run.
-fn owns_command_slot(
-    slot: &RwLock<Option<mpsc::Sender<CommandJob>>>,
-    tx: &mpsc::Sender<CommandJob>,
-) -> bool {
-    slot.read()
-        .as_ref()
-        .is_some_and(|current| current.same_channel(tx))
+enum MatterLink {
+    Idle,
+    Connecting,
+    Synced { tx: mpsc::Sender<CommandJob> },
+    Disconnected,
 }
 
-/// Publishes link state only while this run still owns the command channel, so a stale
-/// runner from a previous adapter generation cannot overwrite a fresh `Synced` state.
-fn publish_status(
-    slot: &RwLock<Option<mpsc::Sender<CommandJob>>>,
-    tx: &mpsc::Sender<CommandJob>,
-    status: &watch::Sender<MatterLinkState>,
-    state: MatterLinkState,
-) {
-    if owns_command_slot(slot, tx) {
-        let _ = status.send(state);
+/// A restarted adapter supersedes the old publisher atomically, including
+/// its eventual cleanup if the old run is cancelled.
+struct LinkPublisher {
+    run: Uuid,
+    status: watch::Sender<(Uuid, MatterLink)>,
+}
+impl LinkPublisher {
+    fn start(status: watch::Sender<(Uuid, MatterLink)>) -> Self {
+        let run = Uuid::now_v7();
+        status.send_replace((run, MatterLink::Connecting));
+        Self { run, status }
+    }
+    fn publish(&self, next: MatterLink) -> bool {
+        self.status.send_if_modified(|(run, link)| {
+            if *run != self.run {
+                return false;
+            }
+            *link = next;
+            true
+        })
+    }
+}
+impl Drop for LinkPublisher {
+    fn drop(&mut self) {
+        self.publish(MatterLink::Idle);
     }
 }
 

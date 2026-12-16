@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use rand_core::{TryCryptoRng, TryRng};
 use serde_json::Value;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -540,19 +540,62 @@ struct NativeTopology {
 
 struct InitializedShell {
     socket: UdpSocket,
-    socket_is_v6: bool,
     controller: MatterController,
     fabric_store: VaultFabricStore,
     action_rx: mpsc::Receiver<ShellAction>,
+}
+
+#[derive(Clone)]
+struct ShellEndpoint {
+    local_addr: SocketAddr,
+    action_tx: mpsc::Sender<ShellAction>,
+}
+enum ShellRuntime {
+    Stopped,
+    Ready {
+        endpoint: ShellEndpoint,
+        shell: Box<InitializedShell>,
+    },
+    Running(ShellEndpoint),
+}
+impl ShellRuntime {
+    fn endpoint(&self) -> Option<&ShellEndpoint> {
+        match self {
+            Self::Stopped => None,
+            Self::Ready { endpoint, .. } | Self::Running(endpoint) => Some(endpoint),
+        }
+    }
+    fn start(&mut self) -> Option<(InitializedShell, ShellEndpoint)> {
+        let Self::Ready { endpoint, .. } = self else {
+            return None;
+        };
+        let running = Self::Running(endpoint.clone());
+        let Self::Ready { endpoint, shell } = std::mem::replace(self, running) else {
+            return None;
+        };
+        Some((*shell, endpoint))
+    }
+}
+struct RunningShell<'a> {
+    runtime: &'a RwLock<ShellRuntime>,
+    endpoint: ShellEndpoint,
+}
+impl Drop for RunningShell<'_> {
+    fn drop(&mut self) {
+        let mut state = self.runtime.write();
+        if matches!(&*state,ShellRuntime::Running(current) if current.action_tx.same_channel(&self.endpoint.action_tx))
+        {
+            *state = ShellRuntime::Stopped;
+        }
+    }
 }
 
 struct NativeShared {
     config: NativeMatterConfig,
     vault: Arc<VaultStore>,
     topology: RwLock<NativeTopology>,
-    local_addr: RwLock<Option<SocketAddr>>,
-    action_tx: RwLock<Option<mpsc::Sender<ShellAction>>>,
-    initialized: Mutex<Option<InitializedShell>>,
+    // LOCK-JUSTIFICATION: synchronous local_addr and command lookup share the SDK init/run handoff.
+    runtime: RwLock<ShellRuntime>,
     next_request_id: AtomicU64,
 }
 
@@ -563,9 +606,10 @@ impl NativeShared {
     }
 
     fn sender(&self) -> Result<mpsc::Sender<ShellAction>, NativeMatterError> {
-        self.action_tx
+        self.runtime
             .read()
-            .clone()
+            .endpoint()
+            .map(|endpoint| endpoint.action_tx.clone())
             .ok_or(NativeMatterError::NotRunning)
     }
 
@@ -608,7 +652,11 @@ impl fmt::Debug for NativeMatterHandle {
 impl NativeMatterHandle {
     /// Returns the local UDP socket address bound by the running shell.
     pub fn local_addr(&self) -> Option<SocketAddr> {
-        *self.shared.local_addr.read()
+        self.shared
+            .runtime
+            .read()
+            .endpoint()
+            .map(|endpoint| endpoint.local_addr)
     }
 
     /// Commissions a Matter node at `address` using `payload` (QR or manual pairing code).
@@ -806,9 +854,7 @@ impl NativeMatterAdapter {
             config: config.clone(),
             vault,
             topology: RwLock::new(NativeTopology::default()),
-            local_addr: RwLock::new(None),
-            action_tx: RwLock::new(None),
-            initialized: Mutex::new(None),
+            runtime: RwLock::new(ShellRuntime::Stopped),
             next_request_id: AtomicU64::new(0),
         });
         let handle = NativeMatterHandle {
@@ -1425,7 +1471,7 @@ async fn handle_identify(
 
 // ---- Socket + event loop ------------------------------------------------------------------
 
-async fn bind_udp_socket(bind_addr: SocketAddr) -> Result<(UdpSocket, bool), NativeMatterError> {
+async fn bind_udp_socket(bind_addr: SocketAddr) -> Result<UdpSocket, NativeMatterError> {
     match bind_addr {
         SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
             let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
@@ -1436,18 +1482,14 @@ async fn bind_udp_socket(bind_addr: SocketAddr) -> Result<(UdpSocket, bool), Nat
             sock.bind(&SockAddr::from(v6))?;
             let std_sock: std::net::UdpSocket = sock.into();
             let udp = UdpSocket::from_std(std_sock)?;
-            Ok((udp, true))
+            Ok(udp)
         }
-        other => {
-            let udp = UdpSocket::bind(other).await?;
-            let is_v6 = udp.local_addr()?.is_ipv6();
-            Ok((udp, is_v6))
-        }
+        other => Ok(UdpSocket::bind(other).await?),
     }
 }
 
 async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkResult<()> {
-    let (socket, socket_is_v6) = match bind_udp_socket(shared.config.bind_addr).await {
+    let socket = match bind_udp_socket(shared.config.bind_addr).await {
         Ok(bound) => bound,
         Err(err) => {
             rt.not_connected(format!("Matter UDP bind failed: {err}"));
@@ -1476,15 +1518,18 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
 
     *shared.topology.write() = NativeTopology::default();
     refresh_node_snapshots(shared, &controller, &HashMap::new(), &mut HashSet::new());
-    *shared.local_addr.write() = Some(bound);
-    *shared.action_tx.write() = Some(action_tx);
-    *shared.initialized.lock() = Some(InitializedShell {
-        socket,
-        socket_is_v6,
-        controller,
-        fabric_store,
-        action_rx,
-    });
+    *shared.runtime.write() = ShellRuntime::Ready {
+        endpoint: ShellEndpoint {
+            local_addr: bound,
+            action_tx,
+        },
+        shell: Box::new(InitializedShell {
+            socket,
+            controller,
+            fabric_store,
+            action_rx,
+        }),
+    };
 
     rt.connected();
     if let Some(ctrl) = rt.thing(shared.config.controller_path()) {
@@ -1501,22 +1546,25 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
     }
     info!(
         local_addr = %bound,
-        dual_stack = socket_is_v6,
+        dual_stack = bound.is_ipv6(),
         "native Matter UDP shell initialized"
     );
     Ok(())
 }
 
 async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkResult<()> {
-    let Some(shell) = shared.initialized.lock().take() else {
+    let Some((shell, endpoint)) = shared.runtime.write().start() else {
         return Err(SdkError::Protocol(
             "native Matter shell was not initialized".to_string(),
         ));
     };
-
+    let socket_is_v6 = endpoint.local_addr.is_ipv6();
+    let running = RunningShell {
+        runtime: &shared.runtime,
+        endpoint,
+    };
     let InitializedShell {
         socket,
-        socket_is_v6,
         mut controller,
         fabric_store,
         mut action_rx,
@@ -1570,8 +1618,13 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
     let fabric = controller.compressed_fabric_id().filter(|_| !shared.config.bind_addr.ip().is_loopback());
     loop {
         if let Some(id) = fabric {
-            if let Some(nodes) = schedule.update(tokio::time::Instant::now(), controller.offline_nodes()) {
+            if let Some(nodes) =
+                schedule.update(tokio::time::Instant::now(), controller.offline_nodes())
+            {
                 probes.spawn(super::discovery::resolve(id, nodes));
+            }
+            if !schedule.in_flight() && !probes.is_empty() {
+                probes.shutdown().await;
             }
         }
         let (now, outputs) = tokio::select! {
@@ -1581,10 +1634,13 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
                 }
                 continue;
             }
-            _ = async { tokio::time::sleep_until(schedule.next.unwrap()).await },
-                if schedule.next.is_some() && probes.is_empty() => continue,
+            _ = async {
+                if let Some(next) = schedule.next() {
+                    tokio::time::sleep_until(next).await;
+                }
+            }, if schedule.next().is_some() && !schedule.in_flight() => continue,
             Some(result) = probes.join_next() => {
-                let Some(mut pending) = schedule.pending.take() else { continue };
+                let Some(mut pending) = schedule.finish() else { continue };
                 let candidates = match result {
                     Ok(Ok(peers)) => peers,
                     Ok(Err(err)) => {
@@ -1715,8 +1771,7 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
     }
 
     // Clean shutdown: detach channel, clear live topology, and wake waiting callers.
-    *shared.action_tx.write() = None;
-    *shared.local_addr.write() = None;
+    drop(running);
     {
         let mut topo = shared.topology.write();
         topo.nodes.clear();
@@ -2142,7 +2197,10 @@ mod tests {
         let adapter = NativeMatterAdapter::new(config, Arc::new(VaultStore::in_memory())).unwrap();
         let handle = adapter.handle();
         let (tx, mut rx) = mpsc::channel(1);
-        *handle.shared.action_tx.write() = Some(tx);
+        *handle.shared.runtime.write() = ShellRuntime::Running(ShellEndpoint {
+            local_addr: "[::1]:5540".parse().unwrap(),
+            action_tx: tx,
+        });
         // The controller may still persist a successful commission after the shell times out.
         let body = serde_json::from_value(serde_json::json!({"code":"34970112332"})).unwrap();
         let mut request = std::pin::pin!(handle_commission(handle.clone(), body, async |_| {

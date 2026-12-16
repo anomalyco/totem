@@ -41,14 +41,51 @@ pub(super) async fn browse(payload: &OnboardingPayload) -> SdkResult<Answers> {
     query_links(&query, &[]).await
 }
 
-#[derive(Default)]
+enum ProbeState {
+    Waiting {
+        next_at: Option<Instant>,
+    },
+    InFlight {
+        next_at: Instant,
+        batch: BTreeMap<NodeId, PeerAddress>,
+    },
+}
 pub(super) struct Schedule {
-    pub next: Option<Instant>,
-    pub pending: Option<BTreeMap<NodeId, PeerAddress>>,
+    state: ProbeState,
     cursor: usize,
 }
-
+impl Default for Schedule {
+    fn default() -> Self {
+        Self {
+            state: ProbeState::Waiting { next_at: None },
+            cursor: 0,
+        }
+    }
+}
 impl Schedule {
+    pub fn next(&self) -> Option<Instant> {
+        match self.state {
+            ProbeState::Waiting { next_at } => next_at,
+            ProbeState::InFlight { next_at, .. } => Some(next_at),
+        }
+    }
+    pub fn in_flight(&self) -> bool {
+        matches!(self.state, ProbeState::InFlight { .. })
+    }
+    pub fn finish(&mut self) -> Option<BTreeMap<NodeId, PeerAddress>> {
+        let ProbeState::InFlight {
+            next_at,
+            ref mut batch,
+        } = self.state
+        else {
+            return None;
+        };
+        let result = std::mem::take(batch);
+        self.state = ProbeState::Waiting {
+            next_at: Some(next_at),
+        };
+        Some(result)
+    }
     // The shell owns one probe at a time. Once a node leaves this batch it cannot
     // rejoin it, even if a new session drops before the answer arrives.
     pub fn update<'a>(
@@ -56,26 +93,47 @@ impl Schedule {
         now: Instant,
         offline: impl Iterator<Item = (NodeId, &'a PeerAddress)> + Clone,
     ) -> Option<Vec<NodeId>> {
-        if let Some(batch) = &mut self.pending {
-            batch.retain(|id, addr| offline.clone().any(|(n, a)| n == *id && a == addr));
+        let count = offline.clone().count();
+        if count == 0 {
+            self.state = ProbeState::Waiting { next_at: None };
+            return None;
         }
-        if offline.clone().next().is_none() {
-            self.next = None;
+        if let ProbeState::InFlight { next_at, batch } = &mut self.state {
+            batch.retain(|id, addr| offline.clone().any(|(n, a)| n == *id && a == addr));
+            if batch.is_empty() {
+                self.state = ProbeState::Waiting {
+                    next_at: Some(*next_at),
+                };
+            }
             return None;
         }
         let later = now + Duration::from_secs(30);
-        if now < *self.next.get_or_insert(later) || self.pending.is_some() {
+        let Some(due) = self.next() else {
+            self.state = ProbeState::Waiting {
+                next_at: Some(later),
+            };
+            return None;
+        };
+        if now < due {
             return None;
         }
-        self.next = Some(later);
         // Keep the SRV question packet below the IPv6 minimum MTU, rotating
         // through larger fabrics rather than starving higher node ids.
-        let count = offline.clone().count();
-        let batch = self.pending.get_or_insert_default();
-        batch.extend(offline.cycle().skip(self.cursor % count).take(count.min(20))
-            .map(|(node, addr)| (node, addr.clone())));
+        let mut batch = BTreeMap::new();
+        batch.extend(
+            offline
+                .cycle()
+                .skip(self.cursor % count)
+                .take(count.min(20))
+                .map(|(node, addr)| (node, addr.clone())),
+        );
         self.cursor = (self.cursor + batch.len()) % count;
-        Some(batch.keys().copied().collect())
+        let nodes = batch.keys().copied().collect();
+        self.state = ProbeState::InFlight {
+            next_at: later,
+            batch,
+        };
+        Some(nodes)
     }
 }
 
@@ -290,19 +348,24 @@ mod tests {
         let old = PeerAddress::new("[fd00::1]:5540").unwrap();
         let offline = || [(node, &old)].into_iter();
         schedule.update(now, std::iter::empty());
-        assert_eq!(schedule.next, None);
+        assert_eq!(schedule.next(), None);
         schedule.update(now, offline());
-        assert_eq!(schedule.next, Some(now + Duration::from_secs(30)));
+        assert_eq!(schedule.next(), Some(now + Duration::from_secs(30)));
         schedule.update(now + Duration::from_secs(29), offline());
-        assert!(schedule.pending.is_none());
-        let due = schedule.next.unwrap();
+        assert!(!schedule.in_flight());
+        let due = schedule.next().unwrap();
         assert_eq!(schedule.update(due, offline()), Some(vec![node]));
-        assert_eq!(schedule.pending.as_ref().unwrap().get(&node), Some(&old));
-        assert_eq!(schedule.next, Some(due + Duration::from_secs(30)));
+        assert!(
+            matches!(&schedule.state,ProbeState::InFlight {batch,..} if batch.get(&node)==Some(&old))
+        );
+        assert_eq!(schedule.next(), Some(due + Duration::from_secs(30)));
         schedule.update(due, std::iter::empty());
         schedule.update(due, offline());
-        assert!(schedule.pending.take().unwrap().is_empty());
-        assert_eq!(schedule.update(due + Duration::from_secs(30), offline()), Some(vec![node]));
+        assert!(schedule.finish().is_none());
+        assert_eq!(
+            schedule.update(due + Duration::from_secs(30), offline()),
+            Some(vec![node])
+        );
     }
 
     #[test]
