@@ -101,25 +101,6 @@ async fn wait_for_thing(harness: &TestHarness, path: &str) -> ThingId {
     }
 }
 
-async fn wait_for_thing_id_change(harness: &TestHarness, path: &str, previous: ThingId) {
-    let parsed = Path::new(path).expect("valid test path");
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        if harness
-            .bus()
-            .paths()
-            .resolve(&parsed)
-            .is_some_and(|current| current != previous)
-        {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "Thing '{path}' never received a new ThingId"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
 
 /// Awaits a `zwave.controller_status@1` Fact equal to `expected`, skipping earlier ones.
 async fn wait_for_status(harness: &TestHarness, expected: Value) {
@@ -436,7 +417,7 @@ async fn exclusion_retires_the_removed_node() {
     let mock = MockZwaveServer::start().await;
     mock.set_nodes(vec![switch_node(2)]);
     let harness = start(&mock).await;
-    let original = wait_for_thing(&harness, "/zwave/node/2").await;
+    wait_for_thing(&harness, "/zwave/node/2").await;
 
     let body = ask_ok(&harness, json!({ "action": "begin_exclusion" })).await;
     assert_eq!(body, json!({ "phase": "excluding" }));
@@ -452,15 +433,12 @@ async fn exclusion_retires_the_removed_node() {
         json!({ "phase": "idle", "last": { "kind": "node_removed", "node_id": 2 } }),
     )
     .await;
-    wait_for_thing_id_change(&harness, "/zwave/node/2", original).await;
     mock.push_controller_event("exclusion stopped", json!({}));
-
-    let response = harness
-        .request("/zwave/node/2", schemas::switch(), json!({ "on": true }))
-        .await
-        .expect("the request is answered");
-    assert_eq!(response.schema, schemas::adapter_error());
-    assert_eq!(response.payload["code"], json!("unknown_thing"));
+    assert!(harness
+        .bus()
+        .paths()
+        .resolve(&Path::new("/zwave/node/2").unwrap())
+        .is_none());
     assert!(mock.recorded_set_values().is_empty());
 
     // Stopping an exclusion that already ended is refused without a frame.

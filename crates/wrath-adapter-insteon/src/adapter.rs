@@ -599,6 +599,8 @@ async fn discover_and_mount(
             last_broadcast: None,
             thermostat_mode: None,
             target_celsius: None,
+            heat_setpoint_celsius: None,
+            cool_setpoint_celsius: None,
             current_celsius: None,
             hvac_action: None,
         };
@@ -789,12 +791,19 @@ async fn handle_thermostat_request(
         did_write = true;
     }
 
-    if let Some(target_c) = desired.target_celsius {
+    let cooling = matches!(effective_mode, Some(ThermostatMode::Cool));
+    let heat = desired
+        .heat_setpoint_celsius
+        .or(desired.target_celsius.filter(|_| !cooling));
+    let cool = desired
+        .cool_setpoint_celsius
+        .or(desired.target_celsius.filter(|_| cooling));
+    for (cmd1, target) in [
+        (CMD_THERMOSTAT_HEAT_SETPOINT, heat),
+        (CMD_THERMOSTAT_COOL_SETPOINT, cool),
+    ] {
+        let Some(target_c) = target else { continue };
         let raw_half_f = celsius_to_insteon_half_f(target_c);
-        let cmd1 = match effective_mode {
-            Some(ThermostatMode::Cool) => CMD_THERMOSTAT_COOL_SETPOINT,
-            _ => CMD_THERMOSTAT_HEAT_SETPOINT,
-        };
         let positioned = session
             .send_direct_standard_positioned(device.address, cmd1, raw_half_f)
             .await?;
@@ -806,7 +815,15 @@ async fn handle_thermostat_request(
             .words
             .confirm_in_order(device.path.as_str(), command, last_position, || {
                 if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-                    entry.target_celsius = Some(confirmed_c);
+                    let is_cool = cmd1 == CMD_THERMOSTAT_COOL_SETPOINT;
+                    if is_cool {
+                        entry.cool_setpoint_celsius = Some(confirmed_c);
+                    } else {
+                        entry.heat_setpoint_celsius = Some(confirmed_c);
+                    }
+                    if cooling == is_cool {
+                        entry.target_celsius = Some(confirmed_c);
+                    }
                 }
             });
         did_write = true;
@@ -853,7 +870,11 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, posit
                 _ => return,
             };
             let cleanup = msg_type == MessageType::GroupCleanup;
-            if cleanup && device.last_broadcast == Some((position - 1, msg.cmd2, msg.cmd1)) {
+            if cleanup
+                && position.checked_sub(1).is_some_and(|previous| {
+                    device.last_broadcast == Some((previous, msg.cmd2, msg.cmd1))
+                })
+            {
                 return;
             }
             let level = if !on {
@@ -932,6 +953,8 @@ struct ThermostatReport {
     humidity: Option<u8>,
     mode: Option<ThermostatMode>,
     setpoint: Option<u8>,
+    heat: Option<u8>,
+    cool: Option<u8>,
     action: Option<&'static str>,
 }
 
@@ -947,6 +970,8 @@ impl ThermostatReport {
             ambient: d[0],
             humidity: Some(d[1].min(100)),
             mode,
+            heat: (d[4] > 0).then_some(d[4]),
+            cool: (d[3] > 0).then_some(d[3]),
             setpoint: setpoints.into_iter().find(|value| *value > 0),
             action: Some(hvac_action_from_wire(d[5])),
         }
@@ -995,7 +1020,7 @@ impl ThermostatReport {
                 humidity,
                 mode,
                 setpoint,
-                action: None,
+                ..Self::default()
             },
         })
     }
@@ -1019,6 +1044,14 @@ fn apply_thermostat_reply(
             if let Some(entry) = state.by_address.write().get_mut(&device.address) {
                 entry.current_celsius = current.or(entry.current_celsius);
                 entry.thermostat_mode = reply.mode.or(entry.thermostat_mode);
+                entry.heat_setpoint_celsius = reply
+                    .heat
+                    .map(insteon_half_f_to_celsius)
+                    .or(entry.heat_setpoint_celsius);
+                entry.cool_setpoint_celsius = reply
+                    .cool
+                    .map(insteon_half_f_to_celsius)
+                    .or(entry.cool_setpoint_celsius);
                 entry.target_celsius = reply
                     .setpoint
                     .map(insteon_half_f_to_celsius)
@@ -1068,9 +1101,10 @@ fn current_thermostat_state(state: &AdapterState, address: InsteonAddress) -> Th
         Some(dev) => ThermostatState {
             mode: dev.thermostat_mode.map(|m| m.as_str().to_string()),
             target_celsius: dev.target_celsius,
+            heat_setpoint_celsius: dev.heat_setpoint_celsius,
+            cool_setpoint_celsius: dev.cool_setpoint_celsius,
             current_celsius: dev.current_celsius,
             hvac_action: dev.hvac_action.clone(),
-            ..ThermostatState::default()
         },
         None => ThermostatState::default(),
     }
@@ -1120,6 +1154,8 @@ mod tests {
             last_broadcast: None,
             thermostat_mode: None,
             target_celsius: None,
+            heat_setpoint_celsius: None,
+            cool_setpoint_celsius: None,
             current_celsius: None,
             hvac_action: None,
         };
@@ -1177,7 +1213,7 @@ mod tests {
                 cmd1: CMD_LIGHT_ON,
                 cmd2: 1,
             },
-            1,
+            0,
         );
         let bus = harness.bus();
         let id = device.thing.id();

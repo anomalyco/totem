@@ -602,6 +602,28 @@ pub mod thermostat {
     /// `ThermostatRunningMode`.
     pub const THERMOSTAT_RUNNING_MODE: AttributeId = AttributeId::new(0x001E);
 
+    /// Active operation reported by ThermostatRunningMode.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(u8)]
+    pub enum ThermostatRunningMode {
+        /// No demand.
+        Off = 0,
+        /// Cooling.
+        Cool = 1,
+        /// Heating.
+        Heat = 2,
+    }
+    impl ThermostatRunningMode {
+        fn from_raw(raw: u8) -> Option<Self> {
+            match raw {
+                0 => Some(Self::Off),
+                1 => Some(Self::Cool),
+                2 => Some(Self::Heat),
+                _ => None,
+            }
+        }
+    }
+
     /// `SystemModeEnum`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum SystemMode {
@@ -740,7 +762,7 @@ pub mod thermostat {
         /// `SystemMode`.
         SystemMode(SystemMode),
         /// `ThermostatRunningMode` (`Off`, `Cool` or `Heat`).
-        ThermostatRunningMode(SystemMode),
+        ThermostatRunningMode(ThermostatRunningMode),
     }
 
     impl ClusterAttribute for ThermostatAttribute {
@@ -764,7 +786,8 @@ pub mod thermostat {
                 A::LocalTemperature(t) => nullable_temperature(*t),
                 A::OccupiedCoolingSetpoint(t) | A::OccupiedHeatingSetpoint(t) => int(t.get()),
                 A::ControlSequenceOfOperation(v) => uv(*v),
-                A::SystemMode(m) | A::ThermostatRunningMode(m) => uv(m.raw()),
+                A::SystemMode(m) => uv(m.raw()),
+                A::ThermostatRunningMode(m) => uv(*m as u8),
             }
         }
 
@@ -777,7 +800,7 @@ pub mod thermostat {
                 CONTROL_SEQUENCE_OF_OPERATION => A::ControlSequenceOfOperation(attr_uint(v, id)?),
                 SYSTEM_MODE => A::SystemMode(attr_ranged(v, id, SystemMode::from_raw)?),
                 THERMOSTAT_RUNNING_MODE => {
-                    A::ThermostatRunningMode(attr_ranged(v, id, SystemMode::from_raw)?)
+                    A::ThermostatRunningMode(attr_ranged(v, id, ThermostatRunningMode::from_raw)?)
                 }
                 _ => return Ok(None),
             }))

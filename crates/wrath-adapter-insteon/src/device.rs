@@ -179,6 +179,8 @@ pub(crate) struct ManagedDevice {
     pub last_broadcast: Option<(u64, u8, u8)>,
     pub thermostat_mode: Option<ThermostatMode>,
     pub target_celsius: Option<f64>,
+    pub heat_setpoint_celsius: Option<f64>,
+    pub cool_setpoint_celsius: Option<f64>,
     pub current_celsius: Option<f64>,
     pub hvac_action: Option<String>,
 }

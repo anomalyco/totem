@@ -935,6 +935,21 @@ async fn requests_send_exact_0x62_frames_handle_ack_direct_ack_and_retry_on_0x15
         ]
     );
 
+    mock.clear_recorded_tx();
+    let thresholds = harness
+        .request(
+            "/insteon/thermostat/33.44.55",
+            schemas::thermostat(),
+            json!({"heat_setpoint_celsius":20.0,"cool_setpoint_celsius":25.0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(thresholds.payload["heat_setpoint_celsius"], 20.0);
+    assert_eq!(thresholds.payload["cool_setpoint_celsius"], 25.0);
+    let writes = mock.recorded_tx();
+    assert_eq!(&writes[0][6..], &[CMD_THERMOSTAT_HEAT_SETPOINT, 136]);
+    assert_eq!(&writes[1][6..], &[CMD_THERMOSTAT_COOL_SETPOINT, 154]);
+
     // 7. Thermostat empty Request polls status via 0x6A and returns correlated thermostat@1 + emits temp/humidity!
     mock.clear_recorded_tx();
     harness.drain_events();

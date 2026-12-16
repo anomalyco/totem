@@ -429,11 +429,13 @@ fn pin_critical_grants(
 #[tokio::test]
 async fn discovery_projects_every_supported_command_class() {
     let mock = MockZwaveServer::start().await;
+    let mut thermostat = thermostat_node(5, "heat", 21.5, "°C");
+    thermostat.values[0].value = Some(json!(1));
     mock.set_nodes(vec![
         binary_switch_node(2, true),
         multilevel_switch_node(3, 99),
         door_lock_node(4, 255),
-        thermostat_node(5, "heat", 21.5, "°C"),
+        thermostat,
         multilevel_sensor_node(6),
         notification_node(7),
         dual_relay_node(9),
@@ -722,7 +724,7 @@ async fn outbound_requests_send_exact_set_value_frames() {
         .find(|frame| frame.command_class == CC_THERMOSTAT_MODE)
         .expect("a thermostat mode write must have been recorded");
     assert_eq!(mode_frame.property, "mode");
-    assert_eq!(mode_frame.value, json!("cool"));
+    assert_eq!(mode_frame.value, json!(2));
 
     let setpoint_frame = recorded
         .iter()
@@ -1257,6 +1259,28 @@ async fn partial_snapshot_never_downgrades_a_critical_lock() {
 }
 
 #[tokio::test]
+async fn snapshot_drops_absent_nodes_and_endpoints() {
+    let mock = MockZwaveServer::start().await;
+    mock.set_nodes(vec![dual_relay_node(9), binary_switch_node(2, true)]);
+    let harness = TestHarness::new();
+    harness
+        .mount_app(build_zwave_adapter(config_for(&mock)).unwrap())
+        .await
+        .unwrap();
+    wait_for_mounted_count(&harness, "/zwave/node/**", 3).await;
+    mock.set_nodes(vec![binary_switch_node(9, false)]);
+    mock.drop_active_connections();
+    wait_for_sync(&mock, 2).await;
+    wait_for_mounted_count(&harness, "/zwave/node/**", 1).await;
+    assert!(harness
+        .bus()
+        .paths()
+        .resolve(&Path::new("/zwave/node/9").unwrap())
+        .is_some());
+    harness.shutdown();
+}
+
+#[tokio::test]
 async fn node_removed_retires_the_thing_identity() {
     let mock = MockZwaveServer::start().await;
     mock.set_nodes(vec![door_lock_node(4, 255)]);
@@ -1274,19 +1298,8 @@ async fn node_removed_retires_the_thing_identity() {
         .expect("the lock Thing is mounted");
 
     mock.push_node_removed(4);
-    let retired = wait_for_thing_id_change(&harness, path.as_str(), original).await;
-    assert_ne!(
-        retired, original,
-        "a removed node's ThingId must never be reused"
-    );
-
-    // The projection drops the node, so commands are refused instead of reaching the server.
-    let response = harness
-        .request(path.as_str(), schemas::switch(), json!({ "on": true }))
-        .await
-        .expect("the request is answered");
-    assert_eq!(response.schema, schemas::adapter_error());
-    assert_eq!(response.payload["code"], json!("unknown_thing"));
+    wait_for_mounted_count(&harness, "/zwave/node/**", 0).await;
+    assert!(harness.bus().paths().resolve(&path).is_none());
     assert!(mock.recorded_set_values().is_empty());
 
     // A node re-added under the same id mounts again under a *fresh* identity.

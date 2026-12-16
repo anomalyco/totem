@@ -108,7 +108,7 @@ async fn discovery_projects_all_seven_clusters() {
             .with_attribute("1/513/0", json!(2150))
             .with_attribute("1/513/17", json!(2400))
             .with_attribute("1/513/18", json!(2000))
-            .with_attribute("1/513/28", json!(4)),
+            .with_attribute("1/513/28", json!(3)),
         MatterNode::new(4).with_attribute("1/1026/0", json!(2234)),
         MatterNode::new(5).with_attribute("1/1030/0", json!(1)),
     ];
@@ -142,8 +142,8 @@ async fn discovery_projects_all_seven_clusters() {
         .await
         .unwrap();
     assert_eq!(thermostat_fact.payload["current_celsius"], 21.5);
-    assert_eq!(thermostat_fact.payload["target_celsius"], 20.0);
-    assert_eq!(thermostat_fact.payload["mode"], "heat");
+    assert_eq!(thermostat_fact.payload["target_celsius"], 24.0);
+    assert_eq!(thermostat_fact.payload["mode"], "cool");
 
     let temperature_fact = harness
         .next_fact_matching("/matter/node/4/ep/1", schemas::temperature(), WAIT)

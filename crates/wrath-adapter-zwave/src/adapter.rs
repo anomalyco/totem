@@ -511,9 +511,9 @@ where
                             .to_string(),
                     ));
                 }
-                let canonical_mode = match desired.mode.as_deref() {
+                let mode_number = match desired.mode.as_deref() {
                     Some(raw_mode) => Some(
-                        thermostat_mode_canonical(raw_mode).ok_or_else(|| {
+                        thermostat_mode_number(raw_mode).ok_or_else(|| {
                             SdkError::handler(
                                 "unsupported_thermostat_mode",
                                 format!("mode '{raw_mode}' is not one of off, heat, cool, auto"),
@@ -522,6 +522,7 @@ where
                     ),
                     None => None,
                 };
+                let canonical_mode = mode_number.and_then(thermostat_mode_name);
                 let setpoint_celsius = match desired.target_celsius {
                     Some(target_celsius) => {
                         if !target_celsius.is_finite()
@@ -558,14 +559,14 @@ where
                     ..ThermostatState::default()
                 };
                 let writes = async {
-                if let Some(canonical) = canonical_mode {
+                if let Some(number) = mode_number {
                     let value_id =
                         ZwaveValueId::new(CC_THERMOSTAT_MODE, mounted.endpoint, "mode");
                     client
                         .set_value(
                             mounted.node_id,
                             value_id,
-                            Value::String(canonical.to_string()),
+                            json!(number),
                             cfg.request_timeout,
                         )
                         .await?;
@@ -1782,7 +1783,7 @@ fn handle_event(deps: &Deps<'_>, live: &mut Live, event: &ZwaveEvent) {
         }
         ControllerEvent::NodeReady { node } => mount_live_node(deps, &node),
         ControllerEvent::NodeRemoved { node_id } => {
-            handle_node_removed(deps.rt, deps.topology, node_id);
+            retire_matching(deps.rt, deps.topology, |(id, _)| id == node_id);
         }
         _ => {}
     }
@@ -1827,17 +1828,19 @@ fn publish_status(controller: Option<&ThingHandle>, session: &InclusionSession) 
         Err(err) => tracing::debug!(error = %err, "z-wave controller status did not serialize"),
     }
 }
-/// Drops every Thing of `node_id` and retires each identity.
-///
-/// `replace_hardware` mints a brand-new `ThingId` at the same path, so grants pinned to the
-/// removed node's identity can never silently apply to a future node that reuses the id.
-fn handle_node_removed(rt: &AdapterRuntime, topology: &RwLock<Topology>, node_id: u16) {
+/// Rotate the remembered identity before unmounting, so a reused node or endpoint
+/// cannot inherit a previous device's pinned grants.
+fn retire_matching(
+    rt: &AdapterRuntime,
+    topology: &RwLock<Topology>,
+    remove: impl Fn(ThingKey) -> bool,
+) {
     let removed: Vec<MountedThing> = {
         let mut guard = topology.write();
         let keys: Vec<ThingKey> = guard
             .things
             .keys()
-            .filter(|(id, _)| *id == node_id)
+            .filter(|key| remove(**key))
             .copied()
             .collect();
         let mut removed = Vec::with_capacity(keys.len());
@@ -1854,30 +1857,12 @@ fn handle_node_removed(rt: &AdapterRuntime, topology: &RwLock<Topology>, node_id
     };
 
     for mounted in removed {
-        let path = mounted.handle.path().as_str().to_string();
-        match mounted.handle.replace_hardware() {
-            Ok(retired) => {
-                tracing::info!(
-                    node_id,
-                    endpoint = mounted.endpoint,
-                    path = %path,
-                    retired_thing_id = %mounted.handle.id(),
-                    replacement_thing_id = %retired.id(),
-                    "A Z-Wave device was removed; the hub forgets it"
-                );
-                // Keep the runtime's cached handle pointing at the current identity so a
-                // node that is added back can never bind to the retired one.
-                if let Err(err) = rt.mount_thing(path.as_str(), Vec::new(), Vec::new()) {
-                    tracing::debug!(path = %path, error = %err, "could not refresh the retired handle");
-                }
-            }
-            Err(err) => tracing::warn!(
-                node_id,
-                endpoint = mounted.endpoint,
-                path = %path,
-                error = %err,
-                "Could not forget a removed Z-Wave device"
-            ),
+        let path = mounted.handle.path();
+        if let Err(err) = mounted.handle.replace_hardware() {
+            tracing::warn!(%path, error = %err, "Could not rotate a removed Z-Wave device identity");
+        }
+        if let Err(err) = rt.ctx().unmount_owned(path) {
+            tracing::warn!(%path, error = %err, "Could not unmount a removed Z-Wave device");
         }
     }
 }
@@ -1888,7 +1873,7 @@ fn handle_server_event(rt: &AdapterRuntime, topology: &RwLock<Topology>, event: 
 
     if kind == ZwaveEventKind::NodeRemoved {
         if let Some(node_id) = event.node_id_or_args() {
-            handle_node_removed(rt, topology, node_id);
+            retire_matching(rt, topology, |(id, _)| id == node_id);
         }
         return;
     }
@@ -1964,6 +1949,19 @@ fn apply_state(
     state: &ZwaveState,
     cfg: &ZwaveConfig,
 ) {
+    // Reconcile against the full snapshot before applying mount caps. An endpoint
+    // present with incomplete metadata is still present, especially for locks.
+    let active: BTreeSet<ThingKey> = state
+        .nodes
+        .iter()
+        .filter(|node| !node.is_controller())
+        .flat_map(|node| {
+            node.values
+                .iter()
+                .map(move |value| (node.node_id, value.endpoint_or_root()))
+        })
+        .collect();
+    retire_matching(rt, topology, |key| !active.contains(&key));
     let mut projected_nodes = 0usize;
     for node in &state.nodes {
         if node.is_controller() {
@@ -2370,7 +2368,12 @@ fn append_value_facts(
         }
         CC_THERMOSTAT_MODE => {
             if property == "mode" || property == "targetMode" {
-                if let Some(mode) = value.as_str().and_then(thermostat_mode_canonical) {
+                if let Some(mode) = value
+                    .as_i64()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .and_then(thermostat_mode_name)
+                    .or_else(|| value.as_str().and_then(thermostat_mode_canonical))
+                {
                     mounted.climate.mode = Some(mode.to_string());
                     push_thermostat(mounted, facts);
                 }

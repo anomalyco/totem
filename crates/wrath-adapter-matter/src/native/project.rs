@@ -1458,12 +1458,9 @@ fn project_thermostat(raw: &EndpointRawState) -> Option<Value> {
         })
     {
         let action = match running {
-            SystemMode::Heat | SystemMode::EmergencyHeat => "heating",
-            SystemMode::Cool | SystemMode::Precooling => "cooling",
-            SystemMode::Off => "idle",
-            SystemMode::FanOnly => "fan",
-            SystemMode::Dry => "drying",
-            SystemMode::Auto | SystemMode::Sleep => "idle",
+            thermostat::ThermostatRunningMode::Off => "idle",
+            thermostat::ThermostatRunningMode::Cool => "cooling",
+            thermostat::ThermostatRunningMode::Heat => "heating",
         };
         settings.hvac_action = Some(action.to_owned());
     }
@@ -2071,6 +2068,18 @@ mod tests {
                 .with_context(1, TlvValue::UInt(1))
                 .unwrap(),
         )
+    }
+
+    #[test]
+    fn running_mode_is_independent_of_system_mode() {
+        let mut raw = EndpointRawState::default();
+        for (wire, action) in [(0, "idle"), (1, "cooling"), (2, "heating")] {
+            raw.attrs.insert(
+                (thermostat::ID, thermostat::THERMOSTAT_RUNNING_MODE),
+                TlvValue::UInt(wire),
+            );
+            assert_eq!(project_thermostat(&raw).unwrap()["hvac_action"], action);
+        }
     }
 
     #[test]

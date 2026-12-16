@@ -626,6 +626,20 @@ struct EndpointBinding {
 }
 
 impl EndpointBinding {
+    fn target_celsius(&self, mode: Option<u64>) -> Option<f64> {
+        let heating = self
+            .attribute(CLUSTER_THERMOSTAT, ATTR_OCCUPIED_HEATING_SETPOINT)
+            .and_then(hundredths_to_celsius);
+        let cooling = self
+            .attribute(CLUSTER_THERMOSTAT, ATTR_OCCUPIED_COOLING_SETPOINT)
+            .and_then(hundredths_to_celsius);
+        if mode == Some(SYSTEM_MODE_COOL) {
+            cooling.or(heating)
+        } else {
+            heating.or(cooling)
+        }
+    }
+
     fn has(&self, cluster_id: u32) -> bool {
         self.clusters.contains(&cluster_id)
     }
@@ -951,14 +965,7 @@ async fn handle_thermostat(
         ..ThermostatState::default()
     };
     if state.target_celsius.is_none() {
-        state.target_celsius = binding
-            .attribute(CLUSTER_THERMOSTAT, ATTR_OCCUPIED_HEATING_SETPOINT)
-            .and_then(hundredths_to_celsius)
-            .or_else(|| {
-                binding
-                    .attribute(CLUSTER_THERMOSTAT, ATTR_OCCUPIED_COOLING_SETPOINT)
-                    .and_then(hundredths_to_celsius)
-            });
+        state.target_celsius = binding.target_celsius(effective_mode);
     }
 
     shared
@@ -1398,21 +1405,14 @@ fn thermostat_snapshot(binding: &EndpointBinding) -> Option<SchemaNameValue> {
         payload.insert("current_celsius".to_string(), json!(current));
     }
 
-    let heating = binding
-        .attribute(CLUSTER_THERMOSTAT, ATTR_OCCUPIED_HEATING_SETPOINT)
-        .and_then(hundredths_to_celsius);
-    let cooling = binding
-        .attribute(CLUSTER_THERMOSTAT, ATTR_OCCUPIED_COOLING_SETPOINT)
-        .and_then(hundredths_to_celsius);
-    if let Some(target) = heating.or(cooling) {
+    let mode = binding
+        .attribute(CLUSTER_THERMOSTAT, ATTR_SYSTEM_MODE)
+        .and_then(value_u64);
+    if let Some(target) = binding.target_celsius(mode) {
         payload.insert("target_celsius".to_string(), json!(target));
     }
 
-    if let Some(mode) = binding
-        .attribute(CLUSTER_THERMOSTAT, ATTR_SYSTEM_MODE)
-        .and_then(value_u64)
-        .and_then(system_mode_name)
-    {
+    if let Some(mode) = mode.and_then(system_mode_name) {
         payload.insert("mode".to_string(), Value::String(mode.to_string()));
     }
 
