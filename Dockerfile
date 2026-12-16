@@ -28,6 +28,7 @@ WORKDIR /build
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY examples ./examples
+COPY integrations ./integrations
 
 RUN cargo build --release --locked -p wrath-daemon -p wrath-cli -p wrath-mcp \
     && strip target/release/wrathd target/release/wrath target/release/wrath-mcp
