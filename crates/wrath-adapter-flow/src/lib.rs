@@ -738,6 +738,33 @@ impl Engine {
         }
     }
 
+    /// Check a newly saved trigger, never a restored one: a device can mount after
+    /// its routine starts listening. The subscription stays live in either case.
+    fn check_saved_trigger(&mut self, spec: &FlowSpec) {
+        if !spec.enabled {
+            return;
+        }
+        let GrantTarget::ExactPath(path) = &spec.trigger_route.filter.target else { return };
+        let session = self.ctx
+            .mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 60)
+            .ok()
+            .and_then(|token| self.ctx.open_session(&token).ok());
+        if session.is_some_and(|s| s.resolve_path(path).is_none()) {
+            self.record(
+                spec,
+                None,
+                RoutineRun {
+                    outcome: RunOutcome::Failed,
+                    summary: format!(
+                        "Won't run: the device that starts it is not in the hub ({path}). Give it another device, or remove it."
+                    ),
+                    at: chrono::Utc::now(),
+                    due_at: None,
+                },
+            );
+        }
+    }
+
     fn record(&mut self, spec: &FlowSpec, trigger: Option<EventId>, mut run: RoutineRun) {
         if let Some(words) = trigger.and_then(|id| self.refused.remove(&(spec.id.clone(), id))) {
             run = refused_run(run, &words);
@@ -2540,30 +2567,6 @@ async fn run_flow_loop(
     }
     if sub.is_some() {
         stats.flows_listening.fetch_add(1, Ordering::Relaxed);
-        // A routine started by one device that is not in the hub (removed from the
-        // configuration, its integration gone) never runs: it says so rather than sitting on.
-        if let GrantTarget::ExactPath(path) = &spec.trigger_route.filter.target {
-            let known = ctx
-                .mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 60)
-                .ok()
-                .and_then(|token| ctx.open_session(&token).ok())
-                .and_then(|session| session.resolve_path(path))
-                .is_some();
-            if !known {
-                shared.record(
-                    &spec,
-                    None,
-                    RoutineRun {
-                        outcome: RunOutcome::Failed,
-                        summary: format!(
-                            "Won't run: the device that starts it is not in the hub ({path}). Give it another device, or remove it."
-                        ),
-                        at: chrono::Utc::now(),
-                        due_at: None,
-                    },
-                ).await;
-            }
-        }
     }
     let time_routine = timing::is_time_routine(&spec);
     let mut state = FlowRuntimeState::new();
@@ -3727,6 +3730,7 @@ impl Adapter for FlowEngineAdapter {
                                                 replaced,
                                                 "installed declarative flow"
                                             );
+                                            engine.check_saved_trigger(&running.spec);
                                             active.insert(id.clone(), running);
                                             FlowUpsertResponse {
                                                 ok: true,

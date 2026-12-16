@@ -341,6 +341,47 @@ impl Hub {
     }
 }
 
+#[tokio::test]
+async fn restored_routine_listens_before_its_trigger_mounts_and_checks_edits() {
+    let trigger = p("/home/button");
+    let mut spec = porch_at(0, 0);
+    spec.filter_predicates.clear();
+    spec.trigger_route = TriggerRoute::new(RouteFilter::new(
+        GrantTarget::ExactPath(trigger.clone()),
+        SchemaPattern::Exact(schema("switch@1")),
+    ));
+    let hub = start(vec![spec.clone()], "UTC", None, false, true).await;
+    hub.open().await;
+    eventually("the restored routine to listen", || hub.engine.stats().flows_listening == 1).await;
+    assert!(hub.last_run(&spec.id).await.is_none(), "startup is not a failed run");
+
+    let owner = PrincipalId::new(OWNER).unwrap();
+    let button = hub.bus.paths()
+        .register_owned(trigger.clone(), vec![schema("switch@1")], vec![], owner.clone())
+        .unwrap();
+    hub.bus.emit(Event::fact(
+        button, trigger, schema("switch@1"), json!({ "on": true }), owner, Origin::Adapter,
+    )).unwrap();
+    assert_eq!(hub.run_of(&spec.id).await.outcome, RunOutcome::Ran);
+    assert_eq!(hub.porch_requests(), 1);
+
+    spec.trigger_route.filter.target = GrantTarget::ExactPath(p("/home/missing"));
+    let path = p("/adapters/flow");
+    let reply = hub.bus.request(Event::request(
+        hub.bus.paths().resolve(&path).unwrap(),
+        path,
+        wrath_adapter_flow::flow_upsert_request_schema_name(),
+        json!({ "spec": spec }),
+        5_000,
+        PrincipalId::root(),
+        Origin::Human,
+    )).await.unwrap();
+    assert_eq!(reply.payload["ok"], true, "{:?}", reply.payload);
+    let warning = hub.run_of(&spec.id).await;
+    assert_eq!(warning.outcome, RunOutcome::Failed);
+    assert!(warning.summary.contains("/home/missing"));
+}
+
 fn kept_through(when: DateTime<Utc>) -> Option<ScheduleMarks> {
     Some(ScheduleMarks { hub_through: Some(when), ..ScheduleMarks::default() })
 }
