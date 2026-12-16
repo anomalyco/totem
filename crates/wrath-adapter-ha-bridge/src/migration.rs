@@ -9,6 +9,7 @@ use wrath_adapter_config::{
 };
 use wrath_adapter_sdk::layout::{check_name, same_name};
 
+use crate::adapter::{RegistryFetch, RegistrySet};
 use crate::{HaRegistryItem, HaSnapshot, HaStateObject};
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -153,8 +154,15 @@ impl HaMigrationReport {
     /// Count the union of registered and live entities once, including disabled entries.
     /// Missing registries must never look like an empty home ready to export.
     pub fn plan(snapshot: HaSnapshot) -> Result<Self, &'static str> {
-        let (Some(mut areas), Some(devices), Some(registry)) =
-            (snapshot.areas, snapshot.devices, snapshot.entities)
+        let RegistryFetch::Complete {
+            registry:
+                RegistrySet {
+                    mut areas,
+                    devices,
+                    entities: registry,
+                },
+            ..
+        } = snapshot.registry
         else {
             return Err(
                 "Couldn't read all Home Assistant registries. Check the token's permissions.",
@@ -267,20 +275,25 @@ mod tests {
 
     fn fixture() -> HaSnapshot {
         HaSnapshot {
-            areas: Some(vec![
-                HaAreaRecord { area_id: "k".into(), name: "厨房".into() },
-                HaAreaRecord { area_id: "d".into(), name: "Café \"Sud\"".into() },
-                HaAreaRecord { area_id: "home".into(), name: "客厅".into() },
-            ]),
-            devices: Some(vec![HaDeviceItem {
-                id: "lamp".into(), area_id: Some("k".into()), name_by_user: None, name: None,
-            }]),
-            entities: Some(serde_json::from_value(json!([
-                {"entity_id":"light.lamp","platform":"hue","device_id":"lamp"},
-                {"entity_id":"sensor.battery","platform":"hue","device_id":"lamp","area_id":"d"},
-                {"entity_id":"scene.movie","disabled_by":"user","name":"Movie"},
-                {"entity_id":"automation.sunset","original_name":"Before rename"}
-            ])).unwrap()),
+            registry: RegistryFetch::Complete {
+                config: None,
+                registry: RegistrySet {
+                    areas: vec![
+                        HaAreaRecord { area_id: "k".into(), name: "厨房".into() },
+                        HaAreaRecord { area_id: "d".into(), name: "Café \"Sud\"".into() },
+                        HaAreaRecord { area_id: "home".into(), name: "客厅".into() },
+                    ],
+                    devices: vec![HaDeviceItem {
+                        id: "lamp".into(), area_id: Some("k".into()), name_by_user: None, name: None,
+                    }],
+                    entities: serde_json::from_value(json!([
+                        {"entity_id":"light.lamp","platform":"hue","device_id":"lamp"},
+                        {"entity_id":"sensor.battery","platform":"hue","device_id":"lamp","area_id":"d"},
+                        {"entity_id":"scene.movie","disabled_by":"user","name":"Movie"},
+                        {"entity_id":"automation.sunset","original_name":"Before rename"}
+                    ])).unwrap(),
+                },
+            },
             states: vec![
                 HaStateObject::new("light.lamp", "on", json!({})),
                 HaStateObject::new("script.read", "off", json!({"friendly_name":"Read"})),
@@ -288,7 +301,6 @@ mod tests {
                 HaStateObject::new("automation.away", "on", json!({})),
                 HaStateObject::new("sensor.custom", "42", json!({})),
             ],
-            ..Default::default()
         }
     }
 
@@ -315,8 +327,11 @@ mod tests {
         assert_eq!(report.platforms[0].entity_count, 2);
         assert_eq!(report.platforms[1].platform, "unknown");
         let mut shuffled = fixture();
-        shuffled.areas.as_mut().unwrap().reverse();
-        shuffled.entities.as_mut().unwrap().reverse();
+        let RegistryFetch::Complete { registry, .. } = &mut shuffled.registry else {
+            unreachable!()
+        };
+        registry.areas.reverse();
+        registry.entities.reverse();
         shuffled.states.reverse();
         assert_eq!(report, HaMigrationReport::plan(shuffled).unwrap());
     }

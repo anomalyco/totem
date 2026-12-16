@@ -536,19 +536,15 @@ struct ThingBinding {
     base_leaf: String,
 }
 
+mod mounts;
+
 #[derive(Debug, Default)]
 struct BridgeRegistryState {
     instance_temp_unit: TemperatureUnit,
     areas: HashMap<String, String>,
     devices: BTreeMap<String, HaDeviceItem>,
     registry: HashMap<String, HaRegistryItem>,
-    key_to_binding: HashMap<String, ThingBinding>,
-    ha_id_to_key: HashMap<String, String>,
-    thing_id_to_key: HashMap<ThingId, String>,
-    path_to_key: HashMap<Path, String>,
-    /// Latest `SafetyClass::Critical` Facts (`cover@1` / `lock@1`) whose initial emit was
-    /// rejected before the newly mounted `ThingId` was pinned with `GrantTarget::Thing`.
-    pending_critical_facts: HashMap<(ThingId, SchemaName), Event>,
+    mounts: mounts::Mounts,
 }
 
 fn non_empty_str(opt: Option<&str>) -> Option<&str> {
@@ -597,7 +593,7 @@ impl BridgeRegistryState {
         owner_key: &str,
     ) -> Result<Path, BridgeError> {
         let base = build_thing_path_with_leaf(prefix, area_name, base_leaf)?;
-        match self.path_to_key.get(&base) {
+        match self.mounts.owner(&base) {
             None => return Ok(base),
             Some(existing_owner) if existing_owner == owner_key => return Ok(base),
             Some(_) => {}
@@ -607,7 +603,7 @@ impl BridgeRegistryState {
         for suffix in 2u32..=1_024 {
             let suffixed_leaf = format!("{base_leaf}_{suffix}");
             let candidate = build_thing_path_with_leaf(prefix, area_name, &suffixed_leaf)?;
-            match self.path_to_key.get(&candidate) {
+            match self.mounts.owner(&candidate) {
                 None => return Ok(candidate),
                 Some(existing_owner) if existing_owner == owner_key => return Ok(candidate),
                 Some(_) => {}
@@ -618,8 +614,7 @@ impl BridgeRegistryState {
     }
 
     fn binding_by_thing(&self, thing_id: ThingId) -> Option<&ThingBinding> {
-        let key = self.thing_id_to_key.get(&thing_id)?;
-        self.key_to_binding.get(key)
+        self.mounts.by_thing(thing_id)
     }
 
     fn effective_temp_unit(&self, binding: &ThingBinding) -> TemperatureUnit {
@@ -1039,7 +1034,7 @@ impl Adapter for HaBridgeAdapter {
             );
 
             sync_count = sync_count.saturating_add(1);
-            let thing_count = registry_state.key_to_binding.len();
+            let thing_count = registry_state.mounts.len();
             info!(
                 sync_count,
                 thing_count,
@@ -1181,15 +1176,94 @@ impl Adapter for HaBridgeAdapter {
     }
 }
 
-/// One point-in-time view of HA. An unavailable registry is distinct from an empty one:
-/// reconnecting bridges keep their last known bindings, while migration needs all three.
+/// One point-in-time view of HA. An unavailable registry is distinct from an empty one.
 #[derive(Default)]
 pub struct HaSnapshot {
-    pub config: Option<HaConfigRecord>,
-    pub areas: Option<Vec<HaAreaRecord>>,
-    pub devices: Option<Vec<HaDeviceItem>>,
-    pub entities: Option<Vec<HaRegistryItem>>,
+    pub(crate) registry: RegistryFetch,
     pub states: Vec<HaStateObject>,
+}
+
+pub(crate) struct RegistrySet {
+    pub(crate) areas: Vec<HaAreaRecord>,
+    pub(crate) devices: Vec<HaDeviceItem>,
+    pub(crate) entities: Vec<HaRegistryItem>,
+}
+
+#[derive(Default)]
+pub(crate) enum RegistryFetch {
+    Complete {
+        config: Option<HaConfigRecord>,
+        registry: RegistrySet,
+    },
+    // No subset of the joined tables is safe to install independently.
+    Partial {
+        config: HaConfigRecord,
+    },
+    #[default]
+    Failed,
+}
+
+struct SnapshotReply {
+    config: Option<HaConfigRecord>,
+    areas: Option<Vec<HaAreaRecord>>,
+    devices: Option<Vec<HaDeviceItem>>,
+    entities: Option<Vec<HaRegistryItem>>,
+    states: Value,
+}
+
+impl TryFrom<SnapshotReply> for HaSnapshot {
+    type Error = BridgeError;
+    fn try_from(reply: SnapshotReply) -> Result<Self, Self::Error> {
+        let registry = match (reply.areas, reply.devices, reply.entities) {
+            (Some(areas), Some(devices), Some(entities)) => RegistryFetch::Complete {
+                config: reply.config,
+                registry: RegistrySet {
+                    areas,
+                    devices,
+                    entities,
+                },
+            },
+            _ => match reply.config {
+                Some(config) => RegistryFetch::Partial { config },
+                None => RegistryFetch::Failed,
+            },
+        };
+        Ok(Self {
+            registry,
+            states: serde_json::from_value(reply.states)?,
+        })
+    }
+}
+
+impl BridgeRegistryState {
+    fn apply_registry(&mut self, fetch: RegistryFetch) -> Result<(), BridgeError> {
+        let (config, registry) = match fetch {
+            RegistryFetch::Complete { config, registry } => (config, Some(registry)),
+            RegistryFetch::Partial { config } => (Some(config), None),
+            RegistryFetch::Failed => (None, None),
+        };
+        self.instance_temp_unit = config
+            .and_then(|c| c.unit_system)
+            .and_then(|u| u.temperature)
+            .as_deref()
+            .and_then(TemperatureUnit::parse)
+            .ok_or_else(|| {
+                BridgeError::Protocol(
+                    "Home Assistant did not supply a supported temperature unit".into(),
+                )
+            })?;
+        if let Some(RegistrySet {
+            areas,
+            devices,
+            entities,
+        }) = registry
+        {
+            self.areas = areas.into_iter().map(|a| (a.area_id, a.name)).collect();
+            self.devices = devices.into_iter().map(|d| (d.id.clone(), d)).collect();
+            self.registry = entities.into_iter().map(|e| (e.ha_id.clone(), e)).collect();
+        }
+        Ok(())
+    }
 }
 
 /// Read the initial snapshot and disconnect before the live subscription or request loop.
@@ -1289,12 +1363,12 @@ impl HaBridgeConfig {
                 message: err.message,
             })?
             .ok_or_else(|| BridgeError::Protocol("Missing state list".into()))?;
-        Ok(HaSnapshot {
+        HaSnapshot::try_from(SnapshotReply {
             config,
             areas,
             devices,
             entities,
-            states: serde_json::from_value(states)?,
+            states,
         })
     }
 }
@@ -1373,26 +1447,7 @@ impl HaBridgeAdapter {
             .config
             .read_snapshot(conn, next_id, shutdown, &mut events)
             .await?;
-        state.instance_temp_unit = snapshot
-            .config
-            .and_then(|c| c.unit_system)
-            .and_then(|u| u.temperature)
-            .as_deref()
-            .and_then(TemperatureUnit::parse)
-            .ok_or_else(|| {
-                BridgeError::Protocol(
-                    "Home Assistant did not supply a supported temperature unit".into(),
-                )
-            })?;
-        if let Some(areas) = snapshot.areas {
-            state.areas = areas.into_iter().map(|a| (a.area_id, a.name)).collect();
-        }
-        if let Some(devices) = snapshot.devices {
-            state.devices = devices.into_iter().map(|d| (d.id.clone(), d)).collect();
-        }
-        if let Some(entities) = snapshot.entities {
-            state.registry = entities.into_iter().map(|e| (e.ha_id.clone(), e)).collect();
-        }
+        state.apply_registry(snapshot.registry)?;
         let mut snapshots = snapshot.states;
         // Sort deterministically by stable key (pinned to immutable unique_id when present)
         // with wire identifier as tie-breaker so collision suffixes stay order-stable across
@@ -1429,17 +1484,12 @@ impl HaBridgeAdapter {
             self.reconcile_and_emit_state(ctx, state, &new_state);
             return;
         }
-        let Some(key) = state.ha_id_to_key.remove(&change.ha_id) else {
+        self.retire(ctx, state, &change.ha_id);
+    }
+    fn retire(&self, ctx: &AdapterContext, state: &mut BridgeRegistryState, ha_id: &str) {
+        let Some(binding) = state.mounts.retire(ha_id) else {
             return;
         };
-        let Some(binding) = state.key_to_binding.remove(&key) else {
-            return;
-        };
-        state.thing_id_to_key.remove(&binding.thing_id);
-        state.path_to_key.remove(&binding.path);
-        state
-            .pending_critical_facts
-            .retain(|(id, _), _| *id != binding.thing_id);
         let _ = ctx.emit(Event::fact(
             binding.thing_id,
             binding.path.clone(),
@@ -1471,35 +1521,15 @@ impl HaBridgeAdapter {
         let canonical_key = stable_ha_key(&snapshot.ha_id, state.registry.get(&snapshot.ha_id));
         let observed_temp_unit = detect_state_temperature_unit(snapshot);
 
-        // Resolve existing binding consistently across live events & resyncs to avoid
-        // `id:` vs `uid:` collisions:
-        // 1. Direct hit by `canonical_key`.
-        // 2. Hit by `ha_id_to_key`:
-        //    - If previously keyed under fallback `id:` and now we have `uid:`, promote in-place!
-        //    - If previously keyed under `uid:` and live event lacks registry item, keep `uid:`!
-        let resolved_key = if state.key_to_binding.contains_key(&canonical_key) {
-            Some(canonical_key.clone())
-        } else if let Some(prev_key) = state.ha_id_to_key.get(&snapshot.ha_id).cloned() {
-            if prev_key.starts_with("id:") && canonical_key.starts_with("uid:") {
-                if let Some(binding) = state.key_to_binding.remove(&prev_key) {
-                    let tid = binding.thing_id;
-                    let bound_path = binding.path.clone();
-                    state.key_to_binding.insert(canonical_key.clone(), binding);
-                    state
-                        .ha_id_to_key
-                        .insert(snapshot.ha_id.clone(), canonical_key.clone());
-                    state.thing_id_to_key.insert(tid, canonical_key.clone());
-                    state.path_to_key.insert(bound_path, canonical_key.clone());
-                    Some(canonical_key.clone())
-                } else {
-                    None
-                }
-            } else {
-                Some(prev_key)
-            }
-        } else {
-            None
-        };
+        // A new stable identity on a reused wire id is different hardware.
+        if state.mounts.key_for(&snapshot.ha_id).is_some_and(|old| {
+            old != canonical_key
+                && canonical_key.starts_with("uid:")
+                && (old.starts_with("uid:") || state.mounts.binding(&canonical_key).is_some())
+        }) {
+            self.retire(ctx, state, &snapshot.ha_id);
+        }
+        let resolved_key = state.mounts.resolve(&snapshot.ha_id, &canonical_key);
 
         let owner_key = resolved_key.as_deref().unwrap_or(canonical_key.as_str());
         let reg_item = state.registry.get(&snapshot.ha_id);
@@ -1528,8 +1558,8 @@ impl HaBridgeAdapter {
         // `_2` Thing into a vacated base path owned by another device.
         let desired_path = if let Some(active_key) = resolved_key.as_deref() {
             let existing = state
-                .key_to_binding
-                .get(active_key)
+                .mounts
+                .binding(active_key)
                 .expect("resolved key must exist");
             if existing.base_area == area_name && existing.base_leaf == base_leaf {
                 existing.path.clone()
@@ -1561,28 +1591,21 @@ impl HaBridgeAdapter {
         };
 
         let binding = if let Some(active_key) = resolved_key {
-            let (old_path, old_ha_id) = {
-                let existing = state
-                    .key_to_binding
-                    .get_mut(&active_key)
-                    .expect("resolved key must exist");
-                existing.temperature_unit = observed_temp_unit;
-                existing.supports_brightness = supports_brightness;
-                (existing.path.clone(), existing.ha_id.clone())
-            };
+            let mut existing = state
+                .mounts
+                .binding(&active_key)
+                .expect("resolved key must exist")
+                .clone();
+            let old_path = existing.path.clone();
+            existing.temperature_unit = observed_temp_unit;
+            existing.supports_brightness = supports_brightness;
 
             if old_path != desired_path {
                 match ctx.rename_path(&old_path, desired_path.clone()) {
                     Ok(_) => {
-                        state.path_to_key.remove(&old_path);
-                        state
-                            .path_to_key
-                            .insert(desired_path.clone(), active_key.clone());
-                        if let Some(existing) = state.key_to_binding.get_mut(&active_key) {
-                            existing.path = desired_path;
-                            existing.base_area = area_name;
-                            existing.base_leaf = base_leaf;
-                        }
+                        existing.path = desired_path;
+                        existing.base_area = area_name;
+                        existing.base_leaf = base_leaf;
                     }
                     Err(err) => {
                         warn!(
@@ -1594,20 +1617,15 @@ impl HaBridgeAdapter {
                     }
                 }
             }
-            if old_ha_id != snapshot.ha_id {
-                state.ha_id_to_key.remove(&old_ha_id);
-                state
-                    .ha_id_to_key
-                    .insert(snapshot.ha_id.clone(), active_key.clone());
-                if let Some(existing) = state.key_to_binding.get_mut(&active_key) {
-                    existing.ha_id = snapshot.ha_id.clone();
-                }
-            }
-            state
-                .key_to_binding
-                .get(&active_key)
-                .expect("resolved key must exist")
-                .clone()
+            existing.ha_id = snapshot.ha_id.clone();
+            // Promote fallback identities once the registry becomes available.
+            let key = if canonical_key.starts_with("uid:") {
+                canonical_key
+            } else {
+                active_key.clone()
+            };
+            state.mounts.put(Some(&active_key), key, existing.clone());
+            existing
         } else {
             let (mut emitted, accepted) = schemas_for_state(snapshot);
             emitted.push(wrath_adapter_sdk::schemas::availability());
@@ -1632,16 +1650,7 @@ impl HaBridgeAdapter {
                 base_area: area_name,
                 base_leaf,
             };
-            state
-                .key_to_binding
-                .insert(canonical_key.clone(), created.clone());
-            state
-                .ha_id_to_key
-                .insert(snapshot.ha_id.clone(), canonical_key.clone());
-            state
-                .thing_id_to_key
-                .insert(thing_id, canonical_key.clone());
-            state.path_to_key.insert(desired_path, canonical_key);
+            state.mounts.put(None, canonical_key, created.clone());
             created
         };
 
@@ -1664,9 +1673,7 @@ impl HaBridgeAdapter {
             );
             match ctx.emit(event.clone()) {
                 Ok(_) => {
-                    state
-                        .pending_critical_facts
-                        .remove(&(binding.thing_id, fact_schema));
+                    state.mounts.delivered(&event);
                 }
                 Err(CoreError::Denied(msg)) if is_critical => {
                     debug!(
@@ -1675,9 +1682,7 @@ impl HaBridgeAdapter {
                         error = %msg,
                         "queued SafetyClass::Critical Fact pending ThingId-pinned onboarding"
                     );
-                    state
-                        .pending_critical_facts
-                        .insert((binding.thing_id, fact_schema), event);
+                    state.mounts.defer(event);
                 }
                 Err(err) => {
                     warn!(
@@ -1690,46 +1695,30 @@ impl HaBridgeAdapter {
         }
     }
 
-    fn flush_pending_critical_facts(
-        &self,
-        ctx: &AdapterContext,
-        state: &mut BridgeRegistryState,
-    ) {
-        if state.pending_critical_facts.is_empty() {
-            return;
-        }
+    fn flush_pending_critical_facts(&self, ctx: &AdapterContext, state: &mut BridgeRegistryState) {
         let origin = self.manifest.principal_kind.origin();
-        let keys: Vec<(ThingId, SchemaName)> = state.pending_critical_facts.keys().cloned().collect();
-        for key in keys {
-            let Some(pending) = state.pending_critical_facts.get(&key) else {
-                continue;
-            };
-            let current_path = state
-                .binding_by_thing(pending.thing_id)
-                .map(|b| b.path.clone())
-                .unwrap_or_else(|| pending.path.clone());
+        state.mounts.retry(|binding, pending| {
             let fresh = Event::fact(
-                pending.thing_id,
-                current_path,
+                binding.thing_id,
+                binding.path.clone(),
                 pending.schema.clone(),
                 pending.payload.clone(),
                 ctx.principal().clone(),
                 origin,
             );
             match ctx.emit(fresh) {
-                Ok(_) => {
-                    state.pending_critical_facts.remove(&key);
-                }
+                Ok(_) => true,
                 Err(err) => {
                     debug!(
-                        thing_id = %key.0,
-                        schema = %key.1,
+                        thing_id = %binding.thing_id,
+                        schema = %pending.schema,
                         error = %err,
-                        "pending SafetyClass::Critical Fact still awaiting pinned grant"
+                        "pending critical fact still awaiting pinned grant"
                     );
+                    false
                 }
             }
-        }
+        });
     }
 
     fn handle_server_frame(
@@ -2119,6 +2108,26 @@ fn emit_error_response(ctx: &AdapterContext, request: &Event, code: &str, messag
 mod tests {
     use super::*;
     use wrath_adapter_sdk::wrath_core::ThingId;
+
+    #[test]
+    fn partial_registry_keeps_the_previous_join_and_missing_config_is_an_error() {
+        let mut state = BridgeRegistryState::default();
+        state.areas.insert("old".into(), "Old".into());
+        let reply = SnapshotReply {
+            config: Some(serde_json::from_value(json!({
+                "unit_system": {"temperature": "°C"}
+            })).unwrap()),
+            areas: Some(vec![]),
+            devices: None,
+            entities: Some(vec![]),
+            states: json!([]),
+        };
+        let snapshot = HaSnapshot::try_from(reply).unwrap();
+        state.apply_registry(snapshot.registry).unwrap();
+        assert!(state.areas.contains_key("old"));
+        assert!(state.apply_registry(RegistryFetch::Failed).is_err());
+        assert!(state.areas.contains_key("old"));
+    }
 
     #[test]
     fn reconnect_policy_exponential_backoff_caps_at_max_delay() {
