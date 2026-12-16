@@ -90,6 +90,8 @@ pub const MAX_EVENTS: usize = 500;
 const ROUTINES_NOT_ALLOWED: &str = "This access token can't see or change routines. Ask the person who runs the hub.";
 /// Status shown when a routine could only be kept on this computer.
 const LOCAL_ONLY_STATUS: &str = "Saved on this computer only. None of its devices are on the hub yet.";
+/// Limits for thermostat steppers in degrees Celsius.
+pub(crate) const THERMOSTAT_STEPPER: wrath_traits::Bounds = wrath_traits::Bounds { min: 10., max: 30. };
 /// State updates a committed compare-and-set stays authoritative for before the server wins
 /// again. At ~60 updates/second this is roughly a 1.5 s settle window.
 pub const CAS_SETTLE_TICKS: u32 = 90;
@@ -2447,7 +2449,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .as_ref()
                 .and_then(|v| wrath_traits::thermostat_fields::TARGET.read_f64(v))
                 .unwrap_or(21.0);
-            let updated_target = wrath_traits::thermostat_fields::TARGET_BOUNDS
+            let updated_target = THERMOSTAT_STEPPER
                 .clamp(format::setpoint_celsius(current_target + delta_c, state.devices.unit));
             let mut next = previous.clone().unwrap_or_else(|| json!({}));
             if let Some(obj) = next.as_object_mut() {

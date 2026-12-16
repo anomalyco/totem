@@ -155,62 +155,41 @@ pub mod thermostat_fields {
     pub const CURRENT_C: &str = "current_celsius";
     pub const HVAC_ACTION: &str = "hvac_action";
 
-    pub const TARGET_BOUNDS: Bounds = Bounds { min: 5., max: 35. };
-    pub const RANGE_BOUNDS: Bounds = Bounds { min: 10., max: 30. };
-    const fn setpoint(bounds: Bounds) -> FieldType {
-        FieldType::Number {
-            unit: Unit::Celsius,
-            bounds: Some(bounds),
-            step: Some(0.5),
-        }
-    }
-    pub const TARGET: FieldSpec =
-        FieldSpec::new(TARGET_C, setpoint(TARGET_BOUNDS), "Single setpoint")
-            .aliases(&["target_temp"])
-            .writable();
-    pub const CURRENT: FieldSpec = FieldSpec::new(
-        CURRENT_C,
-        FieldType::Number {
-            unit: Unit::Celsius,
-            bounds: None,
-            step: None,
-        },
-        "Measured temperature",
-    )
-    .aliases(&["current_temp", "celsius"]);
-    pub const HEAT: FieldSpec =
-        FieldSpec::new(HEAT_SETPOINT_C, setpoint(RANGE_BOUNDS), "Heating setpoint")
-            .aliases(&[
-                "heat_celsius",
-                "heating_threshold_celsius",
-                "heating_threshold",
-            ])
-            .writable();
-    pub const COOL: FieldSpec =
-        FieldSpec::new(COOL_SETPOINT_C, setpoint(RANGE_BOUNDS), "Cooling setpoint")
-            .aliases(&[
-                "cool_celsius",
-                "cooling_threshold_celsius",
-                "cooling_threshold",
-            ])
-            .writable();
+    // Adapters report their own setpoints. Ranges and increments belong to the
+    // device policy or the control surface, not to the shared wire format.
+    const CELSIUS: FieldType = FieldType::Number {
+        unit: Unit::Celsius,
+        bounds: None,
+        step: None,
+    };
+    pub const TARGET: FieldSpec = FieldSpec::new(TARGET_C, CELSIUS, "Single setpoint")
+        .aliases(&["target_temp"])
+        .writable();
+    pub const CURRENT: FieldSpec = FieldSpec::new(CURRENT_C, CELSIUS, "Measured temperature")
+        .aliases(&["current_temp", "celsius"]);
+    pub const HEAT: FieldSpec = FieldSpec::new(HEAT_SETPOINT_C, CELSIUS, "Heating setpoint")
+        .aliases(&[
+            "heat_celsius",
+            "heating_threshold_celsius",
+            "heating_threshold",
+        ])
+        .writable();
+    pub const COOL: FieldSpec = FieldSpec::new(COOL_SETPOINT_C, CELSIUS, "Cooling setpoint")
+        .aliases(&[
+            "cool_celsius",
+            "cooling_threshold_celsius",
+            "cooling_threshold",
+        ])
+        .writable();
     pub const FIELDS: &[FieldSpec] = &[
-        FieldSpec::new(
-            MODE,
-            FieldType::Enum(&["off", "heat", "cool", "auto"]),
-            "Operating mode",
-        )
-        .aliases(&["target_mode"])
-        .writable(),
+        FieldSpec::new(MODE, FieldType::String, "Operating mode")
+            .aliases(&["target_mode"])
+            .writable(),
         TARGET,
         HEAT,
         COOL,
         CURRENT,
-        FieldSpec::new(
-            HVAC_ACTION,
-            FieldType::Enum(&["off", "idle", "heating", "cooling"]),
-            "Active stage",
-        ),
+        FieldSpec::new(HVAC_ACTION, FieldType::String, "Active stage"),
     ];
 
     /// Write back the pair spoken by the device. A new range on a single-setpoint

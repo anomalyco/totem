@@ -296,12 +296,7 @@ fn thermostat_step(state: &State, path: &str, which: Setpoint, steps: i32) -> Op
     }
     let unit = state.devices.unit;
     let delta = unit.step_celsius() * f64::from(steps);
-    use wrath_traits::thermostat_fields::{RANGE_BOUNDS, TARGET_BOUNDS};
-    let bounds = match which {
-        Setpoint::Target => TARGET_BOUNDS,
-        Setpoint::Heat | Setpoint::Cool => RANGE_BOUNDS,
-    };
-    let clamp = |c: f64| bounds.clamp(format::setpoint_celsius(c, unit));
+    let clamp = |c: f64| crate::state::THERMOSTAT_STEPPER.clamp(format::setpoint_celsius(c, unit));
     match (which, t.range) {
         (Setpoint::Target, _) => Some(DeviceAction::SetThermostatTarget(clamp(t.target_c? + delta))),
         (Setpoint::Heat, Some((h, c))) => {
@@ -727,6 +722,12 @@ mod tests {
         let mut s = connected();
         s.devices.unit = TempUnit::Celsius;
         let path = "/home/living/thermostat".to_owned();
+        for (steps, target) in [(-100, 10.), (100, 30.)] {
+            assert_eq!(
+                thermostat_step(&s, &path, Setpoint::Target, steps),
+                Some(DeviceAction::SetThermostatTarget(target))
+            );
+        }
         let effects = dev(&mut s, DeviceMsg::StepThermostat { path: path.clone(), which: Setpoint::Target, steps: 1 });
         let [Effect::SendRequest { body, .. }] = effects.as_slice() else { panic!() };
         assert_eq!(body.payload, json!({ "target_celsius": 22.0 }));

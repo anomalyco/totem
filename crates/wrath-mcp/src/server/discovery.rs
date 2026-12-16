@@ -677,7 +677,7 @@ mod tests {
             (
                 "thermostat@1",
                 vec![
-                    ("target_celsius", 5., 35.),
+                    ("target_celsius", 6.5, 34.5),
                     ("cool_setpoint_celsius", 10., 30.),
                 ],
             ),
@@ -716,7 +716,7 @@ mod tests {
             ("set_brightness", "value", 20., 80.),
             ("set_volume", "value", 0., 100.),
             ("set_position", "value", 0., 90.),
-            ("set_temperature", "value", 5., 35.),
+            ("set_temperature", "value", 6.5, 34.5),
             ("set_speed", "value", 0., 100.),
             ("set_color_temperature", "value", 1000., 10000.),
             ("identify", "seconds", 1., 60.),

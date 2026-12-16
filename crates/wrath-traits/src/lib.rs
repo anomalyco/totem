@@ -38,17 +38,23 @@ mod tests {
     }
 
     #[test]
-    fn thermostat_schema_and_every_alias_use_one_domain() {
+    fn thermostat_keeps_adapter_modes_and_device_setpoint_limits() {
         use thermostat_fields::*;
         let schema = THERMOSTAT.to_schema();
-        for (field, bounds) in [
-            (TARGET, TARGET_BOUNDS),
-            (HEAT, RANGE_BOUNDS),
-            (COOL, RANGE_BOUNDS),
-        ] {
-            let prop = &schema.json_schema["properties"][field.canonical];
-            assert_eq!(prop["minimum"], bounds.min);
-            assert_eq!(prop["maximum"], bounds.max);
+        let properties = &schema.json_schema["properties"];
+        for key in [MODE, HVAC_ACTION] {
+            assert_eq!(properties[key], json!({"type": "string"}));
+        }
+        for mode in ["fan_only", "dry", "heat_cool"] {
+            assert_eq!(
+                THERMOSTAT.read_str(&json!({"mode": mode}), MODE),
+                Some(mode)
+            );
+        }
+        for field in [TARGET, HEAT, COOL, CURRENT] {
+            assert_eq!(properties[field.canonical], json!({"type": "number"}));
+            assert_eq!(field.bounds(), None);
+            assert_eq!(field.step(), None);
             for key in field.aliases {
                 let mut payload = json!({(*key):20.5});
                 assert_eq!(THERMOSTAT.read_f64(&payload, field.canonical), Some(20.5));

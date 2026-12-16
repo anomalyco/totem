@@ -59,7 +59,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use wrath_adapter_sdk::schemas::traits::{self, thermostat_fields as thermostat, HapSafetyRequirement};
+use wrath_adapter_sdk::schemas::traits::{
+    self, thermostat_fields as thermostat, Bounds, HapSafetyRequirement,
+};
 use wrath_adapter_sdk::wrath_core::{Path, PathGlob, SafetyClass, SchemaName, ThingId, ThingRecord};
 
 use crate::mdns::BridgeMode;
@@ -1114,9 +1116,9 @@ impl ProjectionRegistry {
                     format: HapFormat::Float,
                     perms: perms_rw_ev(),
                     unit: Some(HapUnit::Celsius),
-                    min_value: Some(thermostat::TARGET_BOUNDS.min),
-                    max_value: Some(thermostat::TARGET_BOUNDS.max),
-                    min_step: thermostat::TARGET.step(),
+                    min_value: Some(HAP_SETPOINT.min),
+                    max_value: Some(HAP_SETPOINT.max),
+                    min_step: Some(0.1),
                     default_value: json!(21.5),
                     state_schema: thermo_s.clone(),
                     request_schema: Some(thermo_req.clone()),
@@ -1476,28 +1478,6 @@ impl ProjectionRegistry {
         // Registered last so a characteristic declared by both keeps the historical
         // binding (the mapper de-duplicates by HAP characteristic type, first rule wins).
         crate::parity::register_parity_rules(&mut reg);
-        // Extension rules can use a separate request schema with legacy write keys.
-        // Keep those keys, but use the same read precedence and range on both paths.
-        for rule in &mut reg.rules {
-            if rule.service_type != hap_uuid::THERMOSTAT {
-                continue;
-            }
-            for ch in &mut rule.characteristics {
-                let field = match ch.hap_type.as_str() {
-                    hap_uuid::HEATING_THRESHOLD_TEMPERATURE => thermostat::HEAT,
-                    hap_uuid::COOLING_THRESHOLD_TEMPERATURE => thermostat::COOL,
-                    _ => continue,
-                };
-                let bounds = thermostat::RANGE_BOUNDS;
-                ch.min_value = Some(bounds.min);
-                ch.max_value = Some(bounds.max);
-                ch.min_step = field.step();
-                ch.extract_state = Arc::new(move |v| Some(json!(bounds.clamp(field.read_f64(v)?))));
-                if let Some(encode) = ch.encode_write.take() {
-                    ch.encode_write = Some(Arc::new(move |v| encode(&json!(bounds.clamp(v.as_f64()?)))));
-                }
-            }
-        }
 
         reg
     }
@@ -2086,13 +2066,16 @@ fn extract_thermo_current_temp(v: &Value) -> Option<Value> {
     traits::THERMOSTAT.read_f64(v, thermostat::CURRENT_C).map(|t| json!(t))
 }
 
+/// HomeKit uses the same Celsius range for target and threshold temperatures.
+pub(crate) const HAP_SETPOINT: Bounds = Bounds { min: 10., max: 38. };
+
 fn extract_thermo_target_temp(v: &Value) -> Option<Value> {
     let temp = traits::THERMOSTAT.read_f64(v, thermostat::TARGET_C)?;
-    Some(json!(thermostat::TARGET_BOUNDS.clamp(temp)))
+    Some(json!(HAP_SETPOINT.clamp(temp)))
 }
 
 fn encode_thermo_target_temp(v: &Value) -> Option<Value> {
-    Some(json!({ (thermostat::TARGET_C): thermostat::TARGET_BOUNDS.clamp(v.as_f64()?) }))
+    Some(json!({ (thermostat::TARGET_C): HAP_SETPOINT.clamp(v.as_f64()?) }))
 }
 
 fn extract_thermo_units(v: &Value) -> Option<Value> {
@@ -3713,21 +3696,21 @@ mod tests {
             let (aid, iid) = mapper.find_characteristic(id, kind).unwrap();
             assert_eq!(mapper.read_characteristic(aid, iid), Ok(expected), "{kind}");
         }
+        assert_eq!(
+            write_payload(&mapper, id, hap_uuid::TARGET_RELATIVE_HUMIDITY, json!(23.0)),
+            json!({"target_humidity_percent": 23.0})
+        );
         for (kind, key) in [
             (hap_uuid::TARGET_TEMPERATURE, "target_celsius"),
             (hap_uuid::HEATING_THRESHOLD_TEMPERATURE, "heat_setpoint_celsius"),
             (hap_uuid::COOLING_THRESHOLD_TEMPERATURE, "cool_setpoint_celsius"),
-            (hap_uuid::TARGET_RELATIVE_HUMIDITY, "target_humidity_percent"),
         ] {
-            assert_eq!(write_payload(&mapper, id, kind, json!(23.0)), json!({key: 23.0}));
-        }
-        for (kind, key, lo, hi) in [
-            (hap_uuid::TARGET_TEMPERATURE, "target_celsius", 5., 35.),
-            (hap_uuid::HEATING_THRESHOLD_TEMPERATURE, "heat_setpoint_celsius", 10., 30.),
-            (hap_uuid::COOLING_THRESHOLD_TEMPERATURE, "cool_setpoint_celsius", 10., 30.),
-        ] {
-            assert_eq!(write_payload(&mapper, id, kind, json!(-1.)), json!({key: lo}));
-            assert_eq!(write_payload(&mapper, id, kind, json!(60.)), json!({key: hi}));
+            let (aid, iid) = mapper.find_characteristic(id, kind).unwrap();
+            let (_, _, ch) = mapper.characteristic(aid, iid).unwrap();
+            assert_eq!((ch.min_value, ch.max_value, ch.min_step), (Some(10.), Some(38.), Some(0.1)));
+            for (input, expected) in [(-1., 10.), (36.7, 36.7), (60., 38.)] {
+                assert_eq!(write_payload(&mapper, id, kind, json!(input)), json!({key: expected}));
+            }
         }
         assert_eq!(
             write_payload(&mapper, id, hap_uuid::TEMPERATURE_DISPLAY_UNITS, json!(0)),
@@ -4586,7 +4569,7 @@ mod tests {
         assert_eq!(encode_brightness(&json!("nope")), None);
         assert_eq!(
             encode_thermo_target_temp(&json!(100.0)),
-            Some(json!({ "target_celsius": 35.0 }))
+            Some(json!({ "target_celsius": 38.0 }))
         );
         assert_eq!(encode_thermo_target_temp(&json!("nope")), None);
 

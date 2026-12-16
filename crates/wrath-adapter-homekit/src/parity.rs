@@ -39,12 +39,13 @@
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use wrath_adapter_sdk::schemas::traits::thermostat_fields as thermostat;
 use wrath_adapter_sdk::wrath_core::{SafetyClass, SchemaName};
 
 use crate::mapper::{
     as_boolish, as_number, as_text, hap_uuid, norm_hap_type, perms_r_ev, perms_rw_ev,
     round_clamp_u8, round_clamp_u16, CharacteristicRule, HapFormat, HapUnit, ProjectionRegistry,
-    SchemaProjectionRule,
+    SchemaProjectionRule, HAP_SETPOINT,
 };
 use crate::tlv8::camera;
 
@@ -269,7 +270,7 @@ fn rw_float(
     hap_type: &str,
     state: &SchemaName,
     request: &SchemaName,
-    read_keys: &'static [&'static str],
+    read: impl Fn(&Value) -> Option<f64> + Send + Sync + 'static,
     write_field: &'static str,
     min: f64,
     max: f64,
@@ -288,7 +289,7 @@ fn rw_float(
         state_schema: state.clone(),
         request_schema: Some(request.clone()),
         extract_state: Arc::new(move |payload| {
-            first_number(payload, read_keys).map(|value| json!(value.clamp(min, max)))
+            read(payload).map(|value| json!(value.clamp(min, max)))
         }),
         encode_write: Some(Arc::new(move |value| {
             let numeric = as_number(Some(value))?;
@@ -768,7 +769,7 @@ fn register_air_purifier(reg: &mut ProjectionRegistry) {
                 hap_uuid::ROTATION_SPEED,
                 &state,
                 &request,
-                &["speed", "rotation_speed"],
+                |v| first_number(v, &["speed", "rotation_speed"]),
                 "speed",
                 0.0,
                 100.0,
@@ -880,7 +881,7 @@ fn register_humidifier_dehumidifier(reg: &mut ProjectionRegistry) {
                 hap_uuid::RELATIVE_HUMIDITY_DEHUMIDIFIER_THRESHOLD,
                 &state,
                 &request,
-                &["dehumidifier_threshold"],
+                |v| first_number(v, &["dehumidifier_threshold"]),
                 "dehumidifier_threshold",
                 0.0,
                 100.0,
@@ -891,7 +892,7 @@ fn register_humidifier_dehumidifier(reg: &mut ProjectionRegistry) {
                 hap_uuid::RELATIVE_HUMIDITY_HUMIDIFIER_THRESHOLD,
                 &state,
                 &request,
-                &["humidifier_threshold"],
+                |v| first_number(v, &["humidifier_threshold"]),
                 "humidifier_threshold",
                 0.0,
                 100.0,
@@ -964,7 +965,7 @@ fn register_heater_cooler(reg: &mut ProjectionRegistry) {
                 hap_uuid::COOLING_THRESHOLD_TEMPERATURE,
                 &state,
                 &request,
-                &["cooling_threshold"],
+                |v| first_number(v, &["cooling_threshold"]),
                 "cooling_threshold",
                 10.0,
                 38.0,
@@ -975,7 +976,7 @@ fn register_heater_cooler(reg: &mut ProjectionRegistry) {
                 hap_uuid::HEATING_THRESHOLD_TEMPERATURE,
                 &state,
                 &request,
-                &["heating_threshold"],
+                |v| first_number(v, &["heating_threshold"]),
                 "heating_threshold",
                 10.0,
                 38.0,
@@ -986,7 +987,7 @@ fn register_heater_cooler(reg: &mut ProjectionRegistry) {
                 hap_uuid::ROTATION_SPEED,
                 &state,
                 &request,
-                &["speed", "rotation_speed"],
+                |v| first_number(v, &["speed", "rotation_speed"]),
                 "speed",
                 0.0,
                 100.0,
@@ -1558,8 +1559,8 @@ fn register_thermostat_extras(reg: &mut ProjectionRegistry) {
             "thermostat_thresholds",
             vec![state.clone()],
             vec![request.clone()],
-            "cool_setpoint_celsius",
-            "heat_setpoint_celsius",
+            thermostat::COOL_SETPOINT_C,
+            thermostat::HEAT_SETPOINT_C,
             "target_humidity_percent",
         ),
         (
@@ -1583,15 +1584,10 @@ fn register_thermostat_extras(reg: &mut ProjectionRegistry) {
                     hap_uuid::COOLING_THRESHOLD_TEMPERATURE,
                     &state,
                     &request,
-                    &[
-                        "cool_setpoint_celsius",
-                        "cooling_threshold_celsius",
-                        "cool_celsius",
-                        "cooling_threshold",
-                    ],
+                    |v| thermostat::COOL.read_f64(v),
                     cooling,
-                    10.0,
-                    38.0,
+                    HAP_SETPOINT.min,
+                    HAP_SETPOINT.max,
                     Some(HapUnit::Celsius),
                     24.0,
                 ),
@@ -1599,15 +1595,10 @@ fn register_thermostat_extras(reg: &mut ProjectionRegistry) {
                     hap_uuid::HEATING_THRESHOLD_TEMPERATURE,
                     &state,
                     &request,
-                    &[
-                        "heat_setpoint_celsius",
-                        "heating_threshold_celsius",
-                        "heat_celsius",
-                        "heating_threshold",
-                    ],
+                    |v| thermostat::HEAT.read_f64(v),
                     heating,
-                    10.0,
-                    38.0,
+                    HAP_SETPOINT.min,
+                    HAP_SETPOINT.max,
                     Some(HapUnit::Celsius),
                     20.0,
                 ),
@@ -1624,7 +1615,7 @@ fn register_thermostat_extras(reg: &mut ProjectionRegistry) {
                     hap_uuid::TARGET_RELATIVE_HUMIDITY,
                     &state,
                     &request,
-                    &["target_humidity_percent", "target_humidity"],
+                    |v| first_number(v, &["target_humidity_percent", "target_humidity"]),
                     humidity,
                     0.0,
                     100.0,
@@ -1678,7 +1669,7 @@ fn register_window_covering_extras(reg: &mut ProjectionRegistry) {
                 hap_uuid::TARGET_HORIZONTAL_TILT_ANGLE,
                 &state,
                 &request,
-                &["target_horizontal_tilt"],
+                |v| first_number(v, &["target_horizontal_tilt"]),
                 "target_horizontal_tilt",
                 -90.0,
                 90.0,
@@ -1698,7 +1689,7 @@ fn register_window_covering_extras(reg: &mut ProjectionRegistry) {
                 hap_uuid::TARGET_VERTICAL_TILT_ANGLE,
                 &state,
                 &request,
-                &["target_vertical_tilt"],
+                |v| first_number(v, &["target_vertical_tilt"]),
                 "target_vertical_tilt",
                 -90.0,
                 90.0,
