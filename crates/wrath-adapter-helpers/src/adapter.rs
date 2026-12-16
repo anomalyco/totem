@@ -106,16 +106,33 @@ pub fn build_adapter(config: HelpersConfig) -> SdkResult<Arc<AdapterApp>> {
             Ok(())
         }
     });
-    let held: BTreeSet<String> = config
-        .input_booleans
-        .iter()
-        .map(|cfg| cfg.path.clone())
-        .chain(config.input_numbers.iter().map(|cfg| cfg.path.clone()))
-        .chain(config.input_selects.iter().map(|cfg| cfg.path.clone()))
-        .chain(config.counters.iter().map(|cfg| cfg.path.clone()))
-        .chain(config.timers.iter().map(|cfg| cfg.path.clone()))
-        .collect();
+    // A path may change while a helper keeps its name. Only a unique name
+    // within the same kind can identify it across the two configurations.
+    const IDENTITIES: &str = "helper_names";
+    let mut held = BTreeSet::new();
+    let mut names = std::collections::BTreeMap::<String, Option<String>>::new();
+    let mut remember = |kind: &str, name: &str, path: &str| {
+        held.insert(path.to_owned());
+        names.entry(format!("{kind}:{name}"))
+            .and_modify(|old| *old = None)
+            .or_insert_with(|| Some(path.to_owned()));
+    };
+    for cfg in &config.input_booleans { remember("switch", &cfg.name, &cfg.path); }
+    for cfg in &config.input_numbers { remember("number", &cfg.name, &cfg.path); }
+    for cfg in &config.input_selects { remember("select", &cfg.name, &cfg.path); }
+    for cfg in &config.counters { remember("counter", &cfg.name, &cfg.path); }
+    for cfg in &config.timers { remember("timer", &cfg.name, &cfg.path); }
+    for cfg in &config.utility_meters { remember("meter", &cfg.name, &cfg.path); }
+    let previous = store.saved(IDENTITIES).unwrap_or_default();
+    let renamed: Vec<_> = names.iter().filter_map(|(key, path)| {
+        let old = previous.get(key)?.as_str()?;
+        let new = path.as_ref()?;
+        (!held.contains(old)).then(|| (old.to_owned(), new.clone()))
+    }).collect();
+    store.carry(&renamed);
+    held.insert(IDENTITIES.into());
     store.keep_only(&held);
+    store.save(IDENTITIES, serde_json::to_value(names)?);
 
     for cfg in &config.input_booleans {
         builder = input_boolean::install_with_store(builder, cfg, Arc::clone(&store))?;

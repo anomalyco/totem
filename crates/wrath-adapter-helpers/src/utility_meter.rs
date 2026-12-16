@@ -85,6 +85,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wrath_adapter_sdk::schemas as sdk_schemas;
 use wrath_adapter_sdk::{
@@ -99,7 +100,7 @@ use crate::store::HelperStore;
 
 /// The source a utility meter totals: an energy counter, or a power reading it counts over
 /// time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MeterSource {
     /// `energy.kwh@1`, field `kwh`: a counter, totalled in kWh.
     EnergyKwh,
@@ -313,7 +314,7 @@ pub fn cycle_bounds(cycle: MeterCycle, now: DateTime<Utc>) -> (DateTime<Utc>, Da
 }
 
 /// How a meter reads its source.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum Reading {
     /// A monotonic energy counter: the meter adds what it grew by.
     Counter,
@@ -342,7 +343,7 @@ enum Reading {
 /// * `cycle_start <= cycle_end`; `samples` and `resets` saturate instead of overflowing.
 /// * `needs_publish` is set by every state change and cleared only once the bus has accepted
 ///   the corresponding Fact, so a refused emit is never mistaken for published state.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeterAccumulator {
     cycle: MeterCycle,
     cycle_start: DateTime<Utc>,
@@ -358,7 +359,38 @@ pub struct MeterAccumulator {
     /// Set by every method that changes state, cleared only after an emit returned `Ok`. A
     /// refused emit (exhausted hop budget, rate limit) therefore leaves the snapshot pending
     /// and the next source reading or tick retries it.
+    #[serde(skip)]
     needs_publish: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedMeter {
+    source_path: String,
+    source: MeterSource,
+    meter: MeterAccumulator,
+}
+
+impl SavedMeter {
+    fn restore(cfg: &UtilityMeterConfig, saved: Option<Value>, now: DateTime<Utc>) -> Self {
+        if let Some(mut saved) = saved.and_then(|v| serde_json::from_value::<Self>(v).ok()) {
+            if saved.source_path == cfg.source_path && saved.source == cfg.source
+                && saved.meter.cycle == cfg.cycle
+                && saved.source.is_power() == matches!(saved.meter.reading, Reading::Power { .. })
+                && saved.meter.total >= 0.0
+                && saved.meter.last_source.is_none_or(|value| value >= 0.0)
+                && cycle_bounds(cfg.cycle, saved.meter.cycle_start) == (saved.meter.cycle_start, saved.meter.cycle_end)
+            {
+                saved.meter.advance(now);
+                saved.meter.needs_publish = true;
+                return saved;
+            }
+        }
+        Self {
+            source_path: cfg.source_path.clone(),
+            source: cfg.source,
+            meter: MeterAccumulator::for_source(cfg.cycle, cfg.source, now),
+        }
+    }
 }
 
 impl MeterAccumulator {
@@ -713,11 +745,7 @@ pub fn install(
 
     let accumulator = store.helper(
         &cfg.path,
-        MeterAccumulator::for_source(
-            cfg.cycle,
-            cfg.source,
-            wrath_adapter_sdk::wrath_core::monotonic_utc_now(),
-        ),
+        SavedMeter::restore(cfg, store.saved(&cfg.path), wrath_adapter_sdk::wrath_core::monotonic_utc_now()),
     );
 
     let builder = builder
@@ -746,7 +774,8 @@ pub fn install(
                 );
                 return Ok(());
             };
-            accumulator.update(move |guard, _| {
+            accumulator.update(move |saved, _| {
+                let guard = &mut saved.meter;
                 let state = guard.state(unit);
                 match thing.emit_typed(&state) {
                     Ok(_) => guard.needs_publish = false,
@@ -771,18 +800,13 @@ pub fn install(
         move |req: RequestContext<()>, payload: schemas::UtilityMeterRequest| {
             let accumulator = Arc::clone(&request_accumulator);
             async move {
-                accumulator
-                    .update(move |meter, _| {
-                        let schemas::MeterAction::Reset = payload.action;
-                        let mut trial = meter.clone();
-                        trial.reset();
-                        let state = trial.state(unit);
-                        req.emit_typed_fact_caused_by(&state)?;
-                        trial.needs_publish = false;
-                        *meter = trial;
-                        HandlerResponse::typed(&state)
-                    })
-                    .await
+                let state = accumulator.change(move |saved, _| {
+                    let schemas::MeterAction::Reset = payload.action;
+                    saved.meter.reset();
+                    saved.meter.needs_publish = false;
+                    Ok((saved.meter.state(unit), Some(serde_json::to_value(saved)?)))
+                }, move |state| req.emit_typed_fact_caused_by(state).map(|_| ())).await?;
+                HandlerResponse::typed(&state)
             }
         },
     )?;
@@ -857,12 +881,15 @@ pub fn install(
                         // cycle by stamping its own Fact.
                         let at = wrath_adapter_sdk::wrath_core::monotonic_utc_now();
                         let thing = thing.clone();
-                        let outcome = accumulator.update(move |acc, _| Ok(apply_and_publish(
-                            acc,
-                            unit,
-                            |acc| acc.observe(value, at),
-                            |state| thing.emit_typed_caused_by(&delivery.event, state),
-                        ))).await?;
+                        let outcome = accumulator.update(move |saved, turn| {
+                            let outcome = apply_and_publish(&mut saved.meter, unit,
+                                |acc| acc.observe(value, at),
+                                |state| thing.emit_typed_caused_by(&delivery.event, state));
+                            if !matches!(outcome, PublishOutcome::Unchanged) {
+                                turn.save = Some(serde_json::to_value(saved)?);
+                            }
+                            Ok(outcome)
+                        }).await?;
                         if let PublishOutcome::Rejected(err) = outcome {
                             tracing::warn!(
                                 path = %meter_path,
@@ -947,12 +974,15 @@ pub fn install(
                             continue;
                         };
                         let thing = thing.clone();
-                        let outcome = accumulator.update(move |acc, _| Ok(apply_and_publish(
-                            acc,
-                            unit,
-                            |acc| acc.advance(now),
-                            |state| thing.emit_typed_caused_by(&delivery.event, state),
-                        ))).await?;
+                        let outcome = accumulator.update(move |saved, turn| {
+                            let outcome = apply_and_publish(&mut saved.meter, unit,
+                                |acc| acc.advance(now),
+                                |state| thing.emit_typed_caused_by(&delivery.event, state));
+                            if !matches!(outcome, PublishOutcome::Unchanged) {
+                                turn.save = Some(serde_json::to_value(saved)?);
+                            }
+                            Ok(outcome)
+                        }).await?;
                         if let PublishOutcome::Rejected(err) = outcome {
                             tracing::warn!(
                                 path = %meter_path,
@@ -1080,6 +1110,22 @@ mod tests {
         let (start, end) = cycle_bounds(MeterCycle::Monthly, at(2024, 2, 29, 6));
         assert_eq!(start, at(2024, 2, 1, 0));
         assert_eq!(end, at(2024, 3, 1, 0));
+    }
+
+    #[test]
+    fn saved_meter_restores_cycle_and_baseline_only_for_the_same_source() {
+        let mut config = UtilityMeterConfig::new("/helpers/meter", "Meter", "/grid", MeterSource::Energy, MeterCycle::Daily);
+        let now = at(2026, 3, 18, 9);
+        let mut saved = SavedMeter::restore(&config, None, now);
+        saved.meter.observe(20.0, now);
+        saved.meter.observe(23.0, now);
+        let data = serde_json::to_value(saved).unwrap();
+        let mut restored = SavedMeter::restore(&config, Some(data.clone()), now);
+        restored.meter.observe(25.0, now);
+        assert_eq!(restored.meter.total, 5.0);
+        assert_eq!(restored.meter.samples, 3);
+        config.source_path = "/other".into();
+        assert_eq!(SavedMeter::restore(&config, Some(data), now).meter.last_source, None);
     }
 
     #[test]

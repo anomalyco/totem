@@ -210,6 +210,45 @@ async fn nothing_refused_comes_back_after_a_restart() {
 }
 
 #[tokio::test]
+async fn a_meter_restores_its_total_and_counts_only_the_next_delta() {
+    use wrath_adapter_helpers::utility_meter::{MeterSource, UtilityMeterConfig};
+
+    let folder = DataFolder::new("meter");
+    let path = "/helpers/meter";
+    let config = config(&folder).with_utility_meter(UtilityMeterConfig::new(
+        path, "Meter", "/grid", MeterSource::Energy, schemas::MeterCycle::Daily,
+    ));
+    for (prior, samples) in [(0, vec![30, 34]), (4, vec![37])] {
+        let h = boot(config.clone()).await.unwrap();
+        assert_eq!(retained(&h, path, &schemas::utility_meter())["total"].as_f64(), Some(f64::from(prior)));
+        let schema = MeterSource::Energy.schema();
+        h.register_schema(wrath_core::Schema::new(schema.clone(), json!({"type":"object"}))).unwrap();
+        h.register_thing("/grid", vec![schema.clone()], vec![]).unwrap();
+        h.drain_events();
+        for sample in samples {
+            h.emit("/grid", schema.clone(), json!({"kwh": sample})).unwrap();
+            let event = h.next_fact_matching(path, schemas::utility_meter(), Duration::from_secs(2)).await.unwrap();
+            assert_eq!(event.payload["total"].as_f64(), Some(f64::from(sample - 30)));
+        }
+        // The acknowledged switch write is a barrier for autonomous meter saves.
+        h.request(SWITCH, switch(), json!({"on":prior != 0})).await.unwrap();
+        h.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn a_switch_keeps_its_value_when_its_path_changes() {
+    let folder = DataFolder::new("renamed");
+    let harness = boot(config(&folder)).await.unwrap();
+    harness.request(SWITCH, switch(), json!({"on":false})).await.unwrap();
+    harness.shutdown();
+    let mut next = config(&folder);
+    next.input_booleans[0].path = "/helpers/entry".into();
+    let restarted = boot(next).await.unwrap();
+    assert_eq!(retained(&restarted, "/helpers/entry", &switch()), json!({"on":false}));
+}
+
+#[tokio::test]
 async fn a_change_answered_as_done_is_on_disk() {
     let folder = DataFolder::new("kept");
     let harness = boot(config(&folder)).await.expect("adapter mounts");
