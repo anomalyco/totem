@@ -245,6 +245,93 @@ async fn restart_preserves_commands_and_does_not_repeat_a_reminder() -> SdkResul
 }
 
 #[tokio::test]
+async fn a_failed_checkpoint_is_retried_without_replaying_actions() -> SdkResult<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "scheduler-{}",
+        wrath_adapter_sdk::wrath_core::CorrelationId::mint()
+    ));
+    let file = dir.join("scheduler.json");
+    let mut config = schedule_config();
+    config.waste_schedules = waste_config().waste_schedules;
+    config.state_file = Some(file.clone());
+    let (harness, records) = boot(config).await?;
+
+    // The missing directory prevents both schedule and reminder persistence.
+    emit_tick(&harness, dt(6, 18, 0), 1)?;
+    harness
+        .next_fact_matching(WASTE_PATH, waste_reminder(), WAIT)
+        .await?;
+    wait_for_records(&records, 1).await;
+    assert!(!file.exists());
+
+    // Midnight changes the countdown, but opens no new slot or reminder.
+    std::fs::create_dir(&dir)?;
+    harness.drain_events();
+    emit_tick(&harness, dt(7, 0, 0), 2)?;
+    harness
+        .next_fact_matching(WASTE_PATH, waste_collection(), WAIT)
+        .await?;
+    let saved: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    assert_eq!(saved["reminders"][WASTE_PATH], "recycling:2026-12-07");
+    assert_eq!(
+        saved["schedules"][SCHEDULE_PATH]["last_evaluated_epoch"],
+        dt(7, 0, 0).timestamp()
+    );
+    emit_tick(&harness, dt(7, 7, 0), 3)?;
+    wait_for_records(&records, 2).await;
+    harness
+        .next_event_matching(LAMP_PATH, sdk_schemas::switch(), WAIT)
+        .await?;
+    assert_no_fact(&harness, WASTE_PATH, waste_reminder()).await;
+    harness.shutdown();
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_tick_facts_are_retried_on_an_unchanged_tick() -> SdkResult<()> {
+    use wrath_adapter_sdk::wrath_core::{Causality, Event, Origin};
+
+    let mut config = schedule_config();
+    config.waste_schedules = waste_config().waste_schedules;
+    let (harness, records) = boot(config).await?;
+    let id = harness.register_thing(TICK_PATH, vec![sdk_schemas::clock_tick()], Vec::new())?;
+    let tick = Event::fact(
+        id,
+        Path::new(TICK_PATH)?,
+        sdk_schemas::clock_tick(),
+        serde_json::to_value(ClockTick {
+            schedule: "test".to_owned(),
+            interval_ms: 0,
+            sequence: 1,
+            emitted_at: dt(6, 18, 0),
+        })?,
+        PrincipalId::root(),
+        Origin::Human,
+    )
+    .with_causality(Causality::with_hops(1));
+    // Delivery consumes the last hop, so the bus rejects every derived fact.
+    harness.bus().emit(tick)?;
+    emit_tick(&harness, dt(6, 18, 1), 2)?;
+    harness
+        .next_fact_matching(SCHEDULE_PATH, schedule_state(), WAIT)
+        .await?;
+    harness
+        .next_fact_matching(WASTE_PATH, waste_collection(), WAIT)
+        .await?;
+    let reminder = harness
+        .next_fact_matching(WASTE_PATH, waste_reminder(), WAIT)
+        .await?;
+    assert_eq!(reminder.payload["triggered_at"], "2026-12-06T18:00:00Z");
+    emit_tick(&harness, dt(7, 7, 0), 3)?;
+    wait_for_records(&records, 1).await;
+    harness
+        .next_event_matching(LAMP_PATH, sdk_schemas::switch(), WAIT)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn weekly_slot_dispatches_start_and_end_actions() -> SdkResult<()> {
     let (harness, records) = boot(schedule_config()).await?;
 

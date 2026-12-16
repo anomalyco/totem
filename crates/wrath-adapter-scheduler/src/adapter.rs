@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use std::collections::BTreeMap;
 use tokio::sync::{mpsc, oneshot, watch};
-use wrath_adapter_sdk::schemas::ClockTick;
+use wrath_adapter_sdk::schemas::{ClockTick, TypedSchema};
 use wrath_adapter_sdk::wrath_core::{
     CoreError, CorrelationId, Event, EventKind, GrantTarget, Path, PathGlob, SchemaName,
     SchemaPattern,
@@ -250,6 +250,12 @@ async fn run(
     let mut shutdown = rt.shutdown();
     let mut streams = BTreeMap::<String, WasteState>::new();
     let mut actions = tokio::task::JoinSet::new();
+    let mut dirty = false;
+    // Keep at most one unpublished fact of each kind per path. Actions belong
+    // only to the original transition and must never be replayed on retry.
+    let mut schedules = BTreeMap::new();
+    let mut collections = BTreeMap::new();
+    let mut reminders = BTreeMap::new();
     loop {
         let delivery = tokio::select! {
             _ = shutdown.changed() => break,
@@ -275,17 +281,14 @@ async fn run(
         };
         let now = tick.emitted_at.timestamp();
         let mut effects = Vec::new();
+        let mut changed = false;
         for schedule in &config.schedules {
             let path = &schedule.path;
             let outcome = schedule::reconcile(schedule, &saved.schedules[path], now);
             saved.schedules.insert(path.clone(), outcome.state);
             if outcome.changed {
-                saved.save(&config).await?;
-                latest.send_replace(Arc::new(saved.clone()));
-                let view = schedule::view_at(schedule, &saved.schedules[path], Some(now));
-                if let Some(thing) = rt.thing(path) {
-                    thing.emit_typed_caused_by(&delivery.event, &view)?;
-                }
+                changed = true;
+                schedules.insert(path, schedule);
             }
             effects.extend(outcome.effects);
         }
@@ -304,27 +307,44 @@ async fn run(
                     }
                 };
                 *current = outcome.state;
-                let Some(thing) = rt.thing(&path) else {
-                    continue;
-                };
-                if let Some(key) = current
-                    .last_reminder_key
-                    .as_ref()
-                    .filter(|_| outcome.reminder.is_some())
-                {
-                    saved.reminders.insert(path.clone(), key.clone());
-                    saved.save(&config).await?;
-                    latest.send_replace(Arc::new(saved.clone()));
+                if !outcome.view.reminder_due {
+                    reminders.remove(&path);
                 }
                 if outcome.changed {
-                    thing.emit_typed_caused_by(&delivery.event, &outcome.view)?;
+                    collections.insert(path.clone(), outcome.view);
                 }
                 if let Some(reminder) = outcome.reminder {
-                    thing.emit_typed_caused_by(&delivery.event, &reminder)?;
+                    if let Some(key) = &current.last_reminder_key {
+                        saved.reminders.insert(path.clone(), key.clone());
+                        changed = true;
+                    }
+                    reminders.insert(path, reminder);
                 }
                 effects.extend(outcome.effects);
             }
         }
+        if changed {
+            latest.send_replace(Arc::new(saved.clone()));
+        }
+        if changed || dirty {
+            match saved.save(&config).await {
+                Ok(()) => dirty = false,
+                Err(error) => {
+                    if !dirty {
+                        tracing::error!(%error, "Could not save scheduler state; retrying next tick");
+                    }
+                    dirty = true;
+                }
+            }
+        }
+        schedules.retain(|&path, schedule| {
+            // A command may have changed the schedule since a refused publish.
+            let state = &saved.schedules[path];
+            let view = schedule::view_at(schedule, state, state.last_evaluated_epoch);
+            !publish_tick_fact(&rt, &delivery.event, path, &view)
+        });
+        collections.retain(|path, view| !publish_tick_fact(&rt, &delivery.event, path, view));
+        reminders.retain(|path, reminder| !publish_tick_fact(&rt, &delivery.event, path, reminder));
         if !effects.is_empty() {
             let rt = rt.clone();
             actions.spawn(async move {
@@ -335,6 +355,23 @@ async fn run(
         }
     }
     Ok(())
+}
+
+fn publish_tick_fact<T: TypedSchema>(
+    rt: &AdapterRuntime,
+    tick: &Event,
+    path: &str,
+    payload: &T,
+) -> bool {
+    let Some(thing) = rt.thing(path) else {
+        tracing::warn!(%path, "Scheduler target is unavailable");
+        return false;
+    };
+    if let Err(error) = thing.emit_typed_caused_by(tick, payload) {
+        tracing::warn!(%path, schema = %T::schema_name(), %error, "Could not share a scheduler update");
+        return false;
+    }
+    true
 }
 
 async fn dispatch_action(rt: &AdapterRuntime, parent: &Event, action: &ActionConfig) {
