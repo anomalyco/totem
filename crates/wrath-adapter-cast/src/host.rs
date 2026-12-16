@@ -795,26 +795,26 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
             .plan_announce(&state, &key, &command, &shell.allowed_uri_hosts)
             .map_err(algebra)?
     };
-    let device = plan.device.clone();
+    let device = plan.device().to_owned();
 
     fold(
         &shell,
         &runtime,
-        vec![codec::announcement_started_input(&device, &plan.announcement).map_err(algebra)?],
+        vec![codec::announcement_started_input(&device, plan.announcement()).map_err(algebra)?],
     )?;
 
     let mut failure: Option<String> = None;
-    if let Err(err) = send_steps(&shell, &runtime, &device, plan.prepare_steps.clone()).await {
+    if let Err(err) = send_steps(&shell, &runtime, &device, plan.prepare_steps().to_vec()).await {
         failure = Some(err.to_string());
     }
 
     let session: Option<SessionRef> = {
         let state = shell.lock_state();
-        state.devices.get(&device).and_then(codec::primary_session)
+        state.devices().get(&device).and_then(codec::primary_session)
     };
-    let session = match session {
+    let session = match session.filter(|session| plan.accepts_session(session)) {
         Some(session) => Some(session),
-        None if failure.is_none() && plan.needs_session => {
+        None if failure.is_none() && plan.waits_for_session() => {
             let waited = wait_for_session(&shell, &device, MAX_SESSION_WAIT).await;
             if waited.is_none() {
                 failure = Some(
@@ -837,7 +837,7 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
                 match shell.codec.announce_load_steps(
                     &device,
                     session,
-                    &plan.announcement,
+                    plan.announcement(),
                     request_id,
                 ) {
                     Ok(steps) => {
@@ -854,16 +854,16 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
         }
     }
 
-    tokio::time::sleep(Duration::from_millis(plan.announcement.duration_ms)).await;
+    tokio::time::sleep(Duration::from_millis(plan.announcement().duration_ms())).await;
 
-    let outcome = if plan.announcement.restore {
+    let outcome = if plan.announcement().restore() {
         let request_id = {
             let state = shell.lock_state();
             codec::next_request_id(&state, &device)
         };
         let steps = shell.codec.announce_restore_steps(
             &device,
-            &plan.snapshot,
+            plan.snapshot(),
             session.as_ref(),
             request_id,
         );
@@ -894,9 +894,9 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
     Ok(HandlerResponse::json(json!({
         "ok": true,
         "device": device,
-        "kind": plan.announcement.kind.as_str(),
-        "volume": plan.announcement.volume,
-        "duration_ms": plan.announcement.duration_ms,
+        "kind": plan.announcement().kind().as_str(),
+        "volume": plan.announcement().volume(),
+        "duration_ms": plan.announcement().duration_ms(),
         "restored": outcome == codec::RestoreOutcome::Restored,
     })))
 }
@@ -911,7 +911,7 @@ async fn wait_for_session(
     loop {
         {
             let state = shell.lock_state();
-            if let Some(session) = state.devices.get(device).and_then(codec::primary_session) {
+            if let Some(session) = state.devices().get(device).and_then(codec::primary_session) {
                 return Some(session);
             }
         }

@@ -54,7 +54,7 @@
 //! use wrath_adapter_sdk::pure::PureReducer;
 //!
 //! let codec = CastCodec::new();
-//! let mut state = CastState::default();
+//! let (mut state, _) = codec.step(&CastState::default(), CastInput::Connected {device: "abc123".into()});
 //!
 //! // One recorded receiver status, replayed through the function a live socket would feed.
 //! let payload = r#"{"type":"RECEIVER_STATUS","status":{
@@ -72,13 +72,14 @@
 //! let (next, outputs) = codec.step(&state, CastInput::Frame { device: "abc123".to_owned(), message });
 //! state = next;
 //!
-//! assert_eq!(state.devices["abc123"].volume, Some(0.42));
-//! assert_eq!(state.devices["abc123"].sessions.len(), 1);
+//! assert_eq!(state.devices()["abc123"].reading().unwrap().volume, Some(0.42));
+//! assert_eq!(state.devices()["abc123"].sessions().count(), 1);
 //! assert!(outputs.iter().any(|output| matches!(output, wrath_adapter_cast::codec::CastOutput::Delta(_))));
 //! # Ok::<(), wrath_adapter_sdk::pure::AlgebraError>(())
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -198,7 +199,7 @@ impl CastCodec {
         command: &MediaCommand,
     ) -> Result<Vec<CastStep>, AlgebraError> {
         let device = known_device(state, key)?;
-        if device.announcement.is_some() {
+        if device.announcing() {
             return Err(unsupported(
                 "an announcement holds this receiver; wait for it to finish",
             ));
@@ -264,7 +265,7 @@ impl CastCodec {
         allowed_hosts: &[String],
     ) -> Result<Vec<CastStep>, AlgebraError> {
         let device = known_device(state, key)?;
-        if device.announcement.is_some() {
+        if device.announcing() {
             return Err(unsupported(
                 "an announcement holds this receiver; wait for it to finish",
             ));
@@ -321,7 +322,10 @@ impl CastCodec {
         allowed_hosts: &[String],
     ) -> Result<AnnouncePlan, AlgebraError> {
         let device = known_device(state, key)?;
-        if device.announcement.is_some() {
+        if !device.connected() {
+            return Err(unsupported("the receiver is disconnected"));
+        }
+        if device.announcing() {
             return Err(unsupported(
                 "an announcement is already in flight on this receiver",
             ));
@@ -335,8 +339,9 @@ impl CastCodec {
             &namespace::set_volume_payload(request_id, Some(announcement.volume), Some(false))?,
         )?];
 
-        let needs_session = primary_session(device).is_none();
-        if needs_session {
+        let transition = if let Some(session) = primary_session(device) {
+            AnnounceTransition::LoadExisting(session)
+        } else {
             prepare_steps.push(self.receiver_step(
                 &device.id,
                 &namespace::launch_payload(
@@ -344,14 +349,17 @@ impl CastCodec {
                     namespace::DEFAULT_MEDIA_RECEIVER_APP_ID,
                 )?,
             )?);
-        }
+            AnnounceTransition::LaunchThenWait {
+                already_launched: true,
+            }
+        };
 
         Ok(AnnouncePlan {
             device: device.id.clone(),
             announcement,
             snapshot,
             prepare_steps,
-            needs_session,
+            transition,
         })
     }
 
@@ -401,13 +409,16 @@ impl CastCodec {
         let mut next_id = request_id;
 
         if let Some(session) = session {
-            if snapshot.had_session {
-                match snapshot.content_id.as_deref() {
+            if let Capture::Session {
+                playback,
+                current_time,
+                content_id,
+                content_type,
+            } = &snapshot.capture
+            {
+                match content_id.as_deref() {
                     Some(content_id) => {
-                        let content_type = snapshot
-                            .content_type
-                            .as_deref()
-                            .unwrap_or(DEFAULT_CONTENT_TYPE);
+                        let content_type = content_type.as_deref().unwrap_or(DEFAULT_CONTENT_TYPE);
                         steps.push(self.media_step(
                             device,
                             session,
@@ -415,8 +426,8 @@ impl CastCodec {
                                 next_id,
                                 content_id,
                                 content_type,
-                                snapshot.playback,
-                                snapshot.current_time,
+                                *playback,
+                                *current_time,
                             )?,
                         )?);
                         next_id = next_id.saturating_add(1);
@@ -493,17 +504,43 @@ impl AnnounceKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Announcement {
     /// What kind of announcement this is.
-    pub kind: AnnounceKind,
+    kind: AnnounceKind,
     /// The audio URI, already validated.
-    pub uri: String,
+    uri: String,
     /// The media content type of that URI.
-    pub content_type: String,
+    content_type: String,
     /// Volume to play it at, as a `0.0..=1.0` fraction.
-    pub volume: f64,
+    volume: f64,
     /// How long the receiver is held before the previous state is restored.
-    pub duration_ms: u64,
+    duration_ms: u64,
     /// Whether the previous playback state is restored afterwards.
-    pub restore: bool,
+    restore: bool,
+}
+
+impl Announcement {
+    /// Kind requested by the caller.
+    #[must_use]
+    pub fn kind(&self) -> AnnounceKind {
+        self.kind
+    }
+
+    /// Validated volume fraction.
+    #[must_use]
+    pub fn volume(&self) -> f64 {
+        self.volume
+    }
+
+    /// Bounded hold time.
+    #[must_use]
+    pub fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
+
+    /// Whether the caller requested playback restoration.
+    #[must_use]
+    pub fn restore(&self) -> bool {
+        self.restore
+    }
 }
 
 /// The `cast.announce@1` request shape.
@@ -762,38 +799,92 @@ pub enum RestoreOutcome {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+enum Capture {
+    #[default]
+    NoSession,
+    Session {
+        playback: PlaybackState,
+        current_time: Option<f64>,
+        content_id: Option<String>,
+        content_type: Option<String>,
+    },
+}
+
 /// What a receiver was doing before an announcement took it over.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PlaybackSnapshot {
-    /// Normalized playback state.
-    pub playback: PlaybackState,
-    /// Position in seconds at the last media report.
-    pub current_time: Option<f64>,
-    /// The content that was playing, when it is known.
-    pub content_id: Option<String>,
-    /// Its content type, when it is known.
-    pub content_type: Option<String>,
+    capture: Capture,
     /// The volume, when it is known.
     pub volume: Option<f64>,
     /// The mute flag, when it is known.
     pub muted: Option<bool>,
-    /// Whether a media session was already running.
-    pub had_session: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum AnnounceTransition {
+    LoadExisting(SessionRef),
+    LaunchThenWait { already_launched: bool },
 }
 
 /// One announcement, planned but not performed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnnouncePlan {
-    /// The receiver the plan targets.
-    pub device: String,
-    /// The validated announcement.
-    pub announcement: Announcement,
-    /// What to restore afterwards.
-    pub snapshot: PlaybackSnapshot,
+    device: String,
+    announcement: Announcement,
+    snapshot: PlaybackSnapshot,
     /// The steps to perform first: the chime volume and, when needed, a launch.
-    pub prepare_steps: Vec<CastStep>,
-    /// Whether a media session has to appear before the announcement can be loaded.
-    pub needs_session: bool,
+    prepare_steps: Vec<CastStep>,
+    transition: AnnounceTransition,
+}
+
+impl AnnouncePlan {
+    /// Receiver targeted by every step.
+    #[must_use]
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// Validated chime and restoration policy.
+    #[must_use]
+    pub fn announcement(&self) -> &Announcement {
+        &self.announcement
+    }
+
+    /// Playback captured when the plan was made.
+    #[must_use]
+    pub fn snapshot(&self) -> &PlaybackSnapshot {
+        &self.snapshot
+    }
+
+    /// Ordered writes that precede the load.
+    #[must_use]
+    pub fn prepare_steps(&self) -> &[CastStep] {
+        &self.prepare_steps
+    }
+
+    /// Whether preparation launched an application whose status must arrive first.
+    #[must_use]
+    pub fn waits_for_session(&self) -> bool {
+        matches!(
+            self.transition,
+            AnnounceTransition::LaunchThenWait {
+                already_launched: true
+            }
+        )
+    }
+
+    /// A load for an existing application must still target that same session.
+    #[must_use]
+    pub fn accepts_session(&self, session: &SessionRef) -> bool {
+        match &self.transition {
+            AnnounceTransition::LoadExisting(original) => {
+                original.transport_id == session.transport_id
+                    && original.session_id == session.session_id
+            }
+            AnnounceTransition::LaunchThenWait { .. } => true,
+        }
+    }
 }
 
 /// One message the host should write to one receiver.
@@ -834,15 +925,11 @@ impl CastOutput {
     }
 }
 
-/// Everything this adapter remembers about one receiver.
+/// Media fields accepted by the standalone player payload encoder.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct DeviceState {
+pub struct PlayerReading {
     /// The device identifier.
     pub id: String,
-    /// Whether a connection is currently open.
-    pub connected: bool,
-    /// Whether any state has ever been observed for this receiver.
-    pub observed: bool,
     /// Normalized playback state.
     pub playback: PlaybackState,
     /// Volume as a `0.0..=1.0` fraction, when known.
@@ -863,27 +950,9 @@ pub struct DeviceState {
     pub content_type: Option<String>,
     /// Playback position in seconds, when known.
     pub current_time: Option<f64>,
-    /// The media sessions this receiver is running, by transport id.
-    pub sessions: BTreeMap<String, SessionRef>,
-    /// The announcement currently holding the receiver, when one is.
-    pub announcement: Option<Announcement>,
-    /// Request ids this adapter has issued to this receiver.
-    pub requests_issued: u64,
-    /// Frames this adapter read successfully from this receiver.
-    pub frames_decoded: u64,
-    /// Frames this adapter could not read from this receiver.
-    pub frames_rejected: u64,
-    /// Requests this receiver refused.
-    pub invalid_requests: u64,
-    /// Heartbeats this adapter sent to this receiver.
-    pub heartbeats: u64,
-    /// Connection failures since the last success.
-    pub consecutive_failures: u64,
-    /// Whether the most recent connection attempt succeeded, when one has happened.
-    pub last_connect_ok: Option<bool>,
 }
 
-impl DeviceState {
+impl PlayerReading {
     fn clear_media(&mut self) {
         self.playback = PlaybackState::Idle;
         self.title = None;
@@ -895,9 +964,98 @@ impl DeviceState {
 
     fn clear_session(&mut self) {
         self.clear_media();
-        self.sessions.clear();
         self.app = None;
         self.source = None;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+enum ReceiverMedia {
+    #[default]
+    Unobserved,
+    Observed(Box<PlayerReading>),
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+enum ReceiverConn {
+    #[default]
+    Configured,
+    Connected {
+        requests_issued: u64,
+        sessions: BTreeMap<String, SessionRef>,
+        announcement: Option<Announcement>,
+    },
+    Disconnected {
+        consecutive_failures: NonZeroU64,
+    },
+}
+
+/// Everything this adapter remembers about one receiver.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DeviceState {
+    /// The device identifier.
+    id: String,
+    conn: ReceiverConn,
+    media: ReceiverMedia,
+    /// Frames this adapter read successfully from this receiver.
+    pub frames_decoded: u64,
+    /// Frames this adapter could not read from this receiver.
+    pub frames_rejected: u64,
+    /// Requests this receiver refused.
+    pub invalid_requests: u64,
+    /// Heartbeats this adapter sent to this receiver.
+    pub heartbeats: u64,
+}
+
+impl DeviceState {
+    /// Whether this receiver has a live socket.
+    #[must_use]
+    pub fn connected(&self) -> bool {
+        matches!(self.conn, ReceiverConn::Connected { .. })
+    }
+
+    /// Last observed player fields. An untouched receiver has no player fact.
+    #[must_use]
+    pub fn reading(&self) -> Option<&PlayerReading> {
+        match &self.media {
+            ReceiverMedia::Unobserved => None,
+            ReceiverMedia::Observed(reading) => Some(reading),
+        }
+    }
+
+    /// Media sessions belonging to this connection, in transport order.
+    pub fn sessions(&self) -> impl Iterator<Item = &SessionRef> {
+        match &self.conn {
+            ReceiverConn::Connected { sessions, .. } => Some(sessions.values()),
+            _ => None,
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    fn announcing(&self) -> bool {
+        matches!(
+            self.conn,
+            ReceiverConn::Connected {
+                announcement: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn disconnect(&mut self) {
+        let consecutive_failures = match self.conn {
+            ReceiverConn::Disconnected {
+                consecutive_failures,
+            } => consecutive_failures.saturating_add(1),
+            _ => NonZeroU64::MIN,
+        };
+        self.conn = ReceiverConn::Disconnected {
+            consecutive_failures,
+        };
+        if let ReceiverMedia::Observed(reading) = &mut self.media {
+            reading.clear_session();
+        }
     }
 }
 
@@ -905,7 +1063,7 @@ impl DeviceState {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CastState {
     /// Receivers by identifier.
-    pub devices: BTreeMap<String, DeviceState>,
+    devices: BTreeMap<String, DeviceState>,
     /// The last payload published per thing key, so an unchanged state publishes nothing.
     pub emitted: BTreeMap<String, Value>,
     /// Announcements started since the adapter began.
@@ -920,6 +1078,14 @@ pub struct CastState {
     pub invalid_requests: u64,
     /// How many inputs have been folded in.
     pub steps: u64,
+}
+
+impl CastState {
+    /// Receiver state keyed by configured id.
+    #[must_use]
+    pub fn devices(&self) -> &BTreeMap<String, DeviceState> {
+        &self.devices
+    }
 }
 
 /// One thing that happened, as a value.
@@ -1048,14 +1214,19 @@ pub fn device_ids(state: &CastState) -> Vec<String> {
 
 /// The next request id for one receiver.
 ///
-/// Ids are per receiver and monotonic, so a plan and the frame it produced can be correlated in
+/// Ids are monotonic within one receiver connection, so a plan and the frame it produced can be correlated in
 /// a log without a clock or a random source.
 #[must_use]
 pub fn next_request_id(state: &CastState, device: &str) -> u64 {
     state
         .devices
         .get(device)
-        .map(|entry| entry.requests_issued.saturating_add(1))
+        .and_then(|entry| match entry.conn {
+            ReceiverConn::Connected {
+                requests_issued, ..
+            } => Some(requests_issued.saturating_add(1)),
+            _ => None,
+        })
         .unwrap_or(1)
         .max(1)
 }
@@ -1063,20 +1234,29 @@ pub fn next_request_id(state: &CastState, device: &str) -> u64 {
 /// The media session a transport command should address, when one is running.
 #[must_use]
 pub fn primary_session(device: &DeviceState) -> Option<SessionRef> {
-    device.sessions.values().next().cloned()
+    device.sessions().next().cloned()
 }
 
 /// The snapshot the state already holds for one receiver.
 #[must_use]
 pub fn snapshot_of(device: &DeviceState) -> PlaybackSnapshot {
+    let Some(reading) = device.reading() else {
+        return PlaybackSnapshot::default();
+    };
+    let capture = if device.sessions().next().is_some() {
+        Capture::Session {
+            playback: reading.playback,
+            current_time: reading.current_time,
+            content_id: reading.content_id.clone(),
+            content_type: reading.content_type.clone(),
+        }
+    } else {
+        Capture::NoSession
+    };
     PlaybackSnapshot {
-        playback: device.playback,
-        current_time: device.current_time,
-        content_id: device.content_id.clone(),
-        content_type: device.content_type.clone(),
-        volume: device.volume,
-        muted: device.muted,
-        had_session: !device.sessions.is_empty(),
+        capture,
+        volume: reading.volume,
+        muted: reading.muted,
     }
 }
 
@@ -1117,7 +1297,7 @@ pub fn announcement_finished_input(
 /// Only the fields the schema documents are written, and a field the receiver never reported is
 /// omitted rather than guessed at.
 #[must_use]
-pub fn device_payload(device: &DeviceState) -> Value {
+pub fn device_payload(device: &PlayerReading) -> Value {
     json!(MediaPlayerState {
         state: device.playback,
         muted: device.muted.unwrap_or(false),
@@ -1151,39 +1331,29 @@ pub fn status_payload(state: &CastState) -> Value {
     let connected = state
         .devices
         .values()
-        .filter(|device| device.connected)
+        .filter(|device| device.connected())
         .count();
     let sessions: usize = state
         .devices
         .values()
-        .map(|device| device.sessions.len())
+        .map(|device| device.sessions().count())
         .sum();
     let in_flight = state
         .devices
         .values()
-        .filter(|device| device.announcement.is_some())
+        .filter(|device| device.announcing())
         .count();
     let failures: u64 = state
         .devices
         .values()
-        .map(|device| device.consecutive_failures)
-        .sum();
-
-    // `null` until some connection has been attempted; `false` as soon as one receiver's most
-    // recent attempt failed; `true` when every attempt so far has succeeded.
-    let mut attempted = false;
-    let mut all_ok = true;
-    for device in state.devices.values() {
-        match device.last_connect_ok {
-            Some(true) => attempted = true,
-            Some(false) => {
-                attempted = true;
-                all_ok = false;
-            }
-            None => {}
-        }
-    }
-    let last_connect_ok = if attempted { Some(all_ok) } else { None };
+        .map(|device| match device.conn {
+            ReceiverConn::Disconnected {
+                consecutive_failures,
+            } => consecutive_failures.get(),
+            _ => 0,
+        })
+        .fold(0u64, u64::saturating_add);
+    let last_connect_ok = (connected > 0 || failures > 0).then_some(failures == 0);
 
     json!({
         "devices": state.devices.len(),
@@ -1237,23 +1407,22 @@ impl PureReducer for CastCodec {
                 ensure_device(&mut next, &device);
             }
             CastInput::Connected { device } => {
-                let mut request_id = 1u64;
-                let mut known = false;
+                let request_id = 1u64;
                 if let Some(entry) = ensure_device(&mut next, &device) {
-                    known = true;
-                    entry.connected = true;
-                    entry.observed = true;
-                    entry.consecutive_failures = 0;
-                    entry.last_connect_ok = Some(true);
-                    entry.clear_session();
-                    request_id = entry.requests_issued.saturating_add(1).max(1);
-                    entry.requests_issued = request_id;
-                }
-                if !known {
-                    // An identifier that is not one safe segment never becomes a receiver, so it
-                    // never becomes a destination this adapter writes to either.
-                    touched.clear();
-                } else {
+                    entry.conn = ReceiverConn::Connected {
+                        requests_issued: request_id,
+                        sessions: BTreeMap::new(),
+                        announcement: None,
+                    };
+                    let mut reading = PlayerReading {
+                        id: device.clone(),
+                        ..PlayerReading::default()
+                    };
+                    if let Some(previous) = entry.reading() {
+                        reading.volume = previous.volume;
+                        reading.muted = previous.muted;
+                    }
+                    entry.media = ReceiverMedia::Observed(Box::new(reading));
                     touched.insert(device.clone());
 
                     // The handshake: open the two virtual connections a receiver expects, then
@@ -1284,24 +1453,20 @@ impl PureReducer for CastCodec {
                     }
                 }
             }
-            CastInput::Disconnected { device } => {
+            CastInput::Disconnected { device } | CastInput::ConnectFailed { device } => {
                 if let Some(entry) = ensure_device(&mut next, &device) {
-                    entry.connected = false;
-                    entry.clear_session();
-                }
-                touched.insert(device);
-            }
-            CastInput::ConnectFailed { device } => {
-                if let Some(entry) = ensure_device(&mut next, &device) {
-                    entry.connected = false;
-                    entry.clear_session();
-                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-                    entry.last_connect_ok = Some(false);
+                    entry.disconnect();
                 }
                 touched.insert(device);
             }
             CastInput::Frame { device, message } => {
-                ensure_device(&mut next, &device);
+                if !next
+                    .devices
+                    .get(&device)
+                    .is_some_and(DeviceState::connected)
+                {
+                    return (next, outputs);
+                }
                 let parsed = message
                     .payload_text()
                     .map(|text| namespace::parse_event(&message.namespace, text));
@@ -1345,8 +1510,11 @@ impl PureReducer for CastCodec {
                 }
             }
             CastInput::RequestsIssued { device, count } => {
-                if let Some(entry) = ensure_device(&mut next, &device) {
-                    entry.requests_issued = entry.requests_issued.saturating_add(count);
+                if let Some(ReceiverConn::Connected {
+                    requests_issued, ..
+                }) = next.devices.get_mut(&device).map(|d| &mut d.conn)
+                {
+                    *requests_issued = requests_issued.saturating_add(count);
                 }
             }
             CastInput::AnnouncementStarted {
@@ -1354,9 +1522,12 @@ impl PureReducer for CastCodec {
                 announcement,
             } => {
                 let mut started = false;
-                if let Some(entry) = ensure_device(&mut next, &device) {
-                    if entry.announcement.is_none() {
-                        entry.announcement = Some(announcement.clone());
+                if let Some(ReceiverConn::Connected {
+                    announcement: slot, ..
+                }) = next.devices.get_mut(&device).map(|d| &mut d.conn)
+                {
+                    if slot.is_none() {
+                        *slot = Some(announcement.clone());
                         started = true;
                     }
                 }
@@ -1373,10 +1544,13 @@ impl PureReducer for CastCodec {
                 touched.insert(device);
             }
             CastInput::AnnouncementFinished { device, outcome } => {
-                let mut finished: Option<Announcement> = None;
-                if let Some(entry) = next.devices.get_mut(&device) {
-                    finished = entry.announcement.take();
-                }
+                let finished =
+                    next.devices
+                        .get_mut(&device)
+                        .and_then(|entry| match &mut entry.conn {
+                            ReceiverConn::Connected { announcement, .. } => announcement.take(),
+                            _ => None,
+                        });
                 if let Some(announcement) = finished {
                     next.announcements_finished = next.announcements_finished.saturating_add(1);
                     if let Ok(key) = device_key(&device) {
@@ -1403,7 +1577,12 @@ impl PureReducer for CastCodec {
             let Ok(key) = device_key(id) else {
                 continue;
             };
-            let Some(payload) = next.devices.get(id).map(device_payload) else {
+            let Some(payload) = next
+                .devices
+                .get(id)
+                .and_then(DeviceState::reading)
+                .map(device_payload)
+            else {
                 continue;
             };
             push_upsert(&mut next, &mut outputs, key, device_schemas(), payload);
@@ -1449,8 +1628,7 @@ fn apply_event(
         CastEvent::Connect | CastEvent::Pong | CastEvent::Unknown { .. } => {}
         CastEvent::Close => {
             if let Some(entry) = next.devices.get_mut(device) {
-                entry.connected = false;
-                entry.clear_session();
+                entry.disconnect();
             }
         }
         CastEvent::ReceiverStatus(status) => {
@@ -1476,11 +1654,19 @@ fn apply_receiver_status(
     status: ReceiverStatus,
     outputs: &mut Vec<CastOutput>,
 ) {
-    let known: BTreeSet<String> = next
-        .devices
-        .get(device)
-        .map(|entry| entry.sessions.keys().cloned().collect())
-        .unwrap_or_default();
+    let Some(DeviceState {
+        conn:
+            ReceiverConn::Connected {
+                requests_issued,
+                sessions: known,
+                ..
+            },
+        media: ReceiverMedia::Observed(entry),
+        ..
+    }) = next.devices.get_mut(device)
+    else {
+        return;
+    };
 
     let mut sessions: BTreeMap<String, SessionRef> = BTreeMap::new();
     let mut app: Option<String> = None;
@@ -1510,15 +1696,11 @@ fn apply_receiver_status(
 
     let fresh: Vec<SessionRef> = sessions
         .values()
-        .filter(|session| !known.contains(&session.transport_id))
+        .filter(|session| !known.contains_key(&session.transport_id))
         .cloned()
         .collect();
 
-    let mut request_id = next
-        .devices
-        .get(device)
-        .map(|entry| entry.requests_issued)
-        .unwrap_or(0);
+    let mut request_id = *requests_issued;
 
     for session in &fresh {
         request_id = request_id.saturating_add(1).max(1);
@@ -1546,28 +1728,25 @@ fn apply_receiver_status(
         }
     }
 
-    if let Some(entry) = next.devices.get_mut(device) {
-        if let Some(volume) = status.volume {
-            if let Some(level) = volume.level {
-                entry.volume = Some(level);
-            }
-            if let Some(muted) = volume.muted {
-                entry.muted = Some(muted);
-            }
+    if let Some(volume) = status.volume {
+        if let Some(level) = volume.level {
+            entry.volume = Some(level);
         }
-        entry.requests_issued = request_id;
-        entry.observed = true;
-        if sessions.is_empty() {
-            entry.clear_session();
-        } else {
-            if !sessions.keys().any(|id| known.contains(id)) {
-                entry.clear_media();
-            }
-            entry.sessions = sessions;
-            entry.app = app;
-            entry.source = source;
+        if let Some(muted) = volume.muted {
+            entry.muted = Some(muted);
         }
     }
+    *requests_issued = request_id;
+    if sessions.is_empty() {
+        entry.clear_session();
+    } else {
+        if !sessions.keys().any(|id| known.contains_key(id)) {
+            entry.clear_media();
+        }
+        entry.app = app;
+        entry.source = source;
+    }
+    *known = sessions;
 }
 
 /// Folds the first entry of a media status into one receiver.
@@ -1577,7 +1756,15 @@ fn apply_media_status(
     source_id: &str,
     entries: Vec<MediaStatusEntry>,
 ) {
-    let Some(entry) = next.devices.get_mut(device) else {
+    let Some(DeviceState {
+        conn: ReceiverConn::Connected { sessions, .. },
+        media: ReceiverMedia::Observed(entry),
+        ..
+    }) = next.devices.get_mut(device)
+    else {
+        return;
+    };
+    let Some(session) = sessions.get_mut(source_id) else {
         return;
     };
     let Some(status) = entries.into_iter().next() else {
@@ -1589,9 +1776,7 @@ fn apply_media_status(
         entry.playback = PlaybackState::from_vendor_word(word);
     }
     if let Some(media_session_id) = status.media_session_id {
-        if let Some(session) = entry.sessions.get_mut(source_id) {
-            session.media_session_id = Some(media_session_id);
-        }
+        session.media_session_id = Some(media_session_id);
     }
     if let Some(current_time) = status.current_time {
         entry.current_time = Some(current_time);
@@ -1616,7 +1801,6 @@ fn apply_media_status(
             entry.muted = Some(muted);
         }
     }
-    entry.observed = true;
 }
 
 /// Returns the receiver's state, creating it when the budget allows.
@@ -1665,7 +1849,7 @@ fn known_device<'a>(state: &'a CastState, key: &ThingKey) -> Result<&'a DeviceSt
 
 /// The media session a transport command must address.
 fn session_of(device: &DeviceState) -> Result<&SessionRef, AlgebraError> {
-    device.sessions.values().next().ok_or_else(|| {
+    device.sessions().next().ok_or_else(|| {
         unsupported("no media session is running on this receiver; launch an application first")
     })
 }
@@ -1701,6 +1885,17 @@ mod tests {
 
     fn key(raw: &str) -> ThingKey {
         ThingKey::new(raw).expect("test key is valid")
+    }
+
+    fn connected_state() -> CastState {
+        CastCodec::new()
+            .step(
+                &CastState::default(),
+                CastInput::Connected {
+                    device: DEVICE.into(),
+                },
+            )
+            .0
     }
 
     fn receiver_status(volume: f64, muted: bool, with_session: bool) -> CastMessage {
@@ -1808,25 +2003,25 @@ mod tests {
             .message
             .payload_text()
             .is_some_and(|text| text.contains("GET_STATUS") && text.contains("\"requestId\":1")));
-        assert!(state.devices[DEVICE].connected);
-        assert!(state.devices[DEVICE].observed);
+        assert!(state.devices[DEVICE].connected());
+        assert!(state.devices[DEVICE].reading().is_some());
     }
 
     #[test]
     fn a_receiver_status_becomes_a_player_fact_and_connects_to_a_new_session() {
         let codec = CastCodec::new();
         let (state, outputs) = codec.step(
-            &CastState::default(),
+            &connected_state(),
             CastInput::Frame {
                 device: DEVICE.to_owned(),
                 message: receiver_status(0.42, true, true),
             },
         );
 
-        let device = &state.devices[DEVICE];
+        let device = state.devices[DEVICE].reading().unwrap();
         assert_eq!(device.volume, Some(0.42));
         assert_eq!(device.muted, Some(true));
-        assert_eq!(device.sessions.len(), 1);
+        assert_eq!(state.devices[DEVICE].sessions().count(), 1);
         assert_eq!(device.app.as_deref(), Some("Default Media Receiver"));
         assert_eq!(device.source.as_deref(), Some("CC1AD845"));
 
@@ -1860,7 +2055,7 @@ mod tests {
     #[test]
     fn a_session_that_was_already_known_is_not_connected_to_twice() {
         let codec = CastCodec::new();
-        let mut state = CastState::default();
+        let mut state = connected_state();
         let (next, first) = codec.step(
             &state,
             CastInput::Frame {
@@ -1879,7 +2074,57 @@ mod tests {
             },
         );
         assert!(steps(&second).is_empty(), "no duplicate virtual connection");
-        assert_eq!(next.devices[DEVICE].sessions.len(), 1);
+        assert_eq!(next.devices[DEVICE].sessions().count(), 1);
+    }
+
+    #[test]
+    fn disconnect_drops_the_announcement_and_late_frames_cannot_revive_sessions() {
+        let codec = CastCodec::new();
+        let announcement = Announcement {
+            kind: AnnounceKind::Tts,
+            uri: "http://192.168.1.10/a.wav".into(),
+            content_type: DEFAULT_CONTENT_TYPE.into(),
+            volume: 0.8,
+            duration_ms: 1000,
+            restore: true,
+        };
+        let (state, _) = codec.step(
+            &playing_state(),
+            announcement_started_input(DEVICE, &announcement).unwrap(),
+        );
+        assert!(state.devices[DEVICE].announcing());
+        for input in [
+            CastInput::Disconnected {
+                device: DEVICE.into(),
+            },
+            CastInput::ConnectFailed {
+                device: DEVICE.into(),
+            },
+        ] {
+            let (state, _) = codec.step(&state, input);
+            let (state, writes) = codec.step(
+                &state,
+                CastInput::Frame {
+                    device: DEVICE.into(),
+                    message: receiver_status(0.9, true, true),
+                },
+            );
+            assert!(steps(&writes).is_empty());
+            assert_eq!(status_payload(&state)["announcements_in_flight"], 0);
+            assert!(primary_session(&state.devices[DEVICE]).is_none());
+            assert_eq!(
+                snapshot_of(&state.devices[DEVICE]).capture,
+                Capture::NoSession
+            );
+            let (state, _) = codec.step(
+                &state,
+                CastInput::Connected {
+                    device: DEVICE.into(),
+                },
+            );
+            assert!(!state.devices[DEVICE].announcing());
+            assert_eq!(state.devices[DEVICE].sessions().count(), 0);
+        }
     }
 
     #[test]
@@ -1895,7 +2140,7 @@ mod tests {
             },
         ] {
             let (next, _) = codec.step(&playing_state(), input);
-            let entry = &next.devices[DEVICE];
+            let entry = next.devices[DEVICE].reading().unwrap();
             assert_eq!(
                 device_payload(entry),
                 json!({"state":"idle","volume":0.25,"muted":false})
@@ -1911,7 +2156,7 @@ mod tests {
     #[test]
     fn a_media_status_becomes_the_normalized_player_state() {
         let state = playing_state();
-        let device = &state.devices[DEVICE];
+        let device = state.devices[DEVICE].reading().unwrap();
         assert_eq!(device.playback, PlaybackState::Playing);
         assert_eq!(device.title.as_deref(), Some("Example Track"));
         assert_eq!(device.artist.as_deref(), Some("Example Artist"));
@@ -1921,7 +2166,11 @@ mod tests {
         );
         assert_eq!(device.current_time, Some(12.5));
         assert_eq!(
-            device.sessions["web-1"].media_session_id,
+            state.devices[DEVICE]
+                .sessions()
+                .next()
+                .unwrap()
+                .media_session_id,
             Some(7),
             "the media session id is recorded on the session the frame came from"
         );
@@ -1945,7 +2194,7 @@ mod tests {
         .expect("ping builds");
 
         let (_state, outputs) = codec.step(
-            &CastState::default(),
+            &connected_state(),
             CastInput::Frame {
                 device: DEVICE.to_owned(),
                 message: ping,
@@ -1971,7 +2220,7 @@ mod tests {
         )
         .expect("pong builds");
         let (_state, outputs) = codec.step(
-            &CastState::default(),
+            &connected_state(),
             CastInput::Frame {
                 device: DEVICE.to_owned(),
                 message: pong,
@@ -1992,7 +2241,7 @@ mod tests {
         .expect("message builds");
 
         let (state, outputs) = codec.step(
-            &CastState::default(),
+            &connected_state(),
             CastInput::Frame {
                 device: DEVICE.to_owned(),
                 message: garbage,
@@ -2046,13 +2295,13 @@ mod tests {
         .expect("message builds");
 
         let (state, outputs) = codec.step(
-            &CastState::default(),
+            &connected_state(),
             CastInput::Frame {
                 device: DEVICE.to_owned(),
                 message: forged,
             },
         );
-        assert_eq!(state.devices[DEVICE].volume, None);
+        assert_eq!(state.devices[DEVICE].reading().unwrap().volume, None);
         assert!(steps(&outputs).is_empty());
         assert_eq!(
             state.frames_decoded, 1,
@@ -2071,7 +2320,7 @@ mod tests {
         )
         .expect("message builds");
         let (state, _outputs) = codec.step(
-            &CastState::default(),
+            &connected_state(),
             CastInput::Frame {
                 device: DEVICE.to_owned(),
                 message: refusal,
@@ -2121,7 +2370,7 @@ mod tests {
     #[test]
     fn an_unchanged_payload_publishes_nothing() {
         let codec = CastCodec::new();
-        let mut state = CastState::default();
+        let mut state = connected_state();
         let (next, first) = codec.step(
             &state,
             CastInput::Frame {
@@ -2274,7 +2523,7 @@ mod tests {
     #[test]
     fn a_transport_command_without_a_session_is_refused() {
         let codec = CastCodec::new();
-        let mut state = CastState::default();
+        let mut state = connected_state();
         let (next, _outputs) = codec.step(
             &state,
             CastInput::Frame {
@@ -2537,7 +2786,7 @@ mod tests {
     #[test]
     fn an_announcement_launches_a_session_when_there_is_none() {
         let codec = CastCodec::new();
-        let mut state = CastState::default();
+        let mut state = connected_state();
         let (next, _outputs) = codec.step(
             &state,
             CastInput::Frame {
@@ -2564,7 +2813,7 @@ mod tests {
             )
             .expect("plans");
 
-        assert!(plan.needs_session);
+        assert!(plan.waits_for_session());
         assert_eq!(plan.prepare_steps.len(), 2);
         assert!(
             plan.prepare_steps[0]
@@ -2578,7 +2827,7 @@ mod tests {
             .message
             .payload_text()
             .is_some_and(|text| text.contains("\"LAUNCH\"")));
-        assert!(!plan.snapshot.had_session);
+        assert!(!matches!(plan.snapshot.capture, Capture::Session { .. }));
         assert_eq!(plan.snapshot.volume, Some(0.2));
         assert_eq!(plan.snapshot.muted, Some(true));
     }
@@ -2604,9 +2853,9 @@ mod tests {
             )
             .expect("plans");
 
-        assert!(!plan.needs_session);
+        assert!(!plan.waits_for_session());
         assert_eq!(plan.prepare_steps.len(), 1);
-        assert!(plan.snapshot.had_session);
+        assert!(matches!(plan.snapshot.capture, Capture::Session { .. }));
 
         let session = primary_session(&state.devices[DEVICE]).expect("session");
         let load = codec
@@ -2622,7 +2871,9 @@ mod tests {
             .announce_restore_steps(DEVICE, &plan.snapshot, Some(&session), 10)
             .expect("restore plans");
         let mut paused = plan.snapshot.clone();
-        paused.playback = PlaybackState::Paused;
+        if let Capture::Session { playback, .. } = &mut paused.capture {
+            *playback = PlaybackState::Paused;
+        }
         let paused_steps = codec
             .announce_restore_steps(DEVICE, &paused, Some(&session), 11)
             .unwrap();
@@ -2645,13 +2896,9 @@ mod tests {
     fn restoring_a_session_this_announcement_launched_stops_the_application() {
         let codec = CastCodec::new();
         let snapshot = PlaybackSnapshot {
-            playback: PlaybackState::Idle,
-            current_time: None,
-            content_id: None,
-            content_type: None,
+            capture: Capture::NoSession,
             volume: Some(0.3),
             muted: Some(false),
-            had_session: false,
         };
         let session = SessionRef {
             transport_id: "web-9".to_owned(),
@@ -2755,7 +3002,7 @@ mod tests {
         assert_eq!(payload["phase"], "finished");
         assert_eq!(payload["restored"], true);
         assert_eq!(state.announcements_finished, 1);
-        assert!(state.devices[DEVICE].announcement.is_none());
+        assert!(!state.devices[DEVICE].announcing());
     }
 
     #[test]
@@ -2770,7 +3017,7 @@ mod tests {
             restore: false,
         };
         let (state, _) = codec.step(
-            &CastState::default(),
+            &connected_state(),
             announcement_started_input(DEVICE, &announcement).unwrap(),
         );
         let (_, outputs) = codec.step(
@@ -2796,7 +3043,7 @@ mod tests {
             restore: true,
         };
         let (state, _outputs) = codec.step(
-            &CastState::default(),
+            &connected_state(),
             announcement_started_input(DEVICE, &announcement).expect("input"),
         );
         let (state, outputs) = codec.step(
@@ -2826,7 +3073,7 @@ mod tests {
         );
 
         assert!(state.devices.contains_key(DEVICE));
-        assert!(!state.devices[DEVICE].connected);
+        assert!(!state.devices[DEVICE].connected());
         assert!(
             !deltas(&outputs)
                 .iter()
@@ -2872,8 +3119,8 @@ mod tests {
         }
 
         let codec = CastCodec::new();
-        let mut state = CastState::default();
-        assert_eq!(next_request_id(&state, DEVICE), 1);
+        let mut state = connected_state();
+        assert_eq!(next_request_id(&state, DEVICE), 2);
         let (next, _outputs) = codec.step(
             &state,
             CastInput::RequestsIssued {
@@ -2882,7 +3129,7 @@ mod tests {
             },
         );
         state = next;
-        assert_eq!(next_request_id(&state, DEVICE), 4);
+        assert_eq!(next_request_id(&state, DEVICE), 5);
         assert_eq!(device_ids(&state), vec![DEVICE.to_owned()]);
     }
 
@@ -2918,14 +3165,14 @@ mod tests {
         assert_eq!(first, second);
 
         let replay = codec.step(
-            &CastState::default(),
+            &connected_state(),
             CastInput::Frame {
                 device: DEVICE.to_owned(),
                 message: receiver_status(0.42, true, true),
             },
         );
         let again = codec.step(
-            &CastState::default(),
+            &connected_state(),
             CastInput::Frame {
                 device: DEVICE.to_owned(),
                 message: receiver_status(0.42, true, true),
@@ -2953,13 +3200,13 @@ mod tests {
         )
         .expect("message builds");
         let (state, _outputs) = codec.step(
-            &CastState::default(),
+            &playing_state(),
             CastInput::Frame {
                 device: DEVICE.to_owned(),
                 message,
             },
         );
-        let device = &state.devices[DEVICE];
+        let device = state.devices[DEVICE].reading().unwrap();
         assert_eq!(device.title.as_deref(), Some("Title"));
         assert_eq!(device.artist.as_deref(), Some("Artist"));
         assert_eq!(
