@@ -331,17 +331,13 @@ async fn live_pair_discover_events_and_control_against_wrath_homekit_bridge() {
             json!({ "celsius": 21.0 }),
         )
         .expect("seed temperature");
-    // `lock@1` is Critical, so the bridge derives HAP `LockCurrentState` ONLY from an
-    // explicit `current_state` field: `locked` and `state` are the request-shaped
-    // spellings an owner echoes when it *accepts* a write, and reading them here would
-    // report a bolt as moved before it has. An owner Fact must therefore carry
-    // `current_state` to move the bridge's confirmed lock state at all.
+    // Only confirmed Facts can move the bolt. The shared boolean is sufficient.
     bridge_harness
         .emit_as(
             &principal(DEMO_PRINCIPAL),
             "/rooms/front/lock",
             lock(),
-            json!({ "locked": true, "state": 1, "current_state": 1 }),
+            json!({ "locked": true }),
         )
         .expect("seed lock");
     demo_state.lock().locked = true;
@@ -410,7 +406,7 @@ async fn live_pair_discover_events_and_control_against_wrath_homekit_bridge() {
             &principal(DEMO_PRINCIPAL),
             "/rooms/front/lock",
             lock(),
-            json!({ "locked": false, "state": 0, "current_state": 0 }),
+            json!({ "locked": false, "state": 0 }),
         )
         .expect("emit unlocked state");
     // The controller owns the lock, so it already reported the state it read while syncing;

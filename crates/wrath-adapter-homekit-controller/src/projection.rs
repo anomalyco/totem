@@ -23,7 +23,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 use wrath_adapter_homekit::mapper::hap_uuid;
+use wrath_adapter_homekit::parity::{Setting, HAP_SETPOINT};
 use wrath_adapter_sdk::schemas;
+use wrath_adapter_sdk::traits::{
+    thermostat_fields as thermostat, FieldSpec, SecurityState, SecurityTarget, ThermostatCommand,
+    ThermostatSetpointC, ValveCommand, ValveType,
+};
 use wrath_adapter_sdk::wrath_core::{CoreError, Path, SafetyClass, Schema, SchemaName};
 
 /// Maximum accessories accepted from a single `GET /accessories` payload.
@@ -222,9 +227,9 @@ pub mod hap_uuid_ext {
     /// `Display Order` (HAP R2 Section 9.13).
     pub const DISPLAY_ORDER: &str = "136";
     /// `Current Media State`, 0 play / 1 pause / 2 stop / 3 unknown (HAP R2 Section 9.11).
-    pub const CURRENT_MEDIA_STATE: &str = "E0";
+    pub const CURRENT_MEDIA_STATE: &str = super::hap_uuid::CURRENT_MEDIA_STATE;
     /// `Target Media State`, 0 play / 1 pause / 2 stop (HAP R2 Section 9.34).
-    pub const TARGET_MEDIA_STATE: &str = "137";
+    pub const TARGET_MEDIA_STATE: &str = super::hap_uuid::TARGET_MEDIA_STATE;
     /// `Remote Key` (HAP R2 Section 9.28).
     pub const REMOTE_KEY: &str = "E1";
     /// `Power Mode Selection`, 0 show / 1 hide (HAP R2 Section 9.25).
@@ -907,9 +912,9 @@ pub enum FieldRole {
     ThermoTargetTemp,
     /// HAP `TemperatureDisplayUnits` (`36`) -> `thermostat@1` `display_units`.
     ThermoDisplayUnits,
-    /// HAP `CoolingThresholdTemperature` (`D`) -> `thermostat@1` `cooling_threshold_celsius`.
+    /// HAP `CoolingThresholdTemperature` (`D`) -> `thermostat@1` `cool_setpoint_celsius`.
     ThermoCoolingThreshold,
-    /// HAP `HeatingThresholdTemperature` (`12`) -> `thermostat@1` `heating_threshold_celsius`.
+    /// HAP `HeatingThresholdTemperature` (`12`) -> `thermostat@1` `heat_setpoint_celsius`.
     ThermoHeatingThreshold,
     /// HAP `CurrentRelativeHumidity` (`10`) on a `Thermostat` -> `thermostat@1` humidity.
     ThermoHumidity,
@@ -966,11 +971,11 @@ pub enum FieldRole {
     /// HAP `AirQuality` (`95`) -> `air_quality@1` `quality` / `level`.
     AirQuality,
 
-    /// HAP `Active` (`B0`) on a `Valve` -> `valve@1` `on`.
+    /// HAP `Active` (`B0`) on a `Valve` -> `valve@1` `active`.
     ValveActive,
     /// HAP `InUse` (`D2`) -> `valve@1` `in_use`.
     ValveInUse,
-    /// HAP `ValveType` (`D5`) -> `valve@1` `kind`.
+    /// HAP `ValveType` (`D5`) -> `valve@1` `valve_type`.
     ValveType,
     /// HAP `ProgramMode` (`D1`) -> `valve@1` `program_mode`.
     ValveProgramMode,
@@ -1087,7 +1092,7 @@ pub enum WriteEncoder {
     CoverDoorTarget,
     /// `blind@1` `{ position }` (0.0..=1.0) -> HAP `TargetPosition` 0..=100.
     BlindPosition,
-    /// `door@1` / `window@1` `{ position }` (whole percent) -> HAP `TargetPosition` 0..=100.
+    /// `door@1` / `window@1` `{ target_position }` (whole percent) -> HAP `TargetPosition` 0..=100.
     PercentPosition,
     /// `fan@1` `{ on }` -> HAP `Active` (1 active / 0 inactive).
     FanActive,
@@ -1101,9 +1106,9 @@ pub enum WriteEncoder {
     ThermoTargetTemp,
     /// `thermostat@1` `{ display_units }` -> HAP `TemperatureDisplayUnits` (`36`).
     ThermoDisplayUnits,
-    /// `thermostat@1` `{ cooling_threshold_celsius }` -> HAP `CoolingThresholdTemperature`.
+    /// `thermostat@1` `{ cool_setpoint_celsius }` -> HAP `CoolingThresholdTemperature`.
     ThermoCoolingThreshold,
-    /// `thermostat@1` `{ heating_threshold_celsius }` -> HAP `HeatingThresholdTemperature`.
+    /// `thermostat@1` `{ heat_setpoint_celsius }` -> HAP `HeatingThresholdTemperature`.
     ThermoHeatingThreshold,
     /// `thermostat@1` `{ target_humidity_percent }` -> HAP `TargetRelativeHumidity` (`34`).
     ThermoTargetHumidity,
@@ -1116,7 +1121,7 @@ pub enum WriteEncoder {
     /// `security_system@1` `{ state }` / `{ target_state }` -> HAP
     /// `TargetSecuritySystemState` (`67`).
     SecurityTarget,
-    /// `valve@1` `{ on }` -> HAP `Active` (`B0`).
+    /// `valve@1` `{ active }` -> HAP `Active` (`B0`).
     ValveActive,
     /// `valve@1` `{ set_duration_secs }` -> HAP `SetDuration` (`D3`).
     ValveSetDuration,
@@ -1140,6 +1145,28 @@ pub enum WriteEncoder {
     TvRemoteKey,
     /// `media_player@1` `{ target_state }` -> HAP `TargetMediaState` (`137`).
     MediaTargetState,
+    /// An additional characteristic shared with the bridge.
+    Setting(Setting),
+}
+
+fn security_target(payload: &Value) -> Option<SecurityTarget> {
+    let raw = payload
+        .get("target_state")
+        .or_else(|| payload.get("state"))?
+        .as_str()?;
+    // Only the canonical targets and the three historical controller names
+    // are commands. Reporting aliases such as "off" must never disarm a panel.
+    match raw {
+        "stay_armed" => Some(SecurityTarget::ArmedHome),
+        "away_armed" => Some(SecurityTarget::ArmedAway),
+        "night_armed" => Some(SecurityTarget::ArmedNight),
+        _ => serde::Deserialize::deserialize(Value::String(raw.into())).ok(),
+    }
+}
+
+fn hap_setpoint(payload: &Value, field: FieldSpec) -> Option<ThermostatSetpointC> {
+    let requested = ThermostatSetpointC::read(payload, field).ok()??;
+    ThermostatSetpointC::try_new(HAP_SETPOINT.clamp(requested.as_f64()))
 }
 
 impl WriteEncoder {
@@ -1179,7 +1206,10 @@ impl WriteEncoder {
             }
             Self::BlindPosition => Some(json!(blind_target_percent(payload)?)),
             Self::PercentPosition => {
-                let position = payload.get("position").and_then(as_number)?;
+                let position = payload
+                    .get("target_position")
+                    .or_else(|| payload.get("position"))
+                    .and_then(as_number)?;
                 Some(json!(position.clamp(0.0, 100.0).round() as u64))
             }
             Self::FanActive => {
@@ -1194,38 +1224,16 @@ impl WriteEncoder {
                 let mode = payload.get("mode").and_then(Value::as_str)?;
                 Some(json!(hvac_mode_code(mode)?))
             }
-            Self::ThermoTargetTemp => {
-                let target = payload.get("target_celsius").and_then(as_number)?;
-                Some(json!(target.clamp(10.0, 38.0)))
-            }
-            Self::ThermoDisplayUnits => {
-                let units = payload.get("display_units").and_then(Value::as_str)?;
-                Some(json!(temperature_display_units_code(units)?))
-            }
-            Self::ThermoCoolingThreshold => {
-                let target = payload
-                    .get("cooling_threshold_celsius")
-                    .and_then(as_number)?;
-                Some(json!(target.clamp(10.0, 35.0)))
-            }
-            Self::ThermoHeatingThreshold => {
-                let target = payload
-                    .get("heating_threshold_celsius")
-                    .and_then(as_number)?;
-                Some(json!(target.clamp(0.0, 25.0)))
-            }
+            Self::ThermoTargetTemp => Some(json!(hap_setpoint(payload, thermostat::TARGET)?)),
+            Self::ThermoDisplayUnits => Setting::DisplayUnits.encode(payload),
+            Self::ThermoCoolingThreshold => Some(json!(hap_setpoint(payload, thermostat::COOL)?)),
+            Self::ThermoHeatingThreshold => Some(json!(hap_setpoint(payload, thermostat::HEAT)?)),
             Self::ThermoTargetHumidity => {
                 let percent = payload.get("target_humidity_percent").and_then(as_number)?;
                 Some(json!(percent.clamp(0.0, 100.0)))
             }
-            Self::FanSwing => {
-                let swing = payload.get("swing").and_then(Value::as_bool)?;
-                Some(json!(u64::from(swing)))
-            }
-            Self::FanDirection => {
-                let direction = payload.get("direction").and_then(Value::as_str)?;
-                Some(json!(fan_direction_code(direction)?))
-            }
+            Self::FanSwing => Setting::Swing.encode(payload),
+            Self::FanDirection => Setting::Direction.encode(payload),
             Self::BlindTilt => {
                 // HAP tilt angles are arcdegrees -90..=90; `blind@1` tilt is a 0.0..=1.0
                 // fraction, so the two ends map onto the two HAP extremes rather than being
@@ -1233,58 +1241,32 @@ impl WriteEncoder {
                 let tilt = blind_tilt(payload)? * 100.0;
                 Some(json!(((tilt - 50.0) * 1.8).round() as i64))
             }
-            Self::SecurityTarget => {
-                let state = payload
-                    .get("target_state")
-                    .or_else(|| payload.get("state"))
-                    .and_then(Value::as_str)?;
-                Some(json!(security_state_code(state)?))
-            }
-            Self::ValveActive => {
-                let on = payload.get("on").and_then(Value::as_bool)?;
-                Some(json!(u64::from(on)))
-            }
+            Self::SecurityTarget => Some(json!(match security_target(payload)? {
+                SecurityTarget::ArmedHome => 0,
+                SecurityTarget::ArmedAway => 1,
+                SecurityTarget::ArmedNight => 2,
+                SecurityTarget::Disarmed => 3,
+            })),
+            Self::ValveActive => Some(json!(u8::from(
+                payload
+                    .get("active")
+                    .or_else(|| payload.get("on"))?
+                    .as_bool()?
+            ))),
             Self::ValveSetDuration => {
                 let secs = payload.get("set_duration_secs").and_then(as_u64)?;
                 Some(json!(secs))
             }
-            Self::PurifierActive => {
-                let on = payload.get("on").and_then(Value::as_bool)?;
-                Some(json!(u64::from(on)))
+            Self::PurifierActive | Self::HumidifierActive | Self::HeaterActive | Self::TvActive => {
+                Setting::On.encode(payload)
             }
-            Self::PurifierMode => {
-                let mode = payload.get("mode").and_then(Value::as_str)?;
-                Some(json!(purifier_mode_code(mode)?))
-            }
-            Self::HumidifierActive => {
-                let on = payload.get("on").and_then(Value::as_bool)?;
-                Some(json!(u64::from(on)))
-            }
-            Self::HumidifierMode => {
-                let mode = payload.get("mode").and_then(Value::as_str)?;
-                Some(json!(humidifier_mode_code(mode)?))
-            }
-            Self::HeaterActive => {
-                let on = payload.get("on").and_then(Value::as_bool)?;
-                Some(json!(u64::from(on)))
-            }
-            Self::HeaterMode => {
-                let mode = payload.get("mode").and_then(Value::as_str)?;
-                Some(json!(heater_cooler_mode_code(mode)?))
-            }
-            Self::HeaterTargetTemp => {
-                let target = payload.get("target_celsius").and_then(as_number)?;
-                Some(json!(target.clamp(0.0, 100.0)))
-            }
-            Self::TvActive => {
-                let on = payload.get("on").and_then(Value::as_bool)?;
-                Some(json!(u64::from(on)))
-            }
-            Self::TvRemoteKey => {
-                let key = payload.get("remote_key").and_then(Value::as_str)?;
-                Some(json!(remote_key_code(key)?))
-            }
-            Self::MediaTargetState => Some(json!(media_action_code(payload)?)),
+            Self::PurifierMode => Setting::ManualAuto.encode(payload),
+            Self::HumidifierMode => Setting::HumidifierMode.encode(payload),
+            Self::HeaterMode => Setting::HeaterMode.encode(payload),
+            Self::HeaterTargetTemp => Setting::Target.encode(payload),
+            Self::TvRemoteKey => Setting::RemoteKey.encode(payload),
+            Self::MediaTargetState => Setting::Playback.encode(payload),
+            Self::Setting(field) => field.encode(payload),
         }
     }
 
@@ -1331,14 +1313,7 @@ impl WriteEncoder {
             Self::BlindPosition => Some(json!({
                 "position": percent_to_fraction(blind_target_percent(payload)? as f64)
             })),
-            Self::PercentPosition => {
-                let position = payload
-                    .get("position")
-                    .and_then(as_number)?
-                    .clamp(0.0, 100.0)
-                    .round() as u64;
-                Some(json!({ "position": position }))
-            }
+            Self::PercentPosition => Some(json!({"target_position": self.encode(payload)?})),
             Self::FanActive => {
                 let on = payload.get("on").and_then(Value::as_bool)?;
                 Some(json!({ "on": on }))
@@ -1351,101 +1326,37 @@ impl WriteEncoder {
                 let mode = payload.get("mode").and_then(Value::as_str)?;
                 Some(json!({ "mode": mode }))
             }
-            Self::ThermoTargetTemp => {
-                let target = payload.get("target_celsius").and_then(as_number)?;
-                Some(json!({ "target_celsius": target.clamp(10.0, 38.0) }))
-            }
-            Self::ThermoDisplayUnits => {
-                let units = payload.get("display_units").and_then(Value::as_str)?;
-                Some(json!({ "display_units": units }))
-            }
-            Self::ThermoCoolingThreshold => {
-                let target = payload
-                    .get("cooling_threshold_celsius")
-                    .and_then(as_number)?;
-                Some(json!({ "cooling_threshold_celsius": target.clamp(10.0, 35.0) }))
-            }
-            Self::ThermoHeatingThreshold => {
-                let target = payload
-                    .get("heating_threshold_celsius")
-                    .and_then(as_number)?;
-                Some(json!({ "heating_threshold_celsius": target.clamp(0.0, 25.0) }))
-            }
+            Self::ThermoTargetTemp => Some(ThermostatCommand::SetTarget(hap_setpoint(payload, thermostat::TARGET)?).to_value()),
+            Self::ThermoDisplayUnits => Setting::DisplayUnits.state(&self.encode(payload)?),
+            Self::ThermoCoolingThreshold => Some(ThermostatCommand::SetCool(hap_setpoint(payload, thermostat::COOL)?).to_value()),
+            Self::ThermoHeatingThreshold => Some(ThermostatCommand::SetHeat(hap_setpoint(payload, thermostat::HEAT)?).to_value()),
             Self::ThermoTargetHumidity => {
                 let percent = payload.get("target_humidity_percent").and_then(as_number)?;
                 Some(json!({ "target_humidity_percent": percent.clamp(0.0, 100.0) }))
             }
-            Self::FanSwing => {
-                let swing = payload.get("swing").and_then(Value::as_bool)?;
-                Some(json!({ "swing": swing }))
-            }
-            Self::FanDirection => {
-                let direction = payload.get("direction").and_then(Value::as_str)?;
-                Some(json!({ "direction": direction }))
-            }
+            Self::FanSwing => Setting::Swing.state(&self.encode(payload)?),
+            Self::FanDirection => Setting::Direction.state(&self.encode(payload)?),
             Self::BlindTilt => Some(json!({
                 "tilt": percent_to_fraction(blind_tilt(payload)? * 100.0)
             })),
-            Self::SecurityTarget => {
-                let state = payload
-                    .get("target_state")
-                    .or_else(|| payload.get("state"))
-                    .and_then(Value::as_str)?;
-                Some(json!({ "target_state": state }))
-            }
+            Self::SecurityTarget => Some(security_target(payload)?.to_value()),
             Self::ValveActive => {
-                let on = payload.get("on").and_then(Value::as_bool)?;
-                Some(json!({ "on": on }))
+                Some(ValveCommand::SetActive(self.encode(payload)?.as_u64()? == 1).to_value())
             }
             Self::ValveSetDuration => {
                 let secs = payload.get("set_duration_secs").and_then(as_u64)?;
                 Some(json!({ "set_duration_secs": secs }))
             }
-            Self::PurifierActive => {
-                let on = payload.get("on").and_then(Value::as_bool)?;
-                Some(json!({ "on": on }))
+            Self::PurifierActive | Self::HumidifierActive | Self::HeaterActive | Self::TvActive => {
+                Setting::On.state(&self.encode(payload)?)
             }
-            Self::PurifierMode => {
-                let mode = payload.get("mode").and_then(Value::as_str)?;
-                Some(json!({ "mode": mode }))
-            }
-            Self::HumidifierActive => {
-                let on = payload.get("on").and_then(Value::as_bool)?;
-                Some(json!({ "on": on }))
-            }
-            Self::HumidifierMode => {
-                let mode = payload.get("mode").and_then(Value::as_str)?;
-                Some(json!({ "mode": mode }))
-            }
-            Self::HeaterActive => {
-                let on = payload.get("on").and_then(Value::as_bool)?;
-                Some(json!({ "on": on }))
-            }
-            Self::HeaterMode => {
-                let mode = payload.get("mode").and_then(Value::as_str)?;
-                Some(json!({ "mode": mode }))
-            }
-            Self::HeaterTargetTemp => {
-                let target = payload.get("target_celsius").and_then(as_number)?;
-                Some(json!({ "target_celsius": target.clamp(0.0, 100.0) }))
-            }
-            Self::TvActive => {
-                let on = payload.get("on").and_then(Value::as_bool)?;
-                Some(json!({ "on": on }))
-            }
-            Self::TvRemoteKey => {
-                let key = payload.get("remote_key").and_then(Value::as_str)?;
-                Some(json!({ "remote_key": key }))
-            }
-            Self::MediaTargetState => {
-                // The state the television moves to, in the shared words.
-                let state = match media_action_code(payload)? {
-                    0 => "playing",
-                    1 => "paused",
-                    _ => "idle",
-                };
-                Some(json!({ "state": state }))
-            }
+            Self::PurifierMode => Setting::ManualAuto.state(&self.encode(payload)?),
+            Self::HumidifierMode => Setting::HumidifierMode.state(&self.encode(payload)?),
+            Self::HeaterMode => Setting::HeaterMode.state(&self.encode(payload)?),
+            Self::HeaterTargetTemp => Setting::Target.state(&self.encode(payload)?),
+            Self::TvRemoteKey => Setting::RemoteKey.state(&self.encode(payload)?),
+            Self::MediaTargetState => Setting::Playback.state(&self.encode(payload)?),
+            Self::Setting(field) => field.state(&self.encode(payload)?),
         }
     }
 }
@@ -1865,11 +1776,10 @@ impl Projection {
                 if let Some(speed) = get(FieldRole::FanSpeed).and_then(as_number) {
                     object.insert("speed".to_string(), json!(speed.clamp(0.0, 100.0)));
                 }
-                if let Some(direction) = get(FieldRole::FanDirection).and_then(Value::as_u64) {
-                    object.insert(
-                        "direction".to_string(),
-                        json!(fan_direction_label(direction)),
-                    );
+                if let Some(Value::Object(part)) =
+                    get(FieldRole::FanDirection).and_then(|v| Setting::Direction.state(v))
+                {
+                    object.extend(part);
                 }
                 if let Some(swing) = get(FieldRole::FanSwing).and_then(Value::as_u64) {
                     object.insert("swing".to_string(), json!(swing != 0));
@@ -1877,8 +1787,10 @@ impl Projection {
                 if let Some(state) = get(FieldRole::FanCurrentState).and_then(Value::as_u64) {
                     object.insert("state".to_string(), json!(fan_state_label(state)));
                 }
-                if let Some(mode) = get(FieldRole::FanTargetState).and_then(Value::as_u64) {
-                    object.insert("mode".to_string(), json!(fan_mode_label(mode)));
+                if let Some(Value::Object(part)) =
+                    get(FieldRole::FanTargetState).and_then(|v| Setting::ManualAuto.state(v))
+                {
+                    object.extend(part);
                 }
                 if object.is_empty() {
                     return None;
@@ -1938,17 +1850,16 @@ impl Projection {
                 if let Some(current) = get(FieldRole::Celsius).and_then(as_number) {
                     object.insert("current_celsius".to_string(), json!(current));
                 }
-                if let Some(units) = get(FieldRole::ThermoDisplayUnits).and_then(Value::as_u64) {
-                    object.insert(
-                        "display_units".to_string(),
-                        json!(temperature_display_units_label(units)),
-                    );
+                if let Some(Value::Object(part)) =
+                    get(FieldRole::ThermoDisplayUnits).and_then(|v| Setting::DisplayUnits.state(v))
+                {
+                    object.extend(part);
                 }
                 if let Some(value) = get(FieldRole::ThermoCoolingThreshold).and_then(as_number) {
-                    object.insert("cooling_threshold_celsius".to_string(), json!(value));
+                    object.insert(thermostat::COOL_SETPOINT_C.into(), json!(value));
                 }
                 if let Some(value) = get(FieldRole::ThermoHeatingThreshold).and_then(as_number) {
-                    object.insert("heating_threshold_celsius".to_string(), json!(value));
+                    object.insert(thermostat::HEAT_SETPOINT_C.into(), json!(value));
                 }
                 if let Some(value) = get(FieldRole::ThermoHumidity).and_then(as_number) {
                     object.insert(
@@ -1970,13 +1881,10 @@ impl Projection {
             "security_system" => {
                 let mut object = Map::new();
                 if let Some(state) = get(FieldRole::SecurityCurrent).and_then(Value::as_u64) {
-                    object.insert("state".to_string(), json!(security_state_label(state)));
+                    object.insert("state".to_string(), security_state_label(state));
                 }
                 if let Some(target) = get(FieldRole::SecurityTarget).and_then(Value::as_u64) {
-                    object.insert(
-                        "target_state".to_string(),
-                        json!(security_target_label(target)),
-                    );
+                    object.insert("target_state".to_string(), security_target_label(target));
                 }
                 if let Some(alarm) = get(FieldRole::SecurityAlarmType).and_then(Value::as_u64) {
                     object.insert("alarm_type".to_string(), json!(security_alarm_label(alarm)));
@@ -2051,13 +1959,13 @@ impl Projection {
             "valve" => {
                 let mut object = Map::new();
                 if let Some(active) = get(FieldRole::ValveActive).and_then(Value::as_u64) {
-                    object.insert("on".to_string(), json!(active != 0));
+                    object.insert("active".to_string(), json!(active != 0));
                 }
                 if let Some(in_use) = get(FieldRole::ValveInUse).and_then(Value::as_bool) {
                     object.insert("in_use".to_string(), json!(in_use));
                 }
                 if let Some(kind) = get(FieldRole::ValveType).and_then(Value::as_u64) {
-                    object.insert("kind".to_string(), json!(valve_type_label(kind)));
+                    object.insert("valve_type".to_string(), json!(valve_type_label(kind)));
                 }
                 if let Some(mode) = get(FieldRole::ValveProgramMode).and_then(Value::as_u64) {
                     object.insert("program_mode".to_string(), json!(program_mode_label(mode)));
@@ -2087,8 +1995,10 @@ impl Projection {
                 if let Some(state) = get(FieldRole::PurifierCurrentState).and_then(Value::as_u64) {
                     object.insert("state".to_string(), json!(purifier_state_label(state)));
                 }
-                if let Some(mode) = get(FieldRole::PurifierTargetState).and_then(Value::as_u64) {
-                    object.insert("mode".to_string(), json!(purifier_mode_label(mode)));
+                if let Some(Value::Object(part)) =
+                    get(FieldRole::PurifierTargetState).and_then(|v| Setting::ManualAuto.state(v))
+                {
+                    object.extend(part);
                 }
                 if let Some(swing) = get(FieldRole::PurifierSwing).and_then(Value::as_u64) {
                     object.insert("swing".to_string(), json!(swing != 0));
@@ -2113,8 +2023,10 @@ impl Projection {
                 {
                     object.insert("state".to_string(), json!(humidifier_state_label(state)));
                 }
-                if let Some(mode) = get(FieldRole::HumidifierTargetState).and_then(Value::as_u64) {
-                    object.insert("mode".to_string(), json!(humidifier_mode_label(mode)));
+                if let Some(Value::Object(part)) = get(FieldRole::HumidifierTargetState)
+                    .and_then(|v| Setting::HumidifierMode.state(v))
+                {
+                    object.extend(part);
                 }
                 if let Some(value) = get(FieldRole::HumidifierHumidity).and_then(as_number) {
                     object.insert(
@@ -2160,8 +2072,10 @@ impl Projection {
                 if let Some(state) = get(FieldRole::HeaterCurrentState).and_then(Value::as_u64) {
                     object.insert("state".to_string(), json!(heater_cooler_state_label(state)));
                 }
-                if let Some(mode) = get(FieldRole::HeaterTargetState).and_then(Value::as_u64) {
-                    object.insert("mode".to_string(), json!(heater_cooler_mode_label(mode)));
+                if let Some(Value::Object(part)) =
+                    get(FieldRole::HeaterTargetState).and_then(|v| Setting::HeaterMode.state(v))
+                {
+                    object.extend(part);
                 }
                 if let Some(value) = get(FieldRole::HeaterCelsius).and_then(as_number) {
                     object.insert("current_celsius".to_string(), json!(value));
@@ -2175,11 +2089,10 @@ impl Projection {
                 if let Some(value) = get(FieldRole::HeaterHeatingThreshold).and_then(as_number) {
                     object.insert("heating_threshold_celsius".to_string(), json!(value));
                 }
-                if let Some(units) = get(FieldRole::HeaterDisplayUnits).and_then(Value::as_u64) {
-                    object.insert(
-                        "display_units".to_string(),
-                        json!(temperature_display_units_label(units)),
-                    );
+                if let Some(Value::Object(part)) =
+                    get(FieldRole::HeaterDisplayUnits).and_then(|v| Setting::DisplayUnits.state(v))
+                {
+                    object.extend(part);
                 }
                 if let Some(swing) = get(FieldRole::HeaterSwing).and_then(Value::as_u64) {
                     object.insert("swing".to_string(), json!(swing != 0));
@@ -2242,8 +2155,10 @@ impl Projection {
                         json!(power_mode_selection_label(mode)),
                     );
                 }
-                if let Some(key) = get(FieldRole::TvRemoteKey).and_then(Value::as_u64) {
-                    object.insert("remote_key".to_string(), json!(remote_key_label(key)));
+                if let Some(Value::Object(key)) =
+                    get(FieldRole::TvRemoteKey).and_then(|v| Setting::RemoteKey.state(v))
+                {
+                    object.extend(key);
                 }
                 if object.is_empty() {
                     return None;
@@ -2749,6 +2664,14 @@ fn plan_service(
                 service_iid,
                 chars.get(hap_uuid_ext::ROTATION_DIRECTION),
                 WriteEncoder::FanDirection,
+            );
+            add_write(
+                &mut write_ops,
+                fan(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::TARGET_FAN_STATE),
+                WriteEncoder::Setting(Setting::ManualAuto),
             );
         }
         // The legacy `Fan` service (`40`) carries `On` (25) instead of `Active` (B0).
@@ -3321,6 +3244,20 @@ fn plan_service(
                 chars.get(hap_uuid_ext::TARGET_AIR_PURIFIER_STATE),
                 WriteEncoder::PurifierMode,
             );
+            for (kind, field) in [
+                (hap_uuid::ROTATION_SPEED, Setting::Speed),
+                (hap_uuid::SWING_MODE, Setting::Swing),
+                (hap_uuid::LOCK_PHYSICAL_CONTROLS, Setting::Locked),
+            ] {
+                add_write(
+                    &mut write_ops,
+                    air_purifier(),
+                    aid,
+                    service_iid,
+                    chars.get(kind),
+                    WriteEncoder::Setting(field),
+                );
+            }
         }
         hap_uuid_ext::HUMIDIFIER_DEHUMIDIFIER => {
             add_field(
@@ -3393,6 +3330,27 @@ fn plan_service(
                 chars.get(hap_uuid_ext::TARGET_HUMIDIFIER_DEHUMIDIFIER_STATE),
                 WriteEncoder::HumidifierMode,
             );
+            for (kind, field) in [
+                (hap_uuid::ROTATION_SPEED, Setting::Speed),
+                (hap_uuid::SWING_MODE, Setting::Swing),
+                (
+                    hap_uuid::RELATIVE_HUMIDITY_HUMIDIFIER_THRESHOLD,
+                    Setting::Humidify,
+                ),
+                (
+                    hap_uuid::RELATIVE_HUMIDITY_DEHUMIDIFIER_THRESHOLD,
+                    Setting::Dehumidify,
+                ),
+            ] {
+                add_write(
+                    &mut write_ops,
+                    humidifier(),
+                    aid,
+                    service_iid,
+                    chars.get(kind),
+                    WriteEncoder::Setting(field),
+                );
+            }
         }
         hap_uuid_ext::HEATER_COOLER => {
             add_field(
@@ -3479,6 +3437,22 @@ fn plan_service(
                 chars.get(hap_uuid::TARGET_TEMPERATURE),
                 WriteEncoder::HeaterTargetTemp,
             );
+            for (kind, field) in [
+                (hap_uuid::ROTATION_SPEED, Setting::Speed),
+                (hap_uuid::SWING_MODE, Setting::Swing),
+                (hap_uuid::HEATING_THRESHOLD_TEMPERATURE, Setting::Heat),
+                (hap_uuid::COOLING_THRESHOLD_TEMPERATURE, Setting::Cool),
+                (hap_uuid::TEMPERATURE_DISPLAY_UNITS, Setting::DisplayUnits),
+            ] {
+                add_write(
+                    &mut write_ops,
+                    heater_cooler(),
+                    aid,
+                    service_iid,
+                    chars.get(kind),
+                    WriteEncoder::Setting(field),
+                );
+            }
         }
         // A stateless programmable switch has no state to actuate: `button@1` is
         // emitted and never accepted as a Request.
@@ -3605,12 +3579,33 @@ fn plan_service(
             );
             add_write(
                 &mut write_ops,
+                tv(),
+                aid,
+                service_iid,
+                chars.get(hap_uuid::ACTIVE_IDENTIFIER),
+                WriteEncoder::Setting(Setting::Input),
+            );
+            add_write(
+                &mut write_ops,
                 media_player(),
                 aid,
                 service_iid,
                 chars.get(hap_uuid_ext::TARGET_MEDIA_STATE),
                 WriteEncoder::MediaTargetState,
             );
+            for (kind, field) in [
+                (hap_uuid::VOLUME, Setting::Volume),
+                (hap_uuid::MUTE, Setting::Mute),
+            ] {
+                add_write(
+                    &mut write_ops,
+                    media_player(),
+                    aid,
+                    service_iid,
+                    chars.get(kind),
+                    WriteEncoder::Setting(field),
+                );
+            }
         }
         // Metadata-only services (`3E` Accessory Information, `A2` Protocol
         // Information) and unknown services never become Things.
@@ -4023,40 +4018,6 @@ fn tilt_to_fraction(degrees: f64) -> f64 {
     percent_to_fraction((degrees.clamp(-90.0, 90.0) / 1.8) + 50.0)
 }
 
-/// Maps HAP `TemperatureDisplayUnits` (`36`) to a label.
-fn temperature_display_units_label(code: u64) -> &'static str {
-    match code {
-        1 => "fahrenheit",
-        _ => "celsius",
-    }
-}
-
-/// Inverse of [`temperature_display_units_label`].
-fn temperature_display_units_code(label: &str) -> Option<u64> {
-    match label {
-        "celsius" => Some(0),
-        "fahrenheit" => Some(1),
-        _ => None,
-    }
-}
-
-/// Maps HAP `RotationDirection` (`28`) to a label.
-fn fan_direction_label(code: u64) -> &'static str {
-    match code {
-        1 => "counter_clockwise",
-        _ => "clockwise",
-    }
-}
-
-/// Inverse of [`fan_direction_label`].
-fn fan_direction_code(label: &str) -> Option<u64> {
-    match label {
-        "clockwise" => Some(0),
-        "counter_clockwise" | "counterclockwise" => Some(1),
-        _ => None,
-    }
-}
-
 /// Maps HAP `CurrentFanState` (`AF`) to a label.
 fn fan_state_label(code: u64) -> &'static str {
     match code {
@@ -4067,53 +4028,24 @@ fn fan_state_label(code: u64) -> &'static str {
     }
 }
 
-/// Maps HAP `TargetFanState` (`BF`) to a label.
-fn fan_mode_label(code: u64) -> &'static str {
+fn security_state_label(code: u64) -> Value {
     match code {
-        1 => "auto",
-        _ => "manual",
+        0 => json!(SecurityState::ArmedHome),
+        1 => json!(SecurityState::ArmedAway),
+        2 => json!(SecurityState::ArmedNight),
+        3 => json!(SecurityState::Disarmed),
+        4 => json!(SecurityState::Alarm),
+        _ => json!("unknown"),
     }
 }
 
-/// Maps HAP `CurrentSecuritySystemState` (`66`) to a label.
-///
-/// `4` (`triggered`) is reported distinctly so an alarm never reads as "disarmed".
-fn security_state_label(code: u64) -> &'static str {
+fn security_target_label(code: u64) -> Value {
     match code {
-        0 => "stay_armed",
-        1 => "away_armed",
-        2 => "night_armed",
-        3 => "disarmed",
-        4 => "triggered",
-        _ => "unknown",
-    }
-}
-
-/// Maps HAP `TargetSecuritySystemState` (`67`) to a label.
-///
-/// HAP R2 defines only `0..=3` for the target state; anything else is `"unknown"`
-/// rather than being coerced into a disarmed state.
-fn security_target_label(code: u64) -> &'static str {
-    match code {
-        0 => "stay_armed",
-        1 => "away_armed",
-        2 => "night_armed",
-        3 => "disarmed",
-        _ => "unknown",
-    }
-}
-
-/// Inverse of [`security_target_label`].
-///
-/// An unknown label is rejected rather than guessed: a wrong guess arms or disarms a
-/// physical security system.
-fn security_state_code(label: &str) -> Option<u64> {
-    match label {
-        "stay_armed" => Some(0),
-        "away_armed" => Some(1),
-        "night_armed" => Some(2),
-        "disarmed" => Some(3),
-        _ => None,
+        0 => json!(SecurityTarget::ArmedHome),
+        1 => json!(SecurityTarget::ArmedAway),
+        2 => json!(SecurityTarget::ArmedNight),
+        3 => json!(SecurityTarget::Disarmed),
+        _ => json!("unknown"),
     }
 }
 
@@ -4139,12 +4071,12 @@ fn air_quality_label(code: u64) -> &'static str {
 }
 
 /// Maps HAP `ValveType` (`D5`) to a label.
-fn valve_type_label(code: u64) -> &'static str {
+fn valve_type_label(code: u64) -> ValveType {
     match code {
-        1 => "irrigation",
-        2 => "shower_head",
-        3 => "water_faucet",
-        _ => "generic",
+        1 => ValveType::Irrigation,
+        2 => ValveType::ShowerHead,
+        3 => ValveType::WaterFaucet,
+        _ => ValveType::Generic,
     }
 }
 
@@ -4152,7 +4084,8 @@ fn valve_type_label(code: u64) -> &'static str {
 fn program_mode_label(code: u64) -> &'static str {
     match code {
         1 => "scheduled",
-        _ => "no_program",
+        2 => "active",
+        _ => "none",
     }
 }
 
@@ -4163,23 +4096,6 @@ fn purifier_state_label(code: u64) -> &'static str {
         1 => "idle",
         2 => "purifying",
         _ => "unknown",
-    }
-}
-
-/// Maps HAP `TargetAirPurifierState` (`A8`) to a label.
-fn purifier_mode_label(code: u64) -> &'static str {
-    match code {
-        1 => "auto",
-        _ => "manual",
-    }
-}
-
-/// Inverse of [`purifier_mode_label`].
-fn purifier_mode_code(label: &str) -> Option<u64> {
-    match label {
-        "manual" => Some(0),
-        "auto" => Some(1),
-        _ => None,
     }
 }
 
@@ -4194,26 +4110,6 @@ fn humidifier_state_label(code: u64) -> &'static str {
     }
 }
 
-/// Maps HAP `TargetHumidifierDehumidifierState` (`B4`) to a label.
-fn humidifier_mode_label(code: u64) -> &'static str {
-    match code {
-        0 => "humidifier",
-        1 => "dehumidifier",
-        2 => "auto",
-        _ => "unknown",
-    }
-}
-
-/// Inverse of [`humidifier_mode_label`].
-fn humidifier_mode_code(label: &str) -> Option<u64> {
-    match label {
-        "humidifier" => Some(0),
-        "dehumidifier" => Some(1),
-        "auto" => Some(2),
-        _ => None,
-    }
-}
-
 /// Maps HAP `CurrentHeaterCoolerState` (`B1`) to a label.
 fn heater_cooler_state_label(code: u64) -> &'static str {
     match code {
@@ -4222,26 +4118,6 @@ fn heater_cooler_state_label(code: u64) -> &'static str {
         2 => "heating",
         3 => "cooling",
         _ => "unknown",
-    }
-}
-
-/// Maps HAP `TargetHeaterCoolerState` (`B2`) to a label.
-fn heater_cooler_mode_label(code: u64) -> &'static str {
-    match code {
-        0 => "auto",
-        1 => "heat",
-        2 => "cool",
-        _ => "unknown",
-    }
-}
-
-/// Inverse of [`heater_cooler_mode_label`].
-fn heater_cooler_mode_code(label: &str) -> Option<u64> {
-    match label {
-        "auto" => Some(0),
-        "heat" => Some(1),
-        "cool" => Some(2),
-        _ => None,
     }
 }
 
@@ -4299,46 +4175,6 @@ fn power_mode_selection_label(code: u64) -> &'static str {
     }
 }
 
-/// Maps HAP `RemoteKey` (`E1`) to a label.
-fn remote_key_label(code: u64) -> &'static str {
-    match code {
-        0 => "rewind",
-        1 => "fast_forward",
-        2 => "next_track",
-        3 => "previous_track",
-        4 => "arrow_up",
-        5 => "arrow_down",
-        6 => "arrow_left",
-        7 => "arrow_right",
-        8 => "select",
-        9 => "back",
-        10 => "exit",
-        11 => "play_pause",
-        15 => "information",
-        _ => "unknown",
-    }
-}
-
-/// Inverse of [`remote_key_label`].
-fn remote_key_code(label: &str) -> Option<u64> {
-    match label {
-        "rewind" => Some(0),
-        "fast_forward" => Some(1),
-        "next_track" => Some(2),
-        "previous_track" => Some(3),
-        "arrow_up" => Some(4),
-        "arrow_down" => Some(5),
-        "arrow_left" => Some(6),
-        "arrow_right" => Some(7),
-        "select" => Some(8),
-        "back" => Some(9),
-        "exit" => Some(10),
-        "play_pause" => Some(11),
-        "information" => Some(15),
-        _ => None,
-    }
-}
-
 /// Maps HAP `CurrentMediaState` (`E0`) to the shared `media_player@1` state word.
 ///
 /// `loading` is on its way to playing; `interrupted` has stopped for now, like a pause.
@@ -4347,18 +4183,6 @@ fn media_state_word(code: u64) -> Option<&'static str> {
         0 | 4 => Some("playing"),
         1 | 5 => Some("paused"),
         2 => Some("idle"),
-        _ => None,
-    }
-}
-
-/// The writable HAP `TargetMediaState` (`0..=2`) a shared `media_player@1` request asks
-/// for: `play`, `pause` or `stop`. Every other action has no HAP characteristic on a
-/// television, so it is refused rather than guessed.
-fn media_action_code(payload: &Value) -> Option<u64> {
-    match payload.get("action").and_then(Value::as_str)? {
-        "play" => Some(0),
-        "pause" => Some(1),
-        "stop" => Some(2),
         _ => None,
     }
 }
@@ -5047,6 +4871,236 @@ pub(crate) mod tests {
             .iter()
             .find(|update| &update.schema == schema)
             .unwrap_or_else(|| panic!("missing Fact for {schema}"))
+    }
+
+    /// Compose the accessory's initial Fact, pass it through the live bridge,
+    /// then route each writable characteristic back to its original IID.
+    fn round_trip(service: &str, schema: SchemaName, fields: &[(&str, Value, bool)]) {
+        use wrath_adapter_homekit::mapper::{
+            BridgeMapper, BridgeMetadata, ProjectionRegistry, WriteResolution,
+        };
+        use wrath_adapter_sdk::wrath_core::PathTree;
+        let chars: Vec<_> = fields
+            .iter()
+            .enumerate()
+            .map(|(index, (kind, value, writable))| {
+                let perms = if *writable {
+                    vec!["pr", "pw", "ev"]
+                } else {
+                    vec!["pr", "ev"]
+                };
+                json!({"iid":index + 10, "type":kind, "value":value, "perms":perms})
+            })
+            .collect();
+        let projection =
+            Projection::parse(&accessory(2, "Device", 8, service, json!(chars)), &prefix())
+                .unwrap();
+        let updates = projection.initial_updates();
+        let update = fact(&updates, &schema);
+        let tree = PathTree::new();
+        let id = tree
+            .register(
+                update.path.clone(),
+                vec![schema.clone()],
+                vec![schema.clone()],
+            )
+            .unwrap();
+        let mut mapper = BridgeMapper::new(
+            BridgeMetadata::default(),
+            ProjectionRegistry::with_builtins(),
+        );
+        mapper.sync_things(&tree.list());
+        mapper.apply_wrath_event(id, &schema, &update.payload);
+        for (index, (kind, expected, writable)) in fields.iter().enumerate() {
+            let (aid, iid) = mapper
+                .find_characteristic(id, kind)
+                .unwrap_or_else(|| panic!("{schema} missing {kind}"));
+            if *kind != hap_uuid::REMOTE_KEY {
+                assert_eq!(
+                    mapper.read_characteristic(aid, iid).unwrap(),
+                    *expected,
+                    "{schema} {kind}: {}",
+                    update.payload
+                );
+            }
+            if !writable {
+                continue;
+            }
+            let WriteResolution::WrathRequest(target) = mapper.resolve_write(aid, iid, expected)
+            else {
+                panic!("{schema} {kind}")
+            };
+            assert_eq!(target.request_schema, schema);
+            let plan = projection
+                .write_plan(&update.path, &schema, &target.payload)
+                .unwrap_or_else(|| panic!("{schema} {kind}: {}", target.payload));
+            assert_eq!(
+                plan.body["characteristics"],
+                json!([{"aid":2,"iid":index+10,"value":expected}]),
+                "{schema} {kind}: {}",
+                target.payload
+            );
+        }
+    }
+
+    #[test]
+    fn appliance_settings_round_trip() {
+        round_trip(
+            "BB",
+            air_purifier(),
+            &[
+                ("B0", json!(1), true),
+                ("A9", json!(2), false),
+                ("A8", json!(1), true),
+                ("B6", json!(1), true),
+                ("A7", json!(1), true),
+                ("29", json!(57.5), true),
+            ],
+        );
+        round_trip(
+            "BD",
+            humidifier(),
+            &[
+                ("B0", json!(1), true),
+                ("B3", json!(3), false),
+                ("B4", json!(2), true),
+                ("10", json!(51.5), false),
+                ("C9", json!(65.5), true),
+                ("CA", json!(36.5), true),
+                ("B5", json!(27.5), false),
+                ("B6", json!(1), true),
+                ("29", json!(35.5), true),
+            ],
+        );
+        round_trip(
+            "BC",
+            heater_cooler(),
+            &[
+                ("B0", json!(1), true),
+                ("B1", json!(2), false),
+                ("B2", json!(1), true),
+                ("11", json!(17.5), false),
+                ("35", json!(25.5), true),
+                ("D", json!(32.5), true),
+                ("12", json!(28.5), true),
+                ("36", json!(1), true),
+                ("B6", json!(1), true),
+                ("29", json!(73.5), true),
+            ],
+        );
+        round_trip(
+            "B7",
+            fan(),
+            &[
+                ("B0", json!(1), true),
+                ("AF", json!(2), false),
+                ("BF", json!(1), true),
+                ("28", json!(1), true),
+                ("B6", json!(1), true),
+            ],
+        );
+    }
+
+    #[test]
+    fn media_and_tv_settings_round_trip() {
+        round_trip(
+            "D8",
+            tv(),
+            &[
+                ("B0", json!(1), true),
+                ("E7", json!(513), true),
+                ("E3", json!("Display"), false),
+                ("E8", json!(1), false),
+                ("E2", json!(4), false),
+                ("E1", json!(15), true),
+            ],
+        );
+        assert_eq!(
+            Setting::RemoteKey.request(&json!(8)),
+            Some(json!({"remote_key":"select"}))
+        );
+        assert!(Setting::RemoteKey.request(&json!(12)).is_none());
+        for (code, muted) in [(0, true), (1, false), (2, true)] {
+            round_trip(
+                "D8",
+                media_player(),
+                &[
+                    ("E0", json!(code), false),
+                    ("137", json!(code), true),
+                    ("119", json!(34), true),
+                    ("11A", json!(muted), true),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn safety_and_sensor_settings_round_trip() {
+        for code in 0..=3 {
+            round_trip(
+                "7E",
+                security_system(),
+                &[("66", json!(code), false), ("67", json!(code), true)],
+            );
+            round_trip("45", lock(), &[("1D", json!(code), false)]);
+        }
+        for (kind, schema) in [("81", door()), ("8B", window())] {
+            round_trip(
+                kind,
+                schema,
+                &[("6D", json!(15), false), ("7C", json!(84), true)],
+            );
+        }
+        round_trip(
+            "D0",
+            valve(),
+            &[
+                ("B0", json!(1), true),
+                ("D5", json!(3), false),
+                ("D1", json!(2), false),
+                ("D4", json!(97), false),
+            ],
+        );
+        round_trip(
+            "97",
+            co2(),
+            &[
+                ("92", json!(1), false),
+                ("93", json!(410.), false),
+                ("94", json!(865.), false),
+            ],
+        );
+        round_trip("8D", air_quality(), &[("95", json!(4), false)]);
+        round_trip(
+            "4A",
+            schemas::thermostat(),
+            &[("D", json!(32.5), true), ("12", json!(29.5), true)],
+        );
+    }
+
+    #[test]
+    fn threshold_writes_use_the_hap_intersection_and_reject_conflicting_aliases() {
+        for (encoder, key, alias) in [
+            (
+                WriteEncoder::ThermoHeatingThreshold,
+                "heat_setpoint_celsius",
+                "heating_threshold_celsius",
+            ),
+            (
+                WriteEncoder::ThermoCoolingThreshold,
+                "cool_setpoint_celsius",
+                "cooling_threshold_celsius",
+            ),
+        ] {
+            for (input, output) in [(5., 10.), (30., 30.), (35., 35.)] {
+                assert_eq!(encoder.encode(&json!({key:input})), Some(json!(output)));
+                assert_eq!(
+                    encoder.normalize(&json!({alias:input})),
+                    Some(json!({key:output}))
+                );
+            }
+            assert!(encoder.encode(&json!({key:20.,alias:22.})).is_none());
+        }
     }
 
     pub(crate) fn ceiling_fan() -> Projection {
@@ -5830,7 +5884,7 @@ pub(crate) mod tests {
         let update = fact(&security_updates, &security_system());
         assert_eq!(
             update.payload,
-            json!({ "state": "disarmed", "target_state": "away_armed", "alarm_type": "none" })
+            json!({ "state": "disarmed", "target_state": "armed_away", "alarm_type": "none" })
         );
         assert_eq!(security_system_schema().safety, SafetyClass::Critical);
 
@@ -5842,13 +5896,14 @@ pub(crate) mod tests {
                 &json!({ "target_state": "night_armed" }),
             )
             .expect("arm write");
-        assert_eq!(normalized, json!({ "target_state": "night_armed" }));
+        assert_eq!(normalized, json!({ "target_state": "armed_night" }));
         assert_eq!(body["characteristics"][0]["iid"], json!(10));
         assert_eq!(body["characteristics"][0]["value"], json!(2));
 
         // An unknown arm state must never be guessed: it would arm or disarm a house.
         for payload in [
             json!({ "target_state": "triggered" }),
+            json!({ "target_state": "off" }),
             json!({ "target_state": 1 }),
             json!({}),
         ] {
@@ -5974,7 +6029,7 @@ pub(crate) mod tests {
                     &json!({ "position": 75 }),
                 )
                 .expect("position write");
-            assert_eq!(normalized, json!({ "position": 75 }));
+            assert_eq!(normalized, json!({ "target_position": 75 }));
             assert_eq!(body["characteristics"][0]["iid"], json!(10));
             assert_eq!(body["characteristics"][0]["value"], json!(75));
         }
@@ -6004,9 +6059,9 @@ pub(crate) mod tests {
         assert_eq!(
             fact(&valve_updates, &valve()).payload,
             json!({
-                "on": true,
+                "active": true,
                 "in_use": true,
-                "kind": "irrigation",
+                "valve_type": "irrigation",
                 "program_mode": "scheduled",
                 "set_duration_secs": 600,
                 "remaining_duration_secs": 120
@@ -6018,7 +6073,7 @@ pub(crate) mod tests {
         let (body, normalized) = projection
             .write_body(&path, &valve(), &json!({ "on": false }))
             .expect("valve off write");
-        assert_eq!(normalized, json!({ "on": false }));
+        assert_eq!(normalized, json!({ "active": false }));
         assert_eq!(body["characteristics"][0]["iid"], json!(9));
         assert_eq!(body["characteristics"][0]["value"], json!(0));
     }
@@ -6454,8 +6509,8 @@ pub(crate) mod tests {
         assert_eq!(payload["current_celsius"], json!(20.5));
         assert_eq!(payload["target_celsius"], json!(21.0));
         assert_eq!(payload["display_units"], json!("fahrenheit"));
-        assert_eq!(payload["cooling_threshold_celsius"], json!(27.0));
-        assert_eq!(payload["heating_threshold_celsius"], json!(17.0));
+        assert_eq!(payload["cool_setpoint_celsius"], json!(27.0));
+        assert_eq!(payload["heat_setpoint_celsius"], json!(17.0));
         assert_eq!(payload["humidity_percent"], json!(44.0));
         assert_eq!(payload["target_humidity_percent"], json!(50.0));
 
