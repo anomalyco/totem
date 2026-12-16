@@ -90,6 +90,7 @@ use wrath_adapter_sdk::pure::{
     AlgebraError, CommandVerification, HttpSpec, PollAdapter, SchemaTag, ThingDelta, ThingKey,
     VerificationAttempt, VerificationStep,
 };
+use wrath_adapter_sdk::traits::{CoverAction, CoverState, UnitFloat};
 
 /// Which cloud surface the codec speaks.
 ///
@@ -502,35 +503,38 @@ pub fn validate_door_id(id: &str) -> Result<(), AlgebraError> {
     Ok(())
 }
 
-/// Maps a state word onto a `cover@1` payload.
-///
-/// The vocabulary handled here — `open`, `opening`, `closed`, `closing` and `stopped`, plus an
-/// unknown fallback — is **this crate's own normalisation**, explicitly not a verified vendor
-/// list, and every mode maps it identically: `closed` is `0.0`, `open` is `1.0`, and the three
-/// transitional words (`opening`, `closing`, `stopped`) map to the midpoint because no finer
-/// position is available. Any other word keeps its text and reports no position at all, so an
-/// unknown state is visible downstream instead of being guessed. The word is lowercased first,
-/// so a surface that capitalises its states is normalised the same way in either mode.
+/// Preserve unrecognized vendor text without inferring a position.
 #[must_use]
 pub fn door_status_to_cover(status: &str) -> CoverPayload {
-    let state = status.to_ascii_lowercase();
-    let position = match state.as_str() {
-        "closed" => Some(0.0),
-        "open" => Some(1.0),
-        "opening" | "closing" | "stopped" => Some(0.5),
-        _ => None,
-    };
+    match parse_state(status) {
+        Some(state) => cover_from_state(state),
+        None => CoverPayload {
+            state: Some(status.to_ascii_lowercase()),
+            ..CoverPayload::default()
+        },
+    }
+}
 
+fn parse_state(word: &str) -> Option<CoverState> {
+    CoverState::parse(word).filter(|_| word.trim() == word)
+}
+
+fn cover_from_state(state: CoverState) -> CoverPayload {
+    let (word, position, fault) = match state {
+        CoverState::Open => ("open", Some(1.0), None),
+        CoverState::Closed => ("closed", Some(0.0), None),
+        CoverState::Opening => ("opening", Some(0.5), None),
+        CoverState::Closing => ("closing", Some(0.5), None),
+        CoverState::Stopped => ("stopped", Some(0.5), None),
+        CoverState::OpenTimeout => (OPEN_TIMEOUT, None, Some(OPEN_TIMEOUT)),
+        CoverState::ClosedTimeout => (CLOSED_TIMEOUT, None, Some(CLOSED_TIMEOUT)),
+        CoverState::Unknown => ("unknown", None, None),
+    };
     CoverPayload {
         position,
-        tilt: None,
-        state: Some(state),
-        action: None,
-        obstruction: false,
-        fault: None,
-        link_status: None,
-        battery_level: None,
-        confirmed: false,
+        state: Some(word.into()),
+        fault: fault.map(str::to_owned),
+        ..CoverPayload::default()
     }
 }
 
@@ -553,10 +557,12 @@ pub fn genie_status_to_cover(
     link_status: Option<&str>,
     battery_level: Option<u8>,
 ) -> CoverPayload {
-    let mut cover = match status.to_ascii_lowercase().as_str() {
-        "timeout_opening" => stopped_cover(OPEN_TIMEOUT),
-        "timeout_closing" => stopped_cover(CLOSED_TIMEOUT),
-        _ => door_status_to_cover(status),
+    let mut cover = if status.eq_ignore_ascii_case("timeout_opening") {
+        cover_from_state(CoverState::OpenTimeout)
+    } else if status.eq_ignore_ascii_case("timeout_closing") {
+        cover_from_state(CoverState::ClosedTimeout)
+    } else {
+        door_status_to_cover(status)
     };
     cover.link_status = link_status.map(|word| word.to_ascii_lowercase());
     cover.battery_level = battery_level;
@@ -593,15 +599,15 @@ pub fn mobile_door_to_cover(
     link_status: Option<&str>,
     battery_level: Option<u8>,
 ) -> CoverPayload {
-    let mut cover = match door_status {
-        1 => door_status_to_cover("open"),
-        2 => door_status_to_cover("opening"),
-        3 => stopped_cover(OPEN_TIMEOUT),
-        4 => door_status_to_cover("closed"),
-        5 => door_status_to_cover("closing"),
-        6 => stopped_cover(CLOSED_TIMEOUT),
-        _ => door_status_to_cover("unknown"),
-    };
+    let mut cover = cover_from_state(match door_status {
+        1 => CoverState::Open,
+        2 => CoverState::Opening,
+        3 => CoverState::OpenTimeout,
+        4 => CoverState::Closed,
+        5 => CoverState::Closing,
+        6 => CoverState::ClosedTimeout,
+        _ => CoverState::Unknown,
+    });
     if fault != 0 {
         cover.fault = Some(format!("device reported fault code {fault}"));
     }
@@ -623,13 +629,11 @@ fn mobile_cover(door: &MobileDoor) -> CoverPayload {
     cover
 }
 
-/// A door that stopped before its end position: the state word, no position, and a fault that
-/// names the stop.
-fn stopped_cover(word: &str) -> CoverPayload {
-    CoverPayload {
-        state: Some(word.to_string()),
-        fault: Some(word.to_string()),
-        ..CoverPayload::default()
+fn action_word(action: CoverAction) -> &'static str {
+    match action {
+        CoverAction::Open => "open",
+        CoverAction::Close => "close",
+        CoverAction::Stop => "stop",
     }
 }
 
@@ -651,6 +655,10 @@ fn stopped_cover(word: &str) -> CoverPayload {
 /// names an unknown verb, carries an out-of-range/non-finite position, contradicts itself, or
 /// asserts one of the adapter-owned safety fields.
 pub fn cover_request_to_action(cmd: &CoverPayload) -> Result<&'static str, AlgebraError> {
+    requested_action(cmd).map(action_word)
+}
+
+fn requested_action(cmd: &CoverPayload) -> Result<CoverAction, AlgebraError> {
     if let Some(tilt) = cmd.tilt {
         return Err(unsupported(format!(
             "garage door covers do not support tilt actuation (got tilt={tilt})"
@@ -673,32 +681,34 @@ pub fn cover_request_to_action(cmd: &CoverPayload) -> Result<&'static str, Algeb
     }
 
     let position_verb = if let Some(position) = cmd.position {
-        if !position.is_finite() || !(0.0..=1.0).contains(&position) {
-            return Err(unsupported(format!(
+        let level = UnitFloat::try_new(position).ok_or_else(|| {
+            unsupported(format!(
                 "cover position must be a finite number within 0.0..=1.0, got {position}"
-            )));
-        }
-        Some(if position >= 0.5 { "open" } else { "close" })
+            ))
+        })?;
+        Some(if level.as_f64() >= 0.5 {
+            CoverAction::Open
+        } else {
+            CoverAction::Close
+        })
     } else {
         None
     };
 
     if let Some(action) = cmd.action.as_deref() {
-        let verb = action.to_ascii_lowercase();
-        let resolved = match verb.as_str() {
-            "open" => "open",
-            "close" => "close",
-            "stop" => "stop",
-            other => {
-                return Err(unsupported(format!(
-                    "unsupported cover action '{other}'; expected open, close, or stop"
-                )));
-            }
-        };
+        // Do not broaden the accepted command vocabulary to padded strings.
+        let resolved = CoverAction::parse(action)
+            .filter(|_| action.trim() == action)
+            .ok_or_else(|| {
+                unsupported(format!(
+                    "unsupported cover action '{action}'; expected open, close, or stop"
+                ))
+            })?;
         if let Some(pos_verb) = position_verb {
-            if resolved != "stop" && pos_verb != resolved {
+            if resolved != CoverAction::Stop && pos_verb != resolved {
                 return Err(unsupported(format!(
-                    "contradictory cover command: action '{resolved}' conflicts with position implying '{pos_verb}'"
+                    "contradictory cover command: action '{}' conflicts with position implying '{}'",
+                    action_word(resolved), action_word(pos_verb)
                 )));
             }
         }
@@ -757,18 +767,43 @@ pub fn cover_verification_verdict(
     attempt: VerificationAttempt,
     grace_ms: u64,
 ) -> CoverVerdict {
+    verification_verdict(
+        CoverAction::parse(target)
+            .filter(|action| action_word(*action) == target)
+            .unwrap_or(CoverAction::Stop),
+        observed_state(observed),
+        observed,
+        attempt,
+        grace_ms,
+    )
+}
+
+fn observed_state(observed: &CoverPayload) -> CoverState {
+    observed
+        .state
+        .as_deref()
+        .and_then(parse_state)
+        .unwrap_or(CoverState::Unknown)
+}
+
+fn verification_verdict(
+    target: CoverAction,
+    state: CoverState,
+    observed: &CoverPayload,
+    attempt: VerificationAttempt,
+    grace_ms: u64,
+) -> CoverVerdict {
     if observed.obstruction {
         return CoverVerdict::Obstructed;
     }
 
-    let state = observed.state.as_deref().unwrap_or("unknown");
     let stopped = match state {
-        OPEN_TIMEOUT => Some(CoverVerdict::OpenTimeout),
-        CLOSED_TIMEOUT => Some(CoverVerdict::ClosedTimeout),
+        CoverState::OpenTimeout => Some(CoverVerdict::OpenTimeout),
+        CoverState::ClosedTimeout => Some(CoverVerdict::ClosedTimeout),
         _ => None,
     };
     if let Some(fault) = observed.fault.as_deref() {
-        if stopped.is_none() || fault != state {
+        if stopped.is_none() || Some(fault) != observed.state.as_deref() {
             return CoverVerdict::Faulted;
         }
     }
@@ -784,10 +819,9 @@ pub fn cover_verification_verdict(
     }
 
     let (terminal, opposite) = match target {
-        "open" => ("open", "closed"),
-        "close" => ("closed", "open"),
-        // A verb with no end state (a stop) can never be confirmed by position.
-        _ => return CoverVerdict::Pending,
+        CoverAction::Open => (CoverState::Open, CoverState::Closed),
+        CoverAction::Close => (CoverState::Closed, CoverState::Open),
+        CoverAction::Stop => return CoverVerdict::Pending,
     };
 
     if state == terminal {
@@ -1089,11 +1123,11 @@ impl AladdinCodec {
     fn genie_command_spec(
         &self,
         door: &DoorRef,
-        action: &str,
+        action: CoverAction,
     ) -> Result<HttpSpec, AlgebraError> {
         match self.mode {
             AladdinApiMode::GenieOAuth2 => {
-                if action == "stop" {
+                if action == CoverAction::Stop {
                     return Err(unsupported(
                         "the Genie Partner API accepts only open and close",
                     ));
@@ -1105,22 +1139,21 @@ impl AladdinCodec {
                 let spec = HttpSpec::post_json(
                     path,
                     &GenieDoorCommandRequest {
-                        command: action.to_string(),
+                        command: action_word(action).to_string(),
                     },
                 )?;
                 spec.validate()?;
                 Ok(spec)
             }
             AladdinApiMode::GenieMobile => {
-                let command_key = match action {
-                    "open" => "OpenDoor",
-                    "close" => "CloseDoor",
-                    _ => {
-                        return Err(unsupported(
+                let command_key =
+                    match action {
+                        CoverAction::Open => "OpenDoor",
+                        CoverAction::Close => "CloseDoor",
+                        CoverAction::Stop => return Err(unsupported(
                             "the Aladdin Connect mobile API accepts only OpenDoor and CloseDoor",
-                        ))
-                    }
-                };
+                        )),
+                    };
                 let path = format!(
                     "{}/{}/door/{}/command",
                     GENIE_MOBILE_DEVICES_PATH, door.device_id, door.door_number
@@ -1240,12 +1273,16 @@ impl AladdinCodec {
     ///
     /// The host hands the plan back untouched, so the requested end state travels in the plan's
     /// opaque context rather than in any state this codec would have to keep.
-    fn verification_target(plan: &CommandVerification) -> Result<&'static str, AlgebraError> {
-        match plan.context.as_str() {
-            "open" => Ok("open"),
-            "close" => Ok("close"),
-            other => Err(unsupported(format!(
-                "verification plan carries no known end state ('{other}')"
+    fn verification_target(plan: &CommandVerification) -> Result<CoverAction, AlgebraError> {
+        match CoverAction::parse(&plan.context) {
+            Some(action @ (CoverAction::Open | CoverAction::Close))
+                if action_word(action) == plan.context =>
+            {
+                Ok(action)
+            }
+            _ => Err(unsupported(format!(
+                "verification plan carries no known end state ('{}')",
+                plan.context
             ))),
         }
     }
@@ -1356,12 +1393,12 @@ impl PollAdapter for AladdinCodec {
     ) -> Result<HttpSpec, AlgebraError> {
         let door_id = self.door_id_from_key(key)?;
 
-        let action = cover_request_to_action(&cmd)?;
+        let action = requested_action(&cmd)?;
         let spec = if self.mode == AladdinApiMode::LegacyRest {
             let spec = HttpSpec::post_json(
                 self.command_path(&door_id),
                 &CloudDoorCommandRequest {
-                    action: action.to_string(),
+                    action: action_word(action).to_string(),
                 },
             )?;
             spec.validate()?;
@@ -1439,8 +1476,8 @@ impl PollAdapter for AladdinCodec {
         if !self.mode.verifies_commands() {
             return None;
         }
-        let action = cover_request_to_action(cmd).ok()?;
-        if action == "stop" {
+        let action = requested_action(cmd).ok()?;
+        if action == CoverAction::Stop {
             return None;
         }
         let spec = self.status_spec(key).ok()?;
@@ -1448,7 +1485,7 @@ impl PollAdapter for AladdinCodec {
             spec,
             interval_ms: self.confirm_poll_interval_ms,
             timeout_ms: self.confirm_timeout_ms,
-            context: action.to_string(),
+            context: action_word(action).to_string(),
         })
     }
 
@@ -1468,13 +1505,15 @@ impl PollAdapter for AladdinCodec {
             return Ok(VerificationStep::Pending { deltas: Vec::new() });
         }
         let observed = self.observed_cover(key, status, body)?;
+        let reading = observed_state(&observed);
         let verdict =
-            cover_verification_verdict(target, &observed, attempt, self.startup_grace_ms());
+            verification_verdict(target, reading, &observed, attempt, self.startup_grace_ms());
         let deltas = vec![self.cover_delta(key, &observed)?];
         let moving_toward_target = matches!(
-            (target, observed.state.as_deref()),
-            ("open", Some("opening")) | ("close", Some("closing"))
+            (target, reading),
+            (CoverAction::Open, CoverState::Opening) | (CoverAction::Close, CoverState::Closing)
         );
+        let target = action_word(target);
 
         Ok(match verdict {
             // A rejected command has no startup grace, even at elapsed_ms == 0.
@@ -1970,6 +2009,32 @@ mod tests {
                 Err(AlgebraError::UnsupportedCommand { .. })
             ));
         }
+    }
+
+    #[test]
+    fn cover_enums_round_trip_across_both_genie_surfaces() {
+        for (code, partner, state) in [
+            (1, "open", CoverState::Open),
+            (2, "opening", CoverState::Opening),
+            (3, "timeout_opening", CoverState::OpenTimeout),
+            (4, "closed", CoverState::Closed),
+            (5, "closing", CoverState::Closing),
+            (6, "timeout_closing", CoverState::ClosedTimeout),
+            (7, "unknown", CoverState::Unknown),
+        ] {
+            let mobile = mobile_door_to_cover(code, 0, None, None);
+            assert_eq!(mobile, genie_status_to_cover(partner, None, None));
+            assert_eq!(
+                cover_value(&mobile).unwrap()["state"],
+                serde_json::json!(state)
+            );
+        }
+        for action in [CoverAction::Open, CoverAction::Close, CoverAction::Stop] {
+            let cmd = command(Some(action_word(action)), None, None);
+            assert_eq!(requested_action(&cmd), Ok(action));
+            assert_eq!(serde_json::json!(action), action_word(action));
+        }
+        assert!(requested_action(&command(Some(" open "), None, None)).is_err());
     }
 
     #[test]
@@ -3199,7 +3264,7 @@ mod tests {
             (OPEN_TIMEOUT, CoverVerdict::OpenTimeout),
             (CLOSED_TIMEOUT, CoverVerdict::ClosedTimeout),
         ] {
-            let stopped = stopped_cover(word);
+            let stopped = door_status_to_cover(word);
             for target in ["open", "close"] {
                 assert_eq!(
                     cover_verification_verdict(target, &stopped, attempt(0, grace), grace),
@@ -3215,7 +3280,7 @@ mod tests {
             // An obstruction still wins at once.
             let blocked = CoverPayload {
                 obstruction: true,
-                ..stopped_cover(word)
+                ..door_status_to_cover(word)
             };
             assert_eq!(
                 cover_verification_verdict("close", &blocked, attempt(0, 0), grace),
