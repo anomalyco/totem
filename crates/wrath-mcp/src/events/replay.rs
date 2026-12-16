@@ -104,7 +104,7 @@ impl EventHub {
             return false;
         };
         let current = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.snapshot();
             state
                 .streams
                 .get(&sub.id.to_string())
@@ -139,11 +139,13 @@ impl EventHub {
             at: Instant::now(),
         };
         let subscribers: Vec<_> = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.snapshot();
             state
                 .streams
                 .values()
-                .filter(|s| s.active_sent && entry.event.matches(&s.request.filter))
+                .filter(|s| {
+                    s.phase == StreamPhase::Active && entry.event.matches(&s.request.filter)
+                })
                 .cloned()
                 .collect()
         };
@@ -177,23 +179,32 @@ impl EventHub {
     /// No live append can interleave activation and catch-up: the same pump
     /// owns both. Reuse the original projection and the live filter matcher.
     pub(crate) async fn flush_pending_active(&self, replay: &Replay) -> bool {
-        let pending: Vec<_> = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state
-                .streams
-                .values_mut()
-                .filter(|s| !s.active_sent)
-                .map(|s| {
-                    s.active_sent = true;
-                    let pending = s.clone();
-                    s.force_gap = false;
-                    pending
-                })
-                .collect()
-        };
+        if self
+            .snapshot()
+            .streams
+            .values()
+            .all(|s| s.phase == StreamPhase::Active)
+        {
+            return true;
+        }
+        let pending: Vec<_> = self
+            .update(|state| {
+                state
+                    .streams
+                    .values_mut()
+                    .filter(|s| s.phase != StreamPhase::Active)
+                    .map(|s| {
+                        let pending = s.clone();
+                        s.phase = StreamPhase::Active;
+                        pending
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
         for sub in pending {
             let request = &sub.request;
-            let items = if sub.force_gap {
+            let items = if sub.phase == StreamPhase::Gap {
                 None
             } else if request.cursor.is_none() {
                 Some(Vec::new())

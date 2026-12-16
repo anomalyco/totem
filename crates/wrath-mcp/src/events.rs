@@ -15,19 +15,18 @@
 //! - Resource notifications: `notifications/resources/updated` (`{ "uri": "..." }`)
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, watch, Notify};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot, watch, Notify};
+use uuid::Uuid;
 use wrath_client::{ClientError, SseMessage, WrathClient};
 use wrath_protocol::answer::kind_of_schema;
 use wrath_protocol::{
     DeviceKind, Event, EventFrame, EventKind, EventStreamQuery, GrantApprovalPayload,
     GrantAskPayload, IntegrationStatus, Path, SchemaName, StreamControl,
 };
-use uuid::Uuid;
 
 use crate::index::{Inventory, McpIndex, Pending, MAX_DEVICES};
 use crate::jsonrpc::{
@@ -65,19 +64,28 @@ mod alerts;
 mod catalog;
 mod projection;
 pub(crate) mod replay;
-use replay::Replay;
-pub use catalog::{event_types_list, parse_event_stream_params, parse_resource_uri_params, EventFilter, EventStreamRequest, ResourceUri, EVENT_TYPE_NAMES};
+pub use catalog::{
+    event_types_list, parse_event_stream_params, parse_resource_uri_params, EventFilter,
+    EventStreamRequest, ResourceUri, EVENT_TYPE_NAMES,
+};
 use projection::{
     changes_directory, classify_event, in_room, is_device_report, is_non_device_path,
     matching_resource_uris, ApprovalCache,
 };
+use replay::Replay;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamPhase {
+    Pending,
+    Gap,
+    Active,
+}
 
 #[derive(Debug, Clone)]
 struct StreamSub {
     id: Value,
     request: Arc<EventStreamRequest>,
-    active_sent: bool,
-    force_gap: bool,
+    phase: StreamPhase,
 }
 
 #[derive(Default)]
@@ -88,28 +96,84 @@ pub(crate) struct Feed {
     seen_paths: HashSet<String>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PumpLifecycle {
+    #[default]
+    Connecting,
+    Connected,
+    ShutDown,
+}
+
+#[derive(Clone, Default)]
 struct HubState {
     streams: HashMap<String, StreamSub>,
     resources: HashSet<ResourceUri>,
-    pump_gen: u64,
-    pump_running: bool,
-    pump_connected: bool,
-    pump_stop: Option<watch::Sender<bool>>,
-    pump_handle: Option<JoinHandle<()>>,
-    shutdown: bool,
+    pump: PumpLifecycle,
 }
 
-/// Manages active SEP-3415 event streams, MCP resource subscriptions, and the single
-/// shared background hub SSE pump for one stdio session.
+impl HubState {
+    fn register(&mut self, id: Value, request: EventStreamRequest) -> Result<(), (i32, String)> {
+        if self.pump == PumpLifecycle::ShutDown {
+            return Err(shutting_down());
+        }
+        let key = id.to_string();
+        if self.streams.contains_key(&key) {
+            return Err((
+                ERR_INVALID_PARAMS,
+                "An event stream with that request id is already open.".into(),
+            ));
+        }
+        if self.streams.len() >= MAX_EVENT_SUBSCRIPTIONS {
+            return Err((ERR_INTERNAL, format!(
+                "Too many open event streams: at most {MAX_EVENT_SUBSCRIPTIONS} are allowed at once."
+            )));
+        }
+        self.streams.insert(
+            key,
+            StreamSub {
+                id,
+                request: Arc::new(request),
+                phase: StreamPhase::Pending,
+            },
+        );
+        Ok(())
+    }
+
+    fn subscribe(&mut self, uri: ResourceUri) -> Result<(), (i32, String)> {
+        if self.pump == PumpLifecycle::ShutDown {
+            return Err(shutting_down());
+        }
+        if !self.resources.contains(&uri) && self.resources.len() >= MAX_RESOURCE_SUBSCRIPTIONS {
+            return Err((ERR_INTERNAL, format!(
+                "Too many resource subscriptions: at most {MAX_RESOURCE_SUBSCRIPTIONS} are allowed at once."
+            )));
+        }
+        self.resources.insert(uri);
+        Ok(())
+    }
+}
+
+type Update = Box<dyn FnOnce(&mut HubState) + Send>;
+
+/// The session task owns subscriptions and the SSE future. A slow stream read
+/// or a full output queue never prevents cancellation or shutdown.
 pub struct EventHub {
     identity: Arc<wrath_protocol::GrantsResponse>,
     index: McpIndex,
     client: WrathClient,
     out_tx: mpsc::Sender<String>,
     heartbeat_ms: u64,
-    state: Mutex<HubState>,
-    wake_pump: Arc<Notify>,
+    state: watch::Receiver<Arc<HubState>>,
+    updates: mpsc::Sender<Update>,
+    stop: Notify,
+    wake_pump: Notify,
+}
+
+fn shutting_down() -> (i32, String) {
+    (
+        ERR_INTERNAL,
+        "The server is shutting down and cannot open subscriptions.".into(),
+    )
 }
 
 #[cfg(test)]
@@ -125,158 +189,125 @@ impl Feed {
 }
 
 impl EventHub {
-    pub(crate) fn new(client: WrathClient, out_tx: mpsc::Sender<String>, heartbeat_ms: u64, index: McpIndex, identity:Arc<wrath_protocol::GrantsResponse>) -> Arc<Self> {
+    pub(crate) fn new(
+        client: WrathClient,
+        out_tx: mpsc::Sender<String>,
+        heartbeat_ms: u64,
+        index: McpIndex,
+        identity: Arc<wrath_protocol::GrantsResponse>,
+    ) -> Arc<Self> {
+        let (snapshots, state) = watch::channel(Arc::new(HubState::default()));
+        let (updates, inbox) = mpsc::channel(LIVE_SSE_CAPACITY);
         let hub = Arc::new(Self {
             identity,
             index,
             client,
             out_tx,
+            state,
+            updates,
             heartbeat_ms: heartbeat_ms.max(MIN_HEARTBEAT_MS),
-            state: Mutex::new(HubState::default()),
-            wake_pump: Arc::new(Notify::new()),
+            stop: Notify::new(),
+            wake_pump: Notify::new(),
         });
-        hub.start_pump_locked(&mut hub.state.lock().unwrap_or_else(|e| e.into_inner()));
+        tokio::spawn(Arc::clone(&hub).run(inbox, snapshots));
         hub
     }
 
-    pub(crate) fn stop(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.shutdown = true;
-        if let Some(task) = state.pump_handle.take() { task.abort(); }
-        self.index.invalidate(true);
-    }
-
-    /// Registers a validated `events/stream` subscription.
-    pub fn register_stream(
-        self: &Arc<Self>,
-        id: Value,
-        req: EventStreamRequest,
-    ) -> Result<(), (i32, String)> {
-        let key = id.to_string();
-        let should_wake;
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.shutdown {
-                return Err((
-                    ERR_INTERNAL,
-                    "The server is shutting down and cannot open new event streams.".to_owned(),
-                ));
-            }
-            if guard.streams.contains_key(&key) {
-                return Err((
-                    ERR_INVALID_PARAMS,
-                    "An event stream with that request id is already open.".to_owned(),
-                ));
-            }
-            if guard.streams.len() >= MAX_EVENT_SUBSCRIPTIONS {
-                return Err((
-                    ERR_INTERNAL,
-                    format!(
-                        "Too many open event streams: at most {MAX_EVENT_SUBSCRIPTIONS} are allowed at once."
-                    ),
-                ));
-            }
-            guard.streams.insert(
-                key,
-                StreamSub {
-                    id,
-                    request: Arc::new(req),
-                    active_sent: false,
-                    force_gap: false,
-                },
-            );
-            should_wake = guard.pump_connected;
-            if !guard.pump_running {
-                self.start_pump_locked(&mut guard);
+    async fn run(
+        self: Arc<Self>,
+        mut inbox: mpsc::Receiver<Update>,
+        snapshots: watch::Sender<Arc<HubState>>,
+    ) {
+        // The stream stays pinned across subscription edits. Dropping it on
+        // shutdown cancels pending reads, writes and reconnect backoff together.
+        let stream = self.run_sse_pump();
+        tokio::pin!(stream);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stop.notified() => break,
+                Some(update) = inbox.recv() => {
+                    snapshots.send_modify(|current| update(Arc::make_mut(current)));
+                }
+                () = &mut stream => break,
             }
         }
-        if should_wake {
+        snapshots.send_replace(Arc::new(HubState {
+            pump: PumpLifecycle::ShutDown,
+            ..HubState::default()
+        }));
+    }
+
+    fn snapshot(&self) -> Arc<HubState> {
+        self.state.borrow().clone()
+    }
+
+    async fn update<T: Send + 'static>(
+        &self,
+        change: impl FnOnce(&mut HubState) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (reply, answer) = oneshot::channel();
+        self.updates
+            .send(Box::new(move |state| {
+                if !reply.is_closed() {
+                    let _ = reply.send(change(state));
+                }
+            }))
+            .await
+            .ok()?;
+        answer.await.ok()
+    }
+
+    pub(crate) fn stop(&self) {
+        if !self.updates.is_closed() {
+            self.index.invalidate(true);
+            self.stop.notify_one();
+        }
+    }
+
+    pub async fn register_stream(
+        &self,
+        id: Value,
+        request: EventStreamRequest,
+    ) -> Result<(), (i32, String)> {
+        let (result, phase) = self
+            .update(move |state| (state.register(id, request), state.pump))
+            .await
+            .ok_or_else(shutting_down)?;
+        result?;
+        if phase == PumpLifecycle::Connected {
             self.wake_pump.notify_one();
         }
         Ok(())
     }
 
-    /// Cancels an open `events/stream` by JSON-RPC request id.
+    /// The input parser must cancel synchronously, including inside a batch.
+    /// Fail closed if the bounded queue cannot accept a cancellation.
     pub fn cancel_stream(&self, id: &Value) {
         let key = id.to_string();
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.streams.remove(&key);
+        if let Err(mpsc::error::TrySendError::Full(_)) =
+            self.updates.try_send(Box::new(move |state| {
+                state.streams.remove(&key);
+            }))
+        {
+            self.stop();
+        }
     }
 
-    /// Subscribes to `notifications/resources/updated` for `uri`.
-    pub fn subscribe_resource(self: &Arc<Self>, uri: ResourceUri) -> Result<(), (i32, String)> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.shutdown {
-            return Err((
-                ERR_INTERNAL,
-                "The server is shutting down and cannot subscribe to resources.".to_owned(),
-            ));
-        }
-        if !guard.resources.contains(&uri) && guard.resources.len() >= MAX_RESOURCE_SUBSCRIPTIONS {
-            return Err((
-                ERR_INTERNAL,
-                format!(
-                    "Too many resource subscriptions: at most {MAX_RESOURCE_SUBSCRIPTIONS} are allowed at once."
-                ),
-            ));
-        }
-        guard.resources.insert(uri);
-        if !guard.pump_running {
-            self.start_pump_locked(&mut guard);
-        }
-        Ok(())
+    pub async fn subscribe_resource(&self, uri: ResourceUri) -> Result<(), (i32, String)> {
+        self.update(move |state| state.subscribe(uri))
+            .await
+            .ok_or_else(shutting_down)?
     }
 
-    /// Unsubscribes from `uri`.
-    pub fn unsubscribe_resource(&self, uri: &ResourceUri) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.resources.remove(uri);
+    pub async fn unsubscribe_resource(&self, uri: ResourceUri) {
+        self.update(move |state| state.resources.remove(&uri)).await;
     }
 
-    /// Stops all subscriptions and awaits the shared SSE pump exit cleanly on session EOF.
+    /// Wait until the single owner has dropped the stream and closed its inbox.
     pub async fn shutdown(&self) {
-        let handle = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.shutdown = true;
-            guard.streams.clear();
-            guard.resources.clear();
-            guard.pump_running = false;
-            guard.pump_connected = false;
-            if let Some(stop) = guard.pump_stop.take() {
-                let _ = stop.send(true);
-            }
-            guard.pump_handle.take()
-        };
-        if let Some(mut handle) = handle {
-            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
-                .await
-                .is_err()
-            {
-                handle.abort();
-            }
-        }
-    }
-
-    fn start_pump_locked(self: &Arc<Self>, guard: &mut HubState) {
-        if let Some(old_handle) = guard.pump_handle.take() {
-            old_handle.abort();
-        }
-        guard.pump_gen = guard.pump_gen.wrapping_add(1);
-        let generation = guard.pump_gen;
-        let (stop_tx, stop_rx) = watch::channel(false);
-        guard.pump_running = true;
-        guard.pump_connected = false;
-        #[cfg(test)]
-        if self.client.isolated() {
-            // The single-owner driver delivers each frame synchronously.
-            return;
-        }
-        guard.pump_stop = Some(stop_tx);
-        let hub = Arc::clone(self);
-        let handle = tokio::spawn(async move {
-            hub.run_sse_pump(generation, stop_rx).await;
-        });
-        guard.pump_handle = Some(handle);
+        self.stop.notify_one();
+        self.updates.closed().await;
     }
 
     fn encode_notification(method: &str, params: Value) -> String {
@@ -285,25 +316,30 @@ impl EventHub {
     }
 
     async fn send_notification(&self, method: &str, params: Value) -> bool {
-        self.out_tx.send(Self::encode_notification(method, params)).await.is_ok()
+        self.out_tx
+            .send(Self::encode_notification(method, params))
+            .await
+            .is_ok()
     }
 
-    fn mark_gap(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for sub in guard.streams.values_mut() {
-            sub.active_sent = false;
-            sub.force_gap = true;
-        }
+    async fn mark_gap(&self) {
+        self.update(|state| {
+            state.pump = PumpLifecycle::Connecting;
+            for sub in state.streams.values_mut() {
+                sub.phase = StreamPhase::Gap;
+            }
+        })
+        .await;
     }
 
     /// Emits `notifications/events/heartbeat` for every active stream.
     async fn send_heartbeats(&self, replay: &Replay) -> bool {
         let ids: Vec<Value> = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.snapshot();
             guard
                 .streams
                 .values()
-                .filter(|s| s.active_sent)
+                .filter(|s| s.phase == StreamPhase::Active)
                 .map(|s| s.id.clone())
                 .collect()
         };
@@ -328,19 +364,20 @@ impl EventHub {
     /// so they receive a fresh `active` (`truncated: true`) when the hub reconnects.
     async fn notify_transient_disconnect(&self, message: &str) -> bool {
         self.index.invalidate(false);
-        let ids: Vec<Value> = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pump_connected = false;
-            let mut out = Vec::new();
-            for sub in guard.streams.values_mut() {
-                if sub.active_sent {
-                    out.push(sub.id.clone());
-                    sub.active_sent = false;
-                    sub.force_gap = true;
+        let ids: Vec<Value> = self
+            .update(|guard| {
+                guard.pump = PumpLifecycle::Connecting;
+                let mut out = Vec::new();
+                for sub in guard.streams.values_mut() {
+                    if sub.phase == StreamPhase::Active {
+                        out.push(sub.id.clone());
+                        sub.phase = StreamPhase::Gap;
+                    }
                 }
-            }
-            out
-        };
+                out
+            })
+            .await
+            .unwrap_or_default();
         for id in ids {
             let ok = self
                 .send_notification(
@@ -364,14 +401,16 @@ impl EventHub {
     /// Emits fatal `notifications/events/terminated` to all open streams and clears them.
     async fn terminate_all_streams(&self, message: &str, reason: Option<&str>) {
         self.index.invalidate(true);
-        let ids: Vec<Value> = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pump_connected = false;
-            let ids = guard.streams.values().map(|s| s.id.clone()).collect();
-            guard.streams.clear();
-            guard.resources.clear();
-            ids
-        };
+        let ids: Vec<Value> = self
+            .update(|guard| {
+                guard.pump = PumpLifecycle::ShutDown;
+                let ids = guard.streams.values().map(|s| s.id.clone()).collect();
+                guard.streams.clear();
+                guard.resources.clear();
+                ids
+            })
+            .await
+            .unwrap_or_default();
         for id in ids {
             let mut error = json!({
                 "code": ERR_EVENT_FORBIDDEN,
@@ -394,10 +433,13 @@ impl EventHub {
         }
     }
 
-    async fn run_sse_pump(self: Arc<Self>, generation: u64, mut stop_rx: watch::Receiver<bool>) {
+    async fn run_sse_pump(&self) {
+        #[cfg(test)]
+        if self.client.isolated() {
+            // The simulation driver delivers each frame synchronously.
+            return std::future::pending().await;
+        }
         let mut backoff_ms = INITIAL_BACKOFF_MS;
-
-        let mut out_closed = false;
 
         let query = EventStreamQuery {
             path_glob: Some("/**".to_owned()),
@@ -408,15 +450,11 @@ impl EventHub {
         };
 
         'reconnect: loop {
-            if *stop_rx.borrow() || self.is_idle() {
+            if self.index.revoked() {
                 break;
             }
 
-            let connect = tokio::select! {
-                biased;
-                _ = stop_rx.changed() => break,
-                res = self.client.watch_events(&query) => res,
-            };
+            let connect = self.client.watch_events(&query).await;
 
             let mut stream = match connect {
                 Ok(stream) => stream,
@@ -425,30 +463,32 @@ impl EventHub {
                         self.terminate_all_streams(msg, reason).await;
                         break;
                     }
-                    if !self.notify_transient_disconnect("Lost connection to the Wrath hub; reconnecting.").await {
-                        out_closed = true;
+                    if !self
+                        .notify_transient_disconnect(
+                            "Lost connection to the Wrath hub; reconnecting.",
+                        )
+                        .await
+                    {
                         break;
                     }
                     let wait = Duration::from_millis(backoff_ms);
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
-                    tokio::select! {
-                        biased;
-                        _ = stop_rx.changed() => break,
-                        () = tokio::time::sleep(wait) => continue,
-                    }
+                    tokio::time::sleep(wait).await;
+                    continue;
                 }
             };
 
             // Publish only after the stream proves the handshake identity and epoch.
-            let initial_frame = tokio::select! {
-                biased;
-                _ = stop_rx.changed() => break,
-                msg = tokio::time::timeout(Duration::from_millis(500), stream.next_message()) => msg,
-            };
+            let initial_frame =
+                tokio::time::timeout(Duration::from_millis(500), stream.next_message()).await;
 
             match initial_frame {
-                Ok(Some(Ok(SseMessage::Control(StreamControl::Connected { principal, grant_epoch }))))
-                    if principal == self.identity.principal && grant_epoch == self.identity.grant_epoch => {}
+                Ok(Some(Ok(SseMessage::Control(StreamControl::Connected {
+                    principal,
+                    grant_epoch,
+                }))))
+                    if principal == self.identity.principal
+                        && grant_epoch == self.identity.grant_epoch => {}
                 Ok(Some(Ok(SseMessage::Control(StreamControl::Revoked { reason })))) => {
                     self.terminate_all_streams(
                         "This assistant's access was revoked.",
@@ -458,27 +498,31 @@ impl EventHub {
                     break;
                 }
                 Ok(Some(Ok(_))) => {
-                    self.terminate_all_streams("This stream does not match the assistant session.",None).await;
+                    self.terminate_all_streams(
+                        "This stream does not match the assistant session.",
+                        None,
+                    )
+                    .await;
                     break;
                 }
                 Err(_) | Ok(Some(Err(_)) | None) => {
-                    if !self.notify_transient_disconnect("Lost connection to the Wrath hub; reconnecting.").await {
-                        out_closed = true;
+                    if !self
+                        .notify_transient_disconnect(
+                            "Lost connection to the Wrath hub; reconnecting.",
+                        )
+                        .await
+                    {
                         break;
                     }
                     let wait = Duration::from_millis(backoff_ms);
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
-                    tokio::select! {
-                        biased;
-                        _ = stop_rx.changed() => break,
-                        () = tokio::time::sleep(wait) => continue,
-                    }
+                    tokio::time::sleep(wait).await;
+                    continue;
                 }
             }
             self.index.reseed();
             let mut fetch = Box::pin(self.index.fetch(&self.client));
             let mut pending = Pending::default();
-            let mut seeded = false;
             let mut early = VecDeque::<Box<EventFrame>>::new();
             let mut expiry = None;
             let mut feed = Feed::default();
@@ -489,13 +533,13 @@ impl EventHub {
             heartbeat.tick().await;
 
             loop {
-                if *stop_rx.borrow() || self.is_idle() {
+                if self.index.revoked() {
                     break 'reconnect;
                 }
 
+                let seeded = self.snapshot().pump == PumpLifecycle::Connected;
                 tokio::select! {
                     biased;
-                    _ = stop_rx.changed() => break 'reconnect,
                     (ticket, result) = &mut fetch => {
                         fetch = Box::pin(self.index.fetch(&self.client));
                         match result {
@@ -512,27 +556,19 @@ impl EventHub {
                                     let previous = ticket.labels();
                                     for change in alerts::override_changes(&previous, &devices) {
                                         if !self.publish_event(&mut feed.replay, change).await {
-                                            out_closed = true;
                                             break 'reconnect;
                                         }
                                     }
                                     feed.alerts.reconcile(&devices);
                                 } else {
-                                    {
-                                        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                                        if guard.pump_gen != generation { break 'reconnect; }
-                                        guard.pump_connected = true;
-                                    }
-                                    seeded = true;
+                                    self.update(|state| state.pump = PumpLifecycle::Connected).await;
                                     backoff_ms = INITIAL_BACKOFF_MS;
                                     feed.seen_paths.extend(devices.devices.iter().map(|d| d.path.to_string()));
                                     if !self.flush_pending_active(&feed.replay).await {
-                                        out_closed = true;
                                         break 'reconnect;
                                     }
                                     while let Some(frame) = early.pop_front() {
                                         if !self.dispatch_frame(&frame, &devices, &mut feed).await {
-                                            out_closed = true;
                                             break 'reconnect;
                                         }
                                     }
@@ -544,15 +580,12 @@ impl EventHub {
                                     break 'reconnect;
                                 }
                                 if !self.notify_transient_disconnect("Cannot load the device directory. Reconnecting.").await {
-                                    out_closed = true;
                                     break 'reconnect;
                                 }
                                 let wait = Duration::from_millis(backoff_ms);
                                 backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
-                                tokio::select! {
-                                    _ = stop_rx.changed() => break 'reconnect,
-                                    () = tokio::time::sleep(wait) => continue 'reconnect,
-                                }
+                                tokio::time::sleep(wait).await;
+                                continue 'reconnect;
                             }
                         }
                     }
@@ -565,23 +598,19 @@ impl EventHub {
                         expiry = None;
                         self.index.dirty();
                         if !self.notify_policy(None, &self.index.labels()).await {
-                            out_closed = true;
                             break 'reconnect;
                         }
                     }
                     () = self.wake_pump.notified(), if seeded => {
                         if !self.flush_pending_active(&feed.replay).await {
-                            out_closed = true;
                             break 'reconnect;
                         }
                     }
                     _ = heartbeat.tick(), if seeded => {
                         if !self.flush_pending_active(&feed.replay).await {
-                            out_closed = true;
                             break 'reconnect;
                         }
                         if !self.send_heartbeats(&feed.replay).await {
-                            out_closed = true;
                             break 'reconnect;
                         }
                     }
@@ -592,17 +621,15 @@ impl EventHub {
                                 if !seeded {
                                     if early.len() == LIVE_SSE_CAPACITY {
                                         early.pop_front();
-                                        self.mark_gap();
+                                        self.mark_gap().await;
                                     }
                                     early.push_back(frame);
                                     continue;
                                 }
                                 if !self.flush_pending_active(&feed.replay).await {
-                                    out_closed = true;
                                     break 'reconnect;
                                 }
                                 if !self.dispatch_frame(&frame, &self.index.labels(), &mut feed).await {
-                                    out_closed = true;
                                     break 'reconnect;
                                 }
                             }
@@ -618,14 +645,12 @@ impl EventHub {
                                 early.clear();
                                 feed = Feed::default();
                                 expiry = None;
-                                seeded = false;
-                                self.mark_gap();
+                                self.mark_gap().await;
                                 self.index.reseed();
                             }
                             Some(Ok(SseMessage::Control(StreamControl::DevicePolicyChanged { id }))) => {
                                 self.index.dirty();
                                 if !self.notify_policy(id, &self.index.labels()).await {
-                                    out_closed = true;
                                     break 'reconnect;
                                 }
                             }
@@ -638,58 +663,53 @@ impl EventHub {
                                 if !self.notify_transient_disconnect(
                                     "Lost connection to the Wrath hub; reconnecting.",
                                 ).await {
-                                    out_closed = true;
                                     break 'reconnect;
                                 }
                                 let wait = Duration::from_millis(backoff_ms);
                                 backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
-                                tokio::select! {
-                                    biased;
-                                    _ = stop_rx.changed() => break 'reconnect,
-                                    () = tokio::time::sleep(wait) => continue 'reconnect,
-                                }
+                                tokio::time::sleep(wait).await;
+                                continue 'reconnect;
                             }
                         }
                     }
                 }
             }
         }
-
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.pump_gen == generation {
-            guard.pump_running = false;
-            guard.pump_connected = false;
-            guard.pump_stop = None;
-            guard.pump_handle = None;
-            if !guard.shutdown
-                && !out_closed && !self.index.revoked()
-                && (!guard.streams.is_empty() || !guard.resources.is_empty())
-            {
-                self.start_pump_locked(&mut guard);
-            }
-        }
     }
 
-    fn is_idle(&self) -> bool {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.shutdown || self.index.revoked()
-    }
-
-    async fn notify_policy(&self,id:Option<Uuid>,devices:&Inventory) -> bool {
+    async fn notify_policy(&self, id: Option<Uuid>, devices: &Inventory) -> bool {
         let uris: Vec<_> = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.resources.iter().filter(|uri| match uri {
-                ResourceUri::DeviceId(target) => id.is_none_or(|id| id == *target)
-                    && devices.by_id(*target).is_some(),
-                ResourceUri::Device(path) => devices.get(path.as_str()).is_some_and(|d| id.is_none_or(|id| d.id == id)),
-                ResourceUri::Rooms => id.is_none(),
-                ResourceUri::Room(room) => id.is_none_or(|id| devices.by_id(id).is_some_and(|d| in_room(d, room))),
-                ResourceUri::Directory | ResourceUri::Devices | ResourceUri::Status | ResourceUri::Access => true,
-                _ => false,
-            }).map(ResourceUri::as_uri).collect()
+            let guard = self.snapshot();
+            guard
+                .resources
+                .iter()
+                .filter(|uri| match uri {
+                    ResourceUri::DeviceId(target) => {
+                        id.is_none_or(|id| id == *target) && devices.by_id(*target).is_some()
+                    }
+                    ResourceUri::Device(path) => devices
+                        .get(path.as_str())
+                        .is_some_and(|d| id.is_none_or(|id| d.id == id)),
+                    ResourceUri::Rooms => id.is_none(),
+                    ResourceUri::Room(room) => {
+                        id.is_none_or(|id| devices.by_id(id).is_some_and(|d| in_room(d, room)))
+                    }
+                    ResourceUri::Directory
+                    | ResourceUri::Devices
+                    | ResourceUri::Status
+                    | ResourceUri::Access => true,
+                    _ => false,
+                })
+                .map(ResourceUri::as_uri)
+                .collect()
         };
         for uri in uris {
-            if !self.send_notification("notifications/resources/updated",json!({"uri":uri})).await {return false;}
+            if !self
+                .send_notification("notifications/resources/updated", json!({"uri":uri}))
+                .await
+            {
+                return false;
+            }
         }
         true
     }
@@ -719,31 +739,45 @@ impl EventHub {
     ) -> bool {
         let event = &frame.event;
         if !matches!(event.kind, EventKind::Fact) {
-            if matches!(event.kind, EventKind::Response { .. }) && event.path.as_str() == "/adapters/flow"
-                && !matches!(event.schema.family(),"flow.list.response"|"scene.list.response")
+            if matches!(event.kind, EventKind::Response { .. })
+                && event.path.as_str() == "/adapters/flow"
+                && !matches!(
+                    event.schema.family(),
+                    "flow.list.response" | "scene.list.response"
+                )
             {
                 let uris = {
-                    let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let guard = self.snapshot();
                     matching_resource_uris(&guard.resources, event, false, devices)
                 };
                 for uri in uris {
-                    if !self.send_notification("notifications/resources/updated",json!({"uri":uri})).await {return false;}
+                    if !self
+                        .send_notification("notifications/resources/updated", json!({"uri":uri}))
+                        .await
+                    {
+                        return false;
+                    }
                 }
             }
             return true;
         }
 
         let path_str = event.path.as_str();
-        if feed.seen_paths.len() >= MAX_DEVICES { feed.seen_paths.clear(); }
+        if feed.seen_paths.len() >= MAX_DEVICES {
+            feed.seen_paths.clear();
+        }
         let is_new_path = feed.seen_paths.insert(path_str.to_owned());
         let schema_family = event.schema.family();
 
         // A replacement can reuse the path. Never route the new device's
         // reports or commands using the previous occupant's identity.
         let identity_changed = !is_non_device_path(path_str)
-            && devices.get(path_str).is_none_or(|d| d.id != event.thing_id.id);
+            && devices
+                .get(path_str)
+                .is_none_or(|d| d.id != event.thing_id.id);
         if self.index.revoked() {
-            self.terminate_all_streams("This assistant's access was revoked.",None).await;
+            self.terminate_all_streams("This assistant's access was revoked.", None)
+                .await;
             return false;
         }
         let matched_events = if schema_family == "device.health" {
@@ -751,24 +785,32 @@ impl EventHub {
         } else if identity_changed {
             // Never label a replacement using the previous occupant's name.
             classify_event(frame, &Inventory::default(), &mut feed.approvals)
-        } else { classify_event(frame, devices, &mut feed.approvals) };
+        } else {
+            classify_event(frame, devices, &mut feed.approvals)
+        };
         for event in matched_events {
-            if !self.publish_event(&mut feed.replay, event).await { return false; }
+            if !self.publish_event(&mut feed.replay, event).await {
+                return false;
+            }
         }
         if let Some(alert) = feed.alerts.observe(frame, devices) {
-            if !self.publish_event(&mut feed.replay, alert).await { return false; }
+            if !self.publish_event(&mut feed.replay, alert).await {
+                return false;
+            }
         }
         let resource_uris = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            matching_resource_uris(&guard.resources, event, is_new_path || identity_changed, devices)
+            let guard = self.snapshot();
+            matching_resource_uris(
+                &guard.resources,
+                event,
+                is_new_path || identity_changed,
+                devices,
+            )
         };
 
         for uri in resource_uris {
             let ok = self
-                .send_notification(
-                    "notifications/resources/updated",
-                    json!({ "uri": uri }),
-                )
+                .send_notification("notifications/resources/updated", json!({ "uri": uri }))
                 .await;
             if !ok {
                 return false;
@@ -793,10 +835,7 @@ fn fatal_auth_error(err: &ClientError) -> Option<(&'static str, Option<&str>)> {
             "The hub refused this assistant's access token.",
             Some(message.as_str()),
         )),
-        ClientError::MissingToken => Some((
-            "This assistant has no usable access token.",
-            None,
-        )),
+        ClientError::MissingToken => Some(("This assistant has no usable access token.", None)),
         _ => None,
     }
 }
@@ -840,6 +879,36 @@ fn hides_or_reorders(c: char) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn cancellation_allows_id_reuse_and_shutdown_is_terminal() {
+        let mut client = WrathClient::new("http://simulation.invalid", None).unwrap();
+        let _requests = client.isolate();
+        let identity = serde_json::from_value(json!({
+            "principal":"/principals/example", "grant_epoch":1, "grants":[]
+        }))
+        .unwrap();
+        let (output, _inbox) = mpsc::channel(1);
+        let hub = EventHub::new(client, output, 100, McpIndex::default(), Arc::new(identity));
+        let request =
+            || parse_event_stream_params(&Some(json!({"name":"device.changed"}))).unwrap();
+        let id = json!(1);
+        hub.register_stream(id.clone(), request()).await.unwrap();
+        let original = hub.snapshot();
+        assert!(hub.register_stream(id.clone(), request()).await.is_err());
+        hub.cancel_stream(&id);
+        hub.register_stream(id.clone(), request()).await.unwrap();
+        assert!(!Arc::ptr_eq(
+            &original.streams["1"].request,
+            &hub.snapshot().streams["1"].request,
+        ));
+        hub.shutdown().await;
+        assert_eq!(hub.snapshot().pump, PumpLifecycle::ShutDown);
+        assert!(hub.snapshot().streams.is_empty());
+        assert!(hub.register_stream(id, request()).await.is_err());
+        assert!(hub.subscribe_resource(ResourceUri::Status).await.is_err());
+        hub.shutdown().await;
+    }
+
     #[test]
     fn event_list_exposes_all_nine_push_event_types() {
         let list = event_types_list();
@@ -859,7 +928,10 @@ mod tests {
 
     #[test]
     fn parse_event_stream_rejects_unknown_event_and_bad_args() {
-        assert_eq!(parse_event_stream_params(&None).unwrap_err().0, ERR_INVALID_PARAMS);
+        assert_eq!(
+            parse_event_stream_params(&None).unwrap_err().0,
+            ERR_INVALID_PARAMS
+        );
         assert_eq!(
             parse_event_stream_params(&Some(json!({ "name": "nope.event" })))
                 .unwrap_err()

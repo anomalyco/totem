@@ -352,6 +352,14 @@ fn echo(text: &str) -> String {
     shown
 }
 
+impl Drop for SessionEvents {
+    fn drop(&mut self) {
+        if let Some(hub) = self.pump.get() {
+            hub.stop();
+        }
+    }
+}
+
 impl Drop for McpServer {
     fn drop(&mut self) {
         if let Some(hub) = self.raw_pump.get() { hub.stop(); }
@@ -803,13 +811,13 @@ impl McpServer {
                 Err(message) => JsonRpcResponse::err(id,ERR_INVALID_PARAMS,message,None),
             },
             "resources/read" => self.handle_resources_read(id, params).await,
-            "resources/subscribe" => self.handle_resources_subscribe(id, params, event_hub),
-            "resources/unsubscribe" => self.handle_resources_unsubscribe(id, params, event_hub),
+            "resources/subscribe" => self.handle_resources_subscribe(id, params, event_hub).await,
+            "resources/unsubscribe" => self.handle_resources_unsubscribe(id, params, event_hub).await,
             "events/list" => match one_page(&params) {
                 Ok(()) => JsonRpcResponse::ok(id, event_types_list()),
                 Err(message) => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None),
             },
-            "events/stream" => return self.handle_events_stream(id, params, event_hub),
+            "events/stream" => return self.handle_events_stream(id, params, event_hub).await,
             other => JsonRpcResponse::err(
                 id,
                 ERR_METHOD_NOT_FOUND,
@@ -877,7 +885,7 @@ impl McpServer {
         )
     }
 
-    fn handle_events_stream(
+    async fn handle_events_stream(
         &self,
         id: Value,
         params: Option<Value>,
@@ -897,7 +905,7 @@ impl McpServer {
                 None,
             ));
         };
-        match hub.register_stream(id.clone(), req) {
+        match hub.register_stream(id.clone(), req).await {
             Ok(()) => DispatchOutcome::Streaming,
             Err((code, message)) => {
                 DispatchOutcome::Reply(JsonRpcResponse::err(id, code, message, None))
@@ -905,7 +913,7 @@ impl McpServer {
         }
     }
 
-    fn handle_resources_subscribe(
+    async fn handle_resources_subscribe(
         &self,
         id: Value,
         params: Option<Value>,
@@ -923,13 +931,13 @@ impl McpServer {
         let Some(hub) = event_hub else {
             return JsonRpcResponse::err(id,ERR_INTERNAL,"Subscriptions require a stdio session.",None);
         };
-        if let Err((code, message)) = hub.subscribe_resource(uri) {
+        if let Err((code, message)) = hub.subscribe_resource(uri).await {
             return JsonRpcResponse::err(id, code, message, None);
         }
         JsonRpcResponse::ok(id, json!({}))
     }
 
-    fn handle_resources_unsubscribe(
+    async fn handle_resources_unsubscribe(
         &self,
         id: Value,
         params: Option<Value>,
@@ -947,7 +955,7 @@ impl McpServer {
         let Some(hub) = event_hub else {
             return JsonRpcResponse::err(id,ERR_INTERNAL,"Subscriptions require a stdio session.",None);
         };
-        hub.unsubscribe_resource(&uri);
+        hub.unsubscribe_resource(uri).await;
         JsonRpcResponse::ok(id, json!({}))
     }
 
