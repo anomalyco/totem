@@ -441,10 +441,24 @@ pub struct NestState {
     pub slots: Vec<DeviceSlot>,
     /// Next slot number to assign.
     pub next_slot: u32,
+    /// Numbers allocated for mounts that failed, never exposed on the bus.
+    pub failed_mounts: BTreeSet<u32>,
     /// Whether at least one device list has been accepted.
     pub polled: bool,
     /// Recent camera event deduplication keys.
     pub seen_events: VecDeque<String>,
+}
+
+impl NestState {
+    pub(crate) fn mount_failed(&mut self, key: &ThingKey) {
+        if let Some(index) = self
+            .slots
+            .iter()
+            .position(|slot| slot_key(slot.kind, slot.slot).as_ref() == Some(key))
+        {
+            self.failed_mounts.insert(self.slots.remove(index).slot);
+        }
+    }
 }
 
 /// Everything that can go wrong planning a command or building a request.
@@ -787,8 +801,8 @@ impl NestCodec {
         }
 
         state.polled = true;
-        // An empty response can be temporary. The host cannot unmount a
-        // missing Thing, so keep its slot and change cache for the next poll.
+        // An empty response can be temporary. Wait for a nonempty inventory
+        // before retiring missing devices.
         if list.devices.is_empty() {
             return;
         }
@@ -810,15 +824,18 @@ impl NestCodec {
                 }
                 slot
             } else {
-                if state.next_slot >= MAX_DEVICES {
+                let number = if let Some(number) = state.failed_mounts.pop_first() {
+                    number
+                } else if state.next_slot < MAX_DEVICES {
+                    state.next_slot += 1;
+                    state.next_slot - 1
+                } else {
                     effects.push(diagnostic(
                         "device_limit",
                         "device limit reached; a new device was ignored",
                     ));
                     continue;
-                }
-                let number = state.next_slot;
-                state.next_slot += 1;
+                };
                 effects.push(NestEffect::MountThing {
                     key: slot_key(device.kind, number).expect("a bounded slot is a valid key"),
                     emitted: emitted_tags(device.kind),
@@ -999,12 +1016,15 @@ pub fn thermostat_payload(traits: &ThermostatTraits, online: Option<bool>) -> Op
     if let Some(humidity) = traits.humidity_percent {
         object.insert("humidity".to_string(), json!(humidity));
     }
-    // Preserve the established state keys for existing subscribers.
+    // Publish the shared state keys alongside the legacy Nest spellings.
+    // Reports are not subject to the narrower command safety range.
     let (heat_key, cool_key) = thermostat::RangeKeys::HeatCool.keys();
     if let Some(heat) = traits.heat_celsius {
+        object.insert(thermostat::HEAT.canonical.into(), json!(heat));
         object.insert(heat_key.to_string(), json!(heat));
     }
     if let Some(cool) = traits.cool_celsius {
+        object.insert(thermostat::COOL.canonical.into(), json!(cool));
         object.insert(cool_key.to_string(), json!(cool));
     }
     match traits.mode {
@@ -1494,6 +1514,20 @@ mod tests {
     }
 
     #[test]
+    fn both_setpoints_are_visible_under_the_shared_state_keys() {
+        let traits = ThermostatTraits {
+            heat_celsius: Some(19.5),
+            cool_celsius: Some(24.0),
+            ..Default::default()
+        };
+        let payload = thermostat_payload(&traits, None).unwrap();
+        assert_eq!(payload["heat_setpoint_celsius"], 19.5);
+        assert_eq!(payload["cool_setpoint_celsius"], 24.);
+        assert_eq!(payload["heat_celsius"], payload["heat_setpoint_celsius"]);
+        assert_eq!(payload["cool_celsius"], payload["cool_setpoint_celsius"]);
+    }
+
+    #[test]
     fn an_unchanged_list_emits_nothing() {
         let (state, _) = codec().reduce(
             &NestState::default(),
@@ -1829,9 +1863,7 @@ mod tests {
 
     #[test]
     fn shared_thermostat_commands_keep_sdm_modes_and_device_limits() {
-        use wrath_adapter_sdk::traits::{
-            ThermostatCommand as Command, ThermostatMode as Mode,
-        };
+        use wrath_adapter_sdk::traits::{ThermostatCommand as Command, ThermostatMode as Mode};
 
         let state = thermostat_state();
         for (mode, expected) in [

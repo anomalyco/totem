@@ -612,8 +612,8 @@ impl Shared {
                     &body,
                     |key| fence.is_current(key, stamp),
                 );
+                self.apply_effects(rt, Arc::make_mut(&mut next.state), effects);
                 publish(next, fence);
-                self.apply_effects(rt, effects);
             }
             Update::Events { body, ack } => {
                 let (state, effects) = self
@@ -626,8 +626,9 @@ impl Shared {
                         fence.command_settled(key.as_str(), stamp);
                     }
                 }
+                let ids = self.apply_effects(rt, Arc::make_mut(&mut next.state), effects);
                 publish(next, fence);
-                let _ = ack.send(self.apply_effects(rt, effects));
+                let _ = ack.send(ids);
             }
             Update::Start { key, reply } => {
                 let stamp = fence.command_started(key.as_str());
@@ -769,7 +770,12 @@ impl Shared {
     }
 
     /// Performs every non-command effect and returns the Pub/Sub ids to acknowledge.
-    fn apply_effects(&self, rt: &AdapterRuntime, effects: Vec<NestEffect>) -> Vec<String> {
+    fn apply_effects(
+        &self,
+        rt: &AdapterRuntime,
+        state: &mut NestState,
+        effects: Vec<NestEffect>,
+    ) -> Vec<String> {
         let mut ack_ids = Vec::new();
         for effect in effects {
             match effect {
@@ -783,6 +789,7 @@ impl Shared {
                         continue;
                     }
                     if let Err(err) = rt.mount_thing(&path, names(&emitted), names(&accepted)) {
+                        state.mount_failed(&key);
                         tracing::warn!(path = %path, error = %err, "Could not add a Google Nest device to the hub");
                     }
                 }
@@ -806,10 +813,11 @@ impl Shared {
                     }
                 }
                 NestEffect::RemoveThing { key } => {
-                    tracing::info!(
-                        path = %self.bus_path(&key),
-                        "a Nest device is no longer reported by the cloud"
-                    );
+                    if let Some(handle) = rt.thing(self.bus_path(&key)) {
+                        if let Err(err) = rt.ctx().unmount_owned(handle.path()) {
+                            tracing::warn!(path = %handle.path(), error = %err, "Could not unmount a removed Nest device");
+                        }
+                    }
                 }
                 NestEffect::Acknowledge { ack_ids: ids } => ack_ids.extend(ids),
                 NestEffect::Diagnostic { code, message } => {
@@ -836,8 +844,8 @@ impl Shared {
             purpose,
             message: err.to_string(),
         };
-        let (_, effects) = self.codec.reduce(&self.snapshot.borrow().state, input);
-        self.apply_effects(rt, effects);
+        let (mut state, effects) = self.codec.reduce(&self.snapshot.borrow().state, input);
+        self.apply_effects(rt, &mut state, effects);
     }
 
     async fn fetch_devices(&self, rt: &AdapterRuntime) -> Option<Vec<u8>> {
@@ -1149,8 +1157,8 @@ pub fn build_nest_adapter_with_broker(
                         .codec
                         .apply_devices(&mut state, &mut effects, &body, |_| true);
                 }
+                shared.apply_effects(&rt, &mut state, effects);
                 shared.initialize(state);
-                shared.apply_effects(&rt, effects);
                 Ok(())
             }
         })
@@ -1303,6 +1311,43 @@ mod tests {
             wrath_adapter_vault::VaultStore::in_memory(),
         )));
         Shared::new(config.codec().unwrap(), config, broker)
+    }
+
+    #[tokio::test]
+    async fn failed_mount_retries_with_all_facts_and_removal_unmounts_the_path() -> SdkResult<()> {
+        use wrath_adapter_sdk::wrath_core::Path;
+        use wrath_adapter_sdk::TestHarness;
+        let harness = TestHarness::new();
+        let bus = harness.bus().clone();
+        let app = AdapterApp::builder("nest", "/nest")?
+            .register_schemas(nest_schemas())
+            .emit_schemas(nest_schemas().into_iter().map(|schema| schema.name))
+            .accept_schema(schemas::thermostat())
+            .on_init(move |rt| {
+                let bus = bus.clone();
+                async move {
+                    let mut shared = test_shared();
+                    let body = br#"{"devices":[{"name":"enterprises/example-project/devices/device-1","type":"sdm.devices.types.THERMOSTAT","traits":{"sdm.devices.traits.ThermostatMode":{"mode":"HEAT"}}}]}"#;
+                    let mut state = NestState::default();
+                    let path = Path::new("/nest/thermostat/0")?;
+                    for prefix in ["/outside", "/nest"] {
+                        shared.config.owned_prefix = prefix.into();
+                        let mut effects = Vec::new();
+                        shared.codec.apply_devices(&mut state, &mut effects, body, |_| true);
+                        assert!(effects.iter().any(|e| matches!(e, NestEffect::MountThing { .. })));
+                        assert!(effects.iter().any(|e| matches!(e, NestEffect::EmitFact { schema, .. } if schema.as_str() == THERMOSTAT_SCHEMA_TAG)));
+                        shared.apply_effects(&rt, &mut state, effects);
+                        assert_eq!(state.slots.len(), usize::from(prefix == "/nest"));
+                        assert_eq!(bus.paths().resolve(&path).is_some(), prefix == "/nest");
+                    }
+                    shared.apply_effects(&rt, &mut state, vec![NestEffect::RemoveThing { key: ThingKey::new("thermostat/0").unwrap() }]);
+                    assert!(bus.paths().resolve(&path).is_none());
+                    Ok(())
+                }
+            }).build()?;
+        harness.mount_app(Arc::new(app)).await?;
+        harness.shutdown();
+        Ok(())
     }
 
     #[tokio::test]
