@@ -174,6 +174,30 @@ fn approx(value: &Value, expected: f64) {
 }
 
 #[tokio::test]
+async fn rediscovery_refreshes_light_schemas_under_the_same_identity() {
+    let rig = Rig::start(MqttAdapterConfig::default()).await;
+    let topic = "homeassistant/light/lamp/config";
+    let mut config = json!({
+        "unique_id": "lamp", "schema": "json", "state_topic": "lamp",
+        "command_topic": "lamp/set", "brightness": false
+    });
+    let first = rig.mount(topic, &config.to_string()).await;
+    let brightness = || {
+        rig.bus
+            .paths()
+            .get(first.thing_id)
+            .unwrap()
+            .schemas_accepted
+            .contains(&schema("brightness@1"))
+    };
+    assert!(!brightness());
+    config["brightness"] = json!(true);
+    let upgraded = rig.mount(topic, &config.to_string()).await;
+    assert_eq!(upgraded.thing_id, first.thing_id);
+    assert!(brightness());
+}
+
+#[tokio::test]
 async fn a_json_light_reports_and_takes_the_standard_light_traits() {
     let rig = Rig::start(MqttAdapterConfig::default()).await;
     let light = rig
@@ -646,7 +670,7 @@ async fn device_based_discovery_mounts_each_component_and_removes_them() {
     rig.broker
         .publish_str("acme/plug42/status", "online", false);
     let avty = rig.next(Some(relay.thing_id), "availability@1").await;
-    assert_eq!(avty.payload["status"], json!("online"));
+    assert_eq!(avty.payload["status"], json!("up"));
     rig.broker
         .publish_str("acme/plug42/state", r#"{"relay":"ON","power":12.5}"#, false);
     let facts = rig.drain().await;
@@ -720,7 +744,7 @@ async fn tasmota_native_discovery_mounts_relays_and_sensors() {
         rig.next(Some(relay1.thing_id), "availability@1")
             .await
             .payload["status"],
-        json!("online")
+        json!("up")
     );
     rig.broker
         .publish_str("stat/tasmota_D4E5F6/RESULT", r#"{"POWER2":"ON"}"#, false);
@@ -827,22 +851,22 @@ async fn availability_any_mode_is_online_while_one_topic_is() {
     rig.broker.publish_str("d/a", "offline", false);
     assert_eq!(
         status(rig.next(Some(sw.thing_id), "availability@1").await),
-        json!("offline")
+        json!("down")
     );
     rig.broker.publish_str("d/b", "up", false);
     assert_eq!(
         status(rig.next(Some(sw.thing_id), "availability@1").await),
-        json!("online")
+        json!("up")
     );
     rig.broker.publish_str("d/a", "offline", false);
     assert_eq!(
         status(rig.next(Some(sw.thing_id), "availability@1").await),
-        json!("online")
+        json!("up")
     );
     rig.broker.publish_str("d/b", "down", false);
     assert_eq!(
         status(rig.next(Some(sw.thing_id), "availability@1").await),
-        json!("offline")
+        json!("down")
     );
     rig.sup.shutdown_all();
 }

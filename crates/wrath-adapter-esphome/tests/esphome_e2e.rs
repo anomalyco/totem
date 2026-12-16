@@ -180,6 +180,36 @@ async fn mount_connected_adapter(
 }
 
 #[tokio::test(start_paused = true)]
+async fn rediscovery_replaces_sensor_schemas_and_normalizes_kelvin() {
+    let config = MockNodeConfig::new(NODE_NAME)
+        .with_entity(MockEntitySpec::sensor(1, "probe", "Probe", "%", "humidity"))
+        .with_entity(MockEntitySpec::sensor(
+            1,
+            "probe",
+            "Probe",
+            "K",
+            "temperature",
+        ));
+    let harness = TestHarness::new();
+    let (connector, server_rx) = DuplexEsphomeConnector::plaintext(4096);
+    let node = MockEsphomeNode::start(server_rx, config);
+    let _app = mount_connected_adapter(&harness, connector, &node).await;
+    let path = "/esphome/sensor/probe";
+    let paths = harness.bus().paths();
+    let thing = paths.resolve(&Path::new(path).unwrap()).unwrap();
+    let record = paths.get(thing).unwrap();
+    assert!(record.schemas_emitted.contains(&schemas::temperature()));
+    assert!(!record.schemas_emitted.contains(&schemas::humidity()));
+    assert!(node.push_sensor(1, 295.15));
+    let fact = harness
+        .next_fact_matching(path, schemas::temperature(), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!((payload_f64(&fact, "celsius") - 22.0).abs() < 0.001);
+    harness.shutdown();
+}
+
+#[tokio::test(start_paused = true)]
 async fn electrical_sensors_publish_standard_and_original_readings() {
     let cases = [
         (1, "load", "kW", "power", 1.5, schemas::power(), "watts", 1500.0),

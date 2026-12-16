@@ -1842,7 +1842,8 @@ pub mod climate_mode {
     pub fn parse(value: &str) -> Option<u32> {
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => Some(OFF),
-            "heat_cool" | "heat-cool" | "heatcool" | "auto" => Some(HEAT_COOL),
+            "heat_cool" | "heat-cool" | "heatcool" => Some(HEAT_COOL),
+            "auto" => Some(AUTO),
             "cool" => Some(COOL),
             "heat" => Some(HEAT),
             "fan_only" | "fan-only" | "fan" => Some(FAN_ONLY),
@@ -2370,6 +2371,9 @@ mod tests {
     fn climate_mode_and_action_strings_are_stable() {
         assert_eq!(climate_mode::as_str(climate_mode::HEAT_COOL), "heat_cool");
         assert_eq!(climate_mode::parse("HEAT"), Some(climate_mode::HEAT));
+        for mode in [1, 6] {
+            assert_eq!(climate_mode::parse(climate_mode::as_str(mode)), Some(mode));
+        }
         assert_eq!(climate_mode::parse("not-a-mode"), None);
         assert_eq!(climate_action::as_str(climate_action::HEATING), "heating");
         assert_eq!(cover_operation::as_str(cover_operation::CLOSING), "closing");

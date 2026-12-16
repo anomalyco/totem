@@ -1702,25 +1702,11 @@ fn requested_hs(
     cache: &Map<String, Value>,
     obj: &Map<String, Value>,
 ) -> Result<(f64, f64), CommandError> {
-    let hue = field_f64(obj, &["hue"])?;
-    let sat = field_f64(obj, &["saturation"])?;
-    if hue.is_none() && sat.is_none() {
-        return Err(CommandError::invalid(
-            "a colour request needs 'hue' or 'saturation'",
-        ));
-    }
-    if let Some(h) = hue {
-        if !(0.0..=360.0).contains(&h) {
-            return Err(CommandError::out_of_range("'hue' must be 0 to 360"));
-        }
-    }
-    if let Some(s) = sat {
-        if !(0.0..=1.0).contains(&s) {
-            return Err(CommandError::out_of_range(
-                "'saturation' must be 0.0 to 1.0",
-            ));
-        }
-    }
+    let wrath_adapter_sdk::ColorRequest {
+        hue,
+        saturation: sat,
+    } = serde_json::from_value(Value::Object(obj.clone()))
+        .map_err(|err| CommandError::invalid(err.to_string()))?;
     let known = color_of(cache);
     let known_h = known
         .as_ref()
@@ -1870,7 +1856,7 @@ fn encode_light(
                     let level = unit_fraction(obj, &["level"])?
                         .ok_or_else(|| CommandError::invalid("the request needs 'level'"))?;
                     turn_on = level > 0.0;
-                    vars.insert("brightness".into(), json!((level * 255.0).round() as i64));
+                    vars.insert("brightness".into(), json!((level * scale).round() as i64));
                 }
                 "color_temp@1" => {
                     let mireds = requested_mireds(config, obj)?;
@@ -2755,6 +2741,24 @@ mod tests {
             &json!({"level": 0.5}),
         )
         .unwrap();
+        for value in [json!({"hex":"#00ff00"}), json!({"r":0,"g":255,"b":0})] {
+            let color = encode_command(&light, &Map::new(), &sdk::color(), &value).unwrap();
+            assert_eq!(color.messages[0].payload, b"on,,0-255-0");
+        }
+        let mut scaled = light.clone();
+        scaled.brightness_scale = 100;
+        assert_eq!(
+            encode_command(
+                &scaled,
+                &Map::new(),
+                &sdk::brightness(),
+                &json!({"level":0.6})
+            )
+            .unwrap()
+            .messages[0]
+                .payload,
+            b"on,60,--"
+        );
         assert_eq!(enc.messages[0].payload, b"on,128,--");
         let enc = encode_command(
             &light,

@@ -196,7 +196,7 @@ async fn zigbee2mqtt_light_sensor_availability_and_command_roundtrip() {
     broker.publish_str("zigbee2mqtt/bridge/state", r#"{"state":"online"}"#, true);
     let avty1 = next_event_matching(&sub, schemas::availability(), Duration::from_secs(2)).await;
     assert_eq!(avty1.thing_id, light_thing_id);
-    assert_eq!(avty1.payload["status"], json!("offline"));
+    assert_eq!(avty1.payload["status"], json!("down"));
 
     broker.publish_str(
         "zigbee2mqtt/living_room_lamp/availability",
@@ -205,7 +205,7 @@ async fn zigbee2mqtt_light_sensor_availability_and_command_roundtrip() {
     );
     let avty2 = next_event_matching(&sub, schemas::availability(), Duration::from_secs(2)).await;
     assert_eq!(avty2.thing_id, light_thing_id);
-    assert_eq!(avty2.payload["status"], json!("online"));
+    assert_eq!(avty2.payload["status"], json!("up"));
 
     // 3. Inbound MQTT state publish produces BOTH light.state@1 and sensor.reading@1!
     broker.publish_str(
@@ -621,7 +621,7 @@ async fn stable_thing_id_on_update_clean_unmount_and_hardware_replacement() {
     broker.publish_str(disc_topic, "", true);
     let avty_off = next_event_matching(&sub, schemas::availability(), Duration::from_secs(2)).await;
     assert_eq!(avty_off.thing_id, first_tid);
-    assert_eq!(avty_off.payload["status"], json!("offline"));
+    assert_eq!(avty_off.payload["status"], json!("down"));
 
     let unmounted =
         next_event_matching(&sub, schemas::mqtt_thing_unmounted(), Duration::from_secs(2)).await;
@@ -686,7 +686,7 @@ async fn reconnect_resubscribes_active_state_and_availability_topics() {
     // State and availability publishes after reconnect MUST still be received!
     broker.publish_str("garage/temp/lwt", "online", false);
     let avty = next_event_matching(&sub, schemas::availability(), Duration::from_secs(2)).await;
-    assert_eq!(avty.payload["status"], json!("online"));
+    assert_eq!(avty.payload["status"], json!("up"));
 
     broker.publish_str("garage/temp/state", "19.5", false);
     let reading = next_event_matching(&sub, schemas::sensor_reading(), Duration::from_secs(2)).await;

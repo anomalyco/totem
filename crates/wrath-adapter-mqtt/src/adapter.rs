@@ -129,11 +129,19 @@ pub struct MountedThingInfo {
     pub available: Option<bool>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AvailabilityStatus {
+    Up,
+    Down,
+}
+
 struct ActiveBinding {
     topic_key: String,
     thing_id: ThingId,
     path: Path,
     config: DiscoveryConfig,
+    emitted: Vec<SchemaName>,
     /// The schemas this Thing takes requests on.
     accepted: Vec<SchemaName>,
     /// Latest per-topic availability truth value (`topic -> online`).
@@ -145,6 +153,8 @@ struct ActiveBinding {
 }
 
 struct RetiredMount {
+    emitted: Vec<SchemaName>,
+    accepted: Vec<SchemaName>,
     unique_id: String,
     topic_key: String,
     thing_id: ThingId,
@@ -604,66 +614,110 @@ impl MqttAdapter {
                 return;
             }
 
+            // Re-register changed schemas under the remembered identity, dropping stale facts.
+            let refresh = |path: &Path,
+                           id: ThingId,
+                           old_emitted: &[SchemaName],
+                           old_accepted: &[SchemaName]| {
+                if emitted == old_emitted && accepted == old_accepted {
+                    return Ok(id);
+                }
+                ctx.unmount_owned(path)?;
+                ctx.register_thing(path.clone(), emitted.clone(), accepted.clone())
+            };
             // Determine ThingId & Path without holding lock across awaits.
-            let (thing_id, final_path, old_topics) =
-                if let Some(existing) = reg.by_unique_id.get(&unique_id) {
-                    (
+            let (thing_id, final_path, old_topics) = if let Some(existing) =
+                reg.by_unique_id.get(&unique_id)
+            {
+                (
+                    match refresh(
+                        &existing.path,
                         existing.thing_id,
-                        existing.path.clone(),
-                        existing.config.subscribed_topics(),
-                    )
-                } else if let Some(retired) = reg.retired_by_path.remove(&desired_path) {
-                    reg.retired_order.retain(|p| p != &desired_path);
-                    if retired.unique_id == unique_id && retired.topic_key == topic_key {
-                        // Same device on its original topic slot re-appeared: preserve stable ThingId.
-                        (retired.thing_id, desired_path.clone(), Vec::new())
-                    } else if retired.unique_id == unique_id {
-                        // Different topic_key trying to steal a retired unique_id: restore tombstone and reject.
-                        reg.retired_by_path.insert(desired_path.clone(), retired);
-                        reg.retired_order.push_back(desired_path);
-                        warn!(
-                            unique_id = %unique_id,
-                            topic_key = %topic_key,
-                            "rejecting retired MQTT unique_id takeover from a different topic_key"
-                        );
-                        return;
-                    } else {
-                        // Different unique_id claiming a previously occupied path:
-                        // mint a brand-new ThingId via replace_hardware (Invariant 1).
-                        match ctx.replace_hardware(&desired_path) {
-                            Ok(rep) => (rep.new_id, desired_path.clone(), Vec::new()),
+                        &existing.emitted,
+                        &existing.accepted,
+                    ) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            warn!(%err, "Could not refresh MQTT schemas");
+                            return;
+                        }
+                    },
+                    existing.path.clone(),
+                    existing.config.subscribed_topics(),
+                )
+            } else if let Some(retired) = reg.retired_by_path.remove(&desired_path) {
+                reg.retired_order.retain(|p| p != &desired_path);
+                if retired.unique_id == unique_id && retired.topic_key == topic_key {
+                    // Same device on its original topic slot re-appeared: preserve stable ThingId.
+                    match refresh(
+                        &desired_path,
+                        retired.thing_id,
+                        &retired.emitted,
+                        &retired.accepted,
+                    ) {
+                        Ok(id) => (id, desired_path.clone(), Vec::new()),
+                        Err(err) => {
+                            warn!(%err, "Could not refresh retired MQTT schemas");
+                            return;
+                        }
+                    }
+                } else if retired.unique_id == unique_id {
+                    // Different topic_key trying to steal a retired unique_id: restore tombstone and reject.
+                    reg.retired_by_path.insert(desired_path.clone(), retired);
+                    reg.retired_order.push_back(desired_path);
+                    warn!(
+                        unique_id = %unique_id,
+                        topic_key = %topic_key,
+                        "rejecting retired MQTT unique_id takeover from a different topic_key"
+                    );
+                    return;
+                } else {
+                    // Different unique_id claiming a previously occupied path:
+                    // mint a brand-new ThingId via replace_hardware (Invariant 1).
+                    match ctx.replace_hardware(&desired_path).and_then(|rep| {
+                        refresh(
+                            &desired_path,
+                            rep.new_id,
+                            &retired.emitted,
+                            &retired.accepted,
+                        )
+                    }) {
+                        Ok(id) => (id, desired_path.clone(), Vec::new()),
+                        Err(err) => {
+                            warn!(path = %desired_path, error = %err, "failed to replace retired MQTT path");
+                            return;
+                        }
+                    }
+                }
+            } else {
+                match ctx.register_thing(desired_path.clone(), emitted.clone(), accepted.clone()) {
+                    Ok(tid) => (tid, desired_path.clone(), Vec::new()),
+                    Err(CoreError::PathAlreadyMounted(_)) => {
+                        // Disambiguate colliding object_id using unique_id suffix, preserving schemas!
+                        let fallback = Path::new(format!(
+                            "{}-{}",
+                            desired_path.as_str(),
+                            crate::discovery::sanitize_segment(&unique_id)
+                        ))
+                        .expect("sanitized disambiguated path valid");
+                        match ctx.register_thing(
+                            fallback.clone(),
+                            emitted.clone(),
+                            accepted.clone(),
+                        ) {
+                            Ok(tid) => (tid, fallback, Vec::new()),
                             Err(err) => {
-                                warn!(path = %desired_path, error = %err, "failed to replace retired MQTT path");
+                                warn!(error = %err, "Could not add an MQTT device to the hub");
                                 return;
                             }
                         }
                     }
-                } else {
-                    match ctx.register_thing(desired_path.clone(), emitted.clone(), accepted.clone())
-                    {
-                        Ok(tid) => (tid, desired_path.clone(), Vec::new()),
-                        Err(CoreError::PathAlreadyMounted(_)) => {
-                            // Disambiguate colliding object_id using unique_id suffix, preserving schemas!
-                            let fallback = Path::new(format!(
-                                "{}-{}",
-                                desired_path.as_str(),
-                                crate::discovery::sanitize_segment(&unique_id)
-                            ))
-                            .expect("sanitized disambiguated path valid");
-                            match ctx.register_thing(fallback.clone(), emitted, accepted.clone()) {
-                                Ok(tid) => (tid, fallback, Vec::new()),
-                                Err(err) => {
-                                    warn!(error = %err, "Could not add an MQTT device to the hub");
-                                    return;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            warn!(path = %desired_path, error = %err, "Could not add an MQTT device to the hub");
-                            return;
-                        }
+                    Err(err) => {
+                        warn!(path = %desired_path, error = %err, "Could not add an MQTT device to the hub");
+                        return;
                     }
-                };
+                }
+            };
 
             let mut topics_to_unsub = Vec::new();
             for old_t in &old_topics {
@@ -693,6 +747,7 @@ impl MqttAdapter {
             let (prev_avty, prev_agg, prev_cached) = reg
                 .by_unique_id
                 .remove(&unique_id)
+                .filter(|b| b.emitted == emitted && b.accepted == accepted)
                 .map(|b| (b.availability_states, b.aggregate_available, b.cached_state))
                 .unwrap_or_default();
 
@@ -707,6 +762,7 @@ impl MqttAdapter {
                     thing_id,
                     path: final_path.clone(),
                     config: config.clone(),
+                    emitted,
                     accepted,
                     availability_states: prev_avty,
                     aggregate_available: prev_agg,
@@ -783,6 +839,8 @@ impl MqttAdapter {
             reg.retired_by_path.insert(
                 binding.path.clone(),
                 RetiredMount {
+                    emitted: binding.emitted.clone(),
+                    accepted: binding.accepted.clone(),
                     unique_id: unique_id.clone(),
                     topic_key: binding.topic_key.clone(),
                     thing_id: binding.thing_id,
@@ -813,7 +871,7 @@ impl MqttAdapter {
             binding.path.clone(),
             schemas::availability(),
             json!({
-                "status": "offline",
+                "status": AvailabilityStatus::Down,
                 "reason": "config_removed",
                 "unique_id": binding.config.unique_id,
             }),
@@ -869,7 +927,7 @@ impl MqttAdapter {
                         binding.path.clone(),
                         schemas::availability(),
                         json!({
-                            "status": if online { "online" } else { "offline" },
+                            "status": if online { AvailabilityStatus::Up } else { AvailabilityStatus::Down },
                             "unique_id": binding.config.unique_id,
                             "topic": msg.topic,
                         }),

@@ -41,7 +41,7 @@
 //! says nothing in that window is the requested value published, and only if no newer command
 //! went out and the node has not spoken since; a later push that contradicts it replaces it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -375,10 +375,12 @@ impl Drop for LiveSession<'_> {
     }
 }
 
+type EntitySchemas = (Vec<SchemaName>, Vec<SchemaName>);
+
 #[derive(Clone)]
 struct Mounts {
     /// Reservations survive a fresh SDK runtime, which starts with no dynamic handles.
-    paths: watch::Sender<Arc<HashSet<String>>>,
+    paths: watch::Sender<Arc<HashMap<String, EntitySchemas>>>,
     /// The ordered path every publish about every entity goes through.
     words: Arc<LastWord>,
 }
@@ -415,7 +417,7 @@ where
     let prefix = config.owned_prefix.trim_end_matches('/').to_string();
     let (publish, sessions) = watch::channel(None);
     let mounts = Mounts {
-        paths: watch::channel(Arc::new(HashSet::new())).0,
+        paths: watch::channel(Arc::new(HashMap::new())).0,
         words: Arc::default(),
     };
     let frame = move |sender, msg_type, payload| Outbound {
@@ -682,7 +684,7 @@ where
             }
         })?
         // Light Things with RGB channels accept color@1.
-        .on_request_typed::<ColorState, _, _>(&light_glob, {
+        .on_request_typed::<wrath_adapter_sdk::ColorRequest, _, _>(&light_glob, {
             let sessions = sessions.clone();
             move |req, desired| {
                 let target = require_entity(&sessions, &req, EntityKind::Light);
@@ -1189,31 +1191,11 @@ fn clamp_to_light_range(meta: &EntityMeta, kelvin: u32, mireds: u32) -> (u32, u3
     (kelvin, clamped)
 }
 
-/// Resolves a `color@1` request to a hue and saturation. A request with all of `r`, `g` and
-/// `b` uses them; otherwise a missing `hue` or `saturation` keeps the light's last reported
-/// one (or red at full saturation when it never reported a colour).
-fn color_request(desired: &ColorState, previous: Option<&Value>) -> SdkResult<(f64, f64)> {
-    if let (Some(r), Some(g), Some(b)) = (desired.r, desired.g, desired.b) {
-        if r > 255 || g > 255 || b > 255 {
-            return Err(SdkError::handler(
-                "invalid_color",
-                "r, g and b must each be in 0..=255",
-            ));
-        }
-        let rgb = [r, g, b].map(|channel| f64::from(channel) / 255.0);
-        return convert::rgb_to_hs(rgb).ok_or_else(|| {
-            SdkError::handler(
-                "invalid_color",
-                "an all-dark colour has no hue; turn the light off instead",
-            )
-        });
-    }
-    if desired.hue.is_none() && desired.saturation.is_none() {
-        return Err(SdkError::handler(
-            "invalid_color",
-            "color@1 requires hue and/or saturation, or all of r, g and b",
-        ));
-    }
+/// Fill a missing channel of a validated color request from the last report.
+fn color_request(
+    desired: &wrath_adapter_sdk::ColorRequest,
+    previous: Option<&Value>,
+) -> SdkResult<(f64, f64)> {
     let previous_field = |field: &str| previous.and_then(|said| said.get(field)?.as_f64());
     let hue = desired.hue.or_else(|| previous_field("hue")).unwrap_or(0.0);
     let saturation = desired
@@ -1632,16 +1614,12 @@ fn entity_schemas(
     unit: Option<&str>,
     device_class: Option<&str>,
     meta: &EntityMeta,
-) -> (
-    Vec<wrath_adapter_sdk::wrath_core::SchemaName>,
-    Vec<wrath_adapter_sdk::wrath_core::SchemaName>,
-) {
-    use wrath_adapter_sdk::wrath_core::SchemaName;
+) -> EntitySchemas {
     let sensor_extra: Vec<SchemaName> = {
         let mut schemas = Vec::new();
         let unit = unit.unwrap_or("");
         let class = device_class.unwrap_or("");
-        if unit == "°C" || unit == "°F" || class == "temperature" {
+        if TemperatureUnit::parse(unit).is_some() {
             schemas.push(standard::temperature());
         }
         if class == "humidity" || (unit == "%" && class.is_empty()) {
@@ -1816,26 +1794,31 @@ fn mount_entity(
         path = format!("{path}-{key:08x}");
     }
 
-    let (emitted, accepted) = entity_schemas(kind, unit.as_deref(), device_class.as_deref(), &meta);
-    let handle = match rt.thing(&path) {
-        Some(handle) => handle,
-        None => {
-            // Lifetime cap: even across reconnects a peer may not keep growing the
-            // process's Thing set forever, so a rogue or malicious node cannot OOM
-            // the Adapter by advertising an unbounded entity list.
-            // The node metadata Thing is mounted separately from these entity paths.
-            let max_things = cfg.max_entities;
-            mounts.paths.send_if_modified(|paths| {
-                paths.len() < max_things && Arc::make_mut(paths).insert(path.clone())
-            });
-            if !mounts.paths.borrow().contains(&path) {
-                return Err(SdkError::Protocol(format!(
-                    "ESPHome node exceeded the {max_things}-Thing mount cap"
-                )));
-            }
-            rt.mount_thing(&path, emitted, accepted)?
+    let schemas = entity_schemas(kind, unit.as_deref(), device_class.as_deref(), &meta);
+    let previous = mounts.paths.borrow().get(&path).cloned();
+    if previous.is_none() && mounts.paths.borrow().len() >= cfg.max_entities {
+        return Err(SdkError::Protocol(format!(
+            "ESPHome node exceeded the {}-Thing mount cap",
+            cfg.max_entities
+        )));
+    }
+    let changed = previous.as_ref().is_some_and(|old| old != &schemas);
+    if changed {
+        let parsed = wrath_adapter_sdk::wrath_core::Path::new(&path)?;
+        match rt.ctx().unmount_owned(&parsed) {
+            Ok(_) | Err(wrath_adapter_sdk::wrath_core::CoreError::PathNotFound(_)) => {}
+            Err(error) => return Err(error.into()),
         }
+    }
+    let handle = match rt.thing(&path) {
+        Some(handle) if !changed => handle,
+        _ => rt.mount_thing(&path, schemas.0.clone(), schemas.1.clone())?,
     };
+    if previous.is_none() || changed {
+        mounts.paths.send_modify(|paths| {
+            Arc::make_mut(paths).insert(path.clone(), schemas);
+        });
+    }
 
     topology.key_by_path.insert(path.clone(), id);
     topology.by_key.insert(
@@ -2510,6 +2493,30 @@ fn valve_state_from_update(update: &ValveStateUpdate) -> Option<ValveState> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum TemperatureUnit {
+    Celsius,
+    Fahrenheit,
+    Kelvin,
+}
+impl TemperatureUnit {
+    fn parse(unit: &str) -> Option<Self> {
+        match unit.trim().to_ascii_lowercase().as_str() {
+            "°c" | "c" | "celsius" => Some(Self::Celsius),
+            "°f" | "f" | "fahrenheit" => Some(Self::Fahrenheit),
+            "k" | "kelvin" => Some(Self::Kelvin),
+            _ => None,
+        }
+    }
+    fn celsius(self, value: f64) -> f64 {
+        match self {
+            Self::Celsius => value,
+            Self::Fahrenheit => (value - 32.0) * 5.0 / 9.0,
+            Self::Kelvin => value - 273.15,
+        }
+    }
+}
+
 fn emit_sensor(entity: &MountedEntity, value: f32) {
     if !value.is_finite() {
         return;
@@ -2518,22 +2525,8 @@ fn emit_sensor(entity: &MountedEntity, value: f32) {
     let unit = entity.unit.clone();
     let device_class = entity.device_class.clone();
 
-    let mut celsius: Option<f64> = None;
-    if let Some(unit) = unit.as_deref() {
-        let normalized = unit.trim();
-        if normalized == "°C" || normalized.eq_ignore_ascii_case("c") {
-            celsius = Some(value);
-        } else if normalized == "°F" || normalized.eq_ignore_ascii_case("f") {
-            let converted = (value - 32.0) * 5.0 / 9.0;
-            if converted.is_finite() {
-                celsius = Some(converted);
-            }
-        }
-    }
-    if celsius.is_none() && device_class.as_deref() == Some("temperature") {
-        celsius = Some(value);
-    }
-    if let Some(celsius) = celsius {
+    if let Some(scale) = unit.as_deref().and_then(TemperatureUnit::parse) {
+        let celsius = scale.celsius(value);
         if celsius.is_finite() && (-200.0..=500.0).contains(&celsius) {
             entity.say(&standard::TemperatureReading {
                 celsius,
@@ -2739,6 +2732,27 @@ mod tests {
         assert_eq!(state.position, Some(1.0));
         assert_eq!(state.state.as_deref(), Some("open"));
         assert_eq!(state.action.as_deref(), Some("idle"));
+    }
+
+    #[test]
+    fn sensor_units_and_hex_color_are_normalized() {
+        for (unit, value) in [
+            ("K", 295.15),
+            (" kelvin ", 295.15),
+            ("FAHRENHEIT", 71.6),
+            ("°f", 71.6),
+            ("c", 22.0),
+        ] {
+            assert!(
+                entity_schemas(EntityKind::Sensor, Some(unit), None, &EntityMeta::Plain)
+                    .0
+                    .contains(&standard::temperature())
+            );
+            assert!((TemperatureUnit::parse(unit).unwrap().celsius(value) - 22.0).abs() < 1e-6);
+        }
+        assert!(TemperatureUnit::parse("unknown").is_none());
+        let request = serde_json::from_value(serde_json::json!({"hex":"#00ff00"})).unwrap();
+        assert_eq!(color_request(&request, None).unwrap(), (120.0, 1.0));
     }
 
     /// A switched-off thermostat sends only its key: `mode = OFF` and
