@@ -1,7 +1,6 @@
 //! What a routine at a time of day does around a restart, a missed time, a clock change and a
 //! polar day, through the real bus and the routines engine. The clock is driven tick by tick
-//! with the times written into each tick; nothing here reads or waits on the wall clock's
-//! time of day.
+//! with the times written into each tick. Deferred conditions compare a past tick to the current hour.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -88,6 +87,7 @@ struct Hub {
     stopped: mpsc::Receiver<ScheduleMarks>,
     /// Routines that listen to the clock.
     clock_flows: u64,
+    clock: Arc<VirtualFlowClock>,
 }
 
 impl Drop for Hub {
@@ -217,11 +217,12 @@ async fn start(flows: Vec<FlowSpec>, zone: &str, marks: Option<ScheduleMarks>, s
         release: tokio::sync::Semaphore::new(0),
     });
     let (gate, gate_rx) = watch::channel(started);
+    let clock = Arc::new(VirtualFlowClock::new());
     let engine = Arc::new(
         FlowEngineAdapter::new(
             FlowEngineConfig::new()
                 .with_initial_flows(flows)
-                .with_clock(Arc::new(VirtualFlowClock::new()))
+                .with_clock(clock.clone())
                 .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
                 .with_manager(root.clone())
                 .with_store(Arc::clone(&kept) as Arc<dyn RoutineStore>)
@@ -233,7 +234,7 @@ async fn start(flows: Vec<FlowSpec>, zone: &str, marks: Option<ScheduleMarks>, s
     let supervisor = Supervisor::new(Arc::clone(&bus));
     supervisor.start_root_adapter(Arc::clone(&engine) as Arc<dyn Adapter>).unwrap();
     engine.wait_ready().await.unwrap();
-    let hub = Hub { bus, supervisor, engine, requests: hub_requests, told, gate, kept, stopped, clock_flows };
+    let hub = Hub { bus, supervisor, engine, requests: hub_requests, told, gate, kept, stopped, clock_flows, clock };
     if porch {
         hub.add_porch();
     }
@@ -395,6 +396,45 @@ fn porch_between_22_and_23() -> FlowSpec {
         predicate: FilterPredicate::time_window(22, 0, 23, 0, TimeZoneSpec::Local),
     }];
     spec
+}
+
+#[tokio::test]
+async fn deferred_clock_conditions_check_the_window_when_the_timer_fires() {
+    use chrono::Timelike;
+    use wrath_adapter_flow::DebounceMode;
+
+    // The tick was inside this window, but the timer fires well outside it, even at midnight.
+    let tick = Utc::now() - chrono::Duration::hours(6);
+    let hour = tick.hour() as u8;
+    let mut hold = porch_at(0, 0);
+    hold.filter_predicates.clear();
+    hold.conditions.push(StateCondition::Time {
+        predicate: FilterPredicate::time_window(hour, 0, (hour + 1) % 24, 0, TimeZoneSpec::Utc),
+    });
+    let mut debounce = hold.clone();
+    debounce.id = "debounced".into();
+    debounce.transform = TransformSpec::Debounce {
+        window_ms: 1_000, key_pointer: None, mode: DebounceMode::Trailing,
+    };
+    hold.transform = TransformSpec::Pipeline {
+        steps: vec![
+            TransformSpec::Hold {
+                predicate: Box::new(FilterPredicate::FieldEquals { pointer: "schedule".into(), value: json!("minute") }),
+                duration_ms: 1_000, key_pointer: None, retrigger: false,
+            },
+            TransformSpec::Script { steps: vec![ScriptStep::Delay { ms: 1_000 }] },
+        ],
+    };
+    let hub = start(vec![hold, debounce], "UTC", None, true, true).await;
+    hub.tick(tick).await;
+    hub.clock.advance_secs(1);
+    eventually("both timers to fire", || {
+        let stats = hub.engine.stats();
+        stats.condition_skips + stats.script_runs_started + hub.porch_requests() as u64 >= 2
+    }).await;
+    assert_eq!(hub.engine.stats().condition_skips, 2);
+    assert_eq!(hub.engine.stats().script_runs_started, 0);
+    assert_eq!(hub.porch_requests(), 0);
 }
 
 #[tokio::test]

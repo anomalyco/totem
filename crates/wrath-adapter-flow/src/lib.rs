@@ -657,7 +657,13 @@ impl FlowHandle {
         let _ = rx.await;
     }
 
-    fn not_run_for(&self, ctx: &AdapterContext, spec: &FlowSpec, trigger: &Event) -> Option<FlowNotRun> {
+    fn not_run_for(
+        &self,
+        ctx: &AdapterContext,
+        spec: &FlowSpec,
+        trigger: &Event,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<FlowNotRun> {
         if spec.conditions.is_empty() {
             return None;
         }
@@ -669,7 +675,6 @@ impl FlowHandle {
         let states = snapshot.states.mounted(|path, thing| {
             session.as_ref().is_none_or(|s| s.resolve_path(path) == Some(thing))
         });
-        let now = timing::time_of(trigger);
         let condition = conditions::first_unmet_condition(&spec.conditions, spec.condition_mode, trigger, now, &states, &self.zone)?;
         Some(if conditions::reading_missing_at(&spec.conditions[condition], &states, now) {
             FlowNotRun::ReadingMissing { condition }
@@ -2529,8 +2534,9 @@ async fn skipped_for_conditions(
     stats: &FlowEngineStats,
     spec: &Arc<FlowSpec>,
     trigger: &Event,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    let Some(reason) = shared.not_run_for(ctx, spec, trigger) else { return false };
+    let Some(reason) = shared.not_run_for(ctx, spec, trigger, now) else { return false };
     stats.condition_skips.fetch_add(1, Ordering::Relaxed);
     tracing::debug!(flow_id = %spec.id, ?reason, "skipped flow actions because a condition does not hold");
     let run = run_record(&shared.zone, spec, trigger, &[], Some(&reason), None);
@@ -2623,6 +2629,8 @@ async fn run_flow_loop(
                     .collect();
                 for key in due_keys {
                     if let Some(entry) = deferred.remove(&key) {
+                        // Keep the original event for causality, but check the window and sun at fire time.
+                        let fired_at = chrono::Utc::now();
                         if let Some(hold) = entry.hold {
                             if hold.retrigger {
                                 state.reset_hold_idle(hold.step_idx, &hold.group_key);
@@ -2721,7 +2729,7 @@ async fn run_flow_loop(
                                     provenance,
                                     remaining_steps,
                                 } => {
-                                    if skipped_for_conditions(&ctx, &shared, &stats, &spec, &entry.trigger).await {
+                                    if skipped_for_conditions(&ctx, &shared, &stats, &spec, &entry.trigger, fired_at).await {
                                         continue;
                                     }
                                     let _ = admit_or_queue_script_run(
@@ -2753,7 +2761,7 @@ async fn run_flow_loop(
                             }
                         };
                         if let Some((payload, transform_prov)) = resolved {
-                            if skipped_for_conditions(&ctx, &shared, &stats, &spec, &entry.trigger).await {
+                            if skipped_for_conditions(&ctx, &shared, &stats, &spec, &entry.trigger, fired_at).await {
                                 continue;
                             }
                             let unresolved = dispatch_outputs(
@@ -2781,7 +2789,7 @@ async fn run_flow_loop(
                     stats.manual_runs.fetch_add(1, Ordering::Relaxed);
                 }
                 let unmet = if run.check_conditions {
-                    shared.not_run_for(&ctx, &spec, &run.request)
+                    shared.not_run_for(&ctx, &spec, &run.request, timing::time_of(&run.request))
                 } else {
                     None
                 };
@@ -2898,7 +2906,7 @@ async fn run_flow_loop(
                         payload,
                         provenance: transform_prov,
                     } => {
-                        if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming).await || stop_why.borrow().is_some() {
+                        if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming, timing::time_of(&incoming)).await || stop_why.borrow().is_some() {
                             if let Some(ack) = delivery.ack {
                                 ack.ack();
                             }
@@ -2997,7 +3005,7 @@ async fn run_flow_loop(
                         provenance,
                         remaining_steps,
                     } => {
-                        if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming).await {
+                        if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming, timing::time_of(&incoming)).await {
                             if let Some(ack) = delivery.ack {
                                 ack.ack();
                             }
