@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use wrath_adapter_sdk::traits::UnitFloat;
 use wrath_adapter_sdk::{SdkError, SdkResult};
 
 /// Standard TCP port for Lutron Caseta LEAP over mutual TLS.
@@ -325,37 +326,52 @@ pub struct ZoneStatus {
     pub switched_level: Option<String>,
 }
 
-impl ZoneStatus {
-    /// Converts LEAP `0..=100` level (or `SwitchedLevel`) into normalized `0.0..=1.0`.
-    pub fn normalized_level(&self) -> Option<f64> {
-        if let Some(lvl) = self.level {
-            return Some(f64::from(lvl.min(100)) / 100.0);
-        }
-        self.switched_level.as_deref().and_then(|s| {
-            if s.eq_ignore_ascii_case("On") {
-                Some(1.0)
-            } else if s.eq_ignore_ascii_case("Off") {
-                Some(0.0)
-            } else {
-                None
-            }
-        })
+/// The numeric reading takes precedence when a bridge sends both forms.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ZoneLevel {
+    On,
+    Off,
+    Dimmed(UnitFloat),
+}
+
+impl ZoneLevel {
+    pub(crate) fn from_percent(level: u8) -> Self {
+        Self::Dimmed(UnitFloat::from_percent(f64::from(level)))
     }
 
-    /// Derives binary power state from `Level` or `SwitchedLevel`.
-    pub fn is_on(&self) -> Option<bool> {
-        if let Some(lvl) = self.level {
-            return Some(lvl > 0);
+    pub(crate) fn requested(level: f64) -> Option<Self> {
+        UnitFloat::try_new(level).map(Self::Dimmed)
+    }
+
+    pub(crate) fn normalized(self) -> UnitFloat {
+        match self {
+            Self::On => UnitFloat::from_percent(100.0),
+            Self::Off => UnitFloat::from_percent(0.0),
+            Self::Dimmed(level) => level,
         }
-        self.switched_level.as_deref().and_then(|s| {
-            if s.eq_ignore_ascii_case("On") {
-                Some(true)
-            } else if s.eq_ignore_ascii_case("Off") {
-                Some(false)
-            } else {
-                None
-            }
-        })
+    }
+}
+
+impl ZoneStatus {
+    pub(crate) fn reading(&self) -> Option<ZoneLevel> {
+        if let Some(level) = self.level {
+            return Some(ZoneLevel::from_percent(level));
+        }
+        match self.switched_level.as_deref()? {
+            s if s.eq_ignore_ascii_case("On") => Some(ZoneLevel::On),
+            s if s.eq_ignore_ascii_case("Off") => Some(ZoneLevel::Off),
+            _ => None,
+        }
+    }
+
+    /// Converts a numeric or switched LEAP reading into a normalized level.
+    pub fn normalized_level(&self) -> Option<f64> {
+        self.reading().map(|value| value.normalized().as_f64())
+    }
+
+    /// Derives binary power state from the same reading used for brightness.
+    pub fn is_on(&self) -> Option<bool> {
+        self.normalized_level().map(|level| level > 0.0)
     }
 }
 
@@ -510,6 +526,29 @@ mod tests {
         let statuses = extract_occupancy_statuses(Some(&body));
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].occupancy_group.href, "/occupancygroup/1");
+    }
+
+    #[test]
+    fn zone_levels_round_trip_every_percent_and_prefer_numeric_reports() {
+        for pct in 0..=100 {
+            let level = ZoneLevel::from_percent(pct).normalized();
+            assert_eq!(level.to_percent_u8(), pct);
+            assert_eq!(
+                ZoneLevel::requested(level.as_f64()),
+                Some(ZoneLevel::Dimmed(level))
+            );
+        }
+        let mut status: ZoneStatus = serde_json::from_value(json!({
+            "Zone": {"href": "/zone/1"}, "Level": 0, "SwitchedLevel": "ON"
+        }))
+        .unwrap();
+        assert_eq!(status.is_on(), Some(false));
+        status.level = None;
+        assert_eq!(status.reading(), Some(ZoneLevel::On));
+        status.switched_level = Some("off".into());
+        assert_eq!(status.reading(), Some(ZoneLevel::Off));
+        status.switched_level = Some("unknown".into());
+        assert_eq!(status.reading(), None);
     }
 
     #[test]

@@ -14,12 +14,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use wrath_adapter_sdk::schemas::{BrightnessState, OccupancyState, SwitchState};
+use wrath_adapter_sdk::{BrightnessState, OccupancyState, SwitchState};
 
 use crate::leap::{
     extract_occupancy_statuses, extract_zone_statuses, href_id, AreasBody, CommuniqueType,
     DevicesBody, LeapMessage, LeapOccupancyGroup, LeapZone, OccupancyGroupsBody, OccupancyStatus,
-    ZoneKind, ZoneStatus, ZonesBody, PING_URL,
+    ZoneKind, ZoneLevel, ZoneStatus, ZonesBody, PING_URL,
 };
 
 /// Maximum number of resources the pure core tracks from one discovery snapshot.
@@ -655,28 +655,20 @@ pub(crate) fn project_zone_statuses(
         let Some(zone) = state.zones_by_id.get(zone_id) else {
             continue;
         };
-        match zone.kind {
-            ZoneKind::Dimmer => {
-                if let Some(level) = status.normalized_level() {
-                    effects.push(LutronEffect::EmitFact {
-                        path: zone.path.clone(),
-                        fact: LutronFact::Brightness(BrightnessState { level }),
-                    });
-                    effects.push(LutronEffect::EmitFact {
-                        path: zone.path.clone(),
-                        fact: LutronFact::Switch(SwitchState { on: level > 0.0 }),
-                    });
-                }
-            }
-            ZoneKind::Switch => {
-                if let Some(on) = status.is_on() {
-                    effects.push(LutronEffect::EmitFact {
-                        path: zone.path.clone(),
-                        fact: LutronFact::Switch(SwitchState { on }),
-                    });
-                }
-            }
+        let Some(reading) = status.reading() else {
+            continue;
+        };
+        let level = reading.normalized().as_f64();
+        if zone.kind == ZoneKind::Dimmer {
+            effects.push(LutronEffect::EmitFact {
+                path: zone.path.clone(),
+                fact: LutronFact::Brightness(BrightnessState { level }),
+            });
         }
+        effects.push(LutronEffect::EmitFact {
+            path: zone.path.clone(),
+            fact: LutronFact::Switch(SwitchState { on: level > 0.0 }),
+        });
     }
 
     effects
@@ -744,12 +736,12 @@ pub(crate) fn plan_switch(state: &LutronState, path: &str, on: bool) -> Vec<Lutr
 pub(crate) fn plan_brightness(state: &LutronState, path: &str, level: f64) -> Vec<LutronEffect> {
     // The range check runs before the zone lookup, so a bad level on an unknown path still
     // reports invalid_level rather than unknown_zone.
-    if !level.is_finite() || !(0.0..=1.0).contains(&level) {
+    let Some(level) = ZoneLevel::requested(level) else {
         return vec![rejected(
             "invalid_level",
             format!("brightness level must be in 0.0..=1.0, got {level}"),
         )];
-    }
+    };
     let Some(zone_id) = state.zone_ids_by_path.get(path) else {
         return vec![unknown_zone_path(path)];
     };
@@ -765,7 +757,7 @@ pub(crate) fn plan_brightness(state: &LutronState, path: &str, level: f64) -> Ve
             ),
         )];
     }
-    let leap_level = (level * 100.0).round() as u8;
+    let leap_level = level.normalized().to_percent_u8();
     vec![LutronEffect::SendLeap {
         message: LeapMessage::go_to_level(&zone.zone_id, leap_level),
         command: LutronCommand::Brightness {
@@ -779,16 +771,16 @@ pub(crate) fn project_reply(command: &LutronCommand, reply: &LeapMessage) -> Vec
     if reply.check_status().is_err() {
         return vec![leap_error(reply)];
     }
-    let status = extract_zone_statuses(reply.body.as_ref())
-        .into_iter()
-        .next();
+    let reported = extract_zone_statuses(reply.body.as_ref())
+        .first()
+        .and_then(ZoneStatus::reading);
     match command {
         LutronCommand::Switch { kind, on, .. } => {
-            let confirmed_on = status.as_ref().and_then(ZoneStatus::is_on).unwrap_or(*on);
-            let confirmed_level = status
-                .as_ref()
-                .and_then(ZoneStatus::normalized_level)
-                .unwrap_or(if confirmed_on { 1.0 } else { 0.0 });
+            let confirmed_level = reported
+                .unwrap_or(if *on { ZoneLevel::On } else { ZoneLevel::Off })
+                .normalized()
+                .as_f64();
+            let confirmed_on = confirmed_level > 0.0;
             let caused_facts = if *kind == ZoneKind::Dimmer {
                 vec![LutronFact::Brightness(BrightnessState {
                     level: confirmed_level,
@@ -802,10 +794,10 @@ pub(crate) fn project_reply(command: &LutronCommand, reply: &LeapMessage) -> Vec
             }]
         }
         LutronCommand::Brightness { leap_level, .. } => {
-            let confirmed_level = status
-                .as_ref()
-                .and_then(ZoneStatus::normalized_level)
-                .unwrap_or_else(|| f64::from(*leap_level) / 100.0);
+            let confirmed_level = reported
+                .unwrap_or_else(|| ZoneLevel::from_percent(*leap_level))
+                .normalized()
+                .as_f64();
             vec![LutronEffect::Respond {
                 fact: LutronFact::Brightness(BrightnessState {
                     level: confirmed_level,
