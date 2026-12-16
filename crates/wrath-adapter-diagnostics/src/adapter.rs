@@ -287,6 +287,15 @@ pub struct DiagnosticsState {
     started_at: DateTime<Utc>,
 }
 
+/// Local observation time, independent of the clock that produced a fact.
+struct ReceiptTime(DateTime<Utc>);
+
+impl ReceiptTime {
+    fn now() -> Self {
+        Self(Utc::now())
+    }
+}
+
 impl DiagnosticsState {
     /// Builds the shared state for `config`, validating the liveness policy first.
     fn new(config: DiagnosticsConfig) -> DiagnosticsResult<Self> {
@@ -333,10 +342,7 @@ impl DiagnosticsState {
     /// Events on this adapter's own two Thing paths and events whose schema is `ephemeral` are
     /// ignored entirely, so this adapter never republishes or counts them.
     ///
-    /// Liveness is measured from the adapter's own receipt time, never from the emitter's
-    /// timestamp: `observe` receives `min(event.timestamp, now)`, so a future-dated fact cannot
-    /// keep a subject online and a forward clock correction cannot mark everything offline at
-    /// once. The emitter's timestamp is only ever reported, and only up to the receipt time.
+    /// Count silence from local receipt, including for delayed and retained facts.
     fn record_event(&self, event: &Event) {
         if self.is_own_thing(event.path.as_str()) {
             return;
@@ -345,15 +351,11 @@ impl DiagnosticsState {
             return;
         }
 
-        let now = Utc::now();
-        let observed_at = event.timestamp.min(now);
+        let received = ReceiptTime::now();
         let kind = telemetry_kind(&event.kind);
-        self.telemetry.lock().record(
-            event.path.as_str(),
-            event.schema.as_str(),
-            kind,
-            observed_at,
-        );
+        self.telemetry
+            .lock()
+            .record(event.path.as_str(), event.schema.as_str(), kind, received.0);
 
         if !matches!(event.kind, EventKind::Fact) {
             return;
@@ -363,7 +365,7 @@ impl DiagnosticsState {
             event.path.as_str(),
             &thing_id,
             event.schema.as_str(),
-            observed_at,
+            received.0,
         );
     }
 
@@ -1229,6 +1231,26 @@ mod tests {
         assert_eq!(telemetry.observed_events, 1);
         assert_eq!(telemetry.observed_requests, 1);
         assert_eq!(telemetry.observed_facts, 0);
+    }
+
+    #[test]
+    fn replayed_facts_start_a_fresh_liveness_interval_at_receipt() {
+        let state = test_state();
+        let before = Utc::now();
+        state.record_event(&fact_at(
+            "/test/thing-a",
+            before - chrono::Duration::days(1),
+        ));
+        let after = Utc::now();
+        state.reconcile(None, after);
+        let observed = state.tracker.lock().snapshot();
+        assert_eq!(observed.len(), 1);
+        assert!((before..=after).contains(&observed[0].last_seen));
+        assert_eq!(observed[0].state, HealthState::Online);
+        assert_eq!(
+            state.telemetry.lock().snapshot().last_seen,
+            Some(observed[0].last_seen)
+        );
     }
 
     #[test]

@@ -489,7 +489,8 @@ async fn liveness_publishes_every_state_transition_including_the_recovery() {
         .register_thing(SUBJECT_A, vec![schemas::switch()], Vec::new())
         .expect("foreign thing mounts");
 
-    let emitted = emit_fact_observed(&harness, SUBJECT_A, json!({ "on": true })).await;
+    let before = chrono::Utc::now();
+    emit_fact_observed(&harness, SUBJECT_A, json!({ "on": true })).await;
 
     // 0. online: the very first observation of a subject is published, as a real
     //    `device.health@1` fact with state `online`.
@@ -497,7 +498,7 @@ async fn liveness_publishes_every_state_transition_including_the_recovery() {
     assert_eq!(online.subject_path, SUBJECT_A);
     assert_eq!(online.subject_thing_id, thing_id.to_string());
     assert_eq!(online.last_schema.as_deref(), Some(schemas::switch().as_str()));
-    assert_eq!(online.last_seen, emitted.timestamp);
+    assert!((before..=chrono::Utc::now()).contains(&online.last_seen));
     assert_eq!(online.observed_events, 1);
     assert!(
         online.missed_intervals <= 3,
@@ -511,11 +512,7 @@ async fn liveness_publishes_every_state_transition_including_the_recovery() {
     assert_eq!(stale.subject_thing_id, thing_id.to_string());
     assert_eq!(stale.last_schema.as_deref(), Some(schemas::switch().as_str()));
     assert!(stale.missed_intervals >= 1, "got {}", stale.missed_intervals);
-    assert!(
-        stale.last_seen <= emitted.timestamp,
-        "last_seen must never move past the last emitted fact"
-    );
-    assert_eq!(stale.last_seen, emitted.timestamp);
+    assert_eq!(stale.last_seen, online.last_seen);
     assert_eq!(stale.observed_events, 1);
 
     // 2. offline: past `offline_after_ms`, and the missed-interval count has grown.
@@ -527,16 +524,17 @@ async fn liveness_publishes_every_state_transition_including_the_recovery() {
         offline.missed_intervals,
         stale.missed_intervals
     );
-    assert_eq!(offline.last_seen, emitted.timestamp);
+    assert_eq!(offline.last_seen, online.last_seen);
 
     // 3. recovery: a fresh fact brings the subject back, and the `offline` -> `online` transition
     //    is published as a real `device.health@1` fact carrying the new `last_seen` and a higher
     //    per-subject event count.
-    let recovered = emit_fact_observed(&harness, SUBJECT_A, json!({ "on": false })).await;
+    let before_recovery = chrono::Utc::now();
+    emit_fact_observed(&harness, SUBJECT_A, json!({ "on": false })).await;
     let back = next_health_fact(&harness, SUBJECT_A, HealthState::Online, AWAIT_TIMEOUT).await;
     assert_eq!(back.subject_path, SUBJECT_A);
     assert_eq!(back.subject_thing_id, thing_id.to_string());
-    assert_eq!(back.last_seen, recovered.timestamp);
+    assert!((before_recovery..=chrono::Utc::now()).contains(&back.last_seen));
     assert_eq!(back.last_schema.as_deref(), Some(schemas::switch().as_str()));
     assert_eq!(back.observed_events, 2);
     assert!(
