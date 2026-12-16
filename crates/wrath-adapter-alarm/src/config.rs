@@ -387,6 +387,9 @@ impl LockoutPolicy {
 pub struct AlarmConfig {
     /// Adapter name; must be a single valid path segment.
     pub adapter_name: String,
+    #[cfg(feature = "host")]
+    /// Private runtime checkpoint in the hub's data directory, when configured.
+    pub state_file: Option<std::path::PathBuf>,
     /// Subtree the panel Thing and its facts live under.
     pub owned_prefix: String,
     /// Path of the security panel Thing.
@@ -421,6 +424,8 @@ impl Default for AlarmConfig {
     fn default() -> Self {
         Self {
             adapter_name: "alarm".to_owned(),
+            #[cfg(feature = "host")]
+            state_file: None,
             owned_prefix: "/security".to_owned(),
             panel_path: "/security/panel".to_owned(),
             sensors: Vec::new(),

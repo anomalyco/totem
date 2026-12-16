@@ -2,24 +2,25 @@
 //!
 //! Everything effectful lives here and nowhere else: the `AdapterApp` builder, schema and Thing
 //! mounting, observer subscriptions for sensor Facts and clock ticks, the wall clock used to
-//! validate a tick, the mutex around the snapshot state, fact emission, and forwarded
+//! validate a tick, the single owner of the panel state, fact emission, and forwarded
 //! `switch@1` / `notify.send.request@1` Requests to optional siren and notification targets.
 //!
 //! The reducer decides; this module only subscribes, serializes, emits and answers.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot, watch};
 use wrath_adapter_sdk::schemas as sdk_schemas;
+use wrath_adapter_sdk::wrath_core::{
+    DeliveryClass, Event, EventKind, GrantTarget, Origin, Path, SchemaName, SchemaPattern,
+};
 use wrath_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
 };
-use wrath_adapter_sdk::wrath_core::{DeliveryClass, Event, Origin, Path, SchemaName, SchemaPattern, ThingId};
 
 use crate::config::{AlarmConfig, SensorKind};
 use crate::error::AlarmError;
@@ -138,29 +139,13 @@ impl AlarmAdapter {
 pub fn build_alarm_adapter(config: AlarmConfig) -> SdkResult<Arc<AdapterApp>> {
     config.validate().map_err(to_sdk)?;
     let reducer = Arc::new(AlarmReducer::from_config(&config).map_err(to_sdk)?);
-    let state = Arc::new(Mutex::new(AlarmState::default()));
-    let target_ids: Arc<Mutex<BTreeMap<String, ThingId>>> = Arc::new(Mutex::new(BTreeMap::new()));
-
     let panel_path = config.panel_path.clone();
-    let max_clock_skew_secs = config.max_clock_skew_secs;
     let target_paths: Vec<String> = config
         .siren_targets
         .iter()
         .chain(config.notify_targets.iter())
         .cloned()
         .collect();
-    let sensors_for_run: Vec<(String, SchemaName, SensorKind)> = config
-        .sensors
-        .iter()
-        .map(|sensor| {
-            (
-                sensor.path.clone(),
-                schema_name(sensor.kind.schema_name()),
-                sensor.kind,
-            )
-        })
-        .collect();
-
     let mut builder = AdapterApp::builder(&config.adapter_name, &config.owned_prefix)?
         .version(env!("CARGO_PKG_VERSION"))
         .egress_none()
@@ -190,315 +175,302 @@ pub fn build_alarm_adapter(config: AlarmConfig) -> SdkResult<Arc<AdapterApp>> {
         builder = builder.allow_receive(target, SchemaPattern::Any)?;
     }
 
-    let init_path = panel_path.clone();
+    let (initial, _) = watch::channel(Arc::new(AlarmState::default()));
+    let loaded = initial.clone();
+    let config = Arc::new(config);
+    let init_config = config.clone();
+    let init_reducer = reducer.clone();
     builder = builder.on_init(move |rt: AdapterRuntime<()>| {
-        let path = init_path.clone();
+        let config = init_config.clone();
+        let loaded = loaded.clone();
+        let reducer = init_reducer.clone();
         async move {
-            let Some(thing) = rt.thing(&path) else {
-                tracing::error!(path = %path, "The alarm panel is not set up in the hub");
-                return Ok(());
-            };
-            let payload = serde_json::to_value(crate::SecuritySystemState::initial())?;
-            thing.emit(schemas::security_system(), payload)?;
+            let state = PanelSnapshot::restore(&config, &reducer)
+                .await?
+                .unwrap_or_else(|| loaded.borrow().as_ref().clone());
+            let panel = rt
+                .thing(&config.panel_path)
+                .ok_or_else(|| SdkError::Protocol("Alarm panel is missing".into()))?;
+            panel.emit(
+                schemas::security_system(),
+                serde_json::to_value(panel_state(&state))?,
+            )?;
+            loaded.send_replace(Arc::new(state));
             Ok(())
         }
     });
-
-    let control_state = Arc::clone(&state);
-    let control_reducer = Arc::clone(&reducer);
-    let control_ids = Arc::clone(&target_ids);
-    let control_path = panel_path.clone();
+    let (publish, inbox) = watch::channel::<Option<mpsc::Sender<Command>>>(None);
+    let controls = inbox.clone();
     builder = builder.on_request::<AlarmControlRequest, _, _>(
         &panel_path,
         schemas::alarm_control(),
-        move |req: RequestContext<()>, payload: AlarmControlRequest| {
-            let state = Arc::clone(&control_state);
-            let reducer = Arc::clone(&control_reducer);
-            let ids = Arc::clone(&control_ids);
-            let path = control_path.clone();
-            async move {
-                let command = control_command(payload)?;
-                handle_command(req, state, reducer, ids, path, command).await
-            }
-        },
+        move |req, payload| submit(controls.clone(), req, control_command(payload)),
     )?;
-
-    let homekit_state = Arc::clone(&state);
-    let homekit_reducer = Arc::clone(&reducer);
-    let homekit_ids = Arc::clone(&target_ids);
-    let homekit_path = panel_path.clone();
     builder = builder.on_request::<SecuritySystemRequest, _, _>(
         &panel_path,
         schemas::security_system_request(),
-        move |req: RequestContext<()>, payload: SecuritySystemRequest| {
-            let state = Arc::clone(&homekit_state);
-            let reducer = Arc::clone(&homekit_reducer);
-            let ids = Arc::clone(&homekit_ids);
-            let path = homekit_path.clone();
-            async move {
-                let command = homekit_command(payload)?;
-                handle_command(req, state, reducer, ids, path, command).await
-            }
-        },
+        move |req, payload| submit(inbox.clone(), req, homekit_command(payload)),
     )?;
-
-    let run_state = Arc::clone(&state);
-    let run_reducer = Arc::clone(&reducer);
-    let run_ids = Arc::clone(&target_ids);
-    let run_path = panel_path.clone();
-    builder = builder.on_run(move |rt: AdapterRuntime<()>| {
-        let state = Arc::clone(&run_state);
-        let reducer = Arc::clone(&run_reducer);
-        let ids = Arc::clone(&run_ids);
-        let path = run_path.clone();
-        let sensors = sensors_for_run.clone();
-        let targets = target_paths.clone();
-        async move {
-            let Some(panel) = rt.thing(&path) else {
-                tracing::error!(path = %path, "The alarm panel is not set up in the hub, so its sensors cannot set it off");
-                return Ok(());
-            };
-
-            let mut tasks = Vec::new();
-            for (sensor_path, schema, kind) in sensors {
-                let subscription = rt.subscribe_observer(
-                    &sensor_path,
-                    SchemaPattern::Exact(schema),
-                    DeliveryClass::Latest {
-                        capacity: OBSERVER_CAPACITY,
-                    },
-                )?;
-                let state = Arc::clone(&state);
-                let reducer = Arc::clone(&reducer);
-                let ids = Arc::clone(&ids);
-                let panel = panel.clone();
-                let task_rt = rt.clone();
-                let mut shutdown = rt.shutdown();
-                tasks.push(tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            changed = shutdown.changed() => {
-                                if changed.is_err() || *shutdown.borrow() {
-                                    break;
-                                }
-                            }
-                            maybe = subscription.recv() => {
-                                let Some(delivery) = maybe else { break };
-                                if let Some(ack) = delivery.ack {
-                                    ack.ack();
-                                }
-                                if !matches!(delivery.event.kind, wrath_adapter_sdk::wrath_core::EventKind::Fact) {
-                                    continue;
-                                }
-                                let Some(open) = parse_sensor_open(kind, &delivery.event.payload) else {
-                                    tracing::debug!(
-                                        path = %sensor_path,
-                                        "alarm sensor payload does not carry a readable open bit"
-                                    );
-                                    continue;
-                                };
-                                let now = delivery.event.timestamp.timestamp();
-                                let (plans, _) = reduce_and_emit(
-                                    &state,
-                                    &reducer,
-                                    AlarmInput::Sensor {
-                                        path: sensor_path.clone(),
-                                        open,
-                                        now_secs: now,
-                                    },
-                                    |schema, payload| panel.emit(schema, payload).map(|_| ()),
-                                );
-                                apply_requests(&task_rt, &ids, plans).await;
-                            }
-                        }
-                    }
-                }));
-            }
-
-            for target in targets {
-                let subscription = rt.subscribe_observer(
-                    &target,
-                    SchemaPattern::Any,
-                    DeliveryClass::Latest { capacity: 16 },
-                )?;
-                let ids = Arc::clone(&ids);
-                let mut shutdown = rt.shutdown();
-                let target = target.clone();
-                tasks.push(tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            changed = shutdown.changed() => {
-                                if changed.is_err() || *shutdown.borrow() {
-                                    break;
-                                }
-                            }
-                            maybe = subscription.recv() => {
-                                let Some(delivery) = maybe else { break };
-                                if let Some(ack) = delivery.ack {
-                                    ack.ack();
-                                }
-                                ids.lock().insert(
-                                    delivery.event.path.as_str().to_owned(),
-                                    delivery.event.thing_id,
-                                );
-                                tracing::trace!(target = %target, "learned alarm target identity");
-                            }
-                        }
-                    }
-                }));
-            }
-
-            let clock_subscription = rt.subscribe_clock_ticks("/**")?;
-            let clock_state = Arc::clone(&state);
-            let clock_reducer = Arc::clone(&reducer);
-            let clock_panel = panel.clone();
-            let clock_rt = rt.clone();
-            let mut clock_shutdown = rt.shutdown();
-            tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        changed = clock_shutdown.changed() => {
-                            if changed.is_err() || *clock_shutdown.borrow() {
-                                break;
-                            }
-                        }
-                        maybe = clock_subscription.recv() => {
-                            let Some(delivery) = maybe else { break };
-                            if let Some(ack) = delivery.ack {
-                                ack.ack();
-                            }
-                            if !matches!(delivery.event.kind, wrath_adapter_sdk::wrath_core::EventKind::Fact) {
-                                continue;
-                            }
-                            let Some(now) = trusted_tick(
-                                &delivery.event.payload,
-                                delivery.event.timestamp,
-                                max_clock_skew_secs,
-                            ) else {
-                                tracing::debug!(
-                                    tick = %delivery.event.timestamp,
-                                    max_clock_skew_secs,
-                                    "ignoring an implausible alarm clock tick"
-                                );
-                                continue;
-                            };
-                            let (plans, _) = reduce_and_emit(
-                                &clock_state,
-                                &clock_reducer,
-                                AlarmInput::Tick { now_secs: now },
-                                |schema, payload| clock_panel.emit(schema, payload).map(|_| ()),
-                            );
-                            apply_requests(&clock_rt, &ids, plans).await;
-                        }
-                    }
-                }
-            }));
-
-            let mut shutdown = rt.shutdown();
-            loop {
-                if *shutdown.borrow() {
-                    break;
-                }
-                if shutdown.changed().await.is_err() {
-                    break;
-                }
-            }
-            for task in &tasks {
-                task.abort();
-            }
-            Ok(())
-        }
+    builder = builder.on_run(move |rt| {
+        let (sender, commands) = mpsc::channel(32);
+        publish.send_replace(Some(sender));
+        run(
+            rt,
+            config.clone(),
+            reducer.clone(),
+            initial.clone(),
+            commands,
+        )
     });
-
     Ok(Arc::new(builder.build()?))
 }
 
-/// Applies one reducer input, emits its panel/event facts, stores the next state and returns the
-/// forwarded siren/notification effects.
-///
-/// The state lock is held across read → reduce → emit → store. Every emit is synchronous and
-/// never re-enters adapter code, so no `.await` happens under the guard. What the single
-/// critical section buys is ordering: two concurrent commands can never leave the retained panel
-/// fact opposite to the stored mode.
-fn reduce_and_emit<F>(
-    state: &Arc<Mutex<AlarmState>>,
-    reducer: &AlarmReducer,
-    input: AlarmInput,
-    emit: F,
-) -> (Vec<AlarmEffect>, Option<AlarmError>)
-where
-    F: Fn(SchemaName, Value) -> SdkResult<()>,
-{
-    let mut guard = state.lock();
-    let outcome = reducer.reduce(&guard, input);
-
-    for effect in &outcome.effects {
-        let emitted = match effect {
-            AlarmEffect::Panel { payload } => serde_json::to_value(payload)
-                .map_err(SdkError::from)
-                .and_then(|value| emit(schemas::security_system(), value)),
-            AlarmEffect::Event { payload } => serde_json::to_value(payload)
-                .map_err(SdkError::from)
-                .and_then(|value| emit(schemas::alarm_event(), value)),
-            AlarmEffect::Siren { .. } | AlarmEffect::Notify { .. } => Ok(()),
-        };
-        if let Err(err) = emitted {
-            tracing::error!(error = %err, "Could not publish a change of the alarm panel");
-        }
-    }
-
-    *guard = outcome.state;
-    let requests = outcome
-        .effects
-        .into_iter()
-        .filter(|effect| {
-            matches!(
-                effect,
-                AlarmEffect::Siren { .. } | AlarmEffect::Notify { .. }
-            )
-        })
-        .collect();
-    (requests, outcome.rejection)
+/// Only reducer state goes to disk. No PIN input or verifier is part of this snapshot.
+#[derive(serde::Serialize, Deserialize)]
+struct PanelSnapshot {
+    path: String,
+    state: AlarmState,
 }
 
-/// Handles one control Request through the same reducer path as sensor and tick inputs.
-async fn handle_command(
-    req: RequestContext<()>,
-    state: Arc<Mutex<AlarmState>>,
-    reducer: Arc<AlarmReducer>,
-    target_ids: Arc<Mutex<BTreeMap<String, ThingId>>>,
-    _panel_path: String,
-    command: AlarmCommand,
-) -> SdkResult<HandlerResponse> {
-    let now = req.event.timestamp.timestamp();
-    let (plans, rejection) = reduce_and_emit(
-        &state,
-        &reducer,
-        AlarmInput::Command {
-            command,
-            now_secs: now,
-        },
-        |schema, payload| req.emit_fact_caused_by(schema, payload).map(|_| ()),
-    );
-    apply_requests(&req.runtime, &target_ids, plans).await;
-
-    if let Some(err) = rejection {
-        return Err(to_sdk(err));
+impl PanelSnapshot {
+    async fn restore(
+        config: &AlarmConfig,
+        reducer: &AlarmReducer,
+    ) -> SdkResult<Option<AlarmState>> {
+        let Some(file) = &config.state_file else {
+            return Ok(None);
+        };
+        let bytes = match tokio::fs::read(file).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut saved: Self = serde_json::from_slice(&bytes)?;
+        if saved.path != config.panel_path {
+            return Err(SdkError::Protocol(
+                "Alarm checkpoint belongs to another panel".into(),
+            ));
+        }
+        saved
+            .state
+            .sensors
+            .retain(|path, _| reducer.sensor(path).is_some());
+        saved
+            .state
+            .bypassed
+            .retain(|path| reducer.sensor(path).is_some());
+        Ok(Some(saved.state))
     }
 
-    let panel = panel_state(&state.lock());
-    Ok(HandlerResponse::with_schema(
-        schemas::security_system(),
-        serde_json::to_value(&panel)?,
-    ))
+    async fn save(config: &AlarmConfig, state: &AlarmState) -> SdkResult<()> {
+        use tokio::io::AsyncWriteExt;
+        let Some(file) = &config.state_file else {
+            return Ok(());
+        };
+        let snapshot = Self {
+            path: config.panel_path.clone(),
+            state: state.clone(),
+        };
+        let tmp = file.with_extension(format!(
+            "{}.tmp",
+            wrath_adapter_sdk::wrath_core::CorrelationId::mint()
+        ));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut writer = options.open(&tmp).await?;
+        writer.write_all(&serde_json::to_vec(&snapshot)?).await?;
+        writer.flush().await?;
+        writer.sync_all().await?;
+        drop(writer);
+        tokio::fs::rename(tmp, file).await?;
+        #[cfg(unix)]
+        if let Some(dir) = file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            tokio::fs::File::open(dir).await?.sync_all().await?;
+        }
+        Ok(())
+    }
+}
+
+struct Command {
+    request: RequestContext,
+    command: AlarmCommand,
+    reply: oneshot::Sender<SdkResult<HandlerResponse>>,
+}
+
+async fn submit(
+    inbox: watch::Receiver<Option<mpsc::Sender<Command>>>,
+    request: RequestContext,
+    command: SdkResult<AlarmCommand>,
+) -> SdkResult<HandlerResponse> {
+    let unavailable = || SdkError::handler("unavailable", "Alarm is not running");
+    let sender = inbox.borrow().clone().ok_or_else(unavailable)?;
+    let (reply, answer) = oneshot::channel();
+    sender
+        .send(Command {
+            request,
+            command: command?,
+            reply,
+        })
+        .await
+        .map_err(|_| unavailable())?;
+    answer.await.map_err(|_| unavailable())?
+}
+
+async fn run(
+    rt: AdapterRuntime,
+    config: Arc<AlarmConfig>,
+    reducer: Arc<AlarmReducer>,
+    latest: watch::Sender<Arc<AlarmState>>,
+    mut commands: mpsc::Receiver<Command>,
+) -> SdkResult<()> {
+    let mut state = latest.borrow().as_ref().clone();
+    let mut shutdown = rt.shutdown();
+    let panel = rt
+        .thing(&config.panel_path)
+        .ok_or_else(|| SdkError::Protocol("Alarm panel is missing".into()))?;
+    let clock = rt.subscribe_clock_ticks("/**")?;
+    let (reports, mut readings) = mpsc::channel(OBSERVER_CAPACITY);
+    let mut observers = tokio::task::JoinSet::new();
+    for sensor in &config.sensors {
+        let sub = rt.subscribe_observer(
+            &sensor.path,
+            SchemaPattern::Exact(schema_name(sensor.kind.schema_name())),
+            DeliveryClass::Latest {
+                capacity: OBSERVER_CAPACITY,
+            },
+        )?;
+        let reports = reports.clone();
+        let kind = sensor.kind;
+        observers.spawn(async move {
+            while let Some(delivery) = sub.recv().await {
+                if let Some(ack) = delivery.ack {
+                    ack.ack();
+                }
+                let event = delivery.event;
+                if event.kind != EventKind::Fact {
+                    continue;
+                }
+                let Some(open) = parse_sensor_open(kind, &event.payload) else {
+                    continue;
+                };
+                let input = AlarmInput::Sensor {
+                    path: event.path.to_string(),
+                    open,
+                    now_secs: event.timestamp.timestamp(),
+                };
+                if reports.send(input).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    let mut dirty = false;
+    let mut forwards = tokio::task::JoinSet::new();
+    if matches!(
+        state.mode,
+        crate::AlarmMode::Triggered | crate::AlarmMode::Panic
+    ) {
+        let plans = config
+            .siren_targets
+            .iter()
+            .map(|target| AlarmEffect::Siren {
+                target: target.clone(),
+                on: true,
+            })
+            .collect();
+        let runtime = rt.clone();
+        forwards.spawn(async move { apply_requests(&runtime, plans).await });
+    }
+
+    loop {
+        let (input, request) = tokio::select! {
+            _ = shutdown.changed() => break,
+            Some(_) = forwards.join_next(), if !forwards.is_empty() => continue,
+            Some(input) = readings.recv() => (input, None),
+            Some(cmd) = commands.recv() => {
+                if cmd.reply.is_closed() { continue; }
+                let now_secs = cmd.request.event.timestamp.timestamp();
+                (AlarmInput::Command { command: cmd.command, now_secs }, Some((cmd.request, cmd.reply)))
+            }
+            tick = clock.recv() => {
+                let Some(tick) = tick else { break };
+                if let Some(ack) = tick.ack { ack.ack(); }
+                if tick.event.kind != EventKind::Fact { continue; }
+                let Some(now_secs) = trusted_tick(&tick.event.payload, tick.event.timestamp, config.max_clock_skew_secs) else { continue };
+                (AlarmInput::Tick { now_secs }, None)
+            }
+        };
+        let outcome = reducer.reduce(&state, input);
+        // A heartbeat alone changes no decision worth committing.
+        state.last_tick_secs = outcome.state.last_tick_secs;
+        if dirty || state != outcome.state {
+            // A storage fault cannot silence a sensor, panic, or lockout. Keep
+            // those changes live and retry on the next tick. Refuse ordinary
+            // control changes that would be lost on restart.
+            if let Err(error) = PanelSnapshot::save(&config, &outcome.state).await {
+                if !dirty {
+                    tracing::error!(%error, "Could not save the alarm panel");
+                }
+                dirty = true;
+                if outcome.rejection.is_none() && outcome.state.mode != crate::AlarmMode::Panic {
+                    if let Some((_, reply)) = request {
+                        let _ = reply.send(Err(SdkError::handler(
+                            "state_not_saved", "Could not save the alarm panel",
+                        )));
+                        continue;
+                    }
+                }
+            } else {
+                dirty = false;
+            }
+            latest.send_replace(Arc::new(outcome.state.clone()));
+        }
+        state = outcome.state;
+        let mut plans = Vec::new();
+        for effect in outcome.effects {
+            let (schema, value) = match effect {
+                AlarmEffect::Panel { payload } => {
+                    (schemas::security_system(), serde_json::to_value(payload)?)
+                }
+                AlarmEffect::Event { payload } => {
+                    (schemas::alarm_event(), serde_json::to_value(payload)?)
+                }
+                plan => {
+                    plans.push(plan);
+                    continue;
+                }
+            };
+            let emitted = match &request {
+                Some((req, _)) => req.emit_fact_caused_by(schema, value),
+                None => panel.emit(schema, value),
+            };
+            if let Err(error) = emitted {
+                tracing::error!(%error, "Could not publish an alarm transition");
+            }
+        }
+        if let Some((_, reply)) = request {
+            let result = match outcome.rejection {
+                Some(err) => Err(to_sdk(err)),
+                None => Ok(HandlerResponse::with_schema(
+                    schemas::security_system(),
+                    serde_json::to_value(panel_state(&state))?,
+                )),
+            };
+            let _ = reply.send(result);
+        }
+        if !plans.is_empty() {
+            let runtime = rt.clone();
+            forwards.spawn(async move { apply_requests(&runtime, plans).await });
+        }
+    }
+    Ok(())
 }
 
 /// Forwards siren and notification requests to their configured targets.
-async fn apply_requests(
-    rt: &AdapterRuntime<()>,
-    target_ids: &Arc<Mutex<BTreeMap<String, ThingId>>>,
-    plans: Vec<AlarmEffect>,
-) {
+async fn apply_requests(rt: &AdapterRuntime<()>, plans: Vec<AlarmEffect>) {
     // Targets are independent and each request is already bounded by
     // `DEFAULT_REQUEST_DEADLINE_MS`; run them together so a slow siren cannot delay the
     // notification or a control response by one full deadline per target.
@@ -507,16 +479,8 @@ async fn apply_requests(
         match plan {
             AlarmEffect::Siren { target, on } => {
                 let rt = rt.clone();
-                let ids = Arc::clone(target_ids);
                 tasks.spawn(async move {
-                    send_request(
-                        &rt,
-                        &ids,
-                        &target,
-                        sdk_schemas::switch(),
-                        json!({ "on": on }),
-                    )
-                    .await;
+                    send_request(&rt, &target, sdk_schemas::switch(), json!({ "on": on })).await;
                 });
             }
             AlarmEffect::Notify { target, payload } => {
@@ -525,9 +489,8 @@ async fn apply_requests(
                     continue;
                 };
                 let rt = rt.clone();
-                let ids = Arc::clone(target_ids);
                 tasks.spawn(async move {
-                    send_request(&rt, &ids, &target, schemas::notify_send_request(), value).await;
+                    send_request(&rt, &target, schemas::notify_send_request(), value).await;
                 });
             }
             AlarmEffect::Panel { .. } | AlarmEffect::Event { .. } => {}
@@ -537,18 +500,18 @@ async fn apply_requests(
 }
 
 /// Sends one request to a target path, ignoring a target that is not mounted.
-async fn send_request(
-    rt: &AdapterRuntime<()>,
-    target_ids: &Arc<Mutex<BTreeMap<String, ThingId>>>,
-    target: &str,
-    schema: SchemaName,
-    payload: Value,
-) {
+async fn send_request(rt: &AdapterRuntime<()>, target: &str, schema: SchemaName, payload: Value) {
     let Ok(path) = Path::new(target) else {
         tracing::warn!(target = %target, "configured alarm target is not a valid path");
         return;
     };
-    let Some(thing_id) = target_ids.lock().get(target).copied() else {
+    let Some(thing_id) = rt
+        .ctx()
+        .mint_stream_token(GrantTarget::ExactPath(path.clone()), SchemaPattern::Any, 30)
+        .and_then(|token| rt.ctx().open_session(&token))
+        .ok()
+        .and_then(|session| session.resolve_path(&path))
+    else {
         tracing::debug!(target = %target, "alarm target identity has not been observed yet");
         return;
     };
