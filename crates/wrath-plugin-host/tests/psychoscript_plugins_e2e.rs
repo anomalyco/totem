@@ -113,7 +113,7 @@ async fn mount_script(
 // A different method, path or ordering cannot produce the expected fact.
 async fn mock_api(
     id: &str,
-    calls: &[(&str, Value)],
+    calls: &[impl serde::Serialize],
     settings: Value,
 ) -> wrath_adapter_sdk::testing::TestHarness {
     let steps = serde_json::to_string(calls).unwrap();
@@ -121,10 +121,10 @@ async fn mock_api(
         r#"{}
         const steps = {steps};
         ctx.http.fetch = async (req) => {{
-            const [expected, body] = steps.shift();
+            const [expected, body, status = 200] = steps.shift();
             const actual = (req.method ?? "GET") + " " + req.path;
             if (expected !== actual) throw Error("unexpected API request");
-            return {{ ok: true, status: 200, json: () => body }};
+            return {{ ok: status >= 200 && status < 300, status, json: () => body }};
         }};
         "#,
         script_source(id)
@@ -295,43 +295,48 @@ async fn first_party_http_scripts_discover_and_publish_standard_facts() {
 async fn first_party_tesla_wakes_before_command_then_reads_back() {
     let path = "/tesla/d-123";
     let data = "GET /api/1/vehicles/ABCDEFGH123456789/vehicle_data";
-    let harness = mock_api(
-        "tesla",
-        &[
-            (
-                "GET /api/1/vehicles",
-                json!({"response":[{"id_s":"123","vin":"ABCDEFGH123456789"}]}),
-            ),
-            (data, json!({"response":{"state":"asleep"}})),
+    let command = "POST /api/1/vehicles/ABCDEFGH123456789/command/charge_start";
+    for (status, asleep_at_poll) in [(408, true), (408, false), (500, true)] {
+        let unavailable = json!({"error":"vehicle unavailable: vehicle is offline or asleep"});
+        let mut calls = vec![(
+            "GET /api/1/vehicles",
+            json!({"response":[{"id_s":"123","vin":"ABCDEFGH123456789","state":"online"}]}),
+            200,
+        )];
+        if asleep_at_poll {
+            calls.push((data, unavailable, status));
+        } else {
+            calls.push((data, json!({"response":{"state":"online"}}), 200));
+            calls.push((command, unavailable, status));
+        }
+        calls.extend([
             (
                 "POST /api/1/vehicles/ABCDEFGH123456789/wake_up",
                 json!({"response":{"state":"online"}}),
+                200,
             ),
-            (
-                "POST /api/1/vehicles/ABCDEFGH123456789/command/charge_start",
-                json!({"response":{"result":true}}),
-            ),
+            (command, json!({"response":{"result":true}}), 200),
             (
                 data,
                 json!({"response":{"charge_state":{"charging_state":"Charging"}}}),
+                200,
             ),
-        ],
-        json!({}),
-    )
-    .await;
-    assert_eq!(
-        first_fact(&harness, path, "availability@1").await["status"],
-        "down"
-    );
-    let answer = tokio::time::timeout(
-        WAIT,
-        harness.request(path, hub::schema("switch@1"), json!({"on":true})),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(answer.payload, json!({"on":true}));
-    harness.shutdown();
+        ]);
+        let harness = mock_api("tesla", &calls, json!({})).await;
+        assert_eq!(
+            first_fact(&harness, path, "availability@1").await["status"],
+            if asleep_at_poll { "down" } else { "up" }
+        );
+        let answer = tokio::time::timeout(
+            WAIT,
+            harness.request(path, hub::schema("switch@1"), json!({"on":true})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(answer.payload, json!({"on":true}));
+        harness.shutdown();
+    }
 }
 
 #[tokio::test]

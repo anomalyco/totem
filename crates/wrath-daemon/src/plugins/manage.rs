@@ -147,7 +147,7 @@ fn seal_oauth(
     let credential = |saved: Option<OAuthCredential>| {
         let previous = saved
             .as_ref()
-            .filter(|old| super::same_service(plan, old, &hosts));
+            .filter(|old| super::same_service(installed, plan, old, &hosts));
         let client_id = match &plan.client_id {
             Some(ClientId::Field(key)) => text(key),
             Some(ClientId::Literal(id)) => id.clone(),

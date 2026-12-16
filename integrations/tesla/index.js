@@ -78,18 +78,26 @@ async function discover(ctx) {
     return found;
 }
 
-function poll(dev, ctx) {
+function unavailable(reply) {
+    return reply.status === 408 || (reply.status === 500 &&
+        reply.json()?.error === "vehicle unavailable: vehicle is offline or asleep");
+}
+
+async function poll(dev, ctx) {
     const vin = dev.data?.vin;
     if (!validVin(vin)) return null;
-    return {
+    const reply = await ctx.http.fetch({
         host: fleetHost(ctx.settings),
         path: "/api/1/vehicles/" + vin + "/vehicle_data",
         query: { endpoints: "vehicle_state;charge_state;climate_state" },
-    };
+    });
+    if (unavailable(reply)) return { response: { state: "asleep" } };
+    if (!reply.ok) throw new Error("poll failed");
+    return { response: reply.json()?.response };
 }
 
 function decodeState(dev, reply) {
-    const car = reply.json()?.response, facts = {};
+    const car = reply?.response, facts = {};
     if (!car || (car.vin !== undefined && car.vin !== dev.data.vin)) return null;
     const vin = dev.data.vin;
     if (car.state === "asleep") {
@@ -126,18 +134,23 @@ async function actuate(ctx, dev, cmd) {
     if (!request) throw new Error("unsupported command");
     const vin = dev.data?.vin;
     const host = fleetHost(ctx.settings);
-    if (vin && asleep.has(vin)) {
-        const wake = await ctx.http.fetch({
-            host,
-            method: "POST",
-            path: "/api/1/vehicles/" + vin + "/wake_up",
-            body: {},
-        });
-        if (!wake.ok) throw new Error("wake failed");
-        await ctx.clock.sleep(2000);
+    if (!asleep.has(vin)) {
+        const reply = await ctx.http.fetch({ ...request, host });
+        if (reply.ok) return;
+        if (!unavailable(reply)) throw new Error("command failed");
+        asleep.add(vin);
     }
+    const wake = await ctx.http.fetch({
+        host,
+        method: "POST",
+        path: "/api/1/vehicles/" + vin + "/wake_up",
+        body: {},
+    });
+    if (!wake.ok) throw new Error("wake failed");
+    await ctx.clock.sleep(2000);
     const reply = await ctx.http.fetch({ ...request, host });
     if (!reply.ok) throw new Error("command failed");
+    asleep.delete(vin);
 }
 
 const run = wrath.definePollingIntegration({
