@@ -1035,9 +1035,19 @@ pub fn thermostat_payload(traits: &ThermostatTraits, online: Option<bool>) -> Op
 #[must_use]
 pub fn facts_for(slot: &DeviceSlot) -> Vec<(&'static str, Value)> {
     let mut facts = Vec::new();
-    if let Some(name) = &slot.display_name {
-        facts.push((NAME_SCHEMA, name_payload(name)));
-    }
+    // A retained name needs a replacement even when Nest clears both the
+    // custom name and the room. The stable slot distinguishes unnamed devices.
+    let name = match &slot.display_name {
+        Some(name) => name_payload(name),
+        None => {
+            let kind = match slot.kind {
+                DeviceKind::Thermostat => "Thermostat",
+                DeviceKind::Camera => "Camera",
+            };
+            name_payload(&format!("Nest {kind} {}", slot.slot + 1))
+        }
+    };
+    facts.push((NAME_SCHEMA, name));
     if slot.kind != DeviceKind::Thermostat {
         return facts;
     }
@@ -1478,7 +1488,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(facts.len(), 3);
+        assert_eq!(facts.len(), 4);
+        assert!(facts.iter().any(|(schema, payload)| {
+            *schema == NAME_SCHEMA && payload["name"] == "Nest Thermostat 1"
+        }));
         assert!(facts.iter().any(|(schema, payload)| {
             *schema == THERMOSTAT_SCHEMA_TAG && payload["mode"] == "heat"
         }));
@@ -1698,6 +1711,29 @@ mod tests {
             );
             assert!(codec().reduce(&state, input).1.is_empty());
         }
+    }
+
+    #[test]
+    fn clearing_the_device_and_room_name_replaces_the_retained_fact_once() {
+        let mut doc: Value = serde_json::from_slice(&thermostat_document()).unwrap();
+        doc["devices"][0]["traits"]["sdm.devices.traits.Info"] = json!({"customName":"Main"});
+        let (named, _) = codec().reduce(
+            &NestState::default(),
+            NestInput::Devices {
+                body: json_body(&doc),
+            },
+        );
+        let cleared = NestInput::Devices {
+            body: thermostat_document(),
+        };
+        let (state, effects) = codec().reduce(&named, cleared.clone());
+        assert_eq!(state.slots[0].display_name, None);
+        let fallback = json!({"name":"Nest Thermostat 1"});
+        assert_eq!(state.slots[0].last_facts[NAME_SCHEMA], fallback);
+        assert!(matches!(effects.as_slice(),
+            [NestEffect::EmitFact { key, schema, payload }]
+            if key.as_str() == "thermostat/0" && schema.as_str() == NAME_SCHEMA && *payload == fallback));
+        assert!(codec().reduce(&state, cleared).1.is_empty());
     }
 
     #[test]
@@ -2183,6 +2219,32 @@ mod tests {
         }
         for tag in CRITICAL_SCHEMA_TAGS {
             assert!(is_critical_schema_tag(tag));
+        }
+    }
+
+    #[test]
+    fn a_transport_failure_emits_a_bounded_diagnostic_without_changing_state() {
+        let state = thermostat_state();
+        for purpose in [
+            RequestPurpose::Devices,
+            RequestPurpose::PubSubPull,
+            RequestPurpose::PubSubAck,
+            RequestPurpose::Command,
+        ] {
+            let (next, effects) = codec().reduce(
+                &state,
+                NestInput::TransportFailed {
+                    purpose,
+                    message: format!("offline\n{}", "x".repeat(MAX_DIAGNOSTIC_LEN)),
+                },
+            );
+            assert_eq!(next, state);
+            assert!(matches!(effects.as_slice(),
+                [NestEffect::Diagnostic { code, message }]
+                if code == "transport_failed"
+                    && message.starts_with(&format!("{purpose} request failed: offline"))
+                    && !message.contains('\n')
+                    && message.len() == MAX_DIAGNOSTIC_LEN));
         }
     }
 
