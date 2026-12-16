@@ -770,6 +770,11 @@ impl<A: PollAdapter> PollInterpreter<A> {
             let response = tokio::select! {
                 res = self.egress.execute(&self.manifest, attempt_egress) => match res {
                     Ok(response) => response,
+                    // The final read can exhaust the confirmation budget before the next
+                    // loop check. A shorter transport timeout remains an egress failure.
+                    Err(VaultError::Timeout { timeout_ms }) if timeout_ms == remaining_ms => {
+                        return Confirmation::TimedOut;
+                    }
                     Err(err) => {
                         let (code, message) = public_vault_error(&err);
                         return Confirmation::Failed {
