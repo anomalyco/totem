@@ -21,6 +21,7 @@ pub mod bridge;
 pub mod edge;
 pub mod error;
 pub mod hub;
+mod rate;
 pub mod remap;
 pub mod transport;
 pub mod trust;
@@ -39,6 +40,7 @@ pub use hub::{
     axum_ws_to_transport, build_hub_router, FederationHubAdapter, FederationHubConfig,
     PeerMountRule, DEFAULT_FEDERATION_WS_PATH,
 };
+pub use rate::PeerRateLimits;
 pub use remap::{replace_prefix, PathPrefixMap};
 pub use transport::{InMemoryTransport, PeerConnector, PeerReceiver, PeerSender, PeerTransport};
 pub use trust::{PeerTrustLevel, PeerTrustPolicy};

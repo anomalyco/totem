@@ -18,30 +18,30 @@
 //! - **Retained State Resync:** replays matching retained Thing states on initial connect
 //!   and every reconnect.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use parking_lot::Mutex;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use wrath_adapter_sdk::wrath_core::{
     AdapterContext, BusAction, BusId, CoreError, CorrelationId, DeliveryClass, Event, EventId,
     EventKind, GrantCheck, GrantDecision, GrantEpoch, GrantTarget, KernelGrantState,
-    KernelRateLimiter, Path, PathGlob, PrincipalId, PrincipalSession, RouteFilter, SchemaName,
+    Path, PathGlob, PrincipalId, PrincipalSession, RouteFilter, SchemaName,
     SchemaPattern, StreamCapabilityToken, SubscriberClass, Subscription, ThingId,
     DEFAULT_HOP_COUNT, MAX_REQUEST_DEADLINE_MS,
 };
 use tracing::{debug, trace, warn};
 
 use crate::error::FederationError;
+use crate::rate::PeerRateLimits;
 use crate::remap::PathPrefixMap;
-use crate::transport::PeerTransport;
+use crate::transport::{PeerReceiver, PeerTransport};
 use crate::trust::PeerTrustPolicy;
 use crate::wire::FederationFrame;
 
-const MAX_HANDLED_CORRELATIONS: usize = 4096;
 const MAX_FORWARDED_REQUESTS: usize = 4096;
 const DEFAULT_WIRE_QUEUE_CAPACITY: usize = 256;
 
@@ -172,10 +172,8 @@ pub enum BusEndpoint {
         token: StreamCapabilityToken,
         bus_id: BusId,
         hub_ctx: Option<AdapterContext>,
-        /// Sliding-window buckets for the peer's own rate limits, enforced on every forwarded
-        /// Fact that is re-emitted through the Hub adapter (M6). One limiter per link, so a
-        /// peer's buckets are its own and cannot be reset by reconnecting mid-window.
-        rate_limiter: Arc<Mutex<KernelRateLimiter>>,
+        /// Shared by all sockets on the same hub, keyed by the verified grant owners.
+        rate_limiter: PeerRateLimits,
     },
     /// Supervised adapter context on an Edge node (paired with a self-session for
     /// authoritative local path-to-`ThingId` resolution).
@@ -186,7 +184,8 @@ pub enum BusEndpoint {
 }
 
 impl BusEndpoint {
-    /// Creates a Hub-side peer endpoint backed by an authenticated `PrincipalSession` and token.
+    /// Creates an isolated endpoint for a standalone link. Reconnecting hubs supply
+    /// their shared rate limits in the Session variant.
     pub fn from_session(
         session: PrincipalSession,
         token: StreamCapabilityToken,
@@ -198,7 +197,7 @@ impl BusEndpoint {
             token,
             bus_id,
             hub_ctx,
-            rate_limiter: Arc::new(Mutex::new(KernelRateLimiter::default())),
+            rate_limiter: PeerRateLimits::default(),
         }
     }
 
@@ -420,7 +419,7 @@ impl BusEndpoint {
     /// re-emitting through the Thing's owner; a Fact on an unowned Thing keeps the stricter
     /// `session.emit` path, where the peer's own identity and bus-stamped `Origin` stay exactly
     /// as before.
-    pub fn emit_forwarded_fact(&self, event: Event) -> Result<EventId, CoreError> {
+    pub async fn emit_forwarded_fact(&self, event: Event) -> Result<EventId, CoreError> {
         match self {
             Self::Session {
                 session,
@@ -445,7 +444,8 @@ impl BusEndpoint {
                         event.path, event.schema
                     )));
                 }
-                verify_peer_emit_authority(session, rate_limiter, &event)?;
+                verify_peer_emit_authority(session, rate_limiter, &event).await?;
+                session.verify_active()?;
                 // `ctx.emit` stamps the Hub adapter's principal — the authoritative owner of the
                 // proxy Thing — while preserving causality, payload, schema, path and the
                 // monotonic taint flags of provenance.
@@ -559,9 +559,9 @@ fn local_thing_owner(
 /// evaluated against a guessed safety class.
 ///
 /// This never widens what the peer may do: it can only reject.
-fn verify_peer_emit_authority(
+async fn verify_peer_emit_authority(
     session: &PrincipalSession,
-    limiter: &Mutex<KernelRateLimiter>,
+    limiter: &PeerRateLimits,
     event: &Event,
 ) -> Result<(), CoreError> {
     let now = Utc::now();
@@ -631,42 +631,12 @@ fn verify_peer_emit_authority(
         }
     }
 
-    if !rate_limits.is_empty() {
-        let now_ns = now
-            .timestamp_nanos_opt()
-            .unwrap_or_else(|| now.timestamp_micros().saturating_mul(1_000))
-            .max(0) as u64;
-        limiter
-            .lock()
-            .check_and_record_all(&rate_limits, now_ns)
-            .map_err(|retry_after_ms| CoreError::RateLimited { retry_after_ms })?;
-    }
-    Ok(())
+    limiter.charge(rate_limits).await
 }
 
-#[derive(Default)]
-struct BoundedCorrelationSet {
-    order: VecDeque<CorrelationId>,
-    set: HashSet<CorrelationId>,
-}
-
-impl BoundedCorrelationSet {
-    fn insert(&mut self, id: CorrelationId) {
-        if self.set.contains(&id) {
-            return;
-        }
-        if self.order.len() >= MAX_HANDLED_CORRELATIONS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.set.remove(&oldest);
-            }
-        }
-        self.order.push_back(id);
-        self.set.insert(id);
-    }
-
-    fn contains(&self, id: &CorrelationId) -> bool {
-        self.set.contains(id)
-    }
+enum SessionEnd {
+    Closed,
+    Revoked,
 }
 
 #[derive(Debug, Clone)]
@@ -745,34 +715,69 @@ pub async fn run_bridge_session(
             "refusing to bridge bus '{local_bus_id}' to itself"
         )));
     }
-    let auth_peer_bus_id = endpoint.authenticated_peer_bus_id();
-
     let PeerTransport {
         mut sender,
         mut receiver,
     } = transport;
-
     let (wire_tx, mut wire_rx) = mpsc::channel::<FederationFrame>(DEFAULT_WIRE_QUEUE_CAPACITY);
+    let mut requests = JoinSet::new();
+    let epoch = endpoint.epoch_watcher();
 
-    let writer_handle = tokio::spawn(async move {
-        while let Some(frame) = wire_rx.recv().await {
-            if sender.send(frame).await.is_err() {
-                break;
+    // Keep both transport halves inside this future. Revocation and shutdown can
+    // interrupt even a blocked writer or a full queue during retained replay.
+    let end = tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stop| *stop) => Ok(SessionEnd::Closed),
+        _ = wait_epoch_change(epoch) => Ok(SessionEnd::Revoked),
+        result = async {
+            while let Some(frame) = wire_rx.recv().await {
+                sender.send(frame).await?;
             }
-        }
-        let _ = sender.close().await;
-    });
+            Ok(SessionEnd::Closed)
+        } => result,
+        result = drive_session(
+            &endpoint, remote_bus_id, receiver.as_mut(), config, metrics,
+            &wire_tx, &mut requests,
+        ) => result,
+    };
 
+    // JoinSet also aborts on outer future cancellation. Await cleanup here so
+    // bus waiters are gone before the peer observes the transport closing.
+    requests.shutdown().await;
+    if matches!(end, Ok(SessionEnd::Revoked)) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            sender.send(FederationFrame::Error {
+                code: "epoch_revoked".into(),
+                message: "grant epoch invalidated".into(),
+                fatal: true,
+            }),
+        )
+        .await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), sender.close()).await;
+    end.map(|_| ())
+}
+
+async fn drive_session(
+    endpoint: &BusEndpoint,
+    remote_bus_id: BusId,
+    receiver: &mut dyn PeerReceiver,
+    config: BridgeConfig,
+    metrics: Arc<BridgeMetrics>,
+    wire_tx: &mpsc::Sender<FederationFrame>,
+    requests: &mut JoinSet<Result<Event, CoreError>>,
+) -> Result<SessionEnd, FederationError> {
+    let local_bus_id = endpoint.bus_id().clone();
+    let auth_peer_bus_id = endpoint.authenticated_peer_bus_id();
     let (sub, _handler_anchor) = endpoint.subscribe_outbound(
         config.outbound_filter.clone(),
         config.outbound_delivery,
         config.allow_outbound_requests,
     )?;
 
-    let handled_correlations = Arc::new(Mutex::new(BoundedCorrelationSet::default()));
-    let forwarded_requests = Arc::new(Mutex::new(ForwardedRequestTable::default()));
-    let inflight_semaphore = Arc::new(Semaphore::new(config.max_inflight_requests.max(1)));
-    let proxy_count = Arc::new(AtomicU64::new(0));
+    let mut forwarded_requests = ForwardedRequestTable::default();
+    let proxy_count = AtomicU64::new(0);
 
     // 1. Drain initial retained snapshot immediately (closing boot & reconnect races).
     if config.outbound_filter.include_retained {
@@ -787,13 +792,10 @@ pub async fn run_bridge_session(
                 &remote_bus_id,
                 auth_peer_bus_id.as_ref(),
                 &config,
-                &handled_correlations,
-                &forwarded_requests,
+                &mut forwarded_requests,
                 &metrics,
             ) {
                 if wire_tx.send(frame).await.is_err() {
-                    drop(wire_tx);
-                    let _ = tokio::time::timeout(Duration::from_secs(1), writer_handle).await;
                     return Err(FederationError::Disconnected);
                 }
                 replayed += 1;
@@ -809,41 +811,37 @@ pub async fn run_bridge_session(
             .await;
     }
 
-    let mut epoch_watch = endpoint.epoch_watcher();
-
-    // 2. Main bidirectional event loop.
+    // 2. Only this session may return a response to the transport. Completed
+    // requests count against the bound until their result has been consumed.
     loop {
-        if *shutdown.borrow() {
-            break;
+        if endpoint.verify_active().is_err() {
+            return Ok(SessionEnd::Revoked);
         }
-        if let Some((initial_epoch, ref rx)) = epoch_watch {
-            if *rx.borrow() != initial_epoch || endpoint.verify_active().is_err() {
-                let _ = wire_tx
-                    .send(FederationFrame::Error {
-                        code: "epoch_revoked".to_string(),
-                        message: "grant epoch invalidated".to_string(),
-                        fatal: true,
-                    })
-                    .await;
-                break;
-            }
-        }
-
         tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
+            Some(joined) = requests.join_next(), if !requests.is_empty() => {
+                let outcome = joined.map_err(|_| FederationError::Disconnected)?;
+                if endpoint.verify_active().is_err() {
+                    return Ok(SessionEnd::Revoked);
                 }
-            }
-            epoch_changed = wait_epoch_change(&mut epoch_watch) => {
-                if epoch_changed {
-                    let _ = wire_tx
-                        .send(FederationFrame::Error {
-                            code: "epoch_revoked".to_string(),
-                            message: "grant epoch invalidated".to_string(),
-                            fatal: true,
-                        })
-                        .await;
+                let frame = match outcome {
+                    Ok(event) => {
+                        metrics.inbound_accepted.fetch_add(1, Ordering::Relaxed);
+                        metrics.responses_returned.fetch_add(1, Ordering::Relaxed);
+                        FederationFrame::event(event)
+                    }
+                    Err(CoreError::InvalidToken(_)) => {
+                        metrics.inbound_denied.fetch_add(1, Ordering::Relaxed);
+                        return Ok(SessionEnd::Revoked);
+                    }
+                    Err(CoreError::Denied(message)) => {
+                        metrics.inbound_denied.fetch_add(1, Ordering::Relaxed);
+                        FederationFrame::Error { code: "denied".into(), message, fatal: false }
+                    }
+                    Err(err) => FederationFrame::Error {
+                        code: "request_failed".into(), message: err.to_string(), fatal: false,
+                    },
+                };
+                if wire_tx.send(frame).await.is_err() {
                     break;
                 }
             }
@@ -860,8 +858,7 @@ pub async fn run_bridge_session(
                     &remote_bus_id,
                     auth_peer_bus_id.as_ref(),
                     &config,
-                    &handled_correlations,
-                    &forwarded_requests,
+                    &mut forwarded_requests,
                     &metrics,
                 ) {
                     if wire_tx.send(frame).await.is_err() {
@@ -879,60 +876,45 @@ pub async fn run_bridge_session(
                         break;
                     }
                 };
-                let should_close = handle_inbound_frame(
+                let end = handle_inbound_frame(
                     frame,
-                    &endpoint,
+                    endpoint,
                     &local_bus_id,
                     &remote_bus_id,
                     auth_peer_bus_id.as_ref(),
                     &config,
-                    &handled_correlations,
-                    &forwarded_requests,
-                    &inflight_semaphore,
+                    &mut forwarded_requests,
+                    requests,
                     &proxy_count,
-                    &wire_tx,
+                    wire_tx,
                     &metrics,
                 ).await;
-                if should_close {
-                    break;
+                if let Some(end) = end {
+                    return Ok(end);
                 }
             }
         }
     }
 
-    drop(_handler_anchor);
-    drop(sub);
-    drop(wire_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer_handle).await;
-    Ok(())
+    Ok(SessionEnd::Closed)
 }
 
-async fn wait_epoch_change(
-    epoch_watch: &mut Option<(GrantEpoch, watch::Receiver<GrantEpoch>)>,
-) -> bool {
-    match epoch_watch {
-        Some((initial, rx)) => {
-            if *rx.borrow() != *initial {
-                return true;
-            }
-            match rx.changed().await {
-                Ok(()) => *rx.borrow() != *initial,
-                Err(_) => true,
-            }
+async fn wait_epoch_change(epoch: Option<(GrantEpoch, watch::Receiver<GrantEpoch>)>) {
+    match epoch {
+        Some((initial, mut rx)) => {
+            let _ = rx.wait_for(|current| *current != initial).await;
         }
-        None => std::future::pending::<bool>().await,
+        None => std::future::pending().await,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepare_outbound_frame(
     mut event: Event,
     local_bus_id: &BusId,
     remote_bus_id: &BusId,
     auth_peer_bus_id: Option<&BusId>,
     config: &BridgeConfig,
-    handled_correlations: &Mutex<BoundedCorrelationSet>,
-    forwarded_requests: &Mutex<ForwardedRequestTable>,
+    forwarded_requests: &mut ForwardedRequestTable,
     metrics: &BridgeMetrics,
 ) -> Option<FederationFrame> {
     let request_meta = match event.kind {
@@ -951,13 +933,8 @@ fn prepare_outbound_frame(
             }
             Some((correlation_id, deadline_ms))
         }
-        EventKind::Response { correlation_id } | EventKind::Rejection { correlation_id, .. } => {
-            if handled_correlations.lock().contains(&correlation_id) {
-                return None;
-            }
-            // Unsolicited local responses/rejections are never forwarded across federation.
-            return None;
-        }
+        // Only a joined inbound request may send a response on this link.
+        EventKind::Response { .. } | EventKind::Rejection { .. } => return None,
     };
 
     // Outbound loop suppression (Invariant #2): never echo an event back to a bus that already saw it.
@@ -989,7 +966,7 @@ fn prepare_outbound_frame(
         let now = Instant::now();
         // Add a modest grace buffer above deadline_ms for wire transit.
         let ttl = Duration::from_millis(clamped_ms.saturating_add(5_000));
-        forwarded_requests.lock().record(
+        forwarded_requests.record(
             correlation_id,
             ForwardedRequestEntry {
                 local_thing_id,
@@ -1011,28 +988,27 @@ async fn handle_inbound_frame(
     remote_bus_id: &BusId,
     auth_peer_bus_id: Option<&BusId>,
     config: &BridgeConfig,
-    handled_correlations: &Arc<Mutex<BoundedCorrelationSet>>,
-    forwarded_requests: &Arc<Mutex<ForwardedRequestTable>>,
-    inflight_semaphore: &Arc<Semaphore>,
-    proxy_count: &Arc<AtomicU64>,
+    forwarded_requests: &mut ForwardedRequestTable,
+    requests: &mut JoinSet<Result<Event, CoreError>>,
+    proxy_count: &AtomicU64,
     wire_tx: &mpsc::Sender<FederationFrame>,
-    metrics: &Arc<BridgeMetrics>,
-) -> bool {
+    metrics: &BridgeMetrics,
+) -> Option<SessionEnd> {
     match frame {
         FederationFrame::Ping { seq } => {
             let _ = wire_tx.send(FederationFrame::Pong { seq }).await;
-            false
+            None
         }
         FederationFrame::Pong { seq } => {
             trace!(seq, "received federation pong");
-            false
+            None
         }
         FederationFrame::ResyncComplete { bus_id, replayed } => {
             debug!(%bus_id, replayed, "peer completed retained state resync");
             metrics
                 .resync_completed_received
                 .fetch_add(1, Ordering::Relaxed);
-            false
+            None
         }
         FederationFrame::Error {
             code,
@@ -1040,7 +1016,7 @@ async fn handle_inbound_frame(
             fatal,
         } => {
             warn!(%code, %message, fatal, "received federation error frame from peer");
-            fatal
+            fatal.then_some(SessionEnd::Closed)
         }
         FederationFrame::Hello { .. } | FederationFrame::Welcome { .. } => {
             let _ = wire_tx
@@ -1050,7 +1026,7 @@ async fn handle_inbound_frame(
                     fatal: false,
                 })
                 .await;
-            false
+            None
         }
         FederationFrame::Event { event } => {
             let mut event = *event;
@@ -1074,7 +1050,7 @@ async fn handle_inbound_frame(
                 metrics
                     .inbound_loops_dropped
                     .fetch_add(1, Ordering::Relaxed);
-                return false;
+                return None;
             }
 
             // Clamp incoming hop_count strictly to this link's inbound hop budget.
@@ -1112,7 +1088,7 @@ async fn handle_inbound_frame(
                             fatal: false,
                         })
                         .await;
-                    return false;
+                    return None;
                 }
             }
             event.inherit_taint(&config.trust.apply_inbound_provenance(&event.provenance()));
@@ -1124,9 +1100,7 @@ async fn handle_inbound_frame(
             match event.kind {
                 EventKind::Response { correlation_id } => {
                     let Some(forwarded) =
-                        forwarded_requests
-                            .lock()
-                            .take_valid(&correlation_id, Instant::now())
+                        forwarded_requests.take_valid(&correlation_id, Instant::now())
                     else {
                         metrics
                             .unsolicited_responses_dropped
@@ -1141,7 +1115,7 @@ async fn handle_inbound_frame(
                                 fatal: false,
                             })
                             .await;
-                        return false;
+                        return None;
                     };
 
                     if event.path != forwarded.local_path {
@@ -1159,7 +1133,7 @@ async fn handle_inbound_frame(
                                 fatal: false,
                             })
                             .await;
-                        return false;
+                        return None;
                     }
 
                     // Authoritatively re-resolve local path — NEVER accept wire thing_id!
@@ -1175,7 +1149,7 @@ async fn handle_inbound_frame(
                                 fatal: false,
                             })
                             .await;
-                        return false;
+                        return None;
                     };
                     if resolved_tid != forwarded.local_thing_id {
                         metrics.inbound_denied.fetch_add(1, Ordering::Relaxed);
@@ -1187,7 +1161,7 @@ async fn handle_inbound_frame(
                                 fatal: false,
                             })
                             .await;
-                        return false;
+                        return None;
                     }
                     event.thing_id = resolved_tid;
                     // Remove our own forward-leg bus_id from the single-use return-leg Response
@@ -1201,24 +1175,17 @@ async fn handle_inbound_frame(
                     match endpoint.emit_forwarded_response(event) {
                         Ok(_) => {
                             metrics.inbound_accepted.fetch_add(1, Ordering::Relaxed);
-                            false
+                            None
                         }
                         Err(CoreError::LoopDetected(_)) => {
                             metrics
                                 .inbound_loops_dropped
                                 .fetch_add(1, Ordering::Relaxed);
-                            false
+                            None
                         }
-                        Err(CoreError::InvalidToken(msg)) => {
+                        Err(CoreError::InvalidToken(_)) => {
                             metrics.inbound_denied.fetch_add(1, Ordering::Relaxed);
-                            let _ = wire_tx
-                                .send(FederationFrame::Error {
-                                    code: "epoch_revoked".to_string(),
-                                    message: msg,
-                                    fatal: true,
-                                })
-                                .await;
-                            true
+                            Some(SessionEnd::Revoked)
                         }
                         Err(CoreError::Denied(msg)) => {
                             metrics.inbound_denied.fetch_add(1, Ordering::Relaxed);
@@ -1229,7 +1196,7 @@ async fn handle_inbound_frame(
                                     fatal: false,
                                 })
                                 .await;
-                            false
+                            None
                         }
                         Err(err) => {
                             let _ = wire_tx
@@ -1239,16 +1206,14 @@ async fn handle_inbound_frame(
                                     fatal: false,
                                 })
                                 .await;
-                            false
+                            None
                         }
                     }
                 }
                 EventKind::Rejection { correlation_id, .. } => {
                     // Rejections are bus-only in hardened wrath-core (H2); drop unsolicited ones
                     // and consume known correlation entries cleanly without calling bus.emit().
-                    let known = forwarded_requests
-                        .lock()
-                        .take_valid(&correlation_id, Instant::now());
+                    let known = forwarded_requests.take_valid(&correlation_id, Instant::now());
                     if known.is_none() {
                         metrics
                             .unsolicited_responses_dropped
@@ -1269,7 +1234,7 @@ async fn handle_inbound_frame(
                             "remote peer rejected forwarded request"
                         );
                     }
-                    false
+                    None
                 }
                 EventKind::Request {
                     correlation_id,
@@ -1285,7 +1250,7 @@ async fn handle_inbound_frame(
                                 fatal: false,
                             })
                             .await;
-                        return false;
+                        return None;
                     }
 
                     // Clamp incoming request deadline strictly.
@@ -1317,12 +1282,12 @@ async fn handle_inbound_frame(
                                     fatal: false,
                                 })
                                 .await;
-                            return false;
+                            return None;
                         }
                     };
                     event.thing_id = resolved_tid;
 
-                    let Ok(permit) = Arc::clone(inflight_semaphore).try_acquire_owned() else {
+                    if requests.len() >= config.max_inflight_requests.max(1) {
                         let _ = wire_tx
                             .send(FederationFrame::Error {
                                 code: "overloaded".to_string(),
@@ -1330,78 +1295,24 @@ async fn handle_inbound_frame(
                                 fatal: false,
                             })
                             .await;
-                        return false;
+                        return None;
                     };
 
-                    // Record correlation_id BEFORE dispatching so the local outbound subscription
-                    // never duplicates the Response/Rejection over the wire.
-                    handled_correlations.lock().insert(correlation_id);
                     metrics.requests_forwarded.fetch_add(1, Ordering::Relaxed);
-
-                    let endpoint_clone = endpoint.clone();
-                    let local_bus_clone = local_bus_id.clone();
+                    let endpoint = endpoint.clone();
+                    let local_bus_id = local_bus_id.clone();
                     let path_map = config.path_map.clone();
-                    let wire_tx_clone = wire_tx.clone();
-                    let metrics_clone = Arc::clone(metrics);
-
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        match endpoint_clone.request(event).await {
-                            Ok(mut outcome) => {
-                                metrics_clone
-                                    .inbound_accepted
-                                    .fetch_add(1, Ordering::Relaxed);
-                                if !outcome.causality.visited_buses.contains(&local_bus_clone) {
-                                    outcome
-                                        .causality
-                                        .visited_buses
-                                        .push(local_bus_clone.clone());
-                                }
-                                outcome.path = path_map
-                                    .to_wire(&outcome.path)
-                                    .unwrap_or(original_wire_path);
-                                if wire_tx_clone
-                                    .send(FederationFrame::event(outcome))
-                                    .await
-                                    .is_ok()
-                                {
-                                    metrics_clone
-                                        .responses_returned
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                            Err(CoreError::InvalidToken(msg)) => {
-                                metrics_clone.inbound_denied.fetch_add(1, Ordering::Relaxed);
-                                let _ = wire_tx_clone
-                                    .send(FederationFrame::Error {
-                                        code: "epoch_revoked".to_string(),
-                                        message: msg,
-                                        fatal: true,
-                                    })
-                                    .await;
-                            }
-                            Err(CoreError::Denied(msg)) => {
-                                metrics_clone.inbound_denied.fetch_add(1, Ordering::Relaxed);
-                                let _ = wire_tx_clone
-                                    .send(FederationFrame::Error {
-                                        code: "denied".to_string(),
-                                        message: msg,
-                                        fatal: false,
-                                    })
-                                    .await;
-                            }
-                            Err(err) => {
-                                let _ = wire_tx_clone
-                                    .send(FederationFrame::Error {
-                                        code: "request_failed".to_string(),
-                                        message: err.to_string(),
-                                        fatal: false,
-                                    })
-                                    .await;
-                            }
+                    requests.spawn(async move {
+                        let mut outcome = endpoint.request(event).await?;
+                        if !outcome.causality.visited_buses.contains(&local_bus_id) {
+                            outcome.causality.visited_buses.push(local_bus_id);
                         }
+                        outcome.path = path_map
+                            .to_wire(&outcome.path)
+                            .unwrap_or(original_wire_path);
+                        Ok(outcome)
                     });
-                    false
+                    None
                 }
                 EventKind::Fact => {
                     // Authoritatively resolve or proxy-register local path — NEVER trust wire thing_id!
@@ -1414,16 +1325,9 @@ async fn handle_inbound_frame(
                         config.max_proxy_things,
                     ) {
                         Ok(tid) => tid,
-                        Err(CoreError::InvalidToken(msg)) => {
+                        Err(CoreError::InvalidToken(_)) => {
                             metrics.inbound_denied.fetch_add(1, Ordering::Relaxed);
-                            let _ = wire_tx
-                                .send(FederationFrame::Error {
-                                    code: "epoch_revoked".to_string(),
-                                    message: msg,
-                                    fatal: true,
-                                })
-                                .await;
-                            return true;
+                            return Some(SessionEnd::Revoked);
                         }
                         Err(err) => {
                             metrics.inbound_denied.fetch_add(1, Ordering::Relaxed);
@@ -1434,21 +1338,21 @@ async fn handle_inbound_frame(
                                     fatal: false,
                                 })
                                 .await;
-                            return false;
+                            return None;
                         }
                     };
                     event.thing_id = resolved_tid;
 
-                    match endpoint.emit_forwarded_fact(event) {
+                    match endpoint.emit_forwarded_fact(event).await {
                         Ok(_) => {
                             metrics.inbound_accepted.fetch_add(1, Ordering::Relaxed);
-                            false
+                            None
                         }
                         Err(CoreError::LoopDetected(_)) => {
                             metrics
                                 .inbound_loops_dropped
                                 .fetch_add(1, Ordering::Relaxed);
-                            false
+                            None
                         }
                         Err(CoreError::Denied(msg)) => {
                             metrics.inbound_denied.fetch_add(1, Ordering::Relaxed);
@@ -1459,18 +1363,11 @@ async fn handle_inbound_frame(
                                     fatal: false,
                                 })
                                 .await;
-                            false
+                            None
                         }
-                        Err(CoreError::InvalidToken(msg)) => {
+                        Err(CoreError::InvalidToken(_)) => {
                             metrics.inbound_denied.fetch_add(1, Ordering::Relaxed);
-                            let _ = wire_tx
-                                .send(FederationFrame::Error {
-                                    code: "epoch_revoked".to_string(),
-                                    message: msg,
-                                    fatal: true,
-                                })
-                                .await;
-                            true
+                            Some(SessionEnd::Revoked)
                         }
                         Err(err) => {
                             metrics.inbound_denied.fetch_add(1, Ordering::Relaxed);
@@ -1481,7 +1378,7 @@ async fn handle_inbound_frame(
                                     fatal: false,
                                 })
                                 .await;
-                            false
+                            None
                         }
                     }
                 }

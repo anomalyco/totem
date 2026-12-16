@@ -35,6 +35,7 @@ use crate::bridge::{
     DEFAULT_MAX_INBOUND_HOPS, DEFAULT_MAX_PROXY_THINGS_PER_PEER,
 };
 use crate::error::FederationError;
+use crate::rate::PeerRateLimits;
 use crate::remap::PathPrefixMap;
 use crate::transport::{PeerReceiver, PeerSender, PeerTransport};
 use crate::trust::PeerTrustPolicy;
@@ -224,6 +225,7 @@ impl FederationHubConfig {
 
 #[derive(Clone)]
 struct HubRouterState {
+    rate_limiter: PeerRateLimits,
     ctx: AdapterContext,
     config: Arc<FederationHubConfig>,
     metrics: Arc<BridgeMetrics>,
@@ -242,6 +244,7 @@ pub fn build_hub_router(
 ) -> Router {
     let ws_path = config.ws_path.clone();
     let state = HubRouterState {
+        rate_limiter: PeerRateLimits::default(),
         ctx,
         config: Arc::new(config),
         metrics,
@@ -601,12 +604,13 @@ async fn handle_peer_socket(
     let principal = session.principal().clone();
     debug!(%principal, %remote_bus_id, "federation peer connected to hub");
 
-    let endpoint = BusEndpoint::from_session(
+    let endpoint = BusEndpoint::Session {
         session,
         token,
-        state.ctx.bus_id().clone(),
-        Some(state.ctx.clone()),
-    );
+        bus_id: state.ctx.bus_id().clone(),
+        hub_ctx: Some(state.ctx),
+        rate_limiter: state.rate_limiter,
+    };
     let bridge_config = rule.into_bridge_config();
 
     if let Err(err) = run_bridge_session(
