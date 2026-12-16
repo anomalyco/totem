@@ -260,7 +260,13 @@ const PURE_DENIED_LINTS: &[&str] = &[
 const PURE_SUPPORT_MODULES: &[&str] = &["src/color.rs", "src/readings.rs"];
 
 /// The complete set of `use` roots permitted in [`PURE_SUPPORT_MODULES`] production code.
-const SUPPORT_ALLOWED_USE_ROOTS: &[&str] = &["super", "crate::clip", "crate::color", "serde"];
+const SUPPORT_ALLOWED_USE_ROOTS: &[&str] = &[
+    "super",
+    "crate::clip",
+    "crate::color",
+    "serde",
+    "wrath_adapter_sdk::traits",
+];
 
 /// Personal absolute path prefixes that must never appear in this public repository.
 ///

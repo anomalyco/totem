@@ -6,10 +6,12 @@
 //! `color@1` scale and a [`Mirek`] is always inside the CLIP v2 range `153..=500`. Code that
 //! holds one never checks it again. Nothing here does I/O, keeps state or can panic.
 
+use wrath_adapter_sdk::traits::{ColorCommand, HueDegrees, Kelvin, UnitFloat};
+
 /// Smallest colour temperature a CLIP v2 light accepts, in mirek (about 6536 K).
-pub const MIREK_MIN: u32 = 153;
+pub const MIREK_MIN: u32 = crate::clip::DEFAULT_MIREK_MIN;
 /// Largest colour temperature a CLIP v2 light accepts, in mirek (2000 K).
-pub const MIREK_MAX: u32 = 500;
+pub const MIREK_MAX: u32 = crate::clip::DEFAULT_MIREK_MAX;
 
 /// Largest raw Hue `light_level` accepted from a bridge (the field is 16 bits wide).
 pub const LIGHT_LEVEL_MAX: u32 = 65_535;
@@ -184,21 +186,43 @@ impl ColorGamut {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HueSaturation {
     hue: f64,
-    saturation: f64,
+    saturation: UnitFloat,
 }
 
 impl HueSaturation {
     /// Parses a `color@1` colour; `None` when a value is not finite or is off the scale.
     /// A hue of exactly `360.0` is the same colour as `0.0` and is stored as `0.0`.
     pub fn new(hue: f64, saturation: f64) -> Option<Self> {
-        if !hue.is_finite() || !(0.0..=360.0).contains(&hue) {
-            return None;
-        }
-        if !saturation.is_finite() || !(0.0..=1.0).contains(&saturation) {
-            return None;
-        }
-        let hue = if hue >= 360.0 { 0.0 } else { hue };
-        Some(Self { hue, saturation })
+        Self::resolve(Some(hue), Some(saturation), None)
+    }
+
+    /// Partial commands inherit only the missing channel from a known colour.
+    pub(crate) fn resolve(
+        hue: Option<f64>,
+        saturation: Option<f64>,
+        fallback: Option<Self>,
+    ) -> Option<Self> {
+        let hue = hue.map(HueDegrees::try_from).transpose().ok()?;
+        let saturation = saturation.map(UnitFloat::try_from).transpose().ok()?;
+        let command = match (hue, saturation) {
+            (Some(hue), Some(saturation)) => ColorCommand::Hs { hue, saturation },
+            (Some(hue), None) => ColorCommand::Hue(hue),
+            (None, Some(saturation)) => ColorCommand::Saturation(saturation),
+            (None, None) => return None,
+        };
+        Self::from_command(command, fallback)
+    }
+
+    fn from_command(command: ColorCommand, fallback: Option<Self>) -> Option<Self> {
+        let (hue, saturation) = match command {
+            ColorCommand::Hs { hue, saturation } => (hue.as_f64(), saturation),
+            ColorCommand::Hue(hue) => (hue.as_f64(), fallback?.saturation),
+            ColorCommand::Saturation(saturation) => (fallback?.hue, saturation),
+        };
+        Some(Self {
+            hue: hue.rem_euclid(360.0),
+            saturation,
+        })
     }
 
     /// Hue in degrees, `0.0..360.0`.
@@ -208,7 +232,7 @@ impl HueSaturation {
 
     /// Saturation, `0.0..=1.0`.
     pub fn saturation(self) -> f64 {
-        self.saturation
+        self.saturation.as_f64()
     }
 
     /// Rounds hue to two decimals and saturation to four, so a reading does not flicker in
@@ -218,7 +242,7 @@ impl HueSaturation {
         let hue = if hue >= 360.0 { 0.0 } else { hue.max(0.0) };
         Self {
             hue,
-            saturation: round_to(self.saturation, 10_000.0).clamp(0.0, 1.0),
+            saturation: UnitFloat::clamped(round_to(self.saturation(), 10_000.0)),
         }
     }
 }
@@ -242,14 +266,10 @@ impl Mirek {
         Self(raw.clamp(MIREK_MIN, MIREK_MAX))
     }
 
-    /// The warmest-to-coolest clamp for a Kelvin request: `1_000_000 / kelvin`, rounded and
-    /// clamped into `153..=500`. `None` for zero Kelvin.
+    /// Round a portable Kelvin request to the nearest supported CLIP mirek.
     pub fn from_kelvin(kelvin: u32) -> Option<Self> {
-        if kelvin == 0 {
-            return None;
-        }
-        let raw = (1_000_000.0 / f64::from(kelvin)).round();
-        Some(Self::saturating(float_to_u32(raw)))
+        let kelvin = Kelvin::try_new(kelvin.try_into().ok()?)?;
+        Some(Self::saturating(u32::from(kelvin.to_mireds().as_u16())))
     }
 
     /// The raw mirek value.
@@ -259,7 +279,7 @@ impl Mirek {
 
     /// The colour temperature in Kelvin, rounded (`2000..=6536`).
     pub fn to_kelvin(self) -> u32 {
-        float_to_u32((1_000_000.0 / f64::from(self.0.max(1))).round())
+        crate::clip::mirek_to_kelvin(self.0)
     }
 }
 
@@ -309,7 +329,7 @@ pub fn xy_to_hs(xy: CieXy) -> HueSaturation {
     if xy.y <= 0.0 {
         return HueSaturation {
             hue: 0.0,
-            saturation: 0.0,
+            saturation: UnitFloat::clamped(0.0),
         };
     }
     let big_y = 1.0;
@@ -323,7 +343,7 @@ pub fn xy_to_hs(xy: CieXy) -> HueSaturation {
     if !peak.is_finite() || peak <= 0.0 {
         return HueSaturation {
             hue: 0.0,
-            saturation: 0.0,
+            saturation: UnitFloat::clamped(0.0),
         };
     }
     let r = gamma_encode(r / peak);
@@ -344,7 +364,7 @@ pub fn srgb_to_hs(r: u8, g: u8, b: u8) -> HueSaturation {
 /// Converts `color@1` hue and saturation to a chromaticity point; the inverse of
 /// [`xy_to_hs`] for every colour the sRGB primaries can show.
 pub fn hs_to_xy(color: HueSaturation) -> CieXy {
-    let (r, g, b) = hs_to_rgb(color.hue, color.saturation);
+    let (r, g, b) = hs_to_rgb(color.hue(), color.saturation());
     let (r, g, b) = (gamma_decode(r), gamma_decode(g), gamma_decode(b));
     let big_x = 0.412_456_4 * r + 0.357_576_1 * g + 0.180_437_5 * b;
     let big_y = 0.212_672_9 * r + 0.715_152_2 * g + 0.072_175_0 * b;
@@ -373,11 +393,7 @@ fn rgb_to_hs(r: f64, g: f64, b: f64) -> HueSaturation {
     let hue = hue.rem_euclid(360.0);
     HueSaturation {
         hue: if hue.is_finite() { hue } else { 0.0 },
-        saturation: if saturation.is_finite() {
-            saturation.clamp(0.0, 1.0)
-        } else {
-            0.0
-        },
+        saturation: UnitFloat::clamped(saturation),
     }
 }
 
@@ -465,6 +481,24 @@ fn float_to_u32(value: f64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_color_commands_round_trip_and_keep_the_other_channel() {
+        let previous = HueSaturation::new(45.0, 0.25).unwrap();
+        for (payload, expected) in [
+            (serde_json::json!({"hue": 360.0}), (0.0, 0.25)),
+            (serde_json::json!({"saturation": 1.0}), (45.0, 1.0)),
+            (
+                serde_json::json!({"hue": 120.0, "saturation": 0.0}),
+                (120.0, 0.0),
+            ),
+        ] {
+            let command = ColorCommand::from_value(&payload).unwrap();
+            assert_eq!(command.to_value(), payload);
+            let resolved = HueSaturation::from_command(command, Some(previous)).unwrap();
+            assert_eq!((resolved.hue(), resolved.saturation()), expected);
+        }
+    }
 
     fn close(a: f64, b: f64, tolerance: f64) -> bool {
         (a - b).abs() <= tolerance

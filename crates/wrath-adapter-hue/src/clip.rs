@@ -5,6 +5,7 @@
 //! third-party source code.
 
 use serde::{Deserialize, Serialize};
+use wrath_adapter_sdk::traits::{ColorTempCommand, Kelvin, Mireds, UnitFloat};
 use wrath_adapter_sdk::{BrightnessState, ColorTempState, SdkError, SdkResult, SwitchState};
 
 /// Default minimum mirek value for Philips Hue color-temperature lights (~6535 K).
@@ -13,9 +14,9 @@ pub const DEFAULT_MIREK_MIN: u32 = 153;
 pub const DEFAULT_MIREK_MAX: u32 = 500;
 
 /// Minimum Kelvin accepted by Wrath's `color_temp@1` schema.
-pub const SCHEMA_KELVIN_MIN: u32 = 1_000;
+pub const SCHEMA_KELVIN_MIN: u32 = Kelvin::MIN as u32;
 /// Maximum Kelvin accepted by Wrath's `color_temp@1` schema.
-pub const SCHEMA_KELVIN_MAX: u32 = 20_000;
+pub const SCHEMA_KELVIN_MAX: u32 = Kelvin::MAX as u32;
 
 /// Standard CLIP v2 REST envelope `{ "errors": [...], "data": [...] }`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -534,66 +535,82 @@ pub fn hue_brightness_to_level(brightness: f64) -> f64 {
     if !brightness.is_finite() {
         return 0.0;
     }
-    ((brightness / 100.0).clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0
+    // CLIP reports hundredths of a percent. Whole-percent conversion loses precision.
+    UnitFloat::clamped((brightness * 100.0).round() / 10_000.0).as_f64()
 }
 
 /// Converts normalized Wrath `brightness@1` (`0.0..=1.0`) to Hue CLIP v2 brightness (`0.0..=100.0`).
 pub fn level_to_hue_brightness(level: f64) -> SdkResult<f64> {
-    if !level.is_finite() || !(0.0..=1.0).contains(&level) {
-        return Err(SdkError::handler(
+    let level = UnitFloat::try_new(level).ok_or_else(|| {
+        SdkError::handler(
             "invalid_brightness",
             format!("brightness level {level} must be finite and within [0.0, 1.0]"),
-        ));
-    }
+        )
+    })?;
     // Preserve the distinction between off and a tiny positive level after rounding.
-    Ok(if level == 0.0 { 0.0 } else { (level * 10_000.0).round().max(1.0) / 100.0 })
+    Ok(if level.as_f64() == 0.0 {
+        0.0
+    } else {
+        (level.as_f64() * 10_000.0).round().max(1.0) / 100.0
+    })
 }
 
 /// Converts Hue mirek (`1_000_000 / K`) to Kelvin clamped to Wrath's `color_temp@1` schema range.
 pub fn mirek_to_kelvin(mirek: u32) -> u32 {
-    if mirek == 0 {
-        return SCHEMA_KELVIN_MAX;
+    match u16::try_from(mirek).ok().and_then(Mireds::try_new) {
+        Some(mireds) => u32::from(Kelvin::from_mireds(mireds).as_u16()),
+        None if mirek < u32::from(Mireds::MIN) => SCHEMA_KELVIN_MAX,
+        None => SCHEMA_KELVIN_MIN,
     }
-    let kelvin = (1_000_000.0 / f64::from(mirek)).round() as u32;
-    kelvin.clamp(SCHEMA_KELVIN_MIN, SCHEMA_KELVIN_MAX)
 }
 
-/// Converts a requested [`ColorTempState`] into a clamped Hue mirek value and canonical response state.
-pub fn color_temp_to_mirek(
-    desired: &ColorTempState,
-    bounds: ClipMirekSchema,
-) -> SdkResult<(u32, ColorTempState)> {
-    let raw_mirek = if let Some(m) = desired.mireds {
-        if m == 0 {
-            return Err(SdkError::handler(
-                "invalid_color_temp",
-                "mireds must be greater than 0",
-            ));
-        }
-        m
-    } else {
-        if !(SCHEMA_KELVIN_MIN..=SCHEMA_KELVIN_MAX).contains(&desired.kelvin) {
-            return Err(SdkError::handler(
+/// Parse once before a room command fans out to lights with different bounds.
+pub(crate) fn requested_mireds(desired: &ColorTempState) -> SdkResult<Mireds> {
+    let kelvin = u16::try_from(desired.kelvin)
+        .ok()
+        .and_then(Kelvin::try_new)
+        .ok_or_else(|| {
+            SdkError::handler(
                 "invalid_color_temp",
                 format!(
                     "kelvin {} must be within [{}, {}]",
                     desired.kelvin, SCHEMA_KELVIN_MIN, SCHEMA_KELVIN_MAX
                 ),
+            )
+        })?;
+    if let Some(mireds) = desired.mireds {
+        // The shared command compares both forms at integer mired precision.
+        if ColorTempCommand::from_value(&serde_json::json!(desired)).is_none() {
+            return Err(SdkError::handler(
+                "invalid_color_temp",
+                if mireds == 0 {
+                    "mireds must be greater than 0"
+                } else {
+                    "mireds must be in range and agree with kelvin"
+                },
             ));
         }
-        (1_000_000.0 / f64::from(desired.kelvin)).round() as u32
-    };
+    }
+    Ok(kelvin.to_mireds())
+}
 
-    // A bridge may advertise an inverted or degenerate mirek schema; normalise it to an
-    // ordered, non-empty range before clamping so `clamp` can never see `lo > hi`.
-    let lo = bounds.mirek_minimum.min(bounds.mirek_maximum).max(1);
-    let hi = bounds.mirek_minimum.max(bounds.mirek_maximum).max(lo);
-    let clamped = raw_mirek.clamp(lo, hi);
-    let confirmed = ColorTempState {
-        kelvin: mirek_to_kelvin(clamped),
-        mireds: Some(clamped),
-    };
-    Ok((clamped, confirmed))
+impl ClipMirekSchema {
+    /// A bridge may advertise inverted or degenerate bounds.
+    pub(crate) fn apply(self, desired: Mireds) -> (u32, ColorTempState) {
+        let bounded = |raw: u32| raw.clamp(u32::from(Mireds::MIN), u32::from(Mireds::MAX));
+        let a = bounded(self.mirek_minimum);
+        let b = bounded(self.mirek_maximum);
+        let mirek = u32::from(desired.as_u16()).clamp(a.min(b), a.max(b));
+        (mirek, mirek_to_color_temp_state(mirek))
+    }
+}
+
+/// Converts a requested colour temperature into the device value and its confirmed state.
+pub fn color_temp_to_mirek(
+    desired: &ColorTempState,
+    bounds: ClipMirekSchema,
+) -> SdkResult<(u32, ColorTempState)> {
+    Ok(bounds.apply(requested_mireds(desired)?))
 }
 
 /// Builds a normalized [`ColorTempState`] from a Hue mirek reading.
@@ -760,7 +777,34 @@ mod tests {
     }
 
     #[test]
+    fn portable_temperatures_round_trip_at_bridge_precision() {
+        for mirek in DEFAULT_MIREK_MIN..=DEFAULT_MIREK_MAX {
+            let state = mirek_to_color_temp_state(mirek);
+            let command = ColorTempCommand::from_value(&serde_json::json!(state)).unwrap();
+            assert_eq!(command.to_value(), serde_json::json!(state));
+            assert_eq!(
+                color_temp_to_mirek(&state, ClipMirekSchema::default()).unwrap(),
+                (mirek, state)
+            );
+        }
+        let mut request = ColorTempState {
+            kelvin: 3000,
+            mireds: Some(333),
+        };
+        assert_eq!(requested_mireds(&request).unwrap().as_u16(), 333);
+        for invalid in [0, 49, 250, 1001, u32::MAX] {
+            request.mireds = Some(invalid);
+            assert!(requested_mireds(&request).is_err());
+        }
+    }
+
+    #[test]
     fn brightness_scaling_and_validation() {
+        for level in [0.0, 0.0001, 0.3333, 0.9999, 1.0] {
+            let pct = level_to_hue_brightness(level).unwrap();
+            assert_eq!(hue_brightness_to_level(pct), level);
+        }
+        assert_eq!(level_to_hue_brightness(0.000001).unwrap(), 0.01);
         assert_eq!(hue_brightness_to_level(75.0), 0.75);
         assert_eq!(hue_brightness_to_level(100.0), 1.0);
         assert_eq!(hue_brightness_to_level(-5.0), 0.0);

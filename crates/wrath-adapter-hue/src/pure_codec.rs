@@ -24,17 +24,17 @@ use wrath_adapter_sdk::{
 
 use crate::clip::{
     color_temp_to_mirek, extract_state_facts, hue_brightness_to_level, level_to_hue_brightness,
-    mirek_to_color_temp_state, short_id_suffix, slugify_segment, ClipColor, ClipColorTemperature,
-    ClipDevice, ClipDeviceIdentifyUpdate, ClipDimming, ClipEventContainer, ClipEventItem,
-    ClipLight, ClipLightUpdate, ClipMirekSchema, ClipOn, ClipResourceRef, ClipResponse, ClipRoom,
-    ClipSceneUpdate, ClipStatus,
+    mirek_to_color_temp_state, requested_mireds, short_id_suffix, slugify_segment, ClipColor,
+    ClipColorTemperature, ClipDevice, ClipDeviceIdentifyUpdate, ClipDimming, ClipEventContainer,
+    ClipEventItem, ClipLight, ClipLightUpdate, ClipMirekSchema, ClipOn, ClipResourceRef,
+    ClipResponse, ClipRoom, ClipSceneUpdate, ClipStatus,
 };
 use crate::color::{hs_to_xy, srgb_to_hs, xy_to_hs, ColorGamut, HueSaturation, Mirek};
 use crate::readings::{
     battery_reading, button_press, color_reading, contact_reading, illuminance_reading,
-    motion_reading, parse_gamut, parse_xy, scene_active, temperature_reading, Availability, BatteryReading,
-    ButtonNumber, ButtonPress, ColorReading, ContactReading, IlluminanceReading, MotionReading,
-    TemperatureCelsius,
+    motion_reading, parse_gamut, parse_xy, scene_active, temperature_reading, Availability,
+    BatteryReading, ButtonNumber, ButtonPress, ColorReading, ContactReading, IlluminanceReading,
+    MotionReading, TemperatureCelsius,
 };
 
 /// Path segment used for an individual CLIP v2 `light` resource.
@@ -2568,31 +2568,24 @@ fn plan_color_temp(
             ]
         }
         PlannedTarget::GroupLights(lights) => {
-            let capable: Vec<HueLight> = lights
+            let mut capable = lights
                 .into_iter()
-                .filter(|light| light.color_temp_bounds.is_some())
-                .collect();
-            if capable.is_empty() {
+                .filter_map(|light| light.color_temp_bounds.map(|bounds| (light.id, bounds)))
+                .peekable();
+            if capable.peek().is_none() {
                 return vec![reject(
                     CODE_UNSUPPORTED,
                     format!("room at '{path}' has no color-temperature capable lights"),
                 )];
             }
-            // Every target is validated before a single effect is produced, so an out-of-range
-            // request can never half-apply across a room fan-out.
-            let mut planned: Vec<(String, u32, ColorTempState)> = Vec::with_capacity(capable.len());
-            for light in &capable {
-                let Some(bounds) = light.color_temp_bounds else {
-                    continue;
-                };
-                match color_temp_to_mirek(&desired, bounds) {
-                    Ok((mirek, confirmed)) => planned.push((light.id.clone(), mirek, confirmed)),
-                    Err(err) => return vec![reject_from(err)],
-                }
-            }
-            let mut effects = Vec::with_capacity(planned.len().saturating_add(1));
-            let mut last: Option<ColorTempState> = None;
-            for (id, mirek, confirmed) in planned {
+            let requested = match requested_mireds(&desired) {
+                Ok(value) => value,
+                Err(err) => return vec![reject_from(err)],
+            };
+            let mut effects = Vec::new();
+            let mut last = None;
+            for (id, bounds) in capable {
+                let (mirek, confirmed) = bounds.apply(requested);
                 effects.push(HueEffect::PutClip {
                     resource_type: HueResourceType::Light,
                     resource_id: id,
@@ -2600,18 +2593,12 @@ fn plan_color_temp(
                 });
                 last = Some(confirmed);
             }
-            match last {
-                Some(confirmed) => {
-                    effects.push(HueEffect::Confirmed {
-                        fact: HueFact::ColorTemp(confirmed),
-                    });
-                    effects
-                }
-                None => vec![reject(
-                    CODE_UNSUPPORTED,
-                    format!("room at '{path}' has no color-temperature capable lights"),
-                )],
+            if let Some(confirmed) = last {
+                effects.push(HueEffect::Confirmed {
+                    fact: HueFact::ColorTemp(confirmed),
+                });
             }
+            effects
         }
         PlannedTarget::Scene { .. } | PlannedTarget::Sensor { .. } => {
             vec![unsupported_target(path, "color_temp@1")]
@@ -2656,20 +2643,16 @@ fn requested_color(
         ));
     }
     let fallback = rgb_hs.or(last);
-    let hue = hue.or(fallback.map(HueSaturation::hue));
-    let saturation = saturation.or(fallback.map(HueSaturation::saturation));
-    let (Some(hue), Some(saturation)) = (hue, saturation) else {
+    if fallback.is_none() && (hue.is_none() || saturation.is_none()) {
         return Err(reject(
             CODE_INVALID_COLOR,
             format!("a color@1 request for '{path}' needs both hue and saturation"),
         ));
-    };
-    HueSaturation::new(hue, saturation).ok_or_else(|| {
+    }
+    HueSaturation::resolve(hue, saturation, fallback).ok_or_else(|| {
         reject(
             CODE_INVALID_COLOR,
-            format!(
-                "color@1 hue {hue} must be within [0, 360] and saturation {saturation} within [0, 1]"
-            ),
+            "color@1 hue must be within [0, 360] and saturation within [0, 1]".to_string(),
         )
     })
 }
