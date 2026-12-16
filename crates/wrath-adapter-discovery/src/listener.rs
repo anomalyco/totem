@@ -99,6 +99,11 @@ impl MdnsPacket {
                         announced.insert(key);
                     }
                 }
+                // A sender is a fallback, never an A/AAAA renewal. An explicit
+                // address goodbye must also suppress this fallback.
+                if candidate.address_leases.is_empty() {
+                    candidate.addresses.extend(source.iter().cloned());
+                }
             }
             observations.push(obs);
         }

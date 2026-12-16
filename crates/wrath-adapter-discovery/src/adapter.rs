@@ -289,7 +289,10 @@ impl ActiveState {
                 address_expiries = std::mem::take(&mut previous.address_expiries);
             }
             apply_address_leases(&mut address_expiries, &cand.address_leases, now, max_ttl);
-            cand.addresses = address_expiries.keys().cloned().collect();
+            // Prefer live DNS answers to the packet source, even across packets.
+            if !address_expiries.is_empty() || !cand.address_leases.is_empty() {
+                cand.addresses = address_expiries.keys().cloned().collect();
+            }
         }
         if let Some(entry) = entry {
             entry.address_expiries = address_expiries;

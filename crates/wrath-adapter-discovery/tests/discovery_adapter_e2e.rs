@@ -187,6 +187,29 @@ async fn real_udp_mdns_and_ssdp_emit_found_and_lost_with_catalog_matches() {
         "discovery adapter must be running"
     );
 
+    // A responder can omit A/AAAA. Once an address arrives it takes precedence
+    // over the sender, including on a later service-only refresh.
+    for (port, addresses, expected) in [
+        (8000, vec![], "127.0.0.1"),
+        (8001, vec!["192.0.2.1".to_string()], "192.0.2.1"),
+        (8002, vec![], "192.0.2.1"),
+    ] {
+        let wire = encode_mdns_response(&MdnsServiceRecord {
+            service_type: "_test._tcp.local".into(),
+            instance_name: "device._test._tcp.local".into(),
+            host: Some("device.local".into()),
+            port: Some(port),
+            addresses,
+            txt: BTreeMap::from([("version".into(), "1".into())]),
+            ttl_secs: 120,
+        });
+        sender.send_to(&wire, mdns_addr).await.unwrap();
+        let ev = recv_event(&sub, Duration::from_secs(2)).await;
+        let found: DiscoveryFoundPayload = serde_json::from_value(ev.payload).unwrap();
+        assert_eq!(found.port, Some(port));
+        assert_eq!(found.addresses, [expected]);
+    }
+
     // 2. Send RFC 6762 goodbye packet (TTL = 0) for _hap._tcp -> discovery.lost@1!
     let goodbye = encode_mdns_response(&MdnsServiceRecord {
         service_type: "_hap._tcp.local".to_string(),
@@ -646,7 +669,10 @@ async fn short_srv_refresh_preserves_existing_candidate_deadline() {
         })
         .await
         .unwrap();
-        assert_eq!((current.expires_at - current.first_seen).num_seconds(), 3600);
+        assert_eq!(
+            (current.expires_at - current.first_seen).num_seconds(),
+            3600
+        );
     }
 
     sup.shutdown_all();
