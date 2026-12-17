@@ -123,6 +123,30 @@ impl BridgeMapper {
             return Vec::new();
         }
         let mounted: HashSet<_> = records.iter().map(|rec| rec.thing_id).collect();
+        let mounted_paths: HashSet<_> = records.iter().map(|rec| rec.primary_path.as_str()).collect();
+        let superseded: Vec<_> = self
+            .ledger
+            .values()
+            .filter(|entry| {
+                !mounted.contains(&entry.thing_id)
+                    && entry
+                        .primary_path
+                        .as_deref()
+                        .is_some_and(|path| mounted_paths.contains(path))
+            })
+            .map(|entry| (entry.thing_id, entry.aid))
+            .collect();
+        if !superseded.is_empty() {
+            let ledger = Arc::make_mut(&mut self.ledger);
+            for (thing_id, aid) in superseded {
+                ledger.remove(&thing_id);
+                self.cached_values.remove(&thing_id);
+                self.pending_aid_writes.push(PendingAidWrite::Remove {
+                    thing_id: Some(thing_id),
+                    aid,
+                });
+            }
+        }
         let missing: Vec<_> = self
             .ledger
             .values()

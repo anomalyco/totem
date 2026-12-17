@@ -2729,9 +2729,8 @@ async fn handle_put_characteristics(
         let mut rejected = false;
 
         // 1. Handle EVENT/1.0 notification subscription toggle (`ev`).
-        if snapshot.mapper.is_hydrating(item.aid) {
-            item_status = HapStatus::ServiceCommunicationFailure;
-        } else if let Some(ev_enabled) = item.ev {
+        // Allow subscribing while hydrating so controllers get the update once live.
+        if let Some(ev_enabled) = item.ev {
             match snapshot.mapper.supports_events(item.aid, item.iid) {
                 Ok(true) => {
                     state.set_subscription(conn_id, item.aid, item.iid, ev_enabled);
@@ -2746,6 +2745,9 @@ async fn handle_put_characteristics(
         }
 
         // 2. HAP Timed Write gate, before anything is dispatched.
+        if item_status == HapStatus::Success && item.value.is_some() && snapshot.mapper.is_hydrating(item.aid) {
+            item_status = HapStatus::ServiceCommunicationFailure;
+        }
         if item_status == HapStatus::Success && item.value.is_some() {
             match snapshot.mapper.requires_timed_write(item.aid, item.iid) {
                 Ok(required) => {
