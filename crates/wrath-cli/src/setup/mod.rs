@@ -753,7 +753,7 @@ async fn change<R: BufRead, W: Write>(
     let shown = if lists.remove.is_empty() {
         Vec::new()
     } else {
-        hub.client.list_devices().await.map(|listed| listed.devices).unwrap_or_default()
+        hub.devices().await?
     };
     let removals = lists
         .remove

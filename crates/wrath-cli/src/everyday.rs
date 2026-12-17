@@ -62,7 +62,7 @@ impl Hub {
         problem::from_client(err, &self.conn.url, self.conn.problem.as_deref())
     }
 
-    async fn devices(&self) -> Result<Vec<Device>, Problem> {
+    pub(crate) async fn devices(&self) -> Result<Vec<Device>, Problem> {
         self.client
             .list_devices()
             .await
@@ -523,10 +523,7 @@ struct Sent {
     approval: Option<GrantAskPayload>,
 }
 
-/// Sends `body` and watches for an approval request that matches it.
-///
-/// When the hub asks for approval the person is told how to give it (on `err`, so `--json`
-/// output stays clean), and the command keeps waiting for the answer.
+/// Send the request and print approval instructions to stderr while waiting for its answer.
 async fn send_watching_approval<E: Write>(hub: &Hub, body: SubmitRequestBody, doing: &str, err: &mut E) -> Sent {
     let query = EventStreamQuery {
         path_glob: Some("/system/bus".to_owned()),
@@ -535,17 +532,17 @@ async fn send_watching_approval<E: Write>(hub: &Hub, body: SubmitRequestBody, do
         capacity: Some(16),
         include_retained: Some(false),
     };
-    // Without the approval feed the request still goes through; only the hint is lost.
-    let mut asks = hub.client.watch_events(&query).await.ok();
-    let mut me: Option<PrincipalId> = None;
-    if let Some(stream) = asks.as_mut() {
-        if let Ok(Some(Ok(SseMessage::Control(StreamControl::Connected { principal, .. })))) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), stream.next_message()).await
-        {
-            me = Some(principal);
+    // The command can still succeed if the approval feed is unavailable.
+    let warn = |err: &mut E, e: &ClientError| {
+        if let Some(cause) = e.transport_cause() {
+            let _ = writeln!(err, "Can't watch approvals. {}", cause.message(&hub.conn.url));
         }
-    }
-
+    };
+    let mut asks = hub.client.watch_events(&query).await
+        .inspect_err(|e| warn(err, e))
+        .ok();
+    // Connected precedes the first event. Read it in the same loop so errors surface once.
+    let mut me: Option<PrincipalId> = None;
     let client = hub.client.clone();
     let (path, schema, payload) = (body.path.clone(), body.schema.clone(), body.payload.clone());
     let mut task = tokio::spawn(async move { client.send_request(&body).await });
@@ -568,10 +565,8 @@ async fn send_watching_approval<E: Write>(hub: &Hub, body: SubmitRequestBody, do
                         continue;
                     };
                     let mine = me.as_ref().is_none_or(|p| *p == ask.principal);
-                    let same = ask.path == path
-                        && ask.schema == schema
-                        && ask.payload_hash
-                            == compute_request_payload_hash(ask.thing_id, &schema, &payload);
+                    let same = ask.path == path && ask.schema == schema
+                        && ask.payload_hash == compute_request_payload_hash(ask.thing_id, &schema, &payload);
                     if mine && same && approval.is_none() {
                         let short = text::short_approval_id(&ask.approval_id);
                         if !hub.json {
@@ -584,8 +579,13 @@ async fn send_watching_approval<E: Write>(hub: &Hub, body: SubmitRequestBody, do
                         approval = Some(ask);
                     }
                 }
+                Some(Ok(SseMessage::Control(StreamControl::Connected { principal, .. }))) => me = Some(principal),
                 Some(Ok(SseMessage::Control(_))) => {}
-                Some(Err(_)) | None => asks = None,
+                Some(Err(e)) => {
+                    warn(err, &e);
+                    asks = None;
+                }
+                None => asks = None,
             },
         }
     }

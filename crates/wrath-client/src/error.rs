@@ -69,6 +69,8 @@ pub enum ClientError {
 pub enum TransportCause {
     /// The OS could not route to the host or network.
     HostUnreachable { os_code: Option<i32> },
+    /// The OS denied network access (for example, macOS Local Network privacy).
+    PermissionDenied { os_code: Option<i32> },
     /// The destination refused the connection.
     ConnectionRefused,
     /// The resolver could not find an address for the host.
@@ -93,7 +95,7 @@ impl TransportCause {
             .map(|u| u.origin().ascii_serialization())
             .unwrap_or_else(|| "the configured address".into());
         match self {
-            Self::HostUnreachable { os_code } => {
+            Self::HostUnreachable { os_code } | Self::PermissionDenied { os_code } => {
                 let code = os_code.map(|n| format!(" (errno {n})")).unwrap_or_default();
                 let lan = match parsed.as_ref().and_then(url::Url::host) {
                     Some(url::Host::Ipv4(ip)) => ip.is_private() || ip.is_link_local(),
@@ -115,7 +117,11 @@ impl TransportCause {
                 } else {
                     "Check the hub address and network routing."
                 };
-                format!("The operating system reported no route to host{code} for {origin}. {advice}")
+                if matches!(self, Self::PermissionDenied { .. }) {
+                    format!("The operating system denied network access{code} for {origin}. {advice}")
+                } else {
+                    format!("The operating system reported no route to host{code} for {origin}. {advice}")
+                }
             }
             Self::ConnectionRefused => format!(
                 "Can't reach the hub at {origin}. Is wrathd running? Connection refused: nothing is listening on that port."
@@ -142,6 +148,11 @@ fn classify(mut source: &(dyn std::error::Error + 'static)) -> TransportCause {
                 // std maps the platform's EHOSTUNREACH (65 on macOS, 113 on Linux).
                 ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
                     return TransportCause::HostUnreachable {
+                        os_code: io.raw_os_error(),
+                    };
+                }
+                ErrorKind::PermissionDenied => {
+                    return TransportCause::PermissionDenied {
                         os_code: io.raw_os_error(),
                     };
                 }
@@ -234,6 +245,18 @@ mod tests {
             classify(&Error::from(ErrorKind::ConnectionRefused)),
             TransportCause::ConnectionRefused
         );
+    }
+
+    #[test]
+    fn permission_denied_suggests_local_network_only_for_lan_hosts() {
+        let cause = classify(&Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(cause, TransportCause::PermissionDenied { os_code: None });
+        for host in ["hub.local", "hub.local."] {
+            let message = cause.message(&format!("https://{host}/"));
+            assert!(message.contains("Local Network"));
+            assert!(message.contains("denied network access"));
+        }
+        assert!(!cause.message("https://example.org.").contains("Local Network"));
     }
 
     #[test]
