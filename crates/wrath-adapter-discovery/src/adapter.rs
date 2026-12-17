@@ -498,6 +498,7 @@ impl Adapter for DiscoveryAdapter {
         let mut ticker = tokio::time::interval(sweep_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        let obs_open = !self.listeners.is_empty();
         let mut found = Vec::new();
         let mut lost = Vec::new();
         loop {
@@ -509,7 +510,7 @@ impl Adapter for DiscoveryAdapter {
                     continue;
                 }
                 _ = ticker.tick() => None,
-                maybe_obs = obs_rx.recv() => {
+                maybe_obs = obs_rx.recv(), if obs_open => {
                     let Some(obs) = maybe_obs else {
                         break;
                     };
