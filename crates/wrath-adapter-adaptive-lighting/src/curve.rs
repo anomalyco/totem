@@ -15,6 +15,8 @@
 //! deliberately simple phase model for a controller, not an ephemeris: the Sun adapter owns
 //! the astronomy, and this module only needs a monotone curve.
 
+use wrath_adapter_sdk::traits::Kelvin;
+
 use crate::config::{CircadianCurve, SleepConfig};
 
 /// Elevation at which the night end of the curve is reached.
@@ -129,10 +131,15 @@ pub fn circadian_target(
     }
 }
 
-/// Returns the mired value for a Kelvin temperature, clamped to the schema's legal range.
+/// Clamps a Kelvin temperature to the shared `color_temp@1` schema range.
+pub(crate) fn clamp_kelvin(kelvin: u32) -> Kelvin {
+    let clamped = kelvin.clamp(u32::from(Kelvin::MIN), u32::from(Kelvin::MAX)) as u16;
+    Kelvin::try_new(clamped).expect("clamped within Kelvin::MIN..=Kelvin::MAX")
+}
+
+/// Returns the rounded mired value for a Kelvin temperature, clamped to the schema's legal range.
 pub fn kelvin_to_mireds(kelvin: u32) -> u32 {
-    let kelvin = kelvin.max(1);
-    (1_000_000_u32 / kelvin).clamp(50, 1_000)
+    u32::from(clamp_kelvin(kelvin).to_mireds().as_u16())
 }
 
 /// Rounds `value` to `decimals` decimal places.
@@ -242,9 +249,15 @@ mod tests {
 
     #[test]
     fn mireds_stay_inside_the_schema_range() {
-        assert_eq!(kelvin_to_mireds(2_200), 454);
-        assert_eq!(kelvin_to_mireds(5_500), 181);
+        assert_eq!(kelvin_to_mireds(2_200), 455);
+        assert_eq!(kelvin_to_mireds(5_500), 182);
         assert_eq!(kelvin_to_mireds(20_000), 50);
         assert_eq!(kelvin_to_mireds(1_000), 1_000);
+        assert_eq!(kelvin_to_mireds(0), 1_000);
+        assert_eq!(kelvin_to_mireds(100_000), 50);
+        for raw in Kelvin::MIN..=Kelvin::MAX {
+            let expected = u32::from(Kelvin::try_new(raw).unwrap().to_mireds().as_u16());
+            assert_eq!(kelvin_to_mireds(u32::from(raw)), expected, "kelvin={raw}");
+        }
     }
 }

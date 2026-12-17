@@ -1324,7 +1324,7 @@ fn snapshot_event(binding: &EndpointBinding, cluster_id: u32) -> Option<SchemaNa
             if !(50..=1000).contains(&mireds) {
                 return None;
             }
-            let kelvin = (1_000_000u64 / mireds) as u32;
+            let kelvin = (1_000_000.0 / mireds as f64).round() as u32;
             Some((
                 schemas::color_temp(),
                 json!({ "kelvin": kelvin, "mireds": mireds }),

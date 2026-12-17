@@ -14,10 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wrath_adapter_sdk::pure::PureReducer;
+use wrath_adapter_sdk::traits::ColorTempCommand;
 
 use crate::config::{AdaptiveLightingConfig, Capability, ConfigError, ZoneConfig};
 use crate::curve::{
-    circadian_target, kelvin_to_mireds, CircadianTarget, MAX_ELEVATION_DEG, MIN_ELEVATION_DEG,
+    circadian_target, clamp_kelvin, CircadianTarget, MAX_ELEVATION_DEG, MIN_ELEVATION_DEG,
 };
 
 /// Canonical schema tag of the retained zone status Fact.
@@ -586,10 +587,7 @@ impl AdaptiveLightingReducer {
                     effects.push(AdaptiveLightingEffect::Request {
                         path: light.path.clone(),
                         schema: ActuationSchema::ColorTemp,
-                        payload: json!({
-                            "kelvin": target.kelvin,
-                            "mireds": kelvin_to_mireds(target.kelvin),
-                        }),
+                        payload: ColorTempCommand::from(clamp_kelvin(target.kelvin)).to_value(),
                         reason,
                     });
                 }

@@ -54,3 +54,5 @@ cargo test --locked -p wrath-daemon \
   --test apple_home_e2e \
   --test schema_definitions \
   --test unsafe_policy
+
+cargo test --locked -p wrath-protocol --test openapi_tests

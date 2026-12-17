@@ -828,3 +828,95 @@ async fn paired_writes_reach_device_codecs_in_native_units_and_protected_writes_
         );
     }
 }
+
+#[test]
+fn adaptive_lighting_color_temp_commands_match_hue_codec() {
+    use wrath_adapter_adaptive_lighting::{
+        kelvin_to_mireds, ActuationSchema, AdaptiveLightingConfig, AdaptiveLightingEffect,
+        AdaptiveLightingInput, AdaptiveLightingReducer, AdaptiveLightingState, Capability,
+        CircadianCurve, LightConfig, SunReading, ZoneConfig,
+    };
+    use wrath_adapter_sdk::traits::{ColorTempCommand, Kelvin};
+
+    for raw in Kelvin::MIN..=Kelvin::MAX {
+        let payload = json!({ "kelvin": raw, "mireds": kelvin_to_mireds(u32::from(raw)) });
+        let parsed = ColorTempCommand::from_value(&payload)
+            .unwrap_or_else(|| panic!("adaptive lighting mireds mismatch at {raw} K: {payload}"));
+        assert_eq!(parsed.to_value(), payload, "kelvin={raw}");
+    }
+    assert_eq!(kelvin_to_mireds(2_200), 455);
+    assert_eq!(kelvin_to_mireds(5_500), 182);
+    assert!(clip::color_temp_to_mirek(
+        &ColorTempState {
+            kelvin: 2_200,
+            mireds: Some(454),
+        },
+        clip::ClipMirekSchema::default(),
+    )
+    .is_err());
+
+    let mut hue = HueReducer::new("/home/hue");
+    hue.reduce(HueInput::Discovered {
+        devices: serde_json::from_value(json!([{"id":"bulb","metadata":{"name":"Lamp"},
+            "services":[{"rid":"lamp","rtype":"light"}]}]))
+        .unwrap(),
+        rooms: serde_json::from_value(json!([{"id":"room","metadata":{"name":"Bedroom"},
+            "children":[{"rid":"bulb","rtype":"device"}]}]))
+        .unwrap(),
+        lights: serde_json::from_value(json!([{"id":"lamp","owner":{"rid":"bulb","rtype":"device"},
+            "metadata":{"name":"Lamp"},"on":{"on":true},"dimming":{"brightness":100.0},
+            "color_temperature":{"mirek":370,"mirek_valid":true}}]))
+        .unwrap(),
+    });
+
+    for (min_k, max_k, elevation, expected_mirek) in [
+        (2_200, 4_000, -45.0, 455),
+        (2_200, 5_500, 45.0, 182),
+        (2_700, 4_000, -45.0, 370),
+    ] {
+        let config = AdaptiveLightingConfig::new("/adaptive_lighting")
+            .with_curve(CircadianCurve {
+                min_kelvin: min_k,
+                max_kelvin: max_k,
+                ..CircadianCurve::default()
+            })
+            .with_zone(ZoneConfig::new(
+                "bedroom",
+                vec![LightConfig {
+                    color_temp: Capability::Yes,
+                    brightness: Capability::No,
+                    ..LightConfig::new(LAMP)
+                }],
+            ));
+        let reducer = AdaptiveLightingReducer::try_new(config).expect("valid config");
+        let (state, _) =
+            reducer.step(&AdaptiveLightingState::default(), AdaptiveLightingInput::Init);
+        let (state, _) = reducer.step(
+            &state,
+            AdaptiveLightingInput::Switch { path: LAMP.to_string(), on: true },
+        );
+        let (_, effects) = reducer.step(
+            &state,
+            AdaptiveLightingInput::Sun(SunReading {
+                elevation,
+                above_horizon: elevation > 0.0,
+                ascending: None,
+            }),
+        );
+        let ct_payload = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                AdaptiveLightingEffect::Request {
+                    path, schema: ActuationSchema::ColorTemp, payload, ..
+                } if path == LAMP => Some(payload),
+                _ => None,
+            })
+            .expect("expected color_temp@1 request");
+        let ColorTempState { kelvin, mireds } = serde_json::from_value(ct_payload).unwrap();
+        hue_reply(
+            &mut hue,
+            HueInput::ColorTempRequest { path: LAMP.to_string(), kelvin, mireds },
+            clip::ClipLightUpdate::color_temp(expected_mirek),
+        );
+    }
+}

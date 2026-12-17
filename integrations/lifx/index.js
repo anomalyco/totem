@@ -112,7 +112,7 @@ function decode(device, bytes) {
     brightness: { level: color[2] / 65535 },
     color: { hue: color[0] * 360 / 65535, saturation: color[1] / 65535 },
   };
-  if (color[3] > 0) facts.color_temp = { kelvin: color[3], mireds: Math.floor(1000000 / color[3]) };
+  if (color[3] > 0) facts.color_temp = { kelvin: color[3], mireds: Math.round(1000000 / color[3]) };
   if (device.profile === "light") facts.switch = { on: view.getUint16(46, true) !== 0 };
   return facts;
 }

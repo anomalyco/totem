@@ -595,12 +595,21 @@ pub(crate) fn requested_mireds(desired: &ColorTempState) -> SdkResult<Mireds> {
 }
 
 impl ClipMirekSchema {
+    fn range(self) -> std::ops::RangeInclusive<u32> {
+        let bounded = |raw: u32| raw.clamp(u32::from(Mireds::MIN), u32::from(Mireds::MAX));
+        let (a, b) = (bounded(self.mirek_minimum), bounded(self.mirek_maximum));
+        a.min(b)..=a.max(b)
+    }
+
+    /// Returns whether a reported mirek fits inside the clamped advertised range.
+    pub(crate) fn contains(self, mirek: u32) -> bool {
+        self.range().contains(&mirek)
+    }
+
     /// A bridge may advertise inverted or degenerate bounds.
     pub(crate) fn apply(self, desired: Mireds) -> (u32, ColorTempState) {
-        let bounded = |raw: u32| raw.clamp(u32::from(Mireds::MIN), u32::from(Mireds::MAX));
-        let a = bounded(self.mirek_minimum);
-        let b = bounded(self.mirek_maximum);
-        let mirek = u32::from(desired.as_u16()).clamp(a.min(b), a.max(b));
+        let range = self.range();
+        let mirek = u32::from(desired.as_u16()).clamp(*range.start(), *range.end());
         (mirek, mirek_to_color_temp_state(mirek))
     }
 }

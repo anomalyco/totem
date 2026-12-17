@@ -29,7 +29,7 @@ use crate::clip::{
     ClipEventItem, ClipLight, ClipLightUpdate, ClipMirekSchema, ClipOn, ClipResourceRef,
     ClipResponse, ClipRoom, ClipSceneUpdate, ClipStatus,
 };
-use crate::color::{hs_to_xy, srgb_to_hs, xy_to_hs, ColorGamut, HueSaturation, Mirek};
+use crate::color::{hs_to_xy, srgb_to_hs, xy_to_hs, ColorGamut, HueSaturation};
 use crate::readings::{
     battery_reading, button_press, color_reading, contact_reading, illuminance_reading,
     motion_reading, parse_gamut, parse_xy, scene_active, temperature_reading, Availability,
@@ -1672,6 +1672,7 @@ impl HueState {
                     item.dimming,
                     item.color_temperature,
                     item.color.as_ref(),
+                    None,
                 );
             }
         }
@@ -1883,7 +1884,7 @@ impl HueState {
                     fact: HueFact::Name(name),
                 });
             }
-            push_state_facts(&mut effects, &path, on, dimming, color_temp, color.as_ref());
+            push_state_facts(&mut effects, &path, on, dimming, color_temp, color.as_ref(), None);
         }
 
         effects
@@ -2004,6 +2005,11 @@ impl HueState {
                             }
                         };
                         if let Some(path) = path {
+                            let bounds = if item.rtype == LIGHT_RTYPE {
+                                self.lights.get(&item.id).and_then(|l| l.color_temp_bounds)
+                            } else {
+                                None
+                            };
                             push_state_facts(
                                 &mut effects,
                                 &path,
@@ -2011,6 +2017,7 @@ impl HueState {
                                 item.dimming,
                                 item.color_temperature,
                                 item.color.as_ref(),
+                                bounds,
                             );
                         }
                     }
@@ -2069,6 +2076,7 @@ impl HueState {
                                         dimming,
                                         color_temp,
                                         color.as_ref(),
+                                        None,
                                     );
                                 }
                             }
@@ -2203,14 +2211,15 @@ fn push_state_facts(
     dimming: Option<ClipDimming>,
     color_temp: Option<ClipColorTemperature>,
     color: Option<&ClipColor>,
+    bounds: Option<ClipMirekSchema>,
 ) {
     let (switch, brightness, _) = extract_state_facts(on, dimming, None);
-    // A reported mirek is parsed, not trusted: only a value inside the CLIP v2 range becomes a
-    // colour-temperature fact.
+    // Validate against the light's advertised mirek_schema (default 153..=500), clamped to 50..=1000.
+    let range = color_temp.and_then(|block| block.mirek_schema).or(bounds).unwrap_or_default();
     let temperature = color_temp
         .and_then(|block| block.active_mirek())
-        .and_then(Mirek::new)
-        .map(|mirek| mirek_to_color_temp_state(mirek.get()));
+        .filter(|&raw| range.contains(raw))
+        .map(mirek_to_color_temp_state);
     if let Some(state) = switch {
         effects.push(HueEffect::EmitFact {
             path: path.to_string(),
@@ -5004,4 +5013,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wide_range_mirek_reports_follow_schema_bounds() {
+        let mut reducer = HueReducer::new("/hue");
+        let mut wide = light("lamp-wide", "Wide", None);
+        wide.color_temperature = Some(ClipColorTemperature {
+            mirek: Some(550),
+            mirek_valid: Some(true),
+            mirek_schema: Some(ClipMirekSchema {
+                mirek_minimum: 50,
+                mirek_maximum: 1000,
+            }),
+        });
+        let discovered = reducer.reduce(HueInput::Discovered {
+            devices: vec![],
+            rooms: vec![],
+            lights: vec![wide],
+        });
+        assert!(facts_at(&discovered, "/hue/lights/wide").contains(&HueFact::ColorTemp(
+            ColorTempState {
+                kelvin: 1_818,
+                mireds: Some(550),
+            }
+        )));
+
+        // Subsequent SSE deltas omit mirek_schema and must reuse the discovered bounds.
+        for (raw, expected) in [(49, None), (100, Some(10_000)), (550, Some(1_818)), (1001, None)] {
+            let frame = format!(
+                r#"[{{"type":"update","data":[{{"id":"lamp-wide","type":"light","color_temperature":{{"mirek":{raw},"mirek_valid":true}}}}]}}]"#
+            );
+            let effects = reducer.reduce(HueInput::SseFrame {
+                containers: decode_sse_frame(&frame).expect("frame decodes"),
+            });
+            let got = facts_at(&effects, "/hue/lights/wide");
+            match expected {
+                Some(kelvin) => assert_eq!(
+                    got,
+                    vec![HueFact::ColorTemp(ColorTempState {
+                        kelvin,
+                        mireds: Some(raw),
+                    })],
+                    "raw={raw}"
+                ),
+                None => assert!(got.is_empty(), "raw={raw} should be dropped"),
+            }
+        }
+    }
 }

@@ -268,7 +268,8 @@ struct Shell {
     mounts: Mounts,
     pending: VecDeque<LightRequest>,
     busy: BTreeSet<String>,
-    requests: JoinSet<String>,
+    last_error: BTreeMap<String, String>,
+    requests: JoinSet<(String, Option<String>)>,
 }
 
 struct LightRequest {
@@ -325,6 +326,7 @@ async fn run(
         mounts: Mounts::new(),
         pending: VecDeque::new(),
         busy: BTreeSet::new(),
+        last_error: BTreeMap::new(),
         requests: JoinSet::new(),
     };
     let mut layout = HomeLayout::default();
@@ -351,8 +353,17 @@ async fn run(
         let delivery = tokio::select! {
             _ = shutdown.changed() => break,
             Some(result) = shell.requests.join_next(), if !shell.requests.is_empty() => {
-                let path = result.map_err(|error| SdkError::Protocol(error.to_string()))?;
+                let (path, error_code) =
+                    result.map_err(|error| SdkError::Protocol(error.to_string()))?;
                 shell.busy.remove(&path);
+                match error_code {
+                    Some(code) => {
+                        shell.last_error.insert(path, code);
+                    }
+                    None => {
+                        shell.last_error.remove(&path);
+                    }
+                }
                 shell.dispatch_ready();
                 continue;
             }
@@ -610,12 +621,43 @@ impl Shell {
                 runtime.principal().clone(),
                 runtime.ctx().manifest().principal_kind.origin(),
             );
+            let previous_error = self.last_error.get(&path).cloned();
             self.busy.insert(path.clone());
             self.requests.spawn(async move {
-                if let Err(error) = runtime.ctx().request(event).await {
-                    tracing::debug!(path = %path, error = %error, ?reason, "light Request was not accepted");
-                }
-                path
+                let error_code = match runtime.ctx().request(event).await {
+                    Ok(reply) if reply.schema == sdk_schemas::adapter_error() => {
+                        let code = reply
+                            .payload
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let message: String = reply
+                            .payload
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .chars()
+                            .take(200)
+                            .collect();
+                        if previous_error.as_deref() == Some(code) {
+                            tracing::debug!(path = %path, code, detail = ?message, ?reason, "light Request was rejected");
+                        } else {
+                            tracing::warn!(path = %path, code, detail = ?message, ?reason, "light Request was rejected");
+                        }
+                        Some(code.to_string())
+                    }
+                    Ok(_) => None,
+                    Err(error) => {
+                        let code = "transport";
+                        if previous_error.as_deref() == Some(code) {
+                            tracing::debug!(path = %path, error = %error, ?reason, "light Request was not accepted");
+                        } else {
+                            tracing::warn!(path = %path, error = %error, ?reason, "light Request was not accepted");
+                        }
+                        Some(code.to_string())
+                    }
+                };
+                (path, error_code)
             });
         }
     }

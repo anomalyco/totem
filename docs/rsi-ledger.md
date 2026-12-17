@@ -67,3 +67,44 @@ JSON. Loopback, HTTPS and forwarded HTTPS keep the same-origin opener policy.
 Frame and resource protections remain in place for every origin.
 
 **Observed:** Shell syntax and target names checked. Runtime results pending.
+
+## rsi-wrath-004: Color-temperature rounding contract and error visibility
+
+**Status:** awaiting verification
+
+**Baseline:** `wrath-adapter-adaptive-lighting` computed mireds with integer
+truncation (`1_000_000 / kelvin`, e.g. `2200 K -> 454`), while `wrath-traits`
+and `wrath-adapter-hue` required rounded mireds (`2200 K -> 455`). Across
+`2000..=6500 K`, 2,241 of 4,501 values (49.8%) disagreed (including the
+`2200 K` default night target and `5500 K` day target), so roughly half of
+adaptive-lighting `color_temp@1` writes (92 of 191 in a replay sample,
+48.2%) would be rejected with `invalid_color_temp`. Adaptive lighting also
+ignored `adapter.error@1` replies silently, Hue dropped inbound mirek facts
+outside `153..=500` despite accepting `50..=1000` outbound for wide-range
+bulbs, Matter and LIFX truncated mired/kelvin conversions, HomeKit mapped
+`invalid_color_temp` and `invalid_color` to `-70402` instead of `-70410`,
+and `scripts/preflight-invariants.sh` omitted `openapi_tests`.
+
+**Prediction:** Backing adaptive lighting with `wrath-traits`
+`Kelvin`/`ColorTempCommand` brings the disagreement rate to 0 of 19,001
+integer Kelvin values (`1000..=20000 K`). Adaptive lighting logs the first
+handler rejection or transport error (and code changes) per light at `WARN`,
+with repeats at `DEBUG`. Hue validates inbound mirek
+reports against each light's advertised `mirek_schema` (clamped to `50..=1000`,
+defaulting to `153..=500` when omitted) and drops values outside that range. Matter and LIFX
+match nearest-integer rounding. HomeKit returns `-70410` for invalid color
+temperature and color writes and logs frame errors. Preflight runs
+`openapi_tests`.
+
+**Counter-metric:** Conflicting `kelvin`/`mireds` pairs (such as `4000 K`
+with `500` mireds) and out-of-range Hue mirek reports (`0`, `49`, `1001`,
+`u32::MAX`) remain rejected or dropped. All 19,001 Kelvin values pass
+`ColorTempCommand::from_value` and `HueReducer` accepts `2200 K -> 455`,
+`5500 K -> 182`, and `2700 K -> 370` in `apple_home_e2e`.
+
+**Observed:** Verified on branch. All 19,001 Kelvin values pass in
+`wrath-adapter-adaptive-lighting` and `apple_home_e2e`; `HueReducer` accepts
+`2200 K -> 455`, `5500 K -> 182`, and `2700 K -> 370` and rejects
+`(2200 K, 454)`. Adaptive lighting, Hue (pure and host), HomeKit lib, Matter
+lib, LIFX e2e (`3500 K -> 286`), all 9 daemon invariant suites,
+`openapi_tests`, and `clippy -- -D warnings` all passed.

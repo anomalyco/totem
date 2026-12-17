@@ -975,7 +975,7 @@ async fn lan_lifx_matches_the_mac_and_sequence_and_preserves_color_on_dim() {
         .unwrap();
     assert_eq!(answer.payload, json!({"level":32768.0/65535.0}));
     let zone = "/lifx/desk-zone-0";
-    assert_eq!(first_fact(&hub, zone, "color_temp@1").await["kelvin"], 3500);
+    assert_eq!(first_fact(&hub, zone, "color_temp@1").await, json!({"kelvin":3500,"mireds":286}));
     let answer = hub
         .request(zone, hub::schema("color_temp@1"), json!({"kelvin":4000}))
         .await

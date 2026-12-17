@@ -2063,7 +2063,19 @@ async fn handle_connection(
                             }
                         }
                     }
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => break,
+                    Err(crate::session::SessionError::Io(err)) => {
+                        debug!(conn = %conn_id, %peer, error = %err, "HAP session closed");
+                        break;
+                    }
+                    Err(err) => {
+                        if state.allow_malformed_warn_at(peer, Instant::now()) {
+                            warn!(conn = %conn_id, %peer, error = %err, "HAP session frame error; closing");
+                        } else {
+                            debug!(conn = %conn_id, %peer, error = %err, "HAP session frame error; closing");
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -2989,6 +3001,8 @@ const VALIDATION_ERROR_CODES: &[&str] = &[
     "out_of_range",
     "unsupported_schema",
     "invalid_brightness",
+    "invalid_color_temp",
+    "invalid_color",
     "invalid_level",
     "setpoint_out_of_range",
     "no_command",
