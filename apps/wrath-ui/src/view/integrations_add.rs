@@ -743,7 +743,15 @@ pub(super) fn details_page(s: &State, k: &Kit, dark: bool, screen: &DetailsScree
 
     let details = match screen {
         DetailsScreen::Loading { .. } => return column.child(loading_line(k, "details-loading", "Getting its settings from the hub")),
-        DetailsScreen::Unavailable { message, .. } => return column.child(quiet_block(k, "details-failed", message, None)),
+        DetailsScreen::Unavailable { id, message } => {
+            // Hub components and sample integrations have no settings request to repeat.
+            let retry = (!s.connection.is_demo()
+                && s.manage.unavailable.is_none()
+                && !s.manage.is_hub_part(id)
+                && crate::protocol::is_safe_path_segment(id))
+                .then(|| outline(k, "details-retry", "Retry", false, ManageMsg::OpenDetails(id.clone())));
+            return column.child(quiet_block(k, "details-failed", message, retry));
+        }
         DetailsScreen::Ready(details) => details,
     };
     let settings = &details.settings;
@@ -1025,7 +1033,11 @@ pub(super) fn apple_home_page(s: &State, k: &Kit, back: AppleBack) -> El {
         Load::Idle | Load::Loading => {
             column = column.child(loading_line(k, "apple-home-loading", "Getting the code from the hub"));
         }
-        Load::Failed(message) => column = column.child(quiet_block(k, "apple-home-failed", message, None)),
+        Load::Failed(message) => {
+            let retry = s.manage.unavailable.is_none()
+                .then(|| outline(k, "apple-home-retry", "Retry", false, ManageMsg::OpenAppleHome));
+            column = column.child(quiet_block(k, "apple-home-failed", message, retry));
+        }
         Load::Ready((pairing, pixels)) => {
             let narrow = k.narrow;
             let code = col()

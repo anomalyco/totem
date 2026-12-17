@@ -286,6 +286,31 @@ fn every_narrow_page_lines_up_with_its_header() {
 }
 
 #[test]
+fn only_a_current_empty_routine_list_invites_setup() {
+    let mut rt = render_scene("routines-list-dark");
+    rt.state.flows.clear();
+    rt.state.routines_status = None;
+    rt.state.routines_live = false;
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("routines-empty").is_none());
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Loading from your hub")));
+
+    rt.state.routines_live = true;
+    rt.invalidate();
+    rt.frame(3.0 / 60.0);
+    assert!(rt.find("routines-empty").is_some());
+
+    rt.state.connection = offline().connection;
+    rt.invalidate();
+    rt.frame(4.0 / 60.0);
+    assert!(rt.find("routines-empty").is_none());
+    assert!(rt.elements().iter().any(|e| {
+        e.text.as_deref() == Some("Routines will load when the hub is back online.")
+    }));
+}
+
+#[test]
 fn live_routines_show_feedback_without_a_source_heading_or_a_test_tab() {
     for name in ["routines-list-dark", "scenes-activate-confirm-dark"] {
         let rt = render_scene(name);
@@ -409,6 +434,24 @@ fn maintenance_filters_the_home_and_disappears_when_healthy() {
     assert!(crate::devices::maintenance(&s).names.is_empty());
     s.values.insert((paths::SINK_LEAK.to_owned(), "availability@1".to_owned()), serde_json::json!({"available":false}));
     assert_eq!(crate::devices::maintenance(&s).unavailable, 1);
+}
+
+#[test]
+fn a_failed_camera_request_leaves_refresh_available() {
+    let mut s = demo();
+    crate::connected_demo_scene(&mut s, rune::ColorScheme::Dark);
+    let path = paths::DRIVEWAY.to_owned();
+    s.thing_search = TextEdit::new("Driveway");
+    expand(&mut s, &path);
+    let generation = s.snapshots[&path].generation;
+    update(&mut s, Msg::CameraSnapshotLoaded { path: path.clone(), generation, image: None });
+    let mut rt = rune::Runtime::new(s, crate::view::view, (390.0, 844.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Couldn't load the snapshot.")));
+    let (x, y) = rt.find(&format!("camera-refresh-{path}")).expect("refresh");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    assert!(rt.state.snapshots[&path].loading);
 }
 
 #[test]

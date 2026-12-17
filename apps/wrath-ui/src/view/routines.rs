@@ -19,7 +19,7 @@ use crate::routine_model::TriggerSubject;
 use crate::state::{
     ActionKind, ConditionMode, FlowSummary, MAX_ROUTINE_ACTIONS, MAX_ROUTINE_CONDITIONS, Msg, ProposalChange,
     ProposalClauseKind, ProposalItem, RoutineAction, RoutineCondition, RoutineProposal,
-    RoutineSpec, RoutinesTab, State, TriggerKind, dispatch, format_time_12h,
+    RoutineSpec, RoutinesTab, SessionState, State, TriggerKind, dispatch, format_time_12h,
 };
 use crate::view::controls::pill_action_button_compact;
 use crate::view::{
@@ -172,10 +172,14 @@ fn status_strip(s: &State, k: &Kit) -> Option<El> {
         Some("Sample routines and scenes in the demo home")
     } else if s.routines_not_allowed() || (s.routines_live && s.connection.is_connected()) {
         None
-    } else if s.connection.is_connected() {
-        Some("Loading from your hub")
+    } else if matches!(s.connection, SessionState::Offline { .. }) {
+        if s.routines_tab == RoutinesTab::Routines && s.flows.is_empty() {
+            Some("Routines will load when the hub is back online.")
+        } else {
+            Some("The hub is offline. This is the last list it sent.")
+        }
     } else {
-        Some("The hub is offline. This is the last list it sent.")
+        s.routines_status.is_none().then_some("Loading from your hub")
     };
     if source.is_none() && s.routines_status.is_none() {
         return None;
@@ -265,7 +269,8 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
     }
 
     if s.flows.is_empty() {
-        if s.routines_not_allowed() {
+        let current = s.connection.is_demo() || (s.routines_live && s.connection.is_connected());
+        if s.routines_not_allowed() || !current {
             // The status line says why there is nothing to show; "none yet" would be a guess.
             return el().key("routines-card");
         }

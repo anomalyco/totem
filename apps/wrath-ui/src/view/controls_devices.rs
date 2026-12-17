@@ -737,16 +737,19 @@ fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
     let loading = snapshot.is_some_and(|entry| entry.loading)
         || image.is_some_and(|image| !image.is_ready() && image.error().is_none());
     let body = strip(format!("camera-{path}"), "Camera snapshot");
-    let body = if let Some(image) = image.filter(|i| i.size().is_some()) {
+    let frame = image.filter(|i| i.error().is_none() && i.size().is_some());
+    let body = if let Some(image) = frame {
         body.child(el().key(format!("camera-frame-{path}")).w_full().h(176.0).radius(k.radius.md)
             .role("img").label(format!("{} snapshot", s.device_name(&path)))
             .pixels_fit(image.pixels(), rune::SurfaceFit::Fit))
     } else { body };
     let label = if loading { "Loading snapshot…" }
-        else if image.is_some_and(|i| i.size().is_some()) { "Snapshot" }
+        else if frame.is_some() { "Snapshot" }
+        else if snapshot.is_some() { "Couldn't load the snapshot." }
         else { "No snapshot available" };
     body.child(row().w_full().center_y().gap(8.0)
-        .child(text(label).font(ty_label()).color(k.c.text_muted).min_w(0.0).grow(1.0).wrap())
+        .child(text(label).key(format!("camera-status-{path}")).role("status")
+            .font(ty_label()).color(k.c.text_muted).min_w(0.0).grow(1.0).wrap())
         .child(button(k, dark, format!("camera-refresh-{path}"), "Refresh", false, loading || s.connection.is_demo(),
             move |s, tx| dispatch(s, Msg::RefreshCamera(path.clone()), tx))))
 }
@@ -998,7 +1001,7 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
                         .child(
                             el().size(22.0, 22.0)
                                 .radius(11.0)
-                                .fill(rune_theme_opencode::scale(scale, false, 9))
+                                .fill(rune_theme_opencode::scale(scale, dark, 9))
                                 .border(if active { 2.0 } else { 1.0 }, if active { k.c.text_base } else { k.c.border_muted })
                                 .a11y_hidden(),
                         );

@@ -358,6 +358,32 @@ mod tests {
     }
 
     #[test]
+    fn retry_reopens_the_failed_settings_or_pairing_request() {
+        let mut rt = render(|s| {
+            connected(s, true);
+            manage(s, ManageMsg::OpenDetails("mqtt".to_owned()));
+            refuse(s, AdminOp::Settings("mqtt".to_owned()), 503, "");
+        }, PHONE, true);
+        let (x, y) = rt.find("details-retry").expect("settings retry");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("details-loading").is_some());
+        assert!(rt.find("details-retry").is_none());
+
+        manage(&mut rt.state, ManageMsg::OpenAppleHome);
+        refuse(&mut rt.state, AdminOp::Homekit, 503, "");
+        rt.invalidate();
+        rt.frame(2.0 / 60.0);
+        let (x, y) = rt.find("apple-home-retry").expect("pairing retry");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(3.0 / 60.0);
+        assert!(rt.find("apple-home-loading").is_some());
+        assert!(rt.find("apple-home-retry").is_none());
+    }
+
+    #[test]
     fn the_read_only_and_web_scenes_offer_nothing_they_cannot_do() {
         let find = |name: &str| SCENES.iter().find(|(n, ..)| *n == name).copied().unwrap();
         let (_, dark, size, setup) = find("integrations-read-only-dark");
