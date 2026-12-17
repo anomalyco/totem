@@ -347,38 +347,45 @@ pub struct TunnelHttpResponse {
     shared: Arc<Shared>,
     /// Stream id, used to deregister and to address a reset.
     stream_id: u32,
-    /// Set once a terminal condition has been reported, so `next_chunk` is idempotent.
-    finished: bool,
-    /// Set once the hub no longer needs to be told about this stream.
-    ended: bool,
+    phase: ResponsePhase,
+}
+
+enum ResponsePhase {
+    Streaming,
+    Closed { outcome: ResponseOutcome },
+}
+
+#[derive(Debug)]
+enum ResponseOutcome {
+    Complete,
+    Reset,
+    Abandoned,
 }
 
 impl TunnelHttpResponse {
     /// Next body chunk. `None` means the body is complete. `Some(Err(..))` is a stream abort.
     pub async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, RelayError>> {
-        if self.finished {
+        if matches!(self.phase, ResponsePhase::Closed { .. }) {
             return None;
         }
         match self.body.recv().await {
             Some(TunnelMessage::HttpResponseBody { data, .. }) => Some(Ok(data)),
             Some(TunnelMessage::HttpResponseEnd { .. }) => {
-                self.finished = true;
-                self.ended = true;
+                self.close(ResponseOutcome::Complete);
                 None
             }
             Some(TunnelMessage::StreamReset { reason, .. }) => {
-                self.finished = true;
-                self.ended = true;
+                self.close(ResponseOutcome::Reset);
                 Some(Err(RelayError::Http(wire::sanitize_untrusted_text(&reason))))
             }
             Some(_) => {
-                self.finished = true;
+                self.abandon();
                 Some(Err(RelayError::InvalidMessage(
                     "unexpected tunnel message on a response stream".to_string(),
                 )))
             }
             None => {
-                self.finished = true;
+                self.abandon();
                 Some(Err(RelayError::RelayClosed(
                     "tunnel stream ended before the response body completed".to_string(),
                 )))
@@ -386,13 +393,20 @@ impl TunnelHttpResponse {
         }
     }
 
-    /// Abandons this stream: frees its local slot and tells the hub to stop working on it.
-    fn abandon(&mut self) {
-        if self.ended {
-            return;
+    fn close(&mut self, outcome: ResponseOutcome) {
+        if matches!(self.phase, ResponsePhase::Streaming) {
+            // Shared::forward already removes the slot for a peer end or reset.
+            // A local failure must release it and stop the hub immediately.
+            if matches!(outcome, ResponseOutcome::Abandoned) {
+                self.shared.abandon_stream(self.stream_id);
+            }
+            self.body.close();
+            self.phase = ResponsePhase::Closed { outcome };
         }
-        self.ended = true;
-        self.shared.abandon_stream(self.stream_id);
+    }
+
+    fn abandon(&mut self) {
+        self.close(ResponseOutcome::Abandoned);
     }
 
     /// Collects the whole body, failing if it exceeds `max_bytes`.
@@ -451,7 +465,13 @@ impl fmt::Debug for TunnelHttpResponse {
         f.debug_struct("TunnelHttpResponse")
             .field("status", &self.status)
             .field("header_count", &self.headers.len())
-            .field("finished", &self.finished)
+            .field(
+                "outcome",
+                &match &self.phase {
+                    ResponsePhase::Streaming => None,
+                    ResponsePhase::Closed { outcome } => Some(outcome),
+                },
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1139,8 +1159,7 @@ impl ClientTunnel {
                 body: rx,
                 shared: Arc::clone(&self.shared),
                 stream_id,
-                finished: false,
-                ended: false,
+                phase: ResponsePhase::Streaming,
             }),
             Ok(Some(_)) => {
                 self.shared.abandon_stream(stream_id);
@@ -1552,8 +1571,7 @@ mod tests {
             body: rx,
             shared,
             stream_id: 1,
-            finished: false,
-            ended: false,
+            phase: ResponsePhase::Streaming,
         }
     }
 
@@ -1962,6 +1980,41 @@ mod tests {
         assert!(matches!(
             response.next_chunk().await,
             Some(Err(RelayError::RelayClosed(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn unexpected_response_message_releases_the_slot_before_drop() {
+        let (shared, frames, mut hub) = test_session();
+        let mut response = response_with(Arc::clone(&shared), vec![]);
+        let (tx, rx) = mpsc::channel(1);
+        response.body = rx;
+        let id = shared.register_stream(tx).unwrap();
+        assert_eq!(id, response.stream_id);
+        shared.forward(
+            id,
+            TunnelMessage::HttpResponseHead {
+                stream_id: id,
+                head: wire::HttpResponseHead {
+                    status: 200,
+                    headers: vec![],
+                },
+            },
+            false,
+        );
+        assert!(matches!(
+            response.next_chunk().await,
+            Some(Err(RelayError::InvalidMessage(_)))
+        ));
+        assert!(shared.lock_streams().is_empty());
+        assert!(response.next_chunk().await.is_none());
+        drop(response);
+        tokio::task::yield_now().await;
+        let emitted = sealed_frames(&frames);
+        assert_eq!(emitted.len(), 1);
+        assert!(matches!(
+            hub.open_message(&emitted[0]).unwrap(),
+            TunnelMessage::StreamReset { stream_id: 1, .. }
         ));
     }
 

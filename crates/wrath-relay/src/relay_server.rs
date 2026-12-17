@@ -918,11 +918,6 @@ impl IpAdmission {
         true
     }
 
-    /// Records one more proven hub slot for `ip`.
-    fn add_hub(&mut self, ip: IpAddr) {
-        *self.hubs.entry(admission_key(ip)).or_default() += 1;
-    }
-
     /// Releases one proven hub slot for `ip`.
     fn remove_hub(&mut self, ip: IpAddr) {
         let ip = admission_key(ip);
@@ -940,35 +935,38 @@ impl IpAdmission {
 /// Held as a local of the connection task so it also runs when the task is dropped at
 /// shutdown, which keeps the per-IP counters honest on every exit path.
 ///
-/// When [`IpLease::tracked`] is `false` this lease owns nothing: the connection was admitted
+/// With [`LeaseTracking::Untracked`] this lease owns nothing: the connection was admitted
 /// without per-IP bucketing (see [`PerIpLimitsPolicy`]), so it must neither spend nor release a
 /// counter. That is what keeps a relay behind a plain reverse proxy from letting one peer's
 /// traffic consume another household's allowance.
 struct IpLease {
     admission: Arc<Mutex<IpAdmission>>,
     ip: IpAddr,
-    hub: bool,
-    /// Set while a hub slot is reserved but the proof has not verified yet (M1).
-    hub_reserved: bool,
-    /// Whether this connection is accounted against the per-IP limits at all.
-    tracked: bool,
+    tracking: LeaseTracking,
+}
+
+enum LeaseTracking {
+    Untracked,
+    Tracked { hub: LeaseHub },
+}
+
+enum LeaseHub {
+    None,
+    Reserved,
+    Proven,
 }
 
 impl IpLease {
-    /// Records that this connection now owns a proven hub slot for its address.
+    /// Proof promotes an existing reservation without charging the address again.
     fn mark_hub(&mut self) {
-        if !self.tracked {
-            return;
+        if let LeaseTracking::Tracked {
+            hub: LeaseHub::Reserved,
+        } = self.tracking
+        {
+            self.tracking = LeaseTracking::Tracked {
+                hub: LeaseHub::Proven,
+            };
         }
-        if self.hub_reserved {
-            // The reservation already accounts for this connection's hub slot; promoting it to
-            // "proven" changes nothing in the counters.
-            self.hub_reserved = false;
-            self.hub = true;
-            return;
-        }
-        lock_admission(&self.admission).add_hub(self.ip);
-        self.hub = true;
     }
 
     /// Reserves this connection's hub slot before the challenge is issued (M1).
@@ -979,25 +977,27 @@ impl IpLease {
     /// than the allowance permits. An untracked lease always succeeds, because the per-IP hub
     /// allowance is not enforced for it.
     fn reserve_hub(&mut self, max_hubs_per_ip: usize) -> bool {
-        if !self.tracked {
+        let LeaseTracking::Tracked { hub } = &mut self.tracking else {
+            return true;
+        };
+        if !matches!(hub, LeaseHub::None) {
             return true;
         }
-        if self.hub || self.hub_reserved {
-            return true;
+        if !lock_admission(&self.admission).reserve_hub(self.ip, max_hubs_per_ip) {
+            return false;
         }
-        let reserved = lock_admission(&self.admission).reserve_hub(self.ip, max_hubs_per_ip);
-        self.hub_reserved = reserved;
-        reserved
+        *hub = LeaseHub::Reserved;
+        true
     }
 }
 
 impl Drop for IpLease {
     fn drop(&mut self) {
-        if !self.tracked {
+        let LeaseTracking::Tracked { hub } = &self.tracking else {
             return;
-        }
+        };
         let mut admission = lock_admission(&self.admission);
-        if self.hub || self.hub_reserved {
+        if matches!(hub, LeaseHub::Reserved | LeaseHub::Proven) {
             admission.remove_hub(self.ip);
         }
         admission.release_connection(self.ip);
@@ -1274,9 +1274,7 @@ impl RelayServer {
             return Some(IpLease {
                 admission: Arc::clone(&self.admission),
                 ip,
-                hub: false,
-                hub_reserved: false,
-                tracked: false,
+                tracking: LeaseTracking::Untracked,
             });
         }
         let admitted = lock_admission(&self.admission).try_admit(
@@ -1294,9 +1292,9 @@ impl RelayServer {
         Some(IpLease {
             admission: Arc::clone(&self.admission),
             ip,
-            hub: false,
-            hub_reserved: false,
-            tracked: true,
+            tracking: LeaseTracking::Tracked {
+                hub: LeaseHub::None,
+            },
         })
     }
 
@@ -3347,7 +3345,7 @@ mod tests {
                     .admit_peer(ip)
                     .expect("a non-loopback cleartext peer is never per-IP refused");
                 assert!(
-                    !lease.tracked,
+                    matches!(lease.tracking, LeaseTracking::Untracked),
                     "a non-loopback cleartext peer is not bucketed"
                 );
                 assert!(
@@ -3369,7 +3367,10 @@ mod tests {
         let first = server
             .admit_peer(loopback)
             .expect("the first loopback socket is admitted");
-        assert!(first.tracked, "a loopback peer is bucketed");
+        assert!(
+            matches!(first.tracking, LeaseTracking::Tracked { .. }),
+            "a loopback peer is bucketed"
+        );
         assert!(
             server.admit_peer(loopback).is_none(),
             "the second loopback socket must be refused by the per-IP connection budget"
@@ -3404,7 +3405,7 @@ mod tests {
                 .admit_peer(external_peer())
                 .expect("the first socket is admitted");
             assert!(
-                first.tracked,
+                matches!(first.tracking, LeaseTracking::Tracked { .. }),
                 "a routable peer is bucketed in this topology"
             );
             assert!(
@@ -3428,6 +3429,15 @@ mod tests {
                 !second.reserve_hub(1),
                 "the per-IP hub allowance must be enforced for a routable peer here"
             );
+            first.mark_hub();
+            first.mark_hub();
+            assert!(first.reserve_hub(1));
+            assert!(!second.reserve_hub(1));
+            drop(first);
+            assert!(second.reserve_hub(1), "proof spends just one reservation");
+            drop(second);
+            let mut third = server.admit_peer(external_peer()).expect("admitted");
+            assert!(third.reserve_hub(1), "unproven reservations also release");
         }
     }
 
@@ -3447,7 +3457,7 @@ mod tests {
             let ip: IpAddr = address.parse().expect("address");
             for _ in 0..4 {
                 let mut lease = server.admit_peer(ip).expect("per-IP limits are disabled");
-                assert!(!lease.tracked);
+                assert!(matches!(lease.tracking, LeaseTracking::Untracked));
                 assert!(lease.reserve_hub(1));
                 held.push(lease);
             }
