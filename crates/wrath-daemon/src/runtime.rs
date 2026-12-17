@@ -637,6 +637,7 @@ pub(crate) struct IntegrationRuntime {
     /// Closed permanently when shutdown begins.
     tasks: StdMutex<Option<BTreeMap<String, IntegrationTask>>>,
     mounted: watch::Receiver<std::collections::BTreeSet<String>>,
+    published: watch::Receiver<StatusBoard>,
     /// Every principal each integration has started, to find the Things it mounted.
     principals: StartedByIntegration,
 }
@@ -814,9 +815,10 @@ impl IntegrationRuntime {
 
     /// Waits until `id` leaves `starting`, for at most `limit`, and returns its status.
     pub(crate) async fn first_status(&self, id: &str, limit: Duration) -> Option<IntegrationStatus> {
+        let deadline = tokio::time::Instant::now() + limit;
         let mut board = self.board.subscribe();
-        let _ = tokio::time::timeout(
-            limit,
+        let _ = tokio::time::timeout_at(
+            deadline,
             board.wait_for(|board| {
                 board
                     .get(id)
@@ -824,8 +826,19 @@ impl IntegrationRuntime {
             }),
         )
         .await;
-        let status = board.borrow().get(id).cloned();
-        status
+        let target = board.borrow().get(id).cloned();
+        if let Some(ref wanted) = target {
+            let mut published = self.published.clone();
+            let _ = tokio::time::timeout_at(
+                deadline,
+                published.wait_for(|seen| {
+                    let current = self.board.borrow();
+                    seen.get(id) == current.get(id) || seen.get(id) == Some(wanted)
+                }),
+            )
+            .await;
+        }
+        target
     }
 
     async fn shutdown_all(&self) {
@@ -1628,6 +1641,7 @@ impl DaemonRuntime {
             .map(|(path, key)| AbortOnDrop::new(tokio::spawn(watch_vault_key(board_tx.clone(), path, key))));
         let status_adapter = IntegrationStatusAdapter::new(board_rx.clone())?;
         let mounted_rx = status_adapter.mounted_watcher();
+        let published_rx = status_adapter.published_watcher();
         let status_principal = start_guarded_root_adapter(
             &supervisor,
             grants.as_ref(),
@@ -1777,6 +1791,7 @@ impl DaemonRuntime {
             health: health_inbox,
             tasks: StdMutex::new(Some(BTreeMap::new())),
             mounted: mounted_rx,
+            published: published_rx,
             principals: Arc::clone(&started_principals),
         });
 

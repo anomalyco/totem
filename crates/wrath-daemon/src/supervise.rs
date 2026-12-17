@@ -431,6 +431,7 @@ pub struct IntegrationStatusAdapter {
     manifest: AdapterManifest,
     board: watch::Receiver<StatusBoard>,
     mounted: watch::Sender<std::collections::BTreeSet<String>>,
+    published: watch::Sender<StatusBoard>,
 }
 
 impl IntegrationStatusAdapter {
@@ -478,6 +479,7 @@ impl IntegrationStatusAdapter {
             manifest,
             board,
             mounted: watch::Sender::new(std::collections::BTreeSet::new()),
+            published: watch::Sender::new(StatusBoard::new()),
         })
     }
 
@@ -485,6 +487,11 @@ impl IntegrationStatusAdapter {
     /// can wait for a removed integration's status to be gone.
     pub fn mounted_watcher(&self) -> watch::Receiver<std::collections::BTreeSet<String>> {
         self.mounted.subscribe()
+    }
+
+    /// Board snapshot already emitted as retained `integration.status@1` facts on the bus.
+    pub fn published_watcher(&self) -> watch::Receiver<StatusBoard> {
+        self.published.subscribe()
     }
 }
 
@@ -601,6 +608,14 @@ impl Adapter for IntegrationStatusAdapter {
                     false
                 } else {
                     *mounted = now;
+                    true
+                }
+            });
+            self.published.send_if_modified(|seen| {
+                if *seen == published {
+                    false
+                } else {
+                    *seen = published.clone();
                     true
                 }
             });
