@@ -36,52 +36,100 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 /// How long an integration must stay running before its backoff resets.
 pub const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(60);
 
-/// Lifecycle state of one integration, exactly as it appears on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IntegrationState {
-    /// The hub is connecting it for the first time.
+pub use wrath_protocol::IntegrationState;
+
+/// Current condition of an integration. Partial health and a policy block have
+/// their own causes, even though older clients see them as running and stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntegrationPhase {
     Starting,
-    /// It is connected and working.
     Running,
-    /// It stopped working; a retry is not scheduled yet.
-    Failed,
-    /// It stopped working and the hub will try again at `retry_at_ms`.
-    Retrying,
-    /// The hub is shutting down, or it was stopped on purpose.
+    Degraded { message: String },
+    Failed { message: String },
+    Retrying { message: String, retry_at_ms: i64 },
+    WatchOnly,
     Stopped,
 }
 
-impl IntegrationState {
-    /// Lower-case word used in logs and the startup banner.
-    pub fn as_str(self) -> &'static str {
+impl IntegrationPhase {
+    pub fn state(&self) -> IntegrationState {
         match self {
-            Self::Starting => "starting",
-            Self::Running => "running",
-            Self::Failed => "failed",
-            Self::Retrying => "retrying",
-            Self::Stopped => "stopped",
+            Self::Starting => IntegrationState::Starting,
+            Self::Running | Self::Degraded { .. } => IntegrationState::Running,
+            Self::Failed { .. } => IntegrationState::Failed,
+            Self::Retrying { .. } => IntegrationState::Retrying,
+            Self::WatchOnly | Self::Stopped => IntegrationState::Stopped,
+        }
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Degraded { message }
+            | Self::Failed { message }
+            | Self::Retrying { message, .. } => Some(message),
+            Self::WatchOnly => Some(crate::catalog::WATCH_ONLY_MESSAGE),
+            Self::Starting | Self::Running | Self::Stopped => None,
+        }
+    }
+
+    pub fn retry_at_ms(&self) -> Option<i64> {
+        match self {
+            Self::Retrying { retry_at_ms, .. } => Some(*retry_at_ms),
+            _ => None,
         }
     }
 }
 
-/// The `integration.status@1` payload.
+/// The `integration.status@1` payload. Only the protocol boundary has optional
+/// fields for a message and a retry time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "wrath_protocol::IntegrationStatus", try_from = "wrath_protocol::IntegrationStatus")]
 pub struct IntegrationStatus {
-    /// Configuration id, e.g. `hue`.
     pub id: String,
-    /// Display name shown to people, e.g. `Philips Hue`.
     pub name: String,
-    /// Current lifecycle state.
-    pub state: IntegrationState,
-    /// Plain-words explanation, present when something went wrong.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-    /// Unix milliseconds when `state` was entered.
     pub since_ms: i64,
-    /// Unix milliseconds of the next retry, present while `state` is `retrying`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_at_ms: Option<i64>,
+    phase: IntegrationPhase,
+}
+
+impl From<IntegrationStatus> for wrath_protocol::IntegrationStatus {
+    fn from(status: IntegrationStatus) -> Self {
+        Self {
+            state: status.state(),
+            message: status.message().map(str::to_owned),
+            retry_at_ms: status.retry_at_ms(),
+            id: status.id,
+            name: status.name,
+            since_ms: status.since_ms,
+        }
+    }
+}
+
+impl TryFrom<wrath_protocol::IntegrationStatus> for IntegrationStatus {
+    type Error = &'static str;
+
+    fn try_from(wire: wrath_protocol::IntegrationStatus) -> Result<Self, Self::Error> {
+        use IntegrationPhase::*;
+        let phase = match wire.state {
+            IntegrationState::Starting => Starting,
+            // A running fact with a message describes partial health. A retry
+            // deadline means the old failure fields leaked across a transition.
+            IntegrationState::Running => match (wire.message, wire.retry_at_ms) {
+                (Some(message), None) => Degraded { message },
+                _ => Running,
+            },
+            IntegrationState::Failed => Failed {
+                message: wire.message.ok_or("failed integration needs a message")?,
+            },
+            IntegrationState::Retrying => Retrying {
+                message: wire.message.ok_or("retrying integration needs a message")?,
+                retry_at_ms: wire.retry_at_ms.ok_or("retrying integration needs retry_at_ms")?,
+            },
+            IntegrationState::Stopped if wire.message.as_deref() == Some(crate::catalog::WATCH_ONLY_MESSAGE) => WatchOnly,
+            IntegrationState::Stopped => Stopped,
+            IntegrationState::Unknown => return Err("unknown integration state"),
+        };
+        Ok(Self { id: wire.id, name: wire.name, since_ms: wire.since_ms, phase })
+    }
 }
 
 impl IntegrationStatus {
@@ -90,42 +138,45 @@ impl IntegrationStatus {
         Self {
             id: id.to_string(),
             name: display_name(id).to_string(),
-            state: IntegrationState::Starting,
-            message: None,
+            phase: IntegrationPhase::Starting,
             since_ms: now_ms,
-            retry_at_ms: None,
         }
     }
 
-    /// Moves to `state`, stamping `since_ms` only when the state actually changes.
-    pub fn transition(
-        &mut self,
-        state: IntegrationState,
-        message: Option<String>,
-        retry_at_ms: Option<i64>,
-        now_ms: i64,
-    ) {
-        if self.state != state {
+    pub fn phase(&self) -> &IntegrationPhase {
+        &self.phase
+    }
+
+    pub fn state(&self) -> IntegrationState {
+        self.phase.state()
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        self.phase.message()
+    }
+
+    pub fn retry_at_ms(&self) -> Option<i64> {
+        self.phase.retry_at_ms()
+    }
+
+    /// Stamp the time only when the state shown to clients changes.
+    pub fn transition(&mut self, phase: IntegrationPhase, now_ms: i64) {
+        if self.state() != phase.state() {
             self.since_ms = now_ms;
         }
-        self.state = state;
-        self.message = message;
-        self.retry_at_ms = retry_at_ms;
+        self.phase = phase;
     }
 
     /// One banner/log line, e.g. `hue: could not reach the bridge (retrying in 30s)`.
     pub fn problem_line(&self, now_ms: i64) -> Option<String> {
-        let message = match self.state {
-            IntegrationState::Failed | IntegrationState::Retrying => self
-                .message
-                .clone()
-                .unwrap_or_else(|| "stopped working".to_string()),
-            IntegrationState::Starting => "still connecting".to_string(),
-            IntegrationState::Running | IntegrationState::Stopped => return None,
+        let message = match &self.phase {
+            IntegrationPhase::Failed { message } | IntegrationPhase::Retrying { message, .. } => message.as_str(),
+            IntegrationPhase::Starting => "still connecting",
+            _ => return None,
         };
-        let mut line = format!("{}: {}", self.id, lowercase_first(&message));
-        if let Some(retry_at) = self.retry_at_ms {
-            let wait = Duration::from_millis(u64::try_from(retry_at - now_ms).unwrap_or(0));
+        let mut line = format!("{}: {}", self.id, lowercase_first(message));
+        if let Some(retry_at) = self.retry_at_ms() {
+            let wait = Duration::from_millis(u64::try_from(retry_at.saturating_sub(now_ms)).unwrap_or(0));
             line.push_str(&format!(" (retrying in {})", human_duration(wait)));
         }
         Some(line)
@@ -140,15 +191,17 @@ impl IntegrationStatus {
 /// to be working.
 ///
 /// - Every part disconnected: `retrying`, with the first part's reason in plain words and
-///   the earliest retry time any part gave. The integration keeps trying on its own.
+///   the earliest retry time any part gave. A connection retrying continuously
+///   is due immediately (`retry_now_ms`, the start of this outage).
 /// - Some parts disconnected or degraded: `running`, with a message saying not everything
 ///   works.
 /// - Otherwise: `running`, no message.
 pub fn running_health(
     reports: &[wrath_adapter_sdk::HealthReport],
     parts: usize,
-) -> (IntegrationState, Option<String>, Option<i64>) {
-    running_health_named(reports, parts, &|_| Vec::new())
+    retry_now_ms: i64,
+) -> IntegrationPhase {
+    running_health_named(reports, parts, &|_| Vec::new(), retry_now_ms)
 }
 
 /// Whether `sentence` (from [`plain_failure`]) says the device did not answer, rather than that
@@ -224,7 +277,8 @@ fn running_health_named(
     reports: &[wrath_adapter_sdk::HealthReport],
     parts: usize,
     name_of: &dyn Fn(&wrath_adapter_sdk::HealthReport) -> Vec<String>,
-) -> (IntegrationState, Option<String>, Option<i64>) {
+    retry_now_ms: i64,
+) -> IntegrationPhase {
     use wrath_adapter_sdk::HealthStatus;
     let named_down = |down: &[&wrath_adapter_sdk::HealthReport]| -> Option<String> {
         let mut names: Vec<String> = Vec::new();
@@ -256,10 +310,13 @@ fn running_health_named(
     if !down.is_empty() && down.len() >= parts {
         let retry_at = down.iter().filter_map(|report| report.retry_at_ms).min();
         let message = named_down(&down).unwrap_or_else(|| reason(down[0]));
-        return (IntegrationState::Retrying, Some(message), retry_at);
+        return IntegrationPhase::Retrying {
+            message,
+            retry_at_ms: retry_at.unwrap_or(retry_now_ms),
+        };
     }
     if let Some(named) = named_down(&down) {
-        return (IntegrationState::Running, Some(named), None);
+        return IntegrationPhase::Degraded { message: named };
     }
     if let Some(first) = down.first() {
         let message = if parts > 1 {
@@ -272,18 +329,18 @@ fn running_health_named(
         } else {
             reason(first)
         };
-        return (IntegrationState::Running, Some(message), None);
+        return IntegrationPhase::Degraded { message };
     }
     if let Some(report) = degraded {
         // A device that answered as something else says so starting with "It": its name goes
         // there.
         let said = report.reason.as_deref().unwrap_or_default();
         if let (Some(rest), [name]) = (said.strip_prefix("It "), name_of(report).as_slice()) {
-            return (IntegrationState::Running, Some(format!("{name} {rest}")), None);
+            return IntegrationPhase::Degraded { message: format!("{name} {rest}") };
         }
-        return (IntegrationState::Running, Some(reason(report)), None);
+        return IntegrationPhase::Degraded { message: reason(report) };
     }
-    (IntegrationState::Running, None, None)
+    IntegrationPhase::Running
 }
 
 /// Integrations that start one part per device in their list, where every part says on its
@@ -326,8 +383,9 @@ pub fn integration_health(
     reports: &[wrath_adapter_sdk::HealthReport],
     parts: usize,
     waited: Duration,
-) -> (IntegrationState, Option<String>, Option<i64>) {
-    integration_health_named(id, reports, parts, waited, &wrath_adapter_sdk::names::TypedNames::default())
+    retry_now_ms: i64,
+) -> IntegrationPhase {
+    integration_health_named(id, reports, parts, waited, &Default::default(), retry_now_ms)
 }
 
 /// The names given to the devices a report of integration `id` is about: the device a part
@@ -359,9 +417,13 @@ pub fn integration_health_named(
     parts: usize,
     waited: Duration,
     names: &wrath_adapter_sdk::names::TypedNames,
-) -> (IntegrationState, Option<String>, Option<i64>) {
-    let (state, message, retry_at) = health_in_device_words(id, reports, parts, waited, names);
-    (state, message.map(|message| in_words_of(id, &message)), retry_at)
+    retry_now_ms: i64,
+) -> IntegrationPhase {
+    let mut phase = health_in_device_words(id, reports, parts, waited, names, retry_now_ms);
+    if let IntegrationPhase::Degraded { message } | IntegrationPhase::Retrying { message, .. } = &mut phase {
+        *message = in_words_of(id, message);
+    }
+    phase
 }
 
 fn health_in_device_words(
@@ -370,10 +432,11 @@ fn health_in_device_words(
     parts: usize,
     waited: Duration,
     names: &wrath_adapter_sdk::names::TypedNames,
-) -> (IntegrationState, Option<String>, Option<i64>) {
+    retry_now_ms: i64,
+) -> IntegrationPhase {
     use wrath_adapter_sdk::{HealthReport, HealthStatus};
     let name_of = |report: &HealthReport| part_names(id, report, names);
-    let running_health = |reports: &[HealthReport], parts: usize| running_health_named(reports, parts, &name_of);
+    let running_health = |reports: &[HealthReport], parts: usize| running_health_named(reports, parts, &name_of, retry_now_ms);
     let waiting = parts.saturating_sub(reports.len());
     let Some(within) = first_answer_within(id) else {
         return running_health(reports, parts);
@@ -401,16 +464,17 @@ fn health_in_device_words(
         .iter()
         .any(|report| report.status != HealthStatus::Disconnected);
     if !answered {
-        return (IntegrationState::Starting, None, None);
+        return IntegrationPhase::Starting;
     }
-    let (state, message, retry_at) = running_health(reports, parts);
-    let message = message.or_else(|| {
-        Some(format!(
-            "{waiting} of {parts} devices {} not answered yet",
-            if waiting == 1 { "has" } else { "have" }
-        ))
-    });
-    (state, message, retry_at)
+    match running_health(reports, parts) {
+        IntegrationPhase::Running => IntegrationPhase::Degraded {
+            message: format!(
+                "{waiting} of {parts} devices {} not answered yet",
+                if waiting == 1 { "has" } else { "have" }
+            ),
+        },
+        phase => phase,
+    }
 }
 
 /// Retry schedule: 5s, 10s, 20s, ... capped at 5 minutes.
@@ -725,9 +789,10 @@ mod tests {
         );
 
         status.transition(
-            IntegrationState::Retrying,
-            Some("Could not reach the bridge at 192.0.2.5".to_string()),
-            Some(31_000),
+            IntegrationPhase::Retrying {
+                message: "Could not reach the bridge at 192.0.2.5".to_string(),
+                retry_at_ms: 31_000,
+            },
             1_000,
         );
         let json = serde_json::to_value(&status).expect("serializes");
@@ -738,33 +803,75 @@ mod tests {
     }
 
     #[test]
+    fn only_retries_have_deadlines_and_complete_failures_are_required() {
+        use serde_json::json;
+        for state in ["running", "starting", "stopped"] {
+            let status: IntegrationStatus = serde_json::from_value(json!({
+                "id": "mqtt", "name": "MQTT", "since_ms": 1, "state": state,
+                "message": "old error", "retry_at_ms": 5
+            })).unwrap();
+            assert_eq!(serde_json::to_value(status).unwrap(), json!({
+                "id": "mqtt", "name": "MQTT", "since_ms": 1, "state": state
+            }));
+        }
+        let retry = json!({
+            "id": "mqtt", "name": "MQTT", "since_ms": 1, "state": "retrying",
+            "message": "offline", "retry_at_ms": 5
+        });
+        let status: IntegrationStatus = serde_json::from_value(retry.clone()).unwrap();
+        assert_eq!(serde_json::to_value(status).unwrap(), retry);
+        for field in ["message", "retry_at_ms"] {
+            let mut incomplete = retry.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<IntegrationStatus>(incomplete).is_err());
+        }
+    }
+
+    #[test]
+    fn partial_health_and_watch_only_survive_the_protocol_round_trip() {
+        let mut status = IntegrationStatus::starting("mqtt", 1);
+        for phase in [
+            IntegrationPhase::Degraded { message: "One device is offline".into() },
+            IntegrationPhase::WatchOnly,
+            IntegrationPhase::Failed { message: "Missing settings".into() },
+        ] {
+            status.transition(phase, 2);
+            let wire = serde_json::to_value(&status).unwrap();
+            assert!(wire.get("retry_at_ms").is_none());
+            assert_eq!(wire["message"].as_str(), status.message());
+            assert_eq!(serde_json::from_value::<IntegrationStatus>(wire).unwrap(), status);
+        }
+    }
+
+    #[test]
     fn transition_keeps_since_when_the_state_does_not_change() {
         let mut status = IntegrationStatus::starting("mqtt", 10);
-        status.transition(IntegrationState::Running, None, None, 20);
+        status.transition(IntegrationPhase::Running, 20);
         assert_eq!(status.since_ms, 20);
-        status.transition(IntegrationState::Running, None, None, 30);
+        status.transition(IntegrationPhase::Running, 30);
         assert_eq!(status.since_ms, 20);
-        status.transition(IntegrationState::Retrying, None, Some(99), 40);
+        status.transition(IntegrationPhase::Retrying { message: "Offline".into(), retry_at_ms: 99 }, 40);
         assert_eq!(status.since_ms, 40);
-        status.transition(IntegrationState::Running, None, None, 50);
-        assert_eq!(status.retry_at_ms, None);
-        assert_eq!(status.message, None);
+        status.transition(IntegrationPhase::Running, 50);
+        assert_eq!(status.retry_at_ms(), None);
+        assert_eq!(status.message(), None);
     }
 
     #[test]
     fn problem_line_reads_like_the_banner() {
         let mut status = IntegrationStatus::starting("hue", 0);
         status.transition(
-            IntegrationState::Retrying,
-            Some("Could not reach the bridge at 192.0.2.5".to_string()),
-            Some(30_000),
+            IntegrationPhase::Retrying {
+                message: "Could not reach the bridge at 192.0.2.5".to_string(),
+                retry_at_ms: 30_000,
+            },
             0,
         );
         assert_eq!(
             status.problem_line(0).as_deref(),
             Some("hue: could not reach the bridge at 192.0.2.5 (retrying in 30s)")
         );
-        status.transition(IntegrationState::Running, None, None, 1);
+        status.transition(IntegrationPhase::Running, 1);
         assert_eq!(status.problem_line(1), None);
     }
 
@@ -915,16 +1022,16 @@ mod tests {
         let plug = HealthReport::disconnected("ev-hall-plug", "operation timed out");
         let up = HealthReport::running("ev-hall-plug");
 
-        let (state, message, _) = integration_health_named("ev", &[strip.clone(), up], 2, soon, &names);
-        assert_eq!(state, IntegrationState::Running);
+        let phase = integration_health_named("ev", &[strip.clone(), up], 2, soon, &names, 1);
+        assert_eq!(phase.state(), IntegrationState::Running);
         assert_eq!(
-            message.as_deref(),
+            phase.message(),
             Some("Café Strip is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right")
         );
-        let (state, message, _) = integration_health_named("ev", &[strip.clone(), plug], 2, soon, &names);
-        assert_eq!(state, IntegrationState::Retrying);
+        let phase = integration_health_named("ev", &[strip.clone(), plug], 2, soon, &names, 1);
+        assert_eq!(phase.state(), IntegrationState::Retrying);
         assert_eq!(
-            message.as_deref(),
+            phase.message(),
             Some("Café Strip and Hall plug are not answering: check that they are switched on and connected to the network, and that their addresses in the integration's settings are right")
         );
         // A device that answered as something else is named in what it says.
@@ -932,25 +1039,25 @@ mod tests {
             "ev-cafe-strip",
             "It answered as a bulb, not a plug or switch: change its type to Bulb in the integration's settings",
         );
-        let (_, message, _) = integration_health_named("ev", &[otherwise], 1, soon, &names);
+        let phase = integration_health_named("ev", &[otherwise], 1, soon, &names, 1);
         assert_eq!(
-            message.as_deref(),
+            phase.message(),
             Some("Café Strip answered as a bulb, not a plug or switch: change its type to Bulb in the integration's settings")
         );
         // A part of an integration whose devices share one, with one device, is that device.
         let one = TypedNames::new([("bedroom-tv".to_string(), "Bedroom TV".to_string())]);
         let tv = HealthReport::disconnected("tv", "error sending request for url");
-        let (_, message, _) = integration_health_named("tv", &[tv], 1, soon, &one);
-        assert!(message.as_deref().is_some_and(|m| m.starts_with("Bedroom TV is not answering: check")), "{message:?}");
+        let phase = integration_health_named("tv", &[tv], 1, soon, &one, 1);
+        assert!(phase.message().is_some_and(|m| m.starts_with("Bedroom TV is not answering: check")), "{phase:?}");
         // A part every device shares that reaches none of them names them all.
         let lights = HealthReport::disconnected("ble", "no device answered");
-        let (_, message, _) = integration_health_named("ble", &[lights], 1, soon, &names);
-        assert!(message.as_deref().is_some_and(|m| m.starts_with("Café Strip and Hall plug are not answering: check")), "{message:?}");
+        let phase = integration_health_named("ble", &[lights], 1, soon, &names, 1);
+        assert!(phase.message().is_some_and(|m| m.starts_with("Café Strip and Hall plug are not answering: check")), "{phase:?}");
         // A device that never answered within its time is named too.
         let late = Duration::from_secs(60);
-        let (_, message, _) = integration_health_named("ev", &[], 2, late, &names);
+        let phase = integration_health_named("ev", &[], 2, late, &names, 1);
         assert_eq!(
-            message.as_deref(),
+            phase.message(),
             Some("Café Strip and Hall plug are not answering: check that they are switched on and connected to the network, and that their addresses in the integration's settings are right")
         );
         // An integration that could not start because its devices did not answer names them.
@@ -961,43 +1068,42 @@ mod tests {
         assert_eq!(named_failure("ev", "401 Unauthorized", &one), "The device refused the saved sign-in");
         // A wrong password is not a device that does not answer.
         let refused = HealthReport::disconnected("ev-cafe-strip", "401 Unauthorized");
-        let (_, message, _) = integration_health_named("ev", &[refused], 1, soon, &names);
-        assert_eq!(message.as_deref(), Some("The device refused the saved sign-in"));
+        let phase = integration_health_named("ev", &[refused], 1, soon, &names, 1);
+        assert_eq!(phase.message(), Some("The device refused the saved sign-in"));
     }
 
     #[test]
     fn health_reported_by_the_integration_decides_whether_it_works() {
         use wrath_adapter_sdk::HealthReport;
-        assert_eq!(running_health(&[], 2), (IntegrationState::Running, None, None));
+        assert_eq!(running_health(&[], 2, 1), IntegrationPhase::Running);
         let up = HealthReport::running("a");
         let down = HealthReport::disconnected("b", "I/O: Connection refused (os error 61)");
         assert_eq!(
-            running_health(std::slice::from_ref(&down), 1),
-            (
-                IntegrationState::Retrying,
-                Some("Could not connect: nothing is answering at that address".to_string()),
-                None
-            )
+            running_health(std::slice::from_ref(&down), 1, 1),
+            IntegrationPhase::Retrying {
+                message: "Could not connect: nothing is answering at that address".to_string(),
+                retry_at_ms: 1,
+            }
         );
         let both = [down.clone(), HealthReport::disconnected("c", "timed out").with_retry_at_ms(9)];
-        let (state, message, retry) = running_health(&both, 2);
-        assert_eq!(state, IntegrationState::Retrying);
-        assert_eq!(message.as_deref(), Some("Could not connect: nothing is answering at that address"));
-        assert_eq!(retry, Some(9));
-        let (state, message, _) = running_health(&[up.clone(), down.clone()], 2);
-        assert_eq!(state, IntegrationState::Running);
+        let phase = running_health(&both, 2, 1);
+        assert_eq!(phase.state(), IntegrationState::Retrying);
+        assert_eq!(phase.message(), Some("Could not connect: nothing is answering at that address"));
+        assert_eq!(phase.retry_at_ms(), Some(9));
+        let phase = running_health(&[up.clone(), down.clone()], 2, 1);
+        assert_eq!(phase.state(), IntegrationState::Running);
         assert_eq!(
-            message.as_deref(),
+            phase.message(),
             Some("1 of 2 devices is not answering: could not connect: nothing is answering at that address")
         );
         // One part has not reported yet: it counts as working.
-        assert_eq!(running_health(&[down], 2).0, IntegrationState::Running);
+        assert_eq!(running_health(&[down], 2, 1).state(), IntegrationState::Running);
         let degraded = HealthReport::degraded("a", "Some lights are not answering");
         assert_eq!(
-            running_health(&[degraded], 1),
-            (IntegrationState::Running, Some("Some lights are not answering".to_string()), None)
+            running_health(&[degraded], 1, 1),
+            IntegrationPhase::Degraded { message: "Some lights are not answering".into() }
         );
-        assert_eq!(running_health(&[up], 1), (IntegrationState::Running, None, None));
+        assert_eq!(running_health(&[up], 1, 1), IntegrationPhase::Running);
     }
 
     #[test]
@@ -1026,26 +1132,24 @@ mod tests {
         use wrath_adapter_sdk::HealthReport;
         let soon = Duration::ZERO;
         // Two cameras started, neither has answered yet: still connecting, not working.
-        assert_eq!(integration_health("camera", &[], 2, soon), (IntegrationState::Starting, None, None));
+        assert_eq!(integration_health("camera", &[], 2, soon, 1), IntegrationPhase::Starting);
         let down = HealthReport::disconnected("b", "timed out");
-        let (state, _, _) = integration_health("camera", std::slice::from_ref(&down), 2, soon);
-        assert_eq!(state, IntegrationState::Starting, "one camera down, the other not heard from");
+        let phase = integration_health("camera", std::slice::from_ref(&down), 2, soon, 1);
+        assert_eq!(phase.state(), IntegrationState::Starting, "one camera down, the other not heard from");
         // One answered, one not yet: working, and it says what it is waiting for.
         let up = HealthReport::running("a");
         assert_eq!(
-            integration_health("camera", std::slice::from_ref(&up), 2, soon),
-            (
-                IntegrationState::Running,
-                Some("1 of 2 devices has not answered yet".to_string()),
-                None
-            )
+            integration_health("camera", std::slice::from_ref(&up), 2, soon, 1),
+            IntegrationPhase::Degraded {
+                message: "1 of 2 devices has not answered yet".to_string(),
+            }
         );
-        assert_eq!(integration_health("camera", &[up.clone(), up], 2, soon), (IntegrationState::Running, None, None));
+        assert_eq!(integration_health("camera", &[up.clone(), up], 2, soon, 1), IntegrationPhase::Running);
         for id in DEVICE_LIST_INTEGRATIONS {
-            assert_eq!(integration_health(id, &[], 1, soon).0, IntegrationState::Starting, "{id}");
+            assert_eq!(integration_health(id, &[], 1, soon, 1).state(), IntegrationState::Starting, "{id}");
         }
         // An integration that reaches nothing reads as working once started.
-        assert_eq!(integration_health("helpers", &[], 1, soon).0, IntegrationState::Running);
+        assert_eq!(integration_health("helpers", &[], 1, soon, 1).state(), IntegrationState::Running);
     }
 
     #[test]
@@ -1066,8 +1170,8 @@ mod tests {
     fn a_broker_or_a_server_is_never_called_the_device() {
         use wrath_adapter_sdk::HealthReport;
         let down = HealthReport::disconnected("mqtt", "timed out");
-        let (_, message, _) = integration_health("mqtt", &[down], 1, Duration::ZERO);
-        assert_eq!(message.as_deref(), Some("Could not connect: the MQTT broker did not answer in time"));
+        let phase = integration_health("mqtt", &[down], 1, Duration::ZERO, 1);
+        assert_eq!(phase.message(), Some("Could not connect: the MQTT broker did not answer in time"));
         assert_eq!(
             named_failure("mqtt", "Connection refused (os error 61)", &Default::default()),
             "Could not connect: nothing is answering at the MQTT broker's address"
@@ -1100,19 +1204,19 @@ mod tests {
                 continue;
             };
             // Right after it started, it has not answered yet: never "running".
-            assert_eq!(integration_health(id, &[], 1, Duration::ZERO), (IntegrationState::Starting, None, None), "{id}");
+            assert_eq!(integration_health(id, &[], 1, Duration::ZERO, 1), IntegrationPhase::Starting, "{id}");
             // Its own time has passed and nothing answered: not answering, in plain words.
-            let (state, message, _) = integration_health(id, &[], 1, within);
-            assert_eq!(state, IntegrationState::Retrying, "{id}");
+            let phase = integration_health(id, &[], 1, within, 1);
+            assert_eq!(phase.state(), IntegrationState::Retrying, "{id}");
             let expected = in_words_of(id, "Could not connect: the device did not answer in time");
-            assert_eq!(message.as_deref(), Some(expected.as_str()), "{id}");
+            assert_eq!(phase.message(), Some(expected.as_str()), "{id}");
         }
         // One of two devices answered and the other never did: says so once the time is up.
         let up = HealthReport::running("a");
         let within = first_answer_within("ev").expect("ev reaches devices");
-        let (state, message, _) = integration_health("ev", std::slice::from_ref(&up), 2, within);
-        assert_eq!(state, IntegrationState::Running);
-        assert!(message.is_some_and(|m| m.starts_with("1 of 2 devices is not answering")));
+        let phase = integration_health("ev", std::slice::from_ref(&up), 2, within, 1);
+        assert_eq!(phase.state(), IntegrationState::Running);
+        assert!(phase.message().is_some_and(|m| m.starts_with("1 of 2 devices is not answering")));
     }
 
     #[test]

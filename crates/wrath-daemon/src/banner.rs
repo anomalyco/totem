@@ -145,7 +145,7 @@ pub fn render(input: &BannerInput<'_>) -> String {
     let running = input
         .integrations
         .iter()
-        .filter(|status| status.state == IntegrationState::Running)
+        .filter(|status| status.state() == IntegrationState::Running)
         .count();
     let running_text = match running {
         0 if input.integrations.is_empty() => "no integrations yet".to_string(),
@@ -156,7 +156,7 @@ pub fn render(input: &BannerInput<'_>) -> String {
     let starting: Vec<&str> = input
         .integrations
         .iter()
-        .filter(|status| status.state == IntegrationState::Starting)
+        .filter(|status| status.state() == IntegrationState::Starting)
         .map(|status| status.name.as_str())
         .collect();
     // While every integration is still starting, the Starting line says it: "0 running" would
@@ -172,7 +172,7 @@ pub fn render(input: &BannerInput<'_>) -> String {
         ));
     }
     for status in &input.integrations {
-        if status.state == IntegrationState::Starting {
+        if status.state() == IntegrationState::Starting {
             continue;
         }
         if let Some(line) = status.problem_line(input.now_ms) {
@@ -186,21 +186,19 @@ pub fn render(input: &BannerInput<'_>) -> String {
 mod tests {
     use super::*;
 
-    fn status(id: &str, state: IntegrationState, message: Option<&str>) -> IntegrationStatus {
-        let mut status = IntegrationStatus::starting(id, 0);
-        let retry = (state == IntegrationState::Retrying).then_some(30_000);
-        status.transition(state, message.map(str::to_string), retry, 0);
-        status
-    }
-
     #[test]
     fn banner_matches_the_contract_shape() {
-        let hue = status(
-            "hue",
-            IntegrationState::Retrying,
-            Some("Could not reach the bridge"),
+        use crate::integrations::IntegrationPhase;
+        let mut hue = IntegrationStatus::starting("hue", 0);
+        hue.transition(
+            IntegrationPhase::Retrying {
+                message: "Could not reach the bridge".into(),
+                retry_at_ms: 30_000,
+            },
+            0,
         );
-        let mqtt = status("mqtt", IntegrationState::Running, None);
+        let mut mqtt = IntegrationStatus::starting("mqtt", 0);
+        mqtt.transition(IntegrationPhase::Running, 0);
         let text = render(&BannerInput {
             version: "0.1.0",
             http_addr: "127.0.0.1:8787".parse().expect("addr"),

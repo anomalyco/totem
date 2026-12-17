@@ -81,7 +81,7 @@ async fn three_failures(
         HealthInbox::new(Arc::default()),
         stop_rx,
     ));
-    let state_of = |board: &StatusBoard| board.get(id).map(|status| status.state);
+    let state_of = |board: &StatusBoard| board.get(id).map(IntegrationStatus::state);
     let mut failures = Vec::new();
     for _ in 0..3 {
         // Paused time runs ahead while nothing happens: a minute is far past any backoff here.
@@ -112,7 +112,7 @@ fn assert_panics_are_plain_and_backed_off(
     log: &str,
 ) {
     for failure in failures {
-        let message = failure.message.as_deref().expect("a reason");
+        let message = failure.message().expect("a reason");
         assert_eq!(message, wrath_adapter_sdk::PANIC_REASON);
         assert!(!reads_internal(message), "{message}");
         assert!(
@@ -123,7 +123,7 @@ fn assert_panics_are_plain_and_backed_off(
     let delays: Vec<i64> = failures
         .iter()
         .map(|failure| {
-            (failure.retry_at_ms.expect("a retry time") - failure.since_ms + 500) / 1000
+            (failure.retry_at_ms().expect("a retry time") - failure.since_ms + 500) / 1000
         })
         .collect();
     assert_eq!(delays, [5, 10, 20], "the usual backoff");

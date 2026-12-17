@@ -217,10 +217,10 @@ fn every_device_integration_reads_as_not_answering_within_its_own_time() {
         let added = INTEGRATION_IDS.contains(&id.as_str());
         match (reaches, added, first_answer_within(&id)) {
             (true, true, Some(within)) => {
-                let (state, _, _) = integration_health(&id, &[], 1, std::time::Duration::ZERO);
+                let state = integration_health(&id, &[], 1, std::time::Duration::ZERO, 1).state();
                 assert_eq!(state, IntegrationState::Starting, "{id} reads as working before anything answered");
-                let (state, message, _) = integration_health(&id, &[], 1, within);
-                assert_eq!(state, IntegrationState::Retrying, "{id}: {message:?}");
+                let phase = integration_health(&id, &[], 1, within, 1);
+                assert_eq!(phase.state(), IntegrationState::Retrying, "{id}: {phase:?}");
             }
             (true, true, None) => left_out.push(id),
             (false, _, Some(_)) => panic!("{id} reaches nothing, yet it is given a time to answer"),

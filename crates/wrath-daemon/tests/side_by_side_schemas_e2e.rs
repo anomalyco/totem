@@ -255,7 +255,7 @@ impl Hub {
         let refused = board.wait_for(|board| {
             board
                 .get(id)
-                .and_then(|status| status.message.as_deref())
+                .and_then(wrath_daemon::integrations::IntegrationStatus::message)
                 .is_some_and(|said| said.contains(CLASH))
         });
         tokio::select! {
@@ -263,7 +263,7 @@ impl Hub {
             found = refused => {
                 let found = found.expect("hub is running");
                 let status = found.get(id).expect("status");
-                (status.state, status.message.clone())
+                (status.state(), status.message().map(str::to_owned))
             }
             () = tokio::time::sleep(HANG_GUARD) => panic!("the camera never reported anything"),
         }
@@ -283,7 +283,7 @@ async fn first_word(
         HANG_GUARD,
         board.wait_for(|board| {
             board.get(id).is_some_and(|status| {
-                status.message.is_some() || status.state == IntegrationState::Running
+                status.message().is_some() || status.state() == IntegrationState::Running
             })
         }),
     )
@@ -291,7 +291,7 @@ async fn first_word(
     .unwrap_or_else(|_| panic!("{id} never reported anything"))
     .expect("hub is running");
     let status = found.get(id).expect("status");
-    (status.state, status.message.clone())
+    (status.state(), status.message().map(str::to_owned))
 }
 
 fn assert_started(id: &str, (state, message): &(IntegrationState, Option<String>)) {

@@ -2374,9 +2374,9 @@ async fn notify_local_webhook_resolves_hmac_key_from_vault_and_fails_closed_when
         .get("notify")
         .cloned()
         .expect("notify is reported");
-    assert_eq!(status.state, IntegrationState::Retrying);
+    assert_eq!(status.state(), IntegrationState::Retrying);
     assert_eq!(
-        status.message.as_deref(),
+        status.message(),
         Some("A saved sign-in it needs is missing from the vault")
     );
     daemon.shutdown().await.expect("clean shutdown");
@@ -2406,8 +2406,8 @@ async fn failing_integration_is_isolated_and_published_as_retained_status() {
 
     let hue = daemon.integrations().get("hue").cloned().expect("hue is reported");
     assert_eq!(hue.name, "Philips Hue");
-    assert_eq!(hue.state, IntegrationState::Retrying);
-    assert!(hue.retry_at_ms.is_some_and(|at| at > hue.since_ms));
+    assert_eq!(hue.state(), IntegrationState::Retrying);
+    assert!(hue.retry_at_ms().is_some_and(|at| at > hue.since_ms));
 
     // Root subscribes with retained replay: the latest status of every integration
     // arrives first, then live changes.
@@ -2474,7 +2474,7 @@ async fn mqtt_with_an_unreachable_broker_reads_as_not_working() {
         board.wait_for(|board| {
             board
                 .get("mqtt")
-                .is_some_and(|status| status.state == IntegrationState::Retrying)
+                .is_some_and(|status| status.state() == IntegrationState::Retrying)
         }),
     )
     .await
@@ -2484,10 +2484,11 @@ async fn mqtt_with_an_unreachable_broker_reads_as_not_working() {
     .cloned()
     .expect("mqtt status");
     assert_eq!(
-        mqtt.message.as_deref(),
+        mqtt.message(),
         Some("Could not connect: nothing is answering at the MQTT broker's address")
     );
     assert!(mqtt.problem_line(mqtt.since_ms).is_some());
+    assert!(mqtt.retry_at_ms().is_some(), "continuous retries are due immediately");
 
     // The retained status Fact says the same.
     let statuses = daemon.bus().subscribe(Route::observer(
@@ -2540,8 +2541,8 @@ async fn a_recorder_that_cannot_open_its_database_leaves_the_hub_up_and_says_so(
         .cloned()
         .expect("the failed part is on the status board");
     assert_eq!(recorder.name, "Activity history");
-    assert_eq!(recorder.state, IntegrationState::Failed);
-    let message = recorder.message.clone().unwrap_or_default();
+    assert_eq!(recorder.state(), IntegrationState::Failed);
+    let message = recorder.message().unwrap_or_default();
     assert!(message.starts_with("Activity is not being recorded: "), "{message}");
     assert!(message.ends_with("Check [recorder] db_path, then restart the hub"), "{message}");
     assert!(recorder.problem_line(recorder.since_ms).is_some());

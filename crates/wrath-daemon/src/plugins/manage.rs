@@ -25,7 +25,7 @@ use wrath_server::{AdminError, AdminResult};
 use super::{check_form, digest, secret_hosts, FormProblem, Installed, PluginSettings};
 use crate::admin::{Books, VaultEdit};
 use crate::driver::{IntegrationDriver, IntegrationRegistry};
-use crate::integrations::{IntegrationState, IntegrationStatus};
+use crate::integrations::{IntegrationPhase, IntegrationStatus};
 use crate::runtime::IntegrationRuntime;
 
 /// How long an add or change waits for the plugin's first start attempt.
@@ -436,7 +436,7 @@ async fn apply(
         runtime.spawn(id);
         runtime.first_status(id, FIRST_STATUS_WAIT).await
     } else {
-        runtime.set_status(id, IntegrationState::Stopped, None);
+        runtime.set_status(id, IntegrationPhase::Stopped);
         runtime.first_status(id, Duration::ZERO).await
     }
     .unwrap_or_else(|| IntegrationStatus::starting(id, crate::supervise::now_ms()));
@@ -450,7 +450,7 @@ async fn apply(
         }
     );
     Ok(IntegrationChangeResponse {
-        integration: crate::admin::to_wire(&named(installed, status)),
+        integration: named(installed, status).into(),
         source: SettingsSource::App,
         kept,
     })
@@ -764,22 +764,19 @@ pub(crate) fn start_saved(runtime: &IntegrationRuntime, watch: bool) {
         let Some(installed) = registry.get(key) else {
             runtime.set_status(
                 key,
-                IntegrationState::Failed,
-                Some(format!("Install {key} again or check its folder.")),
+                IntegrationPhase::Failed {
+                    message: format!("Install {key} again or check its folder."),
+                },
             );
             continue;
         };
         let id = installed.id();
         if !settings.enabled {
-            runtime.set_status(id, IntegrationState::Stopped, None);
+            runtime.set_status(id, IntegrationPhase::Stopped);
         } else if let Err(problem) = installed.validate(settings) {
-            runtime.set_status(id, IntegrationState::Failed, Some(problem));
+            runtime.set_status(id, IntegrationPhase::Failed { message: problem });
         } else if watch && installed.spec().controls_devices {
-            runtime.set_status(
-                id,
-                IntegrationState::Stopped,
-                Some(crate::catalog::WATCH_ONLY_MESSAGE.to_string()),
-            );
+            runtime.set_status(id, IntegrationPhase::WatchOnly);
         } else {
             runtime.spawn(id);
         }

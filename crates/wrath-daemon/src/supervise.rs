@@ -25,7 +25,7 @@ use wrath_core::{
 };
 
 use crate::integrations::{
-    display_name, human_duration, integration_health_named, named_failure, Backoff, IntegrationState,
+    display_name, human_duration, integration_health_named, named_failure, Backoff, IntegrationPhase,
     IntegrationStatus, BACKOFF_RESET_AFTER, INTEGRATION_STATUS_PREFIX, INTEGRATION_STATUS_SCHEMA,
 };
 use wrath_adapter_sdk::HealthReport;
@@ -90,20 +90,22 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn update_board(
-    board: &watch::Sender<StatusBoard>,
-    id: &str,
-    state: IntegrationState,
-    message: Option<String>,
-    retry_at_ms: Option<i64>,
-) {
+/// Only wake watchers when the visible status changes.
+pub(crate) fn update_board(board: &watch::Sender<StatusBoard>, id: &str, phase: &IntegrationPhase) -> bool {
     let now = now_ms();
-    board.send_modify(|statuses| {
-        statuses
-            .entry(id.to_string())
-            .or_insert_with(|| IntegrationStatus::starting(id, now))
-            .transition(state, message, retry_at_ms, now);
-    });
+    board.send_if_modified(|statuses| {
+        if let Some(status) = statuses.get_mut(id) {
+            if status.phase() == phase {
+                return false;
+            }
+            status.transition(phase.clone(), now);
+        } else {
+            let mut status = IntegrationStatus::starting(id, now);
+            status.transition(phase.clone(), now);
+            statuses.insert(id.to_owned(), status);
+        }
+        true
+    })
 }
 
 /// Returns the first dead Adapter's failure text, if any principal stopped running.
@@ -124,54 +126,29 @@ fn stop_all(supervisor: &Supervisor, health: &HealthInbox, principals: &[Princip
     forget_health(health, principals);
 }
 
-/// Sets the board entry only when something visible changes, so watchers wake on changes.
-fn set_board_if_changed(
-    board: &watch::Sender<StatusBoard>,
-    id: &str,
-    state: IntegrationState,
-    message: Option<String>,
-    retry_at_ms: Option<i64>,
-) -> bool {
-    let now = now_ms();
-    board.send_if_modified(|statuses| {
-        let status = statuses
-            .entry(id.to_string())
-            .or_insert_with(|| IntegrationStatus::starting(id, now));
-        if status.state == state && status.message == message && status.retry_at_ms == retry_at_ms {
-            return false;
-        }
-        status.transition(state, message, retry_at_ms, now);
-        true
-    })
-}
-
 fn collected(started: &StartedPrincipals) -> Vec<PrincipalId> {
     started.lock().map(|list| list.clone()).unwrap_or_default()
 }
 
 /// Logs a change of a running integration's own health once, in plain words.
-fn log_health(
-    name: &str,
-    state: IntegrationState,
-    message: Option<&str>,
-    last_logged: &mut Option<String>,
-) {
-    match (state, message) {
-        (IntegrationState::Running, None) => {
-            // The hub said it was running before its integrations knew: each says when it does.
+fn log_health(name: &str, phase: &IntegrationPhase, last_logged: &mut Option<String>) {
+    match phase {
+        IntegrationPhase::Running => {
             if last_logged.take().is_some() {
                 tracing::info!("{name} is working again");
             } else {
                 tracing::info!("{name} is working");
             }
         }
-        (_, Some(message)) if last_logged.as_deref() != Some(message) => {
-            if state == IntegrationState::Retrying {
+        IntegrationPhase::Retrying { message, .. } | IntegrationPhase::Degraded { message }
+            if last_logged.as_ref() != Some(message) =>
+        {
+            if matches!(phase, IntegrationPhase::Retrying { .. }) {
                 tracing::warn!("{name} is not working: {message}. It keeps trying on its own");
             } else {
                 tracing::warn!("{name} is not fully working: {message}");
             }
-            *last_logged = Some(message.to_string());
+            *last_logged = Some(message.clone());
         }
         _ => {}
     }
@@ -222,21 +199,30 @@ pub async fn supervise_integration(
                 // own connections decides what people see while its task runs.
                 let parts = attempt.principals.len();
                 let started = tokio::time::Instant::now();
-                let (state, message, retry_at) = integration_health_named(
-                    id,
-                    &reports_for(&health, &attempt.principals),
-                    parts,
-                    started.elapsed(),
-                    &attempt.names,
-                );
-                update_board(&board, id, state, message.clone(), retry_at);
+                let current_health = || {
+                    // Keep a continuous retry due from the start of the outage.
+                    // Moving its deadline on every tick would republish the same fact.
+                    let retry_now_ms = board.borrow().get(id)
+                        .filter(|status| status.retry_at_ms().is_some())
+                        .map_or_else(now_ms, |status| status.since_ms);
+                    integration_health_named(
+                        id,
+                        &reports_for(&health, &attempt.principals),
+                        parts,
+                        started.elapsed(),
+                        &attempt.names,
+                        retry_now_ms,
+                    )
+                };
+                let phase = current_health();
+                update_board(&board, id, &phase);
                 // After a failure, it is working again only once it stays up as long as the
                 // backoff takes to reset: a restart that fails again at once is the same failure
                 // going on, and is not logged again.
                 let mut recovering =
-                    state == IntegrationState::Running && message.is_none() && last_logged.is_some();
+                    phase == IntegrationPhase::Running && last_logged.is_some();
                 if !recovering {
-                    log_health(name, state, message.as_deref(), &mut last_logged);
+                    log_health(name, &phase, &mut last_logged);
                 }
                 let mut tick = tokio::time::interval(WATCH_INTERVAL);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -246,16 +232,10 @@ pub async fn supervise_integration(
                             if let Some(message) = first_failure(&supervisor, &attempt.principals) {
                                 break Some(message);
                             }
-                            let (state, message, retry_at) = integration_health_named(
-                                id,
-                                &reports_for(&health, &attempt.principals),
-                                parts,
-                                started.elapsed(),
-                                &attempt.names,
-                            );
-                            let changed = set_board_if_changed(&board, id, state, message.clone(), retry_at);
+                            let phase = current_health();
+                            let changed = update_board(&board, id, &phase);
                             if changed || (recovering && started.elapsed() >= BACKOFF_RESET_AFTER) {
-                                log_health(name, state, message.as_deref(), &mut last_logged);
+                                log_health(name, &phase, &mut last_logged);
                                 recovering = false;
                             }
                         }
@@ -287,9 +267,10 @@ pub async fn supervise_integration(
         update_board(
             &board,
             id,
-            IntegrationState::Retrying,
-            Some(message.clone()),
-            Some(retry_at),
+            &IntegrationPhase::Retrying {
+                message: message.clone(),
+                retry_at_ms: retry_at,
+            },
         );
         if last_logged.as_deref() == Some(message.as_str()) {
             tracing::debug!(integration = id, error = %raw_failure, "integration retry failed");
@@ -311,7 +292,7 @@ pub async fn supervise_integration(
         }
     }
 
-    update_board(&board, id, IntegrationState::Stopped, None, None);
+    update_board(&board, id, &IntegrationPhase::Stopped);
 }
 
 /// Wraps `adapter` so a panic in its task stops it as failed, with
@@ -628,7 +609,7 @@ impl Adapter for IntegrationStatusAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integrations::plain_failure;
+    use crate::integrations::{plain_failure, IntegrationState};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use wrath_core::EventBus;
@@ -666,19 +647,19 @@ mod tests {
                         Arc::make_mut(reports).insert(principals[i].clone(), report);
                     });
                     integration_health_named(
-                        "ev", &reports_for(&inbox, &principals), 2, Duration::ZERO, &names,
+                        "ev", &reports_for(&inbox, &principals), 2, Duration::ZERO, &names, 1,
                     )
                 };
                 let down = |i: usize| HealthReport::disconnected(ids[i], "Connection refused").with_retry_at_ms(42);
-                assert_eq!(update(first, down(first)), (IntegrationState::Starting, None, None));
-                let (state, message, retry) = update(1 - first, down(1 - first));
-                assert_eq!((state, retry), (IntegrationState::Retrying, Some(42)));
-                assert!(message.unwrap().starts_with("Kitchen and Porch light are not answering:"));
+                assert_eq!(update(first, down(first)), IntegrationPhase::Starting);
+                let phase = update(1 - first, down(1 - first));
+                assert_eq!((phase.state(), phase.retry_at_ms()), (IntegrationState::Retrying, Some(42)));
+                assert!(phase.message().unwrap().starts_with("Kitchen and Porch light are not answering:"));
                 let last = 1 - recovered;
-                let (state, message, retry) = update(recovered, HealthReport::running(ids[recovered]));
-                assert_eq!((state, retry), (IntegrationState::Running, None));
-                assert!(message.unwrap().starts_with(&format!("{} is not answering:", labels[last])));
-                assert_eq!(update(last, HealthReport::running(ids[last])), (IntegrationState::Running, None, None));
+                let phase = update(recovered, HealthReport::running(ids[recovered]));
+                assert_eq!((phase.state(), phase.retry_at_ms()), (IntegrationState::Running, None));
+                assert!(phase.message().unwrap().starts_with(&format!("{} is not answering:", labels[last])));
+                assert_eq!(update(last, HealthReport::running(ids[last])), IntegrationPhase::Running);
             }
         }
     }
@@ -781,7 +762,7 @@ mod tests {
             stop_rx,
         ));
 
-        let state_of = |board: &StatusBoard| board.get("helpers").map(|status| status.state);
+        let state_of = |board: &StatusBoard| board.get("helpers").map(IntegrationStatus::state);
         board_rx
             .wait_for(|board| state_of(board) == Some(IntegrationState::Running))
             .await
@@ -794,7 +775,7 @@ mod tests {
             .cloned()
             .expect("status");
         assert_eq!(
-            retrying.message.as_deref(),
+            retrying.message(),
             Some("Could not connect: nothing is answering at that address")
         );
         board_rx
@@ -876,7 +857,7 @@ mod tests {
             stop_rx,
         ));
         board_rx
-            .wait_for(|board| board.get("sun").map(|s| s.state) == Some(IntegrationState::Running))
+            .wait_for(|board| board.get("sun").map(IntegrationStatus::state) == Some(IntegrationState::Running))
             .await
             .expect("running");
         assert_eq!(supervisor.status(&principal), Some(AdapterStatus::Running));
@@ -891,7 +872,7 @@ mod tests {
             "the integration's Adapter must not outlive it"
         );
         assert_eq!(
-            board_rx.borrow().get("sun").map(|s| s.state),
+            board_rx.borrow().get("sun").map(IntegrationStatus::state),
             Some(IntegrationState::Stopped)
         );
     }
@@ -945,7 +926,7 @@ mod tests {
             .wait_for(|board| {
                 board
                     .get("hue")
-                    .is_some_and(|s| s.state == IntegrationState::Retrying)
+                    .is_some_and(|s| s.state() == IntegrationState::Retrying)
             })
             .await
             .expect("board stays open")
@@ -954,10 +935,10 @@ mod tests {
             .expect("hue is on the board");
         assert_eq!(status.name, "Philips Hue");
         assert_eq!(
-            status.message.as_deref(),
+            status.message(),
             Some("Could not connect: nothing is answering at that address")
         );
-        let retry_in = status.retry_at_ms.expect("retry time") - status.since_ms;
+        let retry_in = status.retry_at_ms().expect("retry time") - status.since_ms;
         assert!((4_900..=5_100).contains(&retry_in), "first retry after 5s, got {retry_in}ms");
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
 
@@ -968,7 +949,7 @@ mod tests {
         stop_tx.send(true).expect("task listens");
         task.await.expect("supervision task ends cleanly");
         assert_eq!(
-            board_rx.borrow().get("hue").map(|s| s.state),
+            board_rx.borrow().get("hue").map(IntegrationStatus::state),
             Some(IntegrationState::Stopped)
         );
     }

@@ -51,7 +51,7 @@ use wrath_server::{AdminError, AdminResult, IntegrationAdmin};
 
 use crate::catalog::{self, Engine, FieldError, SectionContext, Spec, Validated};
 use crate::config::{DaemonConfig, SafetyProfile};
-use crate::integrations::{display_name, static_id, IntegrationState, IntegrationStatus};
+use crate::integrations::{display_name, static_id, IntegrationPhase, IntegrationState, IntegrationStatus};
 use crate::managed::{self, ManagedEntry};
 use crate::runtime::IntegrationRuntime;
 
@@ -511,23 +511,6 @@ impl PairingSession {
 
     fn active(&self) -> bool {
         matches!(self.status, PairingState::Waiting | PairingState::Pairing)
-    }
-}
-
-pub(crate) fn to_wire(status: &IntegrationStatus) -> wrath_protocol::IntegrationStatus {
-    wrath_protocol::IntegrationStatus {
-        id: status.id.clone(),
-        name: status.name.clone(),
-        state: match status.state {
-            IntegrationState::Starting => wrath_protocol::IntegrationState::Starting,
-            IntegrationState::Running => wrath_protocol::IntegrationState::Running,
-            IntegrationState::Failed => wrath_protocol::IntegrationState::Failed,
-            IntegrationState::Retrying => wrath_protocol::IntegrationState::Retrying,
-            IntegrationState::Stopped => wrath_protocol::IntegrationState::Stopped,
-        },
-        message: status.message.clone(),
-        since_ms: status.since_ms,
-        retry_at_ms: status.retry_at_ms,
     }
 }
 
@@ -1175,7 +1158,7 @@ impl AdminActor {
             self.runtime.spawn(id);
             self.runtime.first_status(id, FIRST_STATUS_WAIT).await
         } else {
-            self.runtime.set_status(id, IntegrationState::Stopped, None);
+            self.runtime.set_status(id, IntegrationPhase::Stopped);
             self.runtime.status(id)
         }
         .unwrap_or_else(|| IntegrationStatus::starting(id, crate::supervise::now_ms()));
@@ -1185,7 +1168,7 @@ impl AdminActor {
             if enabled { "set up" } else { "turned off" }
         );
         Ok(IntegrationChangeResponse {
-            integration: to_wire(&status),
+            integration: status.into(),
             source: SettingsSource::App,
             kept: kept.map(|copy| {
                 wrath_adapter_config::kept::kept_sentence(
@@ -1923,7 +1906,7 @@ impl AdminSnapshot {
             secrets: BTreeMap::new(),
         });
         if let Some(part) = hub_part(id) {
-            return no_form(part, runtime.status(part).is_some_and(|status| status.state != IntegrationState::Stopped));
+            return no_form(part, runtime.status(part).is_some_and(|status| status.state() != IntegrationState::Stopped));
         }
         let (spec, id) = spec_or_404(id)?;
         let source = if managed::has_section(&books.base, id) {
@@ -1933,7 +1916,7 @@ impl AdminSnapshot {
         } else if !spec.addable() {
             // Only wrath.toml can set it up; when it is there, the hub runs it.
             let status = runtime.status(id).ok_or_else(|| not_added(id))?;
-            return no_form(id, status.state != IntegrationState::Stopped);
+            return no_form(id, status.state() != IntegrationState::Stopped);
         } else {
             return Err(not_added(id));
         };

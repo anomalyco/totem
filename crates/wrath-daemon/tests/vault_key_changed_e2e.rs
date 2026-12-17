@@ -52,13 +52,13 @@ async fn a_vault_key_file_that_no_longer_opens_the_vault_is_a_problem_until_it_i
     std::fs::write(&key_file, "bm90IHRoZSBrZXkgdGhhdCBzZWFsZWQgdGhpcyB2YXVsdA").expect("another key");
     let message = tokio::time::timeout(
         AT_MOST,
-        board.wait_for(|board| board.get("vault").is_some_and(|status| status.state == IntegrationState::Failed)),
+        board.wait_for(|board| board.get("vault").is_some_and(|status| status.state() == IntegrationState::Failed)),
     )
     .await
     .expect("the hub says its vault key is wrong")
     .expect("the hub runs")
     .get("vault")
-    .and_then(|status| status.message.clone())
+    .and_then(|status| status.message().map(str::to_owned))
     .unwrap_or_default();
     assert!(message.contains("vault key"), "{message}");
     assert!(message.contains("will not start again"), "{message}");

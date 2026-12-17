@@ -197,7 +197,7 @@ impl Hub {
         self.add("wled", json!({"devices": [{"name": "Kitchen", "host": "127.0.0.1"}]}))
             .await;
         tokio::time::timeout(HANG_GUARD, board.wait_for(|statuses| {
-            statuses.get("wled").is_some_and(|s| s.state == IntegrationState::Running)
+            statuses.get("wled").is_some_and(|s| s.state() == IntegrationState::Running)
         })).await.expect("WLED starts").unwrap();
     }
 
@@ -217,7 +217,7 @@ impl Hub {
     fn state_of(&self, id: &str) -> (IntegrationState, Option<String>) {
         let board = self.daemon.integrations();
         let status = board.get(id).unwrap_or_else(|| panic!("{id} has a status"));
-        (status.state, status.message.clone())
+        (status.state(), status.message().map(str::to_owned))
     }
 
     async fn stop(self) {
@@ -229,12 +229,12 @@ impl Hub {
 async fn wait_for_message(board: &mut watch::Receiver<StatusBoard>, id: &str) -> String {
     let found = tokio::time::timeout(
         HANG_GUARD,
-        board.wait_for(|board| board.get(id).is_some_and(|status| status.message.is_some())),
+        board.wait_for(|board| board.get(id).is_some_and(|status| status.message().is_some())),
     )
     .await
     .unwrap_or_else(|_| panic!("{id} never reported anything"))
     .expect("hub is running");
-    found.get(id).and_then(|status| status.message.clone()).unwrap_or_default()
+    found.get(id).and_then(|status| status.message().map(str::to_owned)).unwrap_or_default()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

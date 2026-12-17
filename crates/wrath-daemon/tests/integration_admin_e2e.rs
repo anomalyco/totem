@@ -663,7 +663,7 @@ async fn hue_pairing_keeps_the_bridge_certificate_and_starts_pinned() {
             .wait_for(|statuses| {
                 statuses
                     .get("hue")
-                    .is_some_and(|status| status.state == wrath_daemon::integrations::IntegrationState::Retrying)
+                    .is_some_and(|status| status.state() == wrath_daemon::integrations::IntegrationState::Retrying)
             })
             .await
             .unwrap();

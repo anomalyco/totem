@@ -133,7 +133,7 @@ use zeroize::Zeroizing;
 
 use crate::config::{first_schedule_matching, DaemonConfig, SafetyProfile};
 use crate::ha_readonly::ReadOnlyHaBridgeAdapter;
-use crate::integrations::{IntegrationState, IntegrationStatus};
+use crate::integrations::{IntegrationPhase, IntegrationState, IntegrationStatus};
 use crate::supervise::{
     supervise_integration, IntegrationStatusAdapter, StartAttempt, StartFn, StatusBoard,
 };
@@ -673,19 +673,8 @@ impl IntegrationRuntime {
     }
 
     /// Sets one integration's status without a task (turned off, or unusable settings).
-    pub(crate) fn set_status(
-        &self,
-        id: &str,
-        state: IntegrationState,
-        message: Option<String>,
-    ) {
-        let now = crate::supervise::now_ms();
-        self.board.send_modify(|board| {
-            board
-                .entry(id.to_string())
-                .or_insert_with(|| IntegrationStatus::starting(id, now))
-                .transition(state, message, None, now);
-        });
+    pub(crate) fn set_status(&self, id: &str, phase: IntegrationPhase) {
+        crate::supervise::update_board(&self.board, id, &phase);
     }
 
     /// Starts supervising `id`. Does nothing when it is already supervised.
@@ -697,7 +686,7 @@ impl IntegrationRuntime {
         if tasks.contains_key(id) {
             return;
         }
-        self.set_status(id, IntegrationState::Starting, None);
+        self.set_status(id, IntegrationPhase::Starting);
         let (stop_tx, stop_rx) = watch::channel(false);
         let handle = tokio::spawn(supervise_integration(
             id.to_owned(),
@@ -816,7 +805,7 @@ impl IntegrationRuntime {
             board.wait_for(|board| {
                 board
                     .get(id)
-                    .is_some_and(|status| status.state != IntegrationState::Starting)
+                    .is_some_and(|status| status.state() != IntegrationState::Starting)
             }),
         )
         .await;
@@ -1599,9 +1588,9 @@ impl DaemonRuntime {
                 match &entry.problem {
                     Some(problem) => {
                         tracing::warn!("{}: {problem}", crate::integrations::display_name(id));
-                        status.transition(IntegrationState::Failed, Some(problem.clone()), None, now);
+                        status.transition(IntegrationPhase::Failed { message: problem.clone() }, now);
                     }
-                    None => status.transition(IntegrationState::Stopped, None, None, now),
+                    None => status.transition(IntegrationPhase::Stopped, now),
                 }
                 board.insert(id.to_string(), status);
             }
@@ -1847,7 +1836,7 @@ impl DaemonRuntime {
                 first_attempts.wait_for(|board| {
                     board
                         .values()
-                        .all(|status| status.state != IntegrationState::Starting)
+                        .all(|status| status.state() != IntegrationState::Starting)
                 }),
             )
             .await;
@@ -1863,7 +1852,7 @@ impl DaemonRuntime {
                     })
                 })
             };
-            let started = match status.state {
+            let started = match status.state() {
                 IntegrationState::Running | IntegrationState::Starting => true,
                 IntegrationState::Retrying => parts_run(),
                 _ => false,
@@ -1888,7 +1877,7 @@ impl DaemonRuntime {
                 let _ = tokio::time::timeout(
                     FIRST_ATTEMPT_WAIT,
                     first_attempts.wait_for(|board| {
-                        board.values().all(|status| status.state != IntegrationState::Starting)
+                        board.values().all(|status| status.state() != IntegrationState::Starting)
                     }),
                 )
                 .await;
@@ -2016,7 +2005,7 @@ impl SoftPart {
     fn startup_status(&self, now: i64) -> Option<IntegrationStatus> {
         let message = self.failure.clone()?;
         let mut status = IntegrationStatus::starting(self.id, now);
-        status.transition(IntegrationState::Failed, Some(message), None, now);
+        status.transition(IntegrationPhase::Failed { message }, now);
         Some(status)
     }
 }
@@ -2057,13 +2046,7 @@ async fn watch_soft_parts(
             };
             let message = crate::integrations::hub_part_problem(part.id, &raw);
             tracing::warn!("{message}");
-            let now = crate::supervise::now_ms();
-            board.send_modify(|board| {
-                board
-                    .entry(part.id.to_string())
-                    .or_insert_with(|| IntegrationStatus::starting(part.id, now))
-                    .transition(IntegrationState::Failed, Some(message), None, now);
-            });
+            crate::supervise::update_board(&board, part.id, &IntegrationPhase::Failed { message });
             false
         });
     }
@@ -2121,16 +2104,14 @@ async fn watch_vault_key(
         if problem == said {
             continue;
         }
-        let now = crate::supervise::now_ms();
         match &problem {
             Some(message) => {
                 tracing::warn!("{message}");
-                board.send_modify(|board| {
-                    board
-                        .entry("vault".to_string())
-                        .or_insert_with(|| IntegrationStatus::starting("vault", now))
-                        .transition(IntegrationState::Failed, Some(message.clone()), None, now);
-                });
+                crate::supervise::update_board(
+                    &board,
+                    "vault",
+                    &IntegrationPhase::Failed { message: message.clone() },
+                );
             }
             None => {
                 tracing::info!("The vault key is the one that sealed the vault again");
@@ -6181,12 +6162,12 @@ mod tests {
         for part in ["recorder", "clock", "flows"] {
             if let Some(status) = board.get(part) {
                 assert_ne!(
-                    status.state,
+                    status.state(),
                     IntegrationState::Failed,
                     "clean shutdown falsely marked soft part '{part}' failed: {:?}",
-                    status.message
+                    status.message()
                 );
-                if let Some(message) = &status.message {
+                if let Some(message) = status.message() {
                     assert!(
                         !message.contains("stopped unexpectedly"),
                         "clean shutdown emitted false 'stopped unexpectedly' for '{part}': {message}"
