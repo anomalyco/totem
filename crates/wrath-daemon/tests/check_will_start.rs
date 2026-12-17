@@ -175,7 +175,8 @@ fn two_integrations_that_describe_one_reading_differently_are_named() {
 }
 
 /// The Genie Aladdin Connect section as the guide writes it, at a made-up cloud address.
-const GENIE: &str = "[aladdin]\nenabled = true\napi_mode = \"genie_oauth2\"\n\
+const GENIE: &str = "[clock]\nenabled = true\n[[clock.schedules]]\nname = \"minute\"\ninterval_ms = 60000\n\
+                     [aladdin]\nenabled = true\napi_mode = \"genie_oauth2\"\n\
                      api_base_url = \"https://api.genie.test/v1\"\nallowed_hosts = [\"api.genie.test\"]\n";
 
 #[test]

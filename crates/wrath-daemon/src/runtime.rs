@@ -131,7 +131,7 @@ use tower::limit::ConcurrencyLimitLayer;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::config::{DaemonConfig, SafetyProfile};
+use crate::config::{first_schedule_matching, DaemonConfig, SafetyProfile};
 use crate::ha_readonly::ReadOnlyHaBridgeAdapter;
 use crate::integrations::{IntegrationState, IntegrationStatus};
 use crate::supervise::{
@@ -1288,28 +1288,13 @@ async fn start_sun_adapter(
     let Some(clock) = clock else {
         return Ok(());
     };
-    let Some(schedule) = first_schedule_matching(&sun.clock_glob, schedules) else {
+    let Some(schedule) = first_schedule_matching(sun.clock_glob.trim(), schedules) else {
         return Ok(());
     };
     if let Err(err) = clock.tick(schedule.as_str()).await {
         tracing::warn!(error = %err, "the sun reports on the clock's next tick instead");
     }
     Ok(())
-}
-
-/// The first clock schedule whose ticks (`/adapters/clock/<name>`) `glob` listens to.
-fn first_schedule_matching(
-    glob: &str,
-    schedules: &[crate::config::ClockScheduleConfig],
-) -> Option<String> {
-    let glob = PathGlob::new(glob.trim()).ok()?;
-    schedules
-        .iter()
-        .map(|schedule| schedule.name.trim())
-        .find(|name| {
-            WrathPath::new(format!("/adapters/clock/{name}")).is_ok_and(|path| glob.matches(&path))
-        })
-        .map(str::to_owned)
 }
 
 /// How long startup waits for every integration's first attempt before going on.

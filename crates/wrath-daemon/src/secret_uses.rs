@@ -421,7 +421,8 @@ mod tests {
     #[test]
     fn the_genie_sign_in_is_read_as_aladdin_under_its_bare_name() {
         let config = config(
-            "[aladdin]\nenabled = true\napi_mode = \"genie_oauth2\"\napi_base_url = \"https://api.genie.test/v1\"\n\
+            "[clock]\nenabled = true\n[[clock.schedules]]\nname = \"minute\"\ninterval_ms = 60000\n\
+             [aladdin]\nenabled = true\napi_mode = \"genie_oauth2\"\napi_base_url = \"https://api.genie.test/v1\"\n\
              api_key_secret_handle = \"secret://genie_api_key\"\nallowed_hosts = [\"api.genie.test\"]\n",
         );
         let uses = secret_uses(&config);
@@ -449,7 +450,8 @@ mod tests {
     /// The placeholder REST surface takes a plain token, saved with `seal-secret`.
     #[test]
     fn the_legacy_aladdin_token_is_saved_as_a_token() {
-        let config = config("[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://aladdin_token\"\n");
+        let config = config("[clock]\nenabled = true\n[[clock.schedules]]\nname = \"minute\"\ninterval_ms = 60000\n\
+             [aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://aladdin_token\"\n");
         let uses = secret_uses(&config);
         assert_eq!(uses.len(), 1, "{uses:?}");
         assert_eq!((uses[0].owner.as_str(), uses[0].name.as_str()), ("/adapters/aladdin", "aladdin_token"));

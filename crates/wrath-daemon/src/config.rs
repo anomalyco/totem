@@ -1496,6 +1496,25 @@ max_active_candidates = 128
                     require_non_empty(path, "aladdin.friendly_paths path")?;
                 }
                 validate_aladdin_started(aladdin)?;
+                if aladdin.startup_grace_secs >= aladdin.confirm_timeout_secs {
+                    return Err(ConfigError::Validation(
+                        "aladdin.startup_grace_secs must be less than aladdin.confirm_timeout_secs \
+                         so there is time to confirm the door moved"
+                            .to_string(),
+                    ));
+                }
+                let clock = self.clock.as_ref().filter(|clock| clock.enabled);
+                if clock
+                    .and_then(|clock| first_schedule_matching(&aladdin.clock_glob, &clock.schedules))
+                    .is_none()
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "aladdin.clock_glob '{}' needs a matching clock tick to check the doors. \
+                         Enable [clock] and add a [[clock.schedules]] entry with an interval_ms \
+                         and a name whose /adapters/clock/<name> path matches this setting",
+                        aladdin.clock_glob
+                    )));
+                }
             }
             if (aladdin.enabled || !aladdin.secret_handle.trim().is_empty())
                 && !aladdin.secret_handle.starts_with(SECRET_REFERENCE_PREFIX)
@@ -4514,6 +4533,21 @@ pub struct ClockScheduleConfig {
     pub interval_ms: Option<u64>,
     /// Emit immediately at startup instead of after one interval.
     pub emit_on_start: bool,
+}
+
+/// The first clock schedule whose ticks (`/adapters/clock/<name>`) `glob` listens to.
+pub(crate) fn first_schedule_matching(
+    glob: &str,
+    schedules: &[ClockScheduleConfig],
+) -> Option<String> {
+    let glob = wrath_core::PathGlob::new(glob).ok()?;
+    schedules
+        .iter()
+        .find(|schedule| {
+            wrath_core::Path::new(format!("/adapters/clock/{}", schedule.name))
+                .is_ok_and(|path| glob.matches(&path))
+        })
+        .map(|schedule| schedule.name.clone())
 }
 
 /// Clock Adapter settings.
@@ -9464,11 +9498,51 @@ schema = "notification@1"
         }
     }
 
+    const CLOCK: &str = "[clock]\nenabled = true\n[[clock.schedules]]\nname = \"minute\"\ninterval_ms = 60000\n";
+
+    #[test]
+    fn aladdin_needs_a_matching_tick_from_an_enabled_clock() {
+        let section = "[vault]\nenabled = true\n[aladdin]\nenabled = true\n\
+                       api_base_url = \"https://127.0.0.1:8443\"\n";
+        let parse = |settings: &str| {
+            DaemonConfig::from_toml_str_with_env(&minimal_toml(&format!("{section}{settings}")), |_| None)
+        };
+        for settings in [
+            String::new(),
+            "[clock]\nenabled = true\n".into(),
+            CLOCK.replace("true", "false"),
+            format!("clock_glob = \"/adapters/clock/hourly\"\n{CLOCK}"),
+            format!("clock_glob = \"clock/**\"\n{CLOCK}"),
+        ] {
+            let err = parse(&settings).expect_err("no matching clock tick").to_string();
+            for field in ["aladdin.clock_glob", "[clock]", "[[clock.schedules]]"] {
+                assert!(err.contains(field), "{err}");
+            }
+        }
+        parse(&format!(
+            "clock_glob = \"/adapters/clock/doors\"\n{CLOCK}\
+             [[clock.schedules]]\nname = \"doors\"\ninterval_ms = 30000\n"
+        ))
+        .expect("the second schedule matches");
+        parse(CLOCK).expect("the default glob matches");
+    }
+
+    #[test]
+    fn aladdin_leaves_time_to_confirm_after_startup_grace() {
+        let base = "api_base_url = \"https://127.0.0.1:8443\"\nconfirm_timeout_secs = 30\n";
+        for grace in [30, 31] {
+            let err = aladdin_problem(&format!("{base}startup_grace_secs = {grace}\n")).unwrap();
+            assert!(err.contains("aladdin.startup_grace_secs"), "{err}");
+            assert!(err.contains("aladdin.confirm_timeout_secs"), "{err}");
+        }
+        assert_eq!(aladdin_problem(&format!("{base}startup_grace_secs = 29\n")), None);
+    }
+
     #[test]
     fn aladdin_startup_grace_parses_and_overrides_the_25_second_default() {
-        let defaults = minimal_toml(
-            "[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\n",
-        );
+        let defaults = minimal_toml(&format!(
+            "{CLOCK}[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\n"
+        ));
         let config = DaemonConfig::from_toml_str_with_env(&defaults, |_| None)
             .expect("the default aladdin section is valid");
         assert_eq!(
@@ -9477,9 +9551,9 @@ schema = "notification@1"
             "a real Genie door needs the UL-325 warning beep plus cloud polling lag"
         );
 
-        let overridden = minimal_toml(
-            "[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nstartup_grace_secs = 40\n",
-        );
+        let overridden = minimal_toml(&format!(
+            "{CLOCK}[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nstartup_grace_secs = 40\n"
+        ));
         let config = DaemonConfig::from_toml_str_with_env(&overridden, |_| None)
             .expect("an explicit startup grace is valid");
         assert_eq!(
@@ -9490,9 +9564,9 @@ schema = "notification@1"
 
     #[test]
     fn accepts_aladdin_genie_mobile_with_both_handles_and_friendly_paths() {
-        let raw = minimal_toml(
-            "[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://aladdin_token\"\napi_key_secret_handle = \"secret://aladdin_api_key\"\nowned_prefix = \"/home/aladdin/garage\"\ninitial_doors = [\"dev-1-1\"]\nconfirm_timeout_secs = 30\nconfirm_poll_interval_ms = 1000\nstartup_grace_secs = 20\n\n[aladdin.friendly_paths]\n\"dev-1-1\" = \"/home/aladdin/garage/garage_door\"\n",
-        );
+        let raw = minimal_toml(&format!(
+            "{CLOCK}[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://aladdin_token\"\napi_key_secret_handle = \"secret://aladdin_api_key\"\nowned_prefix = \"/home/aladdin/garage\"\ninitial_doors = [\"dev-1-1\"]\nconfirm_timeout_secs = 30\nconfirm_poll_interval_ms = 1000\nstartup_grace_secs = 20\n\n[aladdin.friendly_paths]\n\"dev-1-1\" = \"/home/aladdin/garage/garage_door\"\n"
+        ));
         let config = DaemonConfig::from_toml_str_with_env(&raw, |_| None)
             .expect("a complete Genie mobile section is valid");
         let aladdin = config.aladdin.expect("aladdin section is present");
@@ -9513,7 +9587,7 @@ schema = "notification@1"
 
     /// The message `check` and the hub print for an Aladdin section, or `None` when it is valid.
     fn aladdin_problem(body: &str) -> Option<String> {
-        let raw = minimal_toml(&format!("[vault]\nenabled = true\n[aladdin]\nenabled = true\n{body}"));
+        let raw = minimal_toml(&format!("{CLOCK}[vault]\nenabled = true\n[aladdin]\nenabled = true\n{body}"));
         match DaemonConfig::from_toml_str_with_env(&raw, |_| None) {
             Ok(_) => None,
             Err(ConfigError::Validation(message)) => Some(message),
@@ -9759,7 +9833,7 @@ owned_prefix = "/adapters/ha-bridge"
         ),
         (
             "aladdin",
-            "[aladdin]\nenabled = true\napi_base_url = \"https://192.0.2.30\"\n",
+            "[clock]\nenabled = true\n[[clock.schedules]]\nname = \"minute\"\ninterval_ms = 60000\n[aladdin]\nenabled = true\napi_base_url = \"https://192.0.2.30\"\n",
         ),
         ("federation.hub", "[federation.hub]\nenabled = true\n"),
         (

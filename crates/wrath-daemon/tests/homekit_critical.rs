@@ -214,6 +214,12 @@ bind_addr = "127.0.0.1:0"
 advertise_mdns = false
 {bridge}
 
+[clock]
+enabled = true
+[[clock.schedules]]
+name = "minute"
+interval_ms = 60000
+
 [aladdin]
 enabled = true
 api_mode = "legacy_rest"
