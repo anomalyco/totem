@@ -2848,6 +2848,14 @@
        "required": true,
        "help": "",
        "default": null
+      },
+      {
+       "key": "tls_spki_pin",
+       "label": "Hub public key (SHA-256)",
+       "kind": "text",
+       "required": false,
+       "help": "For a self-signed hub, enter its verified SPKI SHA-256 digest as 64 hex digits. Leave blank for public certificate authorities.",
+       "default": null
       }
      ],
      "max_items": 32,
