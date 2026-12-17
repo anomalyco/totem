@@ -2,6 +2,16 @@
 # rust-toolchain.toml, builds the web app, and proves the two ways of installing the hub:
 # the Docker image and the systemd service. A change to the core's kernel or grant model
 # must carry a decision record (.github/scripts/check-decision-record.sh).
+#
+# The slow work runs side by side instead of in a row:
+#   - clippy and the tests of the hub workspace are separate jobs, and the tests are split
+#     into shards: each builds the test binaries that cargo test --workspace builds, and
+#     cargo-nextest gives every test to exactly one shard
+#   - the hub is compiled for release once, by the Dockerfile. The systemd job installs the
+#     binaries taken out of that image instead of compiling them a second time.
+#
+# Linux jobs run on GitHub's free hosted runners (ubuntu-24.04, ubuntu-latest, $0 on a public repo); app keeps dev's macOS runner.
+# Pull requests read the cache that pushes write, so fork PRs cannot write a cache that dev reads.
 
 name: ci
 
@@ -29,6 +39,10 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_NET_RETRY: '10'
+  # cargo-nextest runs the tests of every test binary at once. The release archive is checked
+  # against this digest before it is unpacked; change both together.
+  NEXTEST_VERSION: 0.9.152
+  NEXTEST_SHA256: d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
 
 jobs:
   decision-record:
@@ -50,15 +64,18 @@ jobs:
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: .github/scripts/check-decision-record.sh "$BASE" "$HEAD"
 
-  workspace:
-    name: Hub workspace (clippy and tests)
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+  workspace-clippy:
+    name: Hub workspace clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Free disk space
-        run: .github/scripts/free-disk-space.sh
+      - name: Free disk space when the runner is short of it
+        run: |
+          free_gb=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
+          echo "free on /: ${free_gb} GB, $(nproc) CPUs"
+          if [ "$free_gb" -lt 40 ]; then .github/scripts/free-disk-space.sh; fi
 
       - name: Install the pinned Rust toolchain
         # Reads rust-toolchain.toml: the channel, clippy, rustfmt and the web app wasm target.
@@ -70,17 +87,95 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-          shared-key: workspace
+          shared-key: clippy
+          # Pull requests read the cache that pushes write.
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Disk left
+        if: always()
+        run: df -h /
+
+  workspace-tests:
+    name: Hub workspace tests (shard ${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      # One failing shard does not hide what the others find.
+      fail-fast: false
+      matrix:
+        # To change the number of shards, change this list and nothing else: each shard
+        # works out its share from its place in the matrix and the size of the matrix.
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Free disk space when the runner is short of it
+        run: |
+          free_gb=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
+          echo "free on /: ${free_gb} GB, $(nproc) CPUs"
+          if [ "$free_gb" -lt 40 ]; then .github/scripts/free-disk-space.sh; fi
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      # Every shard builds the same thing, so they share one cache and one of them writes it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          shared-key: tests
+          # Pull requests read the cache that pushes write.
+          save-if: ${{ github.event_name != 'pull_request' && strategy.job-index == 0 }}
+
+      - name: Install cargo-nextest
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o "$archive" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  ${archive}" | sha256sum --check --strict
+          tar -xzf "$archive" -C "${CARGO_HOME:-$HOME/.cargo}/bin" cargo-nextest
+          cargo nextest --version
+
+      # Builds every test binary of the workspace, as cargo test --workspace does, and runs
+      # this shard's share of the tests. nextest gives each test to exactly one of the
+      # shards by the hash of its name.
       - name: Tests
-        run: cargo test --workspace --locked --no-fail-fast
+        env:
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: cargo nextest run --workspace --locked --no-fail-fast --partition "hash:$((INDEX + 1))/$TOTAL"
+
+      # nextest does not run documentation tests. They are quick, so one shard runs them all.
+      - name: Documentation tests
+        if: strategy.job-index == 0
+        run: cargo test --workspace --doc --locked --no-fail-fast
 
       - name: Disk left
         if: always()
         run: df -h /
+
+  # The check the workspace had before its jobs were split: green only when clippy and every
+  # test shard are green.
+  workspace:
+    name: Hub workspace (clippy and tests)
+    if: always()
+    needs: [workspace-clippy, workspace-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Clippy and every test shard passed
+        env:
+          CLIPPY: ${{ needs.workspace-clippy.result }}
+          TESTS: ${{ needs.workspace-tests.result }}
+        run: |
+          echo "clippy: $CLIPPY"
+          echo "tests: $TESTS"
+          [ "$CLIPPY" = success ] && [ "$TESTS" = success ]
 
   app:
     name: App (clippy, tests and wasm check)
@@ -99,6 +194,8 @@ jobs:
           cache-on-failure: true
           shared-key: app
           workspaces: apps/wrath-ui
+          # Pull requests read the cache that pushes write.
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       - name: Clippy
         run: cargo clippy --manifest-path apps/wrath-ui/Cargo.toml --all-targets --locked -- -D warnings
@@ -126,6 +223,8 @@ jobs:
           cache-on-failure: true
           shared-key: web
           workspaces: apps/wrath-ui -> target/web
+          # Pull requests read the cache that pushes write.
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       - name: Install wasm-bindgen at the version in the app's Cargo.lock
         run: |
@@ -157,18 +256,34 @@ jobs:
 
   docker:
     name: Docker image (build and run)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Free disk space
-        run: .github/scripts/free-disk-space.sh
+      - name: Free disk space when the runner is short of it
+        run: |
+          free_gb=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
+          echo "free on /: ${free_gb} GB, $(nproc) CPUs"
+          if [ "$free_gb" -lt 40 ]; then .github/scripts/free-disk-space.sh; fi
+
+      # The systemd job installs the binaries this image builds, so the image must build them
+      # with the toolchain the rest of CI uses.
+      - name: The Dockerfile uses the Rust version in rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          pinned=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          image=$(sed -n 's/^ARG RUST_VERSION=\(.*\)$/\1/p' Dockerfile)
+          echo "rust-toolchain.toml: $pinned"
+          echo "Dockerfile: $image"
+          [ -n "$pinned" ] && [ "$pinned" = "$image" ]
 
       - name: Compose file is valid
         run: docker compose -f compose.yaml config --quiet
 
-      # The two ways docs/install-docker.md starts the hub, with its exact commands.
+      # The two ways docs/install-docker.md starts the hub, with its exact commands. The first
+      # one compiles the hub from source, the way the Dockerfile does it for anyone; the second
+      # build reuses its layers.
       - name: Build and start with Compose
         run: docker compose --progress plain up -d --build
 
@@ -200,29 +315,50 @@ jobs:
           docker ps -a
           docker logs wrath 2>&1 | tail -n 200 || true
 
+      # A tar archive, because an artifact does not keep the executable bit.
+      - name: Take the hub, CLI and MCP server out of the image
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/wrath-bin"
+          mkdir -p "$out/bin"
+          for bin in wrathd wrath wrath-mcp; do
+            docker cp "wrath:/usr/local/bin/$bin" "$out/bin/$bin"
+            test -x "$out/bin/$bin"
+          done
+          ls -la "$out/bin"
+          tar -C "$out/bin" -cf "$out/wrath-bin.tar" wrathd wrath wrath-mcp
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wrath-bin
+          path: ${{ runner.temp }}/wrath-bin/wrath-bin.tar
+          if-no-files-found: error
+          retention-days: 1
+
   systemd:
     name: systemd service (install, run, uninstall)
-    needs: web
+    needs: [web, docker]
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Free disk space
-        run: .github/scripts/free-disk-space.sh
-
-      - name: Install the pinned Rust toolchain
-        run: |
-          rustup toolchain install
-          rustup show active-toolchain
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch the hub, CLI and MCP server built by the Docker job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          cache-on-failure: true
-          shared-key: release
+          name: wrath-bin
+          path: ${{ runner.temp }}/wrath-bin
 
-      - name: Build the hub, CLI, and MCP server
-        run: cargo build --release --locked -p wrath-daemon -p wrath-cli -p wrath-mcp
+      # deploy/install.sh installs a source build from target/release.
+      - name: Put the binaries where a source build leaves them
+        run: |
+          set -euo pipefail
+          mkdir -p target/release
+          tar -C target/release -xf "$RUNNER_TEMP/wrath-bin/wrath-bin.tar"
+          ls -la target/release
+          for bin in wrathd wrath wrath-mcp; do
+            test -x "target/release/$bin" || { echo "::error::no $bin from the Docker job"; exit 1; }
+          done
 
       - name: Fetch the web app built by the web job
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
