@@ -1314,33 +1314,31 @@ async fn transport_blocks_cloud_metadata_and_public_ip_egress() {
     }
 }
 
-/// Every switch state still queued for `path`, oldest first.
-async fn queued_switch_states(harness: &TestHarness, path: &str) -> Vec<Value> {
-    let mut states = Vec::new();
-    while let Ok(fact) = harness
-        .next_fact_matching(path, schemas::switch(), Duration::ZERO)
-        .await
-    {
-        states.push(fact.payload["on"].clone());
-    }
-    states
-}
-
 /// The sidecar answers an On command, reports the light on, and right after that reports it
 /// off (someone pressed its button). The off report is the newer word; whichever task gets
 /// there first, the light must end up published as off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_push_after_a_command_is_never_overwritten_by_its_confirmation() {
     const PATH: &str = "/matter/node/1/ep/1";
-    let node = MatterNode::new(1).with_attribute("1/6/0", json!(false));
+    let node = MatterNode::new(1).with_attribute("1/6/0", json!(true));
     let server = MatterMockServer::spawn(vec![node]).await.unwrap();
     let harness = TestHarness::new();
     let app = build_matter_adapter(config_for(&server)).unwrap();
     harness.mount_app(app).await.unwrap();
-    harness
+    let initial = harness
         .next_fact_matching(PATH, schemas::switch(), WAIT)
         .await
         .unwrap();
+    assert_eq!(initial.payload, json!({ "on": true }));
+
+    // Discovery publishes the snapshot before the command queue opens. Only the
+    // synced reader can process this live update.
+    server.push_attribute(1, "1/6/0", json!(false));
+    let ready = harness
+        .next_fact_matching(PATH, schemas::switch(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(ready.payload, json!({ "on": false }));
 
     for round in 0..100 {
         harness.drain_events();
@@ -1351,23 +1349,21 @@ async fn a_push_after_a_command_is_never_overwritten_by_its_confirmation() {
             .unwrap();
         assert_eq!(response.payload, json!({ "on": true }), "round {round}");
 
-        // The button's off is published at some point; nothing older may follow it.
-        let mut states = Vec::new();
-        loop {
+        // The handler finishes its confirmation before replying. Once the reader
+        // publishes Off too, both writers are done and that exact fact must remain.
+        let off = loop {
             let fact = harness
                 .next_fact_matching(PATH, schemas::switch(), WAIT)
                 .await
-                .unwrap_or_else(|_| panic!("round {round}: the button press was never published: {states:?}"));
-            states.push(fact.payload["on"].clone());
+                .unwrap_or_else(|err| panic!("round {round}: missing button press: {err}"));
             if fact.payload["on"] == json!(false) {
-                break;
+                break fact;
             }
-        }
-        states.extend(queued_switch_states(&harness, PATH).await);
-        assert_eq!(
-            states.last(),
-            Some(&json!(false)),
-            "round {round}: the light was turned off at the device, yet it was published as {states:?}"
-        );
+        };
+        let retained = harness
+            .bus()
+            .retained_event(off.thing_id, &off.schema)
+            .unwrap();
+        assert_eq!(retained.id, off.id, "round {round}: {:?}", retained.payload);
     }
 }

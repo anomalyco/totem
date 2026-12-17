@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::process::Command;
 use wrath_core::{
     BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin,
@@ -585,10 +585,10 @@ async fn ambiguous_and_unknown_names_and_every_failure_have_their_exit_code() {
     let suggestion = run(home.wrath(), &["on", "celing lamp"]).await;
     assert!(text(&suggestion.stderr).contains("Did you mean Living Room/Ceiling Lamp?"));
 
-    // The hub is not running.
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Reserve the port without listening so both CLI calls get connection refused.
+    let closed = TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let dead = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
     let unreachable = run(home.bare(), &["--url", &dead, "--token", "x", "status"]).await;
     assert_eq!(unreachable.status.code(), Some(3));
     let said = text(&unreachable.stderr);
