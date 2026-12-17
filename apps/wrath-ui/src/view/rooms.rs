@@ -53,7 +53,7 @@ fn chip(k: &Kit, key: String, label: &str, active: bool, on_press: impl Fn(&mut 
         .label(label)
         .checked(active)
         .focusable(true)
-        .h(24.0)
+        .h(k.target_size(24.0))
         .px(10.0)
         .center()
         .radius(12.0)
@@ -80,7 +80,7 @@ fn text_button(k: &Kit, key: String, label: &str, a11y: String, on_press: impl F
         .role("button")
         .label(a11y)
         .focusable(true)
-        .h(24.0)
+        .h(k.target_size(24.0))
         .px(8.0)
         .center()
         .radius(12.0)
@@ -116,7 +116,7 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
             .label(format!("Move to room, now in {room_label}"))
             .checked(open)
             .focusable(true)
-            .h(24.0)
+            .h(k.target_size(24.0))
             .pl(10.0)
             .pr(8.0)
             .center_y()
@@ -165,6 +165,7 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
                 .on_change(send(RoomsMsg::Edited))
                 .on_submit(send(RoomsMsg::SubmitRenameDevice))
                 .build(k)
+                .min_h(k.min_target())
                 .key(format!("rename-input-{path}"))
                 .on_escape(send(RoomsMsg::CancelRenameDevice));
             row()
@@ -271,7 +272,7 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
                 .role("button")
                 .label("New room")
                 .focusable(true)
-                .h(24.0)
+                .h(k.target_size(24.0))
                 .px(10.0)
                 .center()
                 .radius(12.0)
@@ -299,6 +300,7 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
             .on_change(send(RoomsMsg::Edited))
             .on_submit(send(RoomsMsg::SubmitNewRoom))
             .build(k)
+            .min_h(k.min_target())
             .key(format!("room-new-input-{path}"));
         column = column.child(
             row()
@@ -339,7 +341,7 @@ pub(super) fn unplaced_notice(s: &State, k: &Kit) -> Option<El> {
             .label(format!("{message} Set up rooms"))
             .focusable(true)
             .w_full()
-            .min_h(28.0)
+            .min_h(k.target_size(28.0))
             .px(10.0)
             .ml(-10.0)
             .center_y()
@@ -422,6 +424,7 @@ pub(super) fn settings_section(s: &State, k: &Kit, dark: bool) -> El {
             .on_change(send(RoomsMsg::Edited))
             .on_submit(send(RoomsMsg::SubmitAdd))
             .build(k)
+            .min_h(k.min_target())
             .key("rooms-add-input");
         let mut add = col().key("rooms-add").w_full().gap(6.0).child(
             row()
@@ -519,6 +522,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
                                     .disabled(matches!(ui.operation, RoomEdit::Removing { .. }))
                                     .on_press_tx(send(RoomsMsg::ConfirmRemove))
                                     .build(k)
+                                    .min_h(k.min_target())
                                     .key(format!("room-remove-yes-{room_id}")),
                             ),
                     ),
@@ -535,6 +539,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
             .on_change(send(RoomsMsg::Edited))
             .on_submit(send(RoomsMsg::SubmitRenameRoom))
             .build(k)
+            .min_h(k.min_target())
             .key(format!("room-rename-input-{key}"))
             .on_escape(send(RoomsMsg::CancelRenameRoom))
     } else {
@@ -580,7 +585,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
         .label(format!("{name}: {}, {}", device_count(count), if open { "hide them" } else { "show them" }))
         .checked(open)
         .focusable(count > 0)
-        .h(24.0)
+        .h(k.target_size(24.0))
         .px(8.0)
         .center_y()
         .gap(4.0)

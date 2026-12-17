@@ -26,12 +26,17 @@ use crate::view::{
 const TECH_LABEL_WIDTH: f32 = 96.0;
 
 pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
-    let filtered = s.filtered_events();
     let selected_event = s
         .selected_event_id
         .as_deref()
         .and_then(|id| s.find_event(id));
+    if k.narrow && let Some(ev) = selected_event {
+        return why_inspector(s, k, dark, ev);
+    }
+
+    let filtered = s.filtered_events();
     let active_room = s.selected_room_label();
+    let filter_size = k.target_size(24.0);
 
     let filter_pills = EventFilter::ALL.into_iter().fold(
         row()
@@ -41,7 +46,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
             .center_y()
             .gap(2.0)
             .padding(2.0)
-            .radius(14.0)
+            .radius(filter_size / 2.0 + 2.0)
             .fill(k.c.layer_01)
             .border(1.0, k.c.border_muted),
         |r, f| {
@@ -58,10 +63,11 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                     .label(f.label())
                     .checked(active)
                     .focusable(true)
-                    .h(24.0)
+                    .h(filter_size)
+                    .min_w(filter_size)
                     .px(11.0)
                     .center()
-                    .radius(12.0)
+                    .radius(filter_size / 2.0)
                     .fill(if active {
                         k.c.layer_03
                     } else {
@@ -83,18 +89,20 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         },
     );
 
-    let trailing = row()
+    // Give search its own line when the filter labels would squeeze it off screen.
+    let controls = if k.narrow { col().w_full().items_start() } else { row().center_y() };
+    let trailing = controls
         .key("timeline-hdr-controls")
-        .center_y()
         .gap(10.0)
         .child(filter_pills)
         .child(
             TextInput::new(&s.event_search)
                 .label("Search activity")
                 .placeholder("Search activity…")
-                .width(Some(if k.narrow { 150.0 } else { 190.0 }))
+                .width((!k.narrow).then_some(190.0))
                 .on_edit(|s: &mut State| &mut s.event_search)
                 .build(k)
+                .min_h(k.min_target())
                 .key("timeline-search"),
         );
 
@@ -196,7 +204,7 @@ fn day_header(k: &Kit, label: &str, index: usize, pending_new: Option<usize>) ->
     row()
         .key(format!("timeline-day-hdr-{index}"))
         .w_full()
-        .h(26.0)
+        .h(if k.narrow && pending_new > 0 { k.target_size(26.0) + 6.0 } else { 26.0 })
         .pb(6.0)
         .pt(if index == 0 { 0.0 } else { 10.0 })
         .pl(94.0)
@@ -219,6 +227,7 @@ fn day_header(k: &Kit, label: &str, index: usize, pending_new: Option<usize>) ->
                 .control_size(ControlSize::Small)
                 .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ResumeTimeline, tx))
                 .build(k)
+                .min_h(k.min_target())
                 .key("timeline-resume-btn")
         }))
 }
@@ -274,6 +283,7 @@ fn empty_or_no_results(s: &State, k: &Kit) -> El {
                     dispatch(s, Msg::SelectRoom(None), tx);
                 })
                 .build(k)
+                .min_h(k.min_target())
                 .key("timeline-show-all"),
         );
     }
@@ -376,7 +386,12 @@ fn timeline_node_row(
             },
         )
         .hover(k.c.hover)
-        .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SelectEvent(Some(id.clone())), tx))
+        .on_press_tx(move |s: &mut State, tx| {
+            dispatch(s, Msg::SelectEvent(Some(id.clone())), tx);
+            if narrow {
+                tx.focus_when_shown("why-close".to_owned(), false);
+            }
+        })
         .child(
             col()
                 .grow(1.0)
@@ -467,6 +482,13 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
     let actor = human_actor_name(&ev.emitter);
     let time = s.clock_secs_at_home(&ev.timestamp);
 
+    let narrow = k.narrow;
+    let close = move |s: &mut State, tx: &mut rune::Tx| {
+        if narrow && let Some(id) = &s.selected_event_id {
+            tx.focus_when_shown(format!("tl-row-{id}"), false);
+        }
+        dispatch(s, Msg::SelectEvent(None), tx);
+    };
     let hdr = row()
         .key("why-hdr")
         .w_full()
@@ -485,8 +507,10 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                 .label("Close details")
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::SelectEvent(None), tx))
+                .on_press_tx(close)
                 .build(k)
+                .min_h(k.min_target())
+                .min_w(k.min_target())
                 .key("why-close"),
         );
 
@@ -729,7 +753,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .expanded(s.inspector_raw_json_open)
         .focusable(true)
         .w_full()
-        .h(30.0)
+        .h(k.target_size(30.0))
         .center_y()
         .gap(6.0)
         .radius(8.0)
@@ -789,6 +813,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |_: &mut State, tx| tx.copy(copy_trace_id.clone()))
                     .build(k)
+                    .min_h(k.min_target())
                     .key("why-copy-trace"),
             ))
             .child(tech_kv(k, "Loop guard", &hops_left))
@@ -805,6 +830,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |_: &mut State, tx| tx.copy(copy_payload.clone()))
                             .build(k)
+                            .min_h(k.min_target())
                             .key("why-copy-json"),
                     ),
             )
@@ -830,15 +856,17 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .child(chain_section)
         .child(col().w_full().gap(6.0).child(disclosure_hdr).children(tech_body));
 
-    col()
+    let inspector = if k.narrow { col().w_full() } else { col().w(INSPECTOR_WIDTH) };
+    inspector
         .key("trace-inspector")
         .role("complementary")
         .label("Why did this happen")
-        .w(INSPECTOR_WIDTH)
+        .on_escape(close)
         .h_full()
         .fill(k.c.bg_deep)
         .child(hdr)
         .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .children(if narrow { error_banner(s, k) } else { None })
         .child(body)
 }
 

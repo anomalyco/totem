@@ -2,8 +2,8 @@
 //! hub, or a new hub with no devices yet. Each state names the next step.
 
 use rune::{Align, El, col, text};
-use rune_kit::Kit;
 
+use crate::view::Kit;
 use crate::state::{SessionState, Msg, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 

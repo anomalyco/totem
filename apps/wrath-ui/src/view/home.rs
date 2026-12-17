@@ -108,6 +108,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
                 .width(Some(if narrow { 120.0 } else { 212.0 }))
                 .on_edit(|s: &mut State| &mut s.thing_search)
                 .build(k)
+                .min_h(k.min_target())
                 .key("home-search"),
         );
 
@@ -280,7 +281,7 @@ fn integration_notice(s: &State, k: &Kit, dark: bool) -> Option<El> {
             .label(format!("{message} Open integrations"))
             .focusable(true)
             .w_full()
-            .min_h(28.0)
+            .min_h(k.target_size(28.0))
             .px(10.0)
             .ml(-10.0)
             .center_y()
@@ -421,6 +422,7 @@ fn inline_request_banner(
                             dispatch(s, Msg::SelectSection(Section::Requests), tx);
                         })
                         .build(k)
+                        .min_h(k.min_target())
                         .key("home-req-review-all"),
                 )
                 // Family, a guest or an assistant never answers: they see that it waits.
@@ -1009,6 +1011,7 @@ fn project_consumer_control(
                 );
             })
             .build(k)
+            .min_h(k.min_target())
             .key(format!("switch-{path}"));
     }
 

@@ -144,6 +144,7 @@ fn scene_name_input(s: &State, k: &Kit) -> El {
         .width(None)
         .on_edit(|s: &mut State| &mut s.scene_name)
         .build(k)
+        .min_h(k.min_target())
         .key("scene-name-input")
 }
 
@@ -466,6 +467,7 @@ fn inspector_header(k: &Kit, name: &str, left_out: usize, total: usize, updating
                 .control_size(ControlSize::Small)
                 .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::CloseSceneInspector, tx))
                 .build(k)
+                .min_h(k.min_target())
                 .key("scene-inspector-close"),
         )
 }
@@ -661,6 +663,7 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
                                 dispatch(s, Msg::CancelSceneDelete, tx)
                             })
                             .build(k)
+                            .min_h(k.min_target())
                             .key("scene-delete-cancel-btn"),
                     )
                     .child(
@@ -672,6 +675,7 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
                                 dispatch(s, Msg::DeleteScene(delete_id.clone()), tx);
                             })
                             .build(k)
+                            .min_h(k.min_target())
                             .key("scene-delete-confirm-btn"),
                     ),
             );
@@ -691,6 +695,7 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
                 .control_size(ControlSize::Regular)
                 .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ArmSceneDelete, tx))
                 .build(k)
+                .min_h(k.min_target())
                 .key("scene-delete-btn"),
         )
         .child(
@@ -706,6 +711,7 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
                             dispatch(s, Msg::Routine(RoutineMsg::ArmRecapture), tx);
                         })
                         .build(k)
+                        .min_h(k.min_target())
                         .key("scene-update-btn"),
                 )
                 .child(pill_action_button_compact(
@@ -755,6 +761,7 @@ fn rename_block(s: &State, k: &Kit, name: &str) -> El {
                     dispatch(s, Msg::Routine(RoutineMsg::RenameScene), tx);
                 })
                 .build(k)
+                .min_h(k.min_target())
                 .key("scene-rename-btn"),
         )
 }
@@ -799,6 +806,7 @@ fn update_block(s: &State, k: &Kit, dark: bool) -> El {
                             dispatch(s, msg, tx);
                         })
                         .build(k)
+                        .min_h(k.min_target())
                         .key("scene-update-cancel"),
                 )
                 .child(pill_action_button_compact(

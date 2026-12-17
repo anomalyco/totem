@@ -70,7 +70,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn screen(s: &State, cx: &mut Cx<State>) -> El {
     let dark = is_dark(s, cx);
-    let window_w = cx.window_size().0;
+    let (window_w, window_h) = cx.window_size();
     let k = &Kit {
         theme: rune_theme_opencode::kit(dark),
         narrow: window_w < home::NARROW_WIDTH,
@@ -90,7 +90,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
             .pb(safe_bottom)
             .pl(safe_left)
             .fill(k.c.bg_base)
-            .child(connect::view(s, k, dark));
+            .child(connect::view(s, k, dark, window_h));
         return rune_kit::root(screen, Vec::new());
     }
 
@@ -372,9 +372,13 @@ impl Kit {
         if self.narrow { NARROW_GUTTER } else { GUTTER }
     }
 
-    /// Keep compact controls easy to tap on a phone.
+    /// Minimum hit height for controls whose default size comes from the theme.
+    fn min_target(&self) -> f32 {
+        if self.narrow { 44.0 } else { 0.0 }
+    }
+
     fn target_size(&self, desktop: f32) -> f32 {
-        if self.narrow { desktop.max(36.0) } else { desktop }
+        desktop.max(self.min_target())
     }
 }
 
@@ -625,6 +629,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                                 .width(None)
                                 .on_edit(|s: &mut State| &mut s.add_home_name)
                                 .build(k)
+                                .min_h(k.min_target())
                                 .key("add-home-name-input"),
                         ),
                 )
@@ -644,6 +649,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                                 .width(None)
                                 .on_edit(|s: &mut State| &mut s.add_home_url)
                                 .build(k)
+                                .min_h(k.min_target())
                                 .key("add-home-url-input"),
                         ),
                 )
@@ -664,6 +670,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                                 .width(None)
                                 .on_edit(|s: &mut State| &mut s.add_home_token)
                                 .build(k)
+                                .min_h(k.min_target())
                                 .key("add-home-token-input"),
                         ),
                 )
@@ -682,6 +689,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                                     dispatch(s, Msg::ToggleAddHomeForm, tx);
                                 })
                                 .build(k)
+                                .min_h(k.min_target())
                                 .key("add-home-cancel"),
                         )
                         .child(pill_action_button_compact(
@@ -719,6 +727,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                         .control_size(ControlSize::Regular)
                         .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::OpenConnect, tx))
                         .build(k)
+                        .min_h(k.min_target())
                         .key("home-switcher-connect")
                 }))
                 .children(s.showing_stale_state().then(|| {
@@ -731,6 +740,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                             dispatch(s, Msg::RetryConnect, tx);
                         })
                         .build(k)
+                        .min_h(k.min_target())
                         .key("home-switcher-retry")
                 })),
         );
@@ -848,7 +858,7 @@ fn room_row(
         .checked(selected)
         .focusable(true)
         .w_full()
-        .h(30.0)
+        .h(k.target_size(30.0))
         .px(10.0)
         .center_y()
         .justify_between()
@@ -952,7 +962,7 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
                 .control_size(ControlSize::Regular)
                 .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::OpenHomeSwitcher, tx))
                 .build(k)
-                .h(40.0)
+                .h(44.0)
                 .key("home-switcher-btn"),
         )
         .child(
@@ -966,6 +976,7 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
                 .control_size(ControlSize::Regular)
                 .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ToggleColorScheme, tx))
                 .build(k)
+                .size(44.0, 44.0)
                 .key("theme-toggle"),
         );
 
@@ -976,7 +987,7 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
             .label(format!("{title}. Choose a room"))
             .expanded(k.room_picker_open)
             .focusable(true)
-            .h(40.0)
+            .h(44.0)
             .px(8.0)
             .ml(-8.0)
             .min_w(0.0)
@@ -1014,7 +1025,7 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
             row()
                 .key("compact-title-row")
                 .w_full()
-                .h(40.0)
+                .h(44.0)
                 .px(NARROW_GUTTER)
                 .center_y()
                 .child(title_el),
@@ -1104,6 +1115,7 @@ fn offline_banner(s: &State, k: &Kit) -> Option<El> {
                             .disabled(connecting)
                             .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RetryConnect, tx))
                             .build(k)
+                            .min_h(k.min_target())
                             .key("offline-retry")
                             .min_w(92.0),
                     ),
@@ -1141,6 +1153,7 @@ fn error_strip(k: &Kit, msg: &str) -> El {
                         .control_size(ControlSize::Small)
                         .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::DismissError, tx))
                         .build(k)
+                        .min_h(k.min_target())
                         .key("error-dismiss")
                         // The message wraps; the action never shrinks. Without an explicit
                         // minimum the label was squeezed to "Dismi" beside a long message.

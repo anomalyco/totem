@@ -43,6 +43,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 .control_size(ControlSize::Regular)
                 .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::SelectSection(Section::Home), tx))
                 .build(k)
+                .min_h(k.min_target())
                 .key("requests-back-home"),
         );
 
@@ -249,6 +250,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                                         tx.copy(full_hash.clone());
                                     })
                                     .build(k)
+                                    .min_h(k.min_target())
                                     .key(format!("req-copy-sha-{id}")),
                             ),
                     ),
@@ -265,6 +267,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                                 dispatch(s, Msg::InspectEventById(ev_jump.clone()), tx);
                             })
                             .build(k)
+                            .min_h(k.min_target())
                             .key(format!("req-open-tl-{id}")),
                     )
             }))
@@ -285,7 +288,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                 .label("Technical details")
                 .expanded(trace_open)
                 .focusable(true)
-                .h(28.0)
+                .h(k.target_size(28.0))
                 .px(8.0)
                 .center_y()
                 .gap(6.0)

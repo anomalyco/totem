@@ -872,6 +872,8 @@ pub struct ConnectForm {
     /// `true` for the web app served by the hub: the address is the page's own, so only the
     /// access token is asked for.
     pub fixed_address: bool,
+    /// Height still visible above the software keyboard in a browser.
+    pub visible_height: Option<f32>,
 }
 
 impl ConnectForm {
@@ -880,6 +882,7 @@ impl ConnectForm {
             address: TextEdit::new(address),
             token: TextEdit::new(""),
             fixed_address: false,
+            visible_height: None,
         }
     }
 }

@@ -1,7 +1,7 @@
 //! The Connect screen: the first thing a new install shows, and where an access token the hub
 //! stopped accepting is replaced. The demo home is an explicit second choice here.
 
-use rune::{El, col, el, row, text};
+use rune::{El, ScrollSpec, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 
@@ -13,8 +13,11 @@ const FORM_WIDTH: f32 = 380.0;
 /// What a person types on the hub's computer to see the access token.
 const TOKEN_COMMAND: &str = "wrathd token";
 
-pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
+pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
     let form = &s.connect;
+    // Safari can keep the canvas at full height behind the software keyboard.
+    // A browser that already resized the canvas needs no additional inset.
+    let covered = (window_height - form.visible_height.unwrap_or(window_height)).max(0.0);
 
     let field = |label: &'static str, input: El| {
         col()
@@ -31,6 +34,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .on_edit(|s: &mut State| &mut s.connect.address)
         .on_submit(|s: &mut State, tx| dispatch(s, Msg::SubmitConnect, tx))
         .build(k)
+        .min_h(k.min_target())
         .key("connect-address");
 
     let token = TextInput::new(&form.token)
@@ -41,6 +45,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .on_edit(|s: &mut State| &mut s.connect.token)
         .on_submit(|s: &mut State, tx| dispatch(s, Msg::SubmitConnect, tx))
         .build(k)
+        .min_h(k.min_target())
         .key("connect-token");
 
     let mut card = col()
@@ -85,7 +90,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                     row()
                         .key("connect-command")
                         .w_full()
-                        .h(34.0)
+                        .h(k.target_size(34.0))
                         .pl(12.0)
                         .pr(4.0)
                         .mt(2.0)
@@ -108,6 +113,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(|_: &mut State, tx| tx.copy(TOKEN_COMMAND.to_owned()))
                                 .build(k)
+                                .min_h(k.min_target())
+                                .min_w(k.min_target())
                                 .key("connect-command-copy"),
                         ),
                 ),
@@ -175,6 +182,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                         .control_size(ControlSize::Regular)
                         .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ExploreDemo, tx))
                         .build(k)
+                        .min_h(k.min_target())
                         .key("connect-demo"),
                 ),
         );
@@ -193,13 +201,17 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         )
         .child(
             col()
+                .key("connect-scroll")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .center()
+                .scroll(ScrollSpec::default())
                 .px(20.0)
-                .pb(48.0)
-                .child(card),
+                // Flexible space collapses before the card overflows, keeping the top reachable.
+                .child(el().grow(1.0))
+                .child(row().w_full().center().child(card))
+                .child(el().grow(1.0))
+                .child(el().key("connect-bottom-inset").w_full().h(48.0 + covered).a11y_hidden()),
         )
 }
 

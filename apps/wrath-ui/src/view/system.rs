@@ -15,10 +15,11 @@ use crate::view::{
 
 pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El>) -> El {
     // Five tabs fit a phone-width window only with tighter padding.
-    let tab_px = if k.narrow { 9.0 } else { 12.0 };
+    let tab_px = if k.narrow { 6.0 } else { 12.0 };
     let tab_size = k.target_size(24.0);
+    let tab_row = if k.narrow { row().w_full().flex_wrap() } else { row() };
     let tabs = SystemTab::ALL.into_iter().fold(
-        row()
+        tab_row
             .key("settings-tabs")
             .role("tablist")
             .center_y()
@@ -104,6 +105,7 @@ pub(super) fn card(k: &Kit, key: &str) -> El {
 /// Choices about how this app shows things. Saved on this device, not on the hub.
 fn general_section(s: &State, k: &Kit) -> El {
     let current = s.devices.unit;
+    let size = k.target_size(24.0);
     let picker = TempUnit::ALL.into_iter().fold(
         row()
             .key("temp-unit")
@@ -112,7 +114,7 @@ fn general_section(s: &State, k: &Kit) -> El {
             .center_y()
             .gap(2.0)
             .padding(2.0)
-            .radius(14.0)
+            .radius(size / 2.0 + 2.0)
             .fill(k.c.layer_02)
             .border(1.0, k.c.border_muted),
         |r, unit| {
@@ -123,10 +125,10 @@ fn general_section(s: &State, k: &Kit) -> El {
                     .label(unit.label())
                     .checked(active)
                     .focusable(true)
-                    .h(24.0)
+                    .h(size)
                     .px(10.0)
                     .center()
-                    .radius(12.0)
+                    .radius(size / 2.0)
                     .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
                     .hover(if active { Color::TRANSPARENT } else { k.c.hover })
                     .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SetTempUnit(unit), tx))
@@ -140,16 +142,15 @@ fn general_section(s: &State, k: &Kit) -> El {
             )
         },
     );
+    let layout = if k.narrow { col().items_start() } else { row().center_y().justify_between() };
     let units = card(k, "general-card").child(
-        row()
+        layout
             .key("general-temperature")
             .w_full()
             .min_h(52.0)
             .px(18.0)
             .py(10.0)
-            .center_y()
-            .justify_between()
-            .gap(16.0)
+            .gap(if k.narrow { 10.0 } else { 16.0 })
             .child(
                 col()
                     .grow(1.0)
@@ -228,6 +229,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                         .control_size(ControlSize::Small)
                         .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::LoadErrorLogs, tx))
                         .build(k)
+                        .min_h(k.min_target())
                         .key("error-logs-retry"),
                 ),
         ),
@@ -279,6 +281,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                             }
                         })
                         .build(k)
+                        .min_h(k.min_target())
                         .key("error-logs-copy"),
                 )
                 .child(
@@ -288,6 +291,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                         .disabled(!can_clear)
                         .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ClearErrorLogs, tx))
                         .build(k)
+                        .min_h(k.min_target())
                         .key("error-logs-clear"),
                 );
 
@@ -330,6 +334,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                                     }
                                 })
                                 .build(k)
+                                .min_h(k.min_target())
                                 .key("error-logs-toggle"),
                         ),
                 )
@@ -459,6 +464,7 @@ fn about_section(s: &State, k: &Kit) -> El {
                 .control_size(ControlSize::Regular)
                 .on_press_tx(move |s: &mut State, tx| dispatch(s, msg.clone(), tx))
                 .build(k)
+                .min_h(k.min_target())
                 .key(if s.connection.is_demo() { "about-connect" } else { "about-sign-out" }),
         );
 

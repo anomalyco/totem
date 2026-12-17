@@ -6,12 +6,11 @@
 
 use rune::tok::motion;
 use rune::{Color, Drag, El, Icon, Key, KeyEvent, Phase, TextStyle, Tx, el, icon, row, text};
-use rune_kit::Kit;
 
+use crate::view::Kit;
 use crate::state::{Msg, State, dispatch};
 
 pub const PILL_HEIGHT: f32 = 34.0;
-const PILL_RADIUS: f32 = PILL_HEIGHT / 2.0;
 
 /// Unified full-pill light dimmer (`0%` = Off, `1%–100%` = On & dimmed).
 pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, width: f32) -> El {
@@ -52,6 +51,7 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
     // the thumb back if the gesture is cancelled. Rune keeps it in the pointer's drag state for
     // the whole gesture and hands it back on every later phase, so a re-render mid-drag cannot
     // reset it: only `Phase::Down` writes it, and only from the level drawn right now.
+    let height = k.target_size(PILL_HEIGHT);
     let mut track = el()
         .key(format!("dimmer-{path}"))
         .role("slider")
@@ -59,11 +59,11 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
         .description(readout.clone())
         .focusable(true)
         .w(width)
-        .h(PILL_HEIGHT)
-        .radius(PILL_RADIUS)
+        .h(height)
+        .radius(height / 2.0)
         .fill(track_bg)
         .border(1.0, track_border)
-        .clip_rounded(PILL_RADIUS)
+        .clip_rounded(height / 2.0)
         .motion(motion::SNAPPY)
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             let w = d.w.max(1.0);
@@ -139,14 +139,14 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
                 el().key(format!("dimmer-fill-{path}"))
                     .absolute(0.0, 0.0)
                     .w(fill_w)
-                    .h(PILL_HEIGHT)
-                    .radius(PILL_RADIUS)
+                    .h(height)
+                    .radius(height / 2.0)
                     .fill(fill_color)
                     .a11y_hidden(),
             )
             .child(
                 el().key(format!("dimmer-handle-{path}"))
-                    .absolute(handle_x, 9.0)
+                    .absolute(handle_x, (height - 16.0) / 2.0)
                     .w(3.0)
                     .h(16.0)
                     .radius(1.5)
@@ -280,6 +280,7 @@ pub fn cover_position_pill(
     // puts the door back if the gesture is cancelled. Rune keeps it in the pointer's drag state
     // for the whole gesture and hands it back on every later phase, so a re-render mid-drag
     // cannot reset it: only `Phase::Down` writes it, and only from the position drawn right now.
+    let height = k.target_size(PILL_HEIGHT);
     let mut track = el()
         .key(format!("cover-slider-{path}"))
         .role("slider")
@@ -287,11 +288,11 @@ pub fn cover_position_pill(
         .description(readout.clone())
         .focusable(true)
         .w(width)
-        .h(PILL_HEIGHT)
-        .radius(PILL_RADIUS)
+        .h(height)
+        .radius(height / 2.0)
         .fill(track_bg)
         .border(1.0, track_border)
-        .clip_rounded(PILL_RADIUS)
+        .clip_rounded(height / 2.0)
         .motion(motion::SNAPPY)
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             let w = d.w.max(1.0);
@@ -410,14 +411,14 @@ pub fn cover_position_pill(
                 el().key(format!("cover-fill-{path}"))
                     .absolute(0.0, 0.0)
                     .w(fill_w)
-                    .h(PILL_HEIGHT)
-                    .radius(PILL_RADIUS)
+                    .h(height)
+                    .radius(height / 2.0)
                     .fill(fill_color)
                     .a11y_hidden(),
             )
             .child(
                 el().key(format!("cover-handle-{path}"))
-                    .absolute(handle_x, 9.0)
+                    .absolute(handle_x, (height - 16.0) / 2.0)
                     .w(3.0)
                     .h(16.0)
                     .radius(1.5)
@@ -428,7 +429,7 @@ pub fn cover_position_pill(
         // Subtle left-end handle resting at 0% so the fill-bar affordance reads immediately.
         track = track.child(
             el().key(format!("cover-rest-handle-{path}"))
-                .absolute(10.0, 9.0)
+                .absolute(10.0, (height - 16.0) / 2.0)
                 .w(3.0)
                 .h(16.0)
                 .radius(1.5)
@@ -507,6 +508,7 @@ fn pill_action_button_sized(
     px: f32,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
+    let height = k.target_size(height);
     let radius = height / 2.0;
     let (bg, border, fg) = if disabled && primary {
         (k.c.layer_03, k.c.border_muted, k.c.text_faint)

@@ -828,7 +828,7 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
             .label(a11y)
             .focusable(false)
             .w(56.0)
-            .h(34.0)
+            .h(k.target_size(34.0))
             .radius(10.0)
             .center()
             .fill(if dark { k.c.layer_02 } else { k.c.white })
@@ -850,7 +850,7 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
     grid = grid.child(
         row()
             .gap(6.0)
-            .child(el().w(56.0).h(34.0).a11y_hidden())
+            .child(el().w(56.0).h(k.target_size(34.0)).a11y_hidden())
             .child(key_cell("0", DeviceMsg::KeypadDigit('0'), "0".to_owned()))
             .child(key_cell("⌫", DeviceMsg::KeypadBackspace, "Delete last digit".to_owned())),
     );
@@ -939,8 +939,8 @@ pub(super) fn failure_line(k: &Kit, dark: bool, path: &str, message: &str) -> El
                 .role("button")
                 .label("Dismiss message")
                 .focusable(true)
-                .size(22.0, 22.0)
-                .radius(11.0)
+                .size(k.target_size(22.0), k.target_size(22.0))
+                .radius(k.target_size(22.0) / 2.0)
                 .center()
                 .hover(k.c.hover)
                 .on_press_tx(device_msg(DeviceMsg::DismissFailure(path.to_owned())))

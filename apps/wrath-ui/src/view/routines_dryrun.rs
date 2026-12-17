@@ -44,6 +44,7 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
                         .disabled(s.dry_run.running())
                         .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RunDryRun, tx))
                         .build(k)
+                        .min_h(k.min_target())
                         .label(format!("Dry run {}", flow.name))
                         .key("dryrun-run-btn"),
                 )
@@ -55,6 +56,7 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
                             dispatch(s, Msg::Routine(RoutineMsg::RunNowIfConditions(checked_id.clone())), tx);
                         })
                         .build(k)
+                        .min_h(k.min_target())
                         .label(format!("Run {} if its conditions are met", flow.name))
                         .key(format!("routine-run-checked-{}", flow.id))
                 }))
@@ -64,6 +66,7 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
                         .control_size(ControlSize::Small)
                         .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ClearDryRun, tx))
                         .build(k)
+                        .min_h(k.min_target())
                         .key("dryrun-clear-btn")
                 })),
         )

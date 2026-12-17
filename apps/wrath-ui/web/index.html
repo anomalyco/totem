@@ -20,7 +20,7 @@
     addEventListener('hashchange', take);
   })();
 </script>
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#161616">
 <title>Wrath</title>
@@ -45,7 +45,9 @@
      the first frame, and nothing moves when the canvas appears. */
   :root { --page: #161616; --muted: #a0a0a0; --edge: rgba(255, 255, 255, 0.08); color-scheme: dark; }
   :root[data-theme="light"] { --page: #ffffff; --muted: #6f6f6f; --edge: rgba(0, 0, 0, 0.08); color-scheme: light; }
-  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: none; background: var(--page); }
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; background: var(--page); }
+  /* Rune handles single-finger gestures on the canvas. Leave pinch zoom to the browser. */
+  html, body, canvas { touch-action: pinch-zoom !important; }
   #loading {
     position: fixed; inset: 0; z-index: 1; pointer-events: none;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;

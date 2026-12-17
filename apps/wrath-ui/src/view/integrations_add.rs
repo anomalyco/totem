@@ -83,6 +83,7 @@ fn ghost(k: &Kit, key: &str, label: &str, disabled: bool, msg: ManageMsg) -> El 
         .disabled(disabled)
         .on_press_tx(send(msg))
         .build(k)
+        .min_h(k.min_target())
         .key(key)
 }
 
@@ -93,6 +94,7 @@ fn outline(k: &Kit, key: &str, label: &str, disabled: bool, msg: ManageMsg) -> E
         .disabled(disabled)
         .on_press_tx(send(msg))
         .build(k)
+        .min_h(k.min_target())
         .key(key)
 }
 
@@ -158,6 +160,7 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                             );
                         })
                         .build(k)
+                        .min_h(k.min_target())
                         .key(format!("field-input-{key}")),
                 );
         }
@@ -186,6 +189,7 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                         .control_size(ControlSize::Small)
                         .on_press_tx(send(ManageMsg::ReloadOptions(target)))
                         .build(k)
+                        .min_h(k.min_target())
                         .key(format!("field-reload-{key}")),
                 )
         }
@@ -203,6 +207,7 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                         .control_size(ControlSize::Small)
                         .on_press_tx(send(ManageMsg::ReloadOptions(target)))
                         .build(k)
+                        .min_h(k.min_target())
                         .key(format!("field-reload-{key}")),
                 ),
             ),
@@ -249,7 +254,7 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
             if let Some(h) = &spec.help {
                 input = input.description(h);
             }
-            let input = input.build(k).key(format!("field-input-{key}"));
+            let input = input.build(k).min_h(k.min_target()).key(format!("field-input-{key}"));
             if field.secret() == SecretView::Replacing {
                 // Replacing a saved one: the way back keeps it.
                 col().w_full().gap(6.0).child(input).child(
@@ -259,6 +264,7 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                             .control_size(ControlSize::Small)
                             .on_press_tx(send(ManageMsg::KeepSecret { target, key: key.clone() }))
                             .build(k)
+                            .min_h(k.min_target())
                             .key(format!("field-keep-{key}")),
                     ),
                 )
@@ -305,6 +311,7 @@ fn saved_secret_row(k: &Kit, field: &FormField, target: FormTarget, path: &str) 
             .control_size(ControlSize::Small)
             .on_press_tx(send(msg))
             .build(k)
+            .min_h(k.min_target())
             .key(format!("field-{id}-{key}"))
     };
     if forgotten {
@@ -380,7 +387,7 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
             .child(
                 row()
                     .w_full()
-                    .h(22.0)
+                    .h(k.target_size(22.0))
                     .center_y()
                     .justify_between()
                     .child(text(&title).font(k.ty.text_xsmall_medium).color(k.c.text_muted).a11y_hidden())
@@ -390,6 +397,7 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                             .control_size(ControlSize::Small)
                             .on_press_tx(send(ManageMsg::RemoveItem { target, key: path.to_owned(), index: i }))
                             .build(k)
+                            .min_h(k.min_target())
                             .key(format!("group-remove-{item_path}"))
                     })),
             );
@@ -415,6 +423,7 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                     .control_size(ControlSize::Small)
                     .on_press_tx(send(ManageMsg::AddItem { target, key: path.to_owned() }))
                     .build(k)
+                    .min_h(k.min_target())
                     .key(format!("group-add-{path}")),
             ),
         );
@@ -450,7 +459,7 @@ fn choice_row(k: &Kit, _dark: bool, field: &FormField, target: FormTarget, path:
                     .label(&option.label)
                     .checked(active)
                     .focusable(true)
-                    .h(24.0)
+                    .h(k.target_size(24.0))
                     .px(10.0)
                     .center()
                     .radius(12.0)
@@ -983,6 +992,7 @@ fn remove_confirm(k: &Kit, name: &str, details: &Details) -> El {
                         .disabled(details.op.busy())
                         .on_press_tx(send(ManageMsg::ConfirmRemove))
                         .build(k)
+                        .min_h(k.min_target())
                         .key("remove-yes"),
                 ),
         );

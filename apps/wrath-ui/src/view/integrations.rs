@@ -36,7 +36,7 @@ pub(super) fn back_link(k: &Kit, key: &str, label: &str, msg: ManageMsg) -> El {
         .role("button")
         .label(format!("Back to {label}"))
         .focusable(true)
-        .h(26.0)
+        .h(k.target_size(26.0))
         .pl(4.0)
         .pr(10.0)
         .ml(-4.0)
@@ -340,6 +340,7 @@ fn picker_page(s: &State, k: &Kit) -> El {
         .width(None)
         .on_edit(|s: &mut State| &mut s.manage.search)
         .build(k)
+        .min_h(k.min_target())
         .key("integrations-search");
 
     let mut page = col()
@@ -398,6 +399,7 @@ fn picker_page(s: &State, k: &Kit) -> El {
                     .control_size(ControlSize::Small)
                     .on_press_tx(send(ManageMsg::ReloadCatalog))
                     .build(k)
+                    .min_h(k.min_target())
                     .key("picker-retry"),
             ),
         ),
@@ -542,6 +544,7 @@ fn no_match(k: &Kit, query: &str) -> El {
                     .control_size(ControlSize::Small)
                     .on_press_tx(send(ManageMsg::ClearSearch))
                     .build(k)
+                    .min_h(k.min_target())
                     .key("picker-clear"),
             ),
         )
