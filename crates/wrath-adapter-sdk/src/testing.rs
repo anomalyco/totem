@@ -371,6 +371,32 @@ impl TestHarness {
             schemas_emitted.clone(),
             schemas_accepted.clone(),
         )?;
+        self.pin_critical_root_grants(thing_id, schemas_emitted, schemas_accepted)
+    }
+
+    /// Like [`Self::mount_critical_thing`], owned by `owner` so that adapter can claim it.
+    pub fn mount_owned_critical_thing(
+        &self,
+        owner: &PrincipalId,
+        path: impl AsRef<str>,
+        schemas_emitted: Vec<SchemaName>,
+        schemas_accepted: Vec<SchemaName>,
+    ) -> SdkResult<ThingId> {
+        let thing_id = self.bus().paths().register_owned(
+            wrath_core::Path::new(path)?,
+            schemas_emitted.clone(),
+            schemas_accepted.clone(),
+            owner.clone(),
+        )?;
+        self.pin_critical_root_grants(thing_id, schemas_emitted, schemas_accepted)
+    }
+
+    fn pin_critical_root_grants(
+        &self,
+        thing_id: ThingId,
+        schemas_emitted: Vec<SchemaName>,
+        schemas_accepted: Vec<SchemaName>,
+    ) -> SdkResult<ThingId> {
         let mut declared: Vec<SchemaName> = schemas_emitted;
         for schema in schemas_accepted {
             if !declared.contains(&schema) {

@@ -326,9 +326,24 @@ impl KernelPathState {
             let record = self.things.get_mut(&id)
                 .filter(|r| owner.is_some() && r.owner == owner && r.primary_path == primary_path)
                 .ok_or_else(|| CoreError::PathAlreadyMounted(primary_path.to_string()))?;
-            record.schemas_emitted = schemas_emitted;
-            record.schemas_accepted = schemas_accepted;
-            self.unclaimed.remove(&id);
+            if self.unclaimed.remove(&id) {
+                // Claiming a restored Thing adopts this launch's declared schemas.
+                record.schemas_emitted = schemas_emitted;
+                record.schemas_accepted = schemas_accepted;
+            } else {
+                // Re-registering an already-claimed Thing is additive so a partial
+                // re-open cannot drop an existing protected schema in place.
+                for schema in schemas_emitted {
+                    if !record.schemas_emitted.contains(&schema) {
+                        record.schemas_emitted.push(schema);
+                    }
+                }
+                for schema in schemas_accepted {
+                    if !record.schemas_accepted.contains(&schema) {
+                        record.schemas_accepted.push(schema);
+                    }
+                }
+            }
             return Ok(id);
         }
         let Some(known) = self.known_identity(&primary_path, owner.as_ref()).cloned() else {

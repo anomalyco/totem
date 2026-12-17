@@ -5968,7 +5968,8 @@ mod tests {
         let harness = TestHarness::new();
         let principal = PrincipalId::new("/adapters/unit-alarm").expect("valid principal");
         harness
-            .mount_critical_thing(
+            .mount_owned_critical_thing(
+                &principal,
                 "/security/panel",
                 vec![security_system(), alarm_event()],
                 vec![security_system_request(), alarm_control()],

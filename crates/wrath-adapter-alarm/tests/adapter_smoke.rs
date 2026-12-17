@@ -64,14 +64,15 @@ async fn restart_publishes_the_saved_panel_before_any_new_command() {
     let mut saved = None;
     for _ in 0..2 {
         let h = TestHarness::new();
+        let principal = PrincipalId::new("/adapters/alarm").unwrap();
         let id = h
-            .mount_critical_thing(
+            .mount_owned_critical_thing(
+                &principal,
                 path,
                 vec![security_system(), alarm_event()],
                 vec![security_system_request(), alarm_control()],
             )
             .unwrap();
-        let principal = PrincipalId::new("/adapters/alarm").unwrap();
         for schema in [
             security_system(),
             alarm_event(),
