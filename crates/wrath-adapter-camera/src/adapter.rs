@@ -1044,18 +1044,34 @@ async fn bring_up(
 
     let payload = serde_json::to_value(&info)
         .map_err(|err| CameraError::InvalidPayload(err.to_string()))?;
-    thing.emit(camera_info(), payload)?;
-
-    // The camera answered, so it is up. The flag is cleared only once the event is on the bus.
-    emit_availability(&thing, &Availability::up())?;
-    *state.snapshot.write() = CameraSnapshot {
-        lifecycle: CameraLifecycle::Up {
-            capabilities,
-            stream_source: upstream,
-        },
-        published_down: false,
-    };
+    publish_probe(&state.snapshot, capabilities, upstream, || {
+        thing.emit(camera_info(), payload)?;
+        emit_availability(&thing, &Availability::up())
+    })?;
     Ok(BringUp::Up)
+}
+
+/// Either fact can trigger an immediate stream request. Make the probe visible before
+/// publishing, keeping the last acknowledged availability until both emits succeed.
+fn publish_probe(
+    snapshot: &RwLock<CameraSnapshot>,
+    capabilities: CameraCapabilities,
+    stream_source: BackendStreamSource,
+    publish: impl FnOnce() -> SdkResult<()>,
+) -> SdkResult<()> {
+    let previous = std::mem::replace(
+        &mut snapshot.write().lifecycle,
+        CameraLifecycle::Up {
+            capabilities,
+            stream_source,
+        },
+    );
+    if let Err(err) = publish() {
+        snapshot.write().lifecycle = previous;
+        return Err(err);
+    }
+    snapshot.write().published_down = false;
+    Ok(())
 }
 
 /// Runs one backend call under `bound`, racing it against shutdown. `None` means shutdown came
@@ -1740,6 +1756,34 @@ mod tests {
             )
             .expect("the mock backend validates"),
         )
+    }
+
+    #[tokio::test]
+    async fn probe_is_visible_during_publication_and_restored_on_failure() {
+        let app = CameraAdapter::new(config(), backend()).unwrap().build().unwrap();
+        let camera = &app.state().backend;
+        let snapshot = &app.state().snapshot;
+        snapshot.write().published_down = true;
+        for fail in [true, false] {
+            let result = publish_probe(
+                snapshot,
+                camera.probe().await.unwrap(),
+                camera.stream_source().await.unwrap(),
+                || {
+                    let current = snapshot.read();
+                    assert!(current.lifecycle.probe().is_some());
+                    assert!(current.published_down);
+                    if fail {
+                        return Err(SdkError::handler("emit_failed", "could not publish"));
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(result.is_err(), fail);
+            let current = snapshot.read();
+            assert_eq!(current.lifecycle.probe().is_some(), !fail);
+            assert_eq!(current.published_down, fail);
+        }
     }
 
     #[tokio::test]

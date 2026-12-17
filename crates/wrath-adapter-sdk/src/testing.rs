@@ -25,6 +25,8 @@ use crate::error::{SdkError, SdkResult};
 use crate::schemas::{self, ClockTick};
 
 const DEFAULT_REQUEST_DEADLINE_MS: u64 = 2_000;
+// Approval and the operation share a deadline. A real backup restore runs Argon2 after approval.
+const ASK_REQUEST_DEADLINE_MS: u64 = 20_000;
 const MAX_BUFFERED_EVENTS: usize = 2048;
 
 /// Handle to a suspended `Ask` Request captured by [`TestHarness::assert_ask_required`].
@@ -723,14 +725,14 @@ impl TestHarness {
             parsed_path.clone(),
             schema.clone(),
             payload,
-            3_000,
+            ASK_REQUEST_DEADLINE_MS,
             principal.clone(),
             origin,
         );
         let bus = Arc::clone(&self.bus);
         let task = tokio::spawn(async move { bus.request(req_event).await });
 
-        let ask = tokio::time::timeout(Duration::from_secs(2), async {
+        let ask = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let delivery = ask_sub
                     .recv()

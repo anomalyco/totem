@@ -519,6 +519,8 @@ tokio::task_local! {
     static CRITICAL_PINS: wrath_core::MountHook;
 }
 
+type BridgeListener = watch::Receiver<Option<SocketAddr>>;
+
 /// Everything an integration start needs, shared by its retry task.
 ///
 /// The configuration is swappable: integrations added or changed from the app replace it,
@@ -532,6 +534,7 @@ pub struct IntegrationContext {
     pins: crate::driver::CriticalPins,
     vault_store: Option<Arc<VaultStore>>,
     ha_bridge: watch::Sender<Option<Arc<HaBridgeStartup>>>,
+    homekit_listener: watch::Sender<Option<BridgeListener>>,
     /// The one store for the home's configuration tree, shared with the rooms routes.
     config_store: Option<Arc<ConfigStore>>,
     /// The hub's clock, when it runs: integrations that only report on a tick are given one as
@@ -720,6 +723,16 @@ impl IntegrationRuntime {
         if let Some((stop_tx, handle)) = task {
             let _ = stop_tx.send(true);
             handle.finish(INTEGRATION_STOP_WAIT).await;
+            if id == BuiltinIntegration::HomeKit.id() {
+                // The supervisor only signals shutdown. The bridge owns the address sender
+                // until its owner has awaited the last blocking pairing store write.
+                if let Some(mut listener) = self.context.homekit_listener.send_replace(None) {
+                    let stopped = async { while listener.changed().await.is_ok() {} };
+                    if tokio::time::timeout(INTEGRATION_STOP_WAIT, stopped).await.is_err() {
+                        tracing::warn!("Apple Home did not finish stopping in time");
+                    }
+                }
+            }
             if let Ok(mut tasks) = self.tasks.lock() {
                 let Some(tasks) = tasks.as_mut() else { return };
                 if tasks.get(id).is_some_and(|(_, current)| Arc::ptr_eq(current, &handle)) {
@@ -1724,6 +1737,7 @@ impl DaemonRuntime {
             pins: crate::driver::CriticalPins::new(Arc::clone(&bus)),
             vault_store: vault_store.clone(),
             ha_bridge: watch::Sender::new(None),
+            homekit_listener: watch::Sender::new(None),
             config_store: config_store.clone(),
             clock_driver: clock_driver.clone(),
             started: Arc::clone(&started_principals),
@@ -2755,6 +2769,7 @@ fn start_homekit_adapter(
     };
     let adapter = HomeKitBridgeAdapter::with_listener(listener, config.clone(), pairing_store, advertiser)
         .map_err(|err| adapter_failed("homekit", err))?;
+    ctx.homekit_listener.send_replace(Some(adapter.bound_addr_watcher()));
     ctx.pins.set_bridge(config);
     start_guarded_root_adapter(&ctx.supervisor, &ctx.grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
     Ok(())
