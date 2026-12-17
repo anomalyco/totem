@@ -517,7 +517,7 @@ async fn a_paused_player_at_thirty_five_percent_reads_the_same_from_every_integr
         .unwrap();
 
     // Cast: a receiver status carries the level as a fraction.
-    let receiver = wrath_adapter_cast::DeviceState {
+    let receiver = wrath_adapter_cast::PlayerReading {
         id: "cast-1".to_string(),
         playback: serde_json::from_value(json!("paused")).unwrap(),
         volume: Some(0.35),

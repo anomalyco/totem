@@ -349,9 +349,7 @@ impl CastCodec {
                     namespace::DEFAULT_MEDIA_RECEIVER_APP_ID,
                 )?,
             )?);
-            AnnounceTransition::LaunchThenWait {
-                already_launched: true,
-            }
+            AnnounceTransition::LaunchThenWait
         };
 
         Ok(AnnouncePlan {
@@ -824,7 +822,7 @@ pub struct PlaybackSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 enum AnnounceTransition {
     LoadExisting(SessionRef),
-    LaunchThenWait { already_launched: bool },
+    LaunchThenWait,
 }
 
 /// One announcement, planned but not performed.
@@ -866,12 +864,7 @@ impl AnnouncePlan {
     /// Whether preparation launched an application whose status must arrive first.
     #[must_use]
     pub fn waits_for_session(&self) -> bool {
-        matches!(
-            self.transition,
-            AnnounceTransition::LaunchThenWait {
-                already_launched: true
-            }
-        )
+        matches!(self.transition, AnnounceTransition::LaunchThenWait)
     }
 
     /// A load for an existing application must still target that same session.
@@ -882,7 +875,7 @@ impl AnnouncePlan {
                 original.transport_id == session.transport_id
                     && original.session_id == session.session_id
             }
-            AnnounceTransition::LaunchThenWait { .. } => true,
+            AnnounceTransition::LaunchThenWait => true,
         }
     }
 }
@@ -985,7 +978,8 @@ enum ReceiverConn {
         sessions: BTreeMap<String, SessionRef>,
         announcement: Option<Announcement>,
     },
-    Disconnected {
+    Disconnected,
+    ConnectFailed {
         consecutive_failures: NonZeroU64,
     },
 }
@@ -1044,18 +1038,25 @@ impl DeviceState {
     }
 
     fn disconnect(&mut self) {
+        if self.connected() {
+            self.conn = ReceiverConn::Disconnected;
+            if let ReceiverMedia::Observed(reading) = &mut self.media {
+                reading.clear_session();
+            }
+        }
+    }
+
+    fn connect_failed(&mut self) {
+        self.disconnect();
         let consecutive_failures = match self.conn {
-            ReceiverConn::Disconnected {
+            ReceiverConn::ConnectFailed {
                 consecutive_failures,
             } => consecutive_failures.saturating_add(1),
             _ => NonZeroU64::MIN,
         };
-        self.conn = ReceiverConn::Disconnected {
+        self.conn = ReceiverConn::ConnectFailed {
             consecutive_failures,
         };
-        if let ReceiverMedia::Observed(reading) = &mut self.media {
-            reading.clear_session();
-        }
     }
 }
 
@@ -1347,13 +1348,17 @@ pub fn status_payload(state: &CastState) -> Value {
         .devices
         .values()
         .map(|device| match device.conn {
-            ReceiverConn::Disconnected {
+            ReceiverConn::ConnectFailed {
                 consecutive_failures,
             } => consecutive_failures.get(),
             _ => 0,
         })
         .fold(0u64, u64::saturating_add);
-    let last_connect_ok = (connected > 0 || failures > 0).then_some(failures == 0);
+    let attempted = state
+        .devices
+        .values()
+        .any(|device| !matches!(device.conn, ReceiverConn::Configured));
+    let last_connect_ok = attempted.then_some(failures == 0);
 
     json!({
         "devices": state.devices.len(),
@@ -1453,9 +1458,15 @@ impl PureReducer for CastCodec {
                     }
                 }
             }
-            CastInput::Disconnected { device } | CastInput::ConnectFailed { device } => {
+            CastInput::Disconnected { device } => {
                 if let Some(entry) = ensure_device(&mut next, &device) {
                     entry.disconnect();
+                }
+                touched.insert(device);
+            }
+            CastInput::ConnectFailed { device } => {
+                if let Some(entry) = ensure_device(&mut next, &device) {
+                    entry.connect_failed();
                 }
                 touched.insert(device);
             }
@@ -2433,13 +2444,47 @@ mod tests {
         assert_eq!(status["last_connect_ok"], true);
         assert_eq!(status["connected_devices"], 1);
 
-        let (state, _outputs) = codec.step(
-            &state,
+        for input in [
             CastInput::Disconnected {
-                device: DEVICE.to_owned(),
+                device: DEVICE.into(),
             },
-        );
-        assert_eq!(status_payload(&state)["connected_devices"], 0);
+            CastInput::Frame {
+                device: DEVICE.into(),
+                message: namespace::message(
+                    namespace::DEFAULT_RECEIVER_ID,
+                    namespace::DEFAULT_SENDER_ID,
+                    namespace::CONNECTION_NAMESPACE,
+                    &json!({"type": "CLOSE"}),
+                )
+                .unwrap(),
+            },
+        ] {
+            let (closed, outputs) = codec.step(&state, input);
+            let status = deltas(&outputs)
+                .into_iter()
+                .find_map(|delta| match delta {
+                    ThingDelta::Upsert { key, state, .. } if key.as_str() == STATUS_KEY => {
+                        Some(state)
+                    }
+                    _ => None,
+                })
+                .expect("closing a socket publishes the updated connection count");
+            assert_eq!(status["connected_devices"], 0);
+            assert_eq!(status["consecutive_failures"], 0);
+            assert_eq!(status["degraded"], false);
+            assert_eq!(status["last_connect_ok"], true);
+
+            let (failed, _) = codec.step(
+                &closed,
+                CastInput::ConnectFailed {
+                    device: DEVICE.into(),
+                },
+            );
+            let status = status_payload(&failed);
+            assert_eq!(status["consecutive_failures"], 1);
+            assert_eq!(status["degraded"], true);
+            assert_eq!(status["last_connect_ok"], false);
+        }
         assert_eq!(
             status_payload(&CastState::default())["last_connect_ok"],
             Value::Null

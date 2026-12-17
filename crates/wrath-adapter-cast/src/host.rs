@@ -810,7 +810,10 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
 
     let session: Option<SessionRef> = {
         let state = shell.lock_state();
-        state.devices().get(&device).and_then(codec::primary_session)
+        state
+            .devices()
+            .get(&device)
+            .and_then(codec::primary_session)
     };
     let session = match session.filter(|session| plan.accepts_session(session)) {
         Some(session) => Some(session),
