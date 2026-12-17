@@ -9457,26 +9457,20 @@ schema = "notification@1"
 
     #[test]
     fn rejects_aladdin_secret_handle_without_vault_reference() {
-        let raw = minimal_toml(
-            "[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"plain-handle\"\n",
-        );
-        let err = DaemonConfig::from_toml_str_with_env(&raw, |_| None)
-            .expect_err("aladdin secret handle must be a reference");
-        assert!(
-            matches!(err, ConfigError::Validation(message) if message.contains("secret_handle"))
-        );
+        let message = aladdin_problem(
+            "api_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"plain-handle\"\n",
+        )
+        .expect("aladdin secret handle must be a reference");
+        assert!(message.contains("aladdin.secret_handle"), "{message}");
     }
 
     #[test]
     fn rejects_aladdin_api_key_handle_without_vault_reference() {
-        let raw = minimal_toml(
-            "[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\napi_key_secret_handle = \"raw-partner-key\"\n",
-        );
-        let err = DaemonConfig::from_toml_str_with_env(&raw, |_| None)
-            .expect_err("aladdin API-key handle must be a reference");
-        assert!(
-            matches!(err, ConfigError::Validation(message) if message.contains("api_key_secret_handle"))
-        );
+        let message = aladdin_problem(
+            "api_base_url = \"https://127.0.0.1:8443\"\napi_key_secret_handle = \"raw-partner-key\"\n",
+        )
+        .expect("aladdin API-key handle must be a reference");
+        assert!(message.contains("aladdin.api_key_secret_handle"), "{message}");
     }
 
     #[test]
