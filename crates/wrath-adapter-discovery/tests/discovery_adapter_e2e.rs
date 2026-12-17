@@ -116,7 +116,7 @@ async fn real_udp_mdns_and_ssdp_emit_found_and_lost_with_catalog_matches() {
             "Den._sonos._tcp.local",
             "den.local",
             1400,
-            "wrath-adapter-sonos",
+            "sonos",
         ),
         (
             "_hap._tcp.local",

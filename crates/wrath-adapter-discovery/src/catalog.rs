@@ -1,8 +1,7 @@
 //! Declarative LAN discovery catalog matcher.
 //!
-//! Solves Home Assistant Marketplace's #1 gap: third-party adapters ship declarative
-//! fingerprint rules (JSON/TOML-serializable) that match mDNS/DNS-SD and SSDP/UPnP
-//! announcements identically to built-in adapters, without privileged core hooks.
+//! Built-in adapters, bundled integrations and third-party rules share one matcher
+//! for mDNS/DNS-SD and SSDP/UPnP announcements.
 
 use std::collections::BTreeMap;
 
@@ -10,9 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::schemas::{CatalogMatch, DiscoveryTransport};
 
-/// One declarative discovery matcher rule belonging to a built-in or third-party Adapter.
+/// A LAN fingerprint for a native adapter, bundled integration or third-party provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogRule {
+    /// Native adapter identifier or the integration's declared spec ID.
     pub adapter_id: String,
     pub rule_name: String,
     pub display_name: String,
@@ -225,7 +225,7 @@ impl DiscoveryCatalog {
                     properties_contains: BTreeMap::new(),
                 },
                 CatalogRule {
-                    adapter_id: "wrath-adapter-sonos".to_string(),
+                    adapter_id: "sonos".to_string(),
                     rule_name: "mdns-sonos".to_string(),
                     display_name: "Sonos Speaker".to_string(),
                     third_party: false,
@@ -236,7 +236,7 @@ impl DiscoveryCatalog {
                     properties_contains: BTreeMap::new(),
                 },
                 CatalogRule {
-                    adapter_id: "wrath-adapter-sonos".to_string(),
+                    adapter_id: "sonos".to_string(),
                     rule_name: "ssdp-sonos-zoneplayer".to_string(),
                     display_name: "Sonos Speaker".to_string(),
                     third_party: false,
@@ -252,7 +252,7 @@ impl DiscoveryCatalog {
                 // `M-SEARCH` with a `SERVER:` header naming its firmware, which is a weaker
                 // signal than the service type and would double-match unrelated devices.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-wled".to_string(),
+                    adapter_id: "wled".to_string(),
                     rule_name: "mdns-wled".to_string(),
                     display_name: "WLED Controller".to_string(),
                     third_party: false,
@@ -268,7 +268,7 @@ impl DiscoveryCatalog {
                 // verified against a live device, so a host must treat a match as a hint.
                 // LIFX devices are not known to answer SSDP, so no SSDP rule is declared.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-lifx".to_string(),
+                    adapter_id: "lifx".to_string(),
                     rule_name: "mdns-lifx".to_string(),
                     display_name: "LIFX Light".to_string(),
                     third_party: false,
@@ -334,10 +334,9 @@ impl DiscoveryCatalog {
                         "appletv".to_string(),
                     )]),
                 },
-                // Roku's External Control Protocol search target. It is Roku's own `ST`, so it
-                // identifies the vendor on its own and needs no header alongside it.
+                // The bundled TV integration supports Roku ECP and Sony Bravia.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-tv".to_string(),
+                    adapter_id: "tv".to_string(),
                     rule_name: "ssdp-roku-ecp".to_string(),
                     display_name: "Roku Television (ECP)".to_string(),
                     third_party: false,
@@ -347,81 +346,9 @@ impl DiscoveryCatalog {
                     properties_equals: BTreeMap::new(),
                     properties_contains: BTreeMap::new(),
                 },
-                // LG webOS. `_lg-smartshare._tcp` is LG's own media service, so the service type
-                // identifies the vendor on its own.
+                // Sony's vendor-specific SSDP targets identify a Bravia without a USN prefix.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-tv".to_string(),
-                    rule_name: "mdns-lg-webos".to_string(),
-                    display_name: "LG webOS Television".to_string(),
-                    third_party: false,
-                    transport: DiscoveryTransport::Mdns,
-                    service_type: Some("_lg-smartshare._tcp".to_string()),
-                    instance_prefix: None,
-                    properties_equals: BTreeMap::new(),
-                    properties_contains: BTreeMap::new(),
-                },
-                // A webOS television's SSDP announcement uses the generic DLNA MediaRenderer
-                // target, which says nothing about who made the device. The `USN` prefix is what
-                // the adapter's own classifier requires before it will name an LG, and a
-                // catalog `instance_prefix` matches the SSDP `USN`, so this rule is that same
-                // condition expressed declaratively. A MediaRenderer with no such `USN` is
-                // deliberately left unattributed.
-                CatalogRule {
-                    adapter_id: "wrath-adapter-tv".to_string(),
-                    rule_name: "ssdp-lg-webos".to_string(),
-                    display_name: "LG webOS Television (UPnP)".to_string(),
-                    third_party: false,
-                    transport: DiscoveryTransport::Ssdp,
-                    service_type: Some("urn:schemas-upnp-org:device:MediaRenderer:1".to_string()),
-                    instance_prefix: Some("uuid:lg-".to_string()),
-                    properties_equals: BTreeMap::new(),
-                    properties_contains: BTreeMap::new(),
-                },
-                // Samsung Tizen. `_samsungmsf._tcp` is Samsung's Multi-Screen Framework remote
-                // service, so the service type identifies the vendor on its own.
-                CatalogRule {
-                    adapter_id: "wrath-adapter-tv".to_string(),
-                    rule_name: "mdns-samsung-tizen".to_string(),
-                    display_name: "Samsung Tizen Television".to_string(),
-                    third_party: false,
-                    transport: DiscoveryTransport::Mdns,
-                    service_type: Some("_samsungmsf._tcp".to_string()),
-                    instance_prefix: None,
-                    properties_equals: BTreeMap::new(),
-                    properties_contains: BTreeMap::new(),
-                },
-                // Samsung's own SSDP device types. Both are vendor-namespaced, so each names the
-                // vendor without needing a `USN` prefix alongside it.
-                CatalogRule {
-                    adapter_id: "wrath-adapter-tv".to_string(),
-                    rule_name: "ssdp-samsung-tizen-remote".to_string(),
-                    display_name: "Samsung Tizen Television (RemoteControlReceiver)".to_string(),
-                    third_party: false,
-                    transport: DiscoveryTransport::Ssdp,
-                    service_type: Some(
-                        "urn:samsung.com:device:RemoteControlReceiver:1".to_string(),
-                    ),
-                    instance_prefix: None,
-                    properties_equals: BTreeMap::new(),
-                    properties_contains: BTreeMap::new(),
-                },
-                CatalogRule {
-                    adapter_id: "wrath-adapter-tv".to_string(),
-                    rule_name: "ssdp-samsung-tizen-main-tv".to_string(),
-                    display_name: "Samsung Tizen Television (MainTVServer2)".to_string(),
-                    third_party: false,
-                    transport: DiscoveryTransport::Ssdp,
-                    service_type: Some("urn:samsung.com:device:MainTVServer2:1".to_string()),
-                    instance_prefix: None,
-                    properties_equals: BTreeMap::new(),
-                    properties_contains: BTreeMap::new(),
-                },
-                // Sony Bravia. Sony's three local services are vendor-namespaced search targets,
-                // so each identifies a Bravia on its own; no `USN` prefix is required. Sony
-                // publishes no vendor mDNS service type for a television, so no mDNS rule is
-                // declared rather than declaring one that could never match.
-                CatalogRule {
-                    adapter_id: "wrath-adapter-tv".to_string(),
+                    adapter_id: "tv".to_string(),
                     rule_name: "ssdp-sony-bravia-scalar".to_string(),
                     display_name: "Sony Bravia Television (ScalarWebAPI)".to_string(),
                     third_party: false,
@@ -432,7 +359,7 @@ impl DiscoveryCatalog {
                     properties_contains: BTreeMap::new(),
                 },
                 CatalogRule {
-                    adapter_id: "wrath-adapter-tv".to_string(),
+                    adapter_id: "tv".to_string(),
                     rule_name: "ssdp-sony-bravia-ircc".to_string(),
                     display_name: "Sony Bravia Television (IRCC)".to_string(),
                     third_party: false,
@@ -443,7 +370,7 @@ impl DiscoveryCatalog {
                     properties_contains: BTreeMap::new(),
                 },
                 CatalogRule {
-                    adapter_id: "wrath-adapter-tv".to_string(),
+                    adapter_id: "tv".to_string(),
                     rule_name: "ssdp-sony-bravia-video-screen".to_string(),
                     display_name: "Sony Bravia Television (VideoScreen)".to_string(),
                     third_party: false,
@@ -458,7 +385,7 @@ impl DiscoveryCatalog {
                 // mDNS nor SSDP and therefore cannot be expressed as a catalog rule at all. An
                 // operator who does not see a candidate configures the console address directly.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-unifi".to_string(),
+                    adapter_id: "unifi".to_string(),
                     rule_name: "mdns-unifi-console".to_string(),
                     display_name: "UniFi OS Console (unverified: configure the address)"
                         .to_string(),
@@ -470,7 +397,7 @@ impl DiscoveryCatalog {
                     properties_contains: BTreeMap::new(),
                 },
                 CatalogRule {
-                    adapter_id: "wrath-adapter-unifi".to_string(),
+                    adapter_id: "unifi".to_string(),
                     rule_name: "ssdp-unifi-console".to_string(),
                     display_name: "UniFi OS Console (unverified: configure the address)"
                         .to_string(),
@@ -502,25 +429,9 @@ impl DiscoveryCatalog {
                     properties_equals: BTreeMap::new(),
                     properties_contains: BTreeMap::new(),
                 },
-                // Wave 3 local adapters.
-                //
-                // Two of the seven declare no fingerprint at all, and a rule that could never
-                // match would only tell a host this adapter owns a service nobody announced:
-                //
-                // - `wrath-adapter-tuya` is found on its own UDP surface (plaintext on 6666,
-                //   encrypted on 6667, a solicitation answered on 7000), which is neither mDNS
-                //   nor SSDP and therefore cannot be expressed here.
-                // - `wrath-adapter-irrigation` is identified by probing the controller's own
-                //   status document, so an announcement would be redundant.
-                //
-                // The remaining five ship the fingerprints below.
-                //
-                // Enphase Envoy / IQ Gateway. `_enphase-envoy._tcp` is confirmed by an observed
-                // Zeroconf capture and by two independent integrations, so the service type is
-                // the whole fingerprint and no TXT key is required. No SSDP rule: none of the
-                // three solar dialects is known to announce over UPnP.
+                // Enphase Envoy and IQ Gateway announce a dedicated service type.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-solar".to_string(),
+                    adapter_id: "solar".to_string(),
                     rule_name: "mdns-enphase-envoy".to_string(),
                     display_name: "Local solar and energy meter".to_string(),
                     third_party: false,
@@ -534,7 +445,7 @@ impl DiscoveryCatalog {
                 // so the service type is authoritative. OCPP 1.6J has no discovery mechanism at
                 // all, so no rule may claim it.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-ev".to_string(),
+                    adapter_id: "ev".to_string(),
                     rule_name: "mdns-openevse".to_string(),
                     display_name: "OpenEVSE / OCPP 1.6J EV charger".to_string(),
                     third_party: false,
@@ -550,7 +461,7 @@ impl DiscoveryCatalog {
                 // kept separate so a host can weight it differently. The instance prefix is what
                 // stops it from attributing every HTTP service on the LAN.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-ev".to_string(),
+                    adapter_id: "ev".to_string(),
                     rule_name: "mdns-http-openevse".to_string(),
                     display_name: "OpenEVSE / OCPP 1.6J EV charger (inferred: confirm the address)"
                         .to_string(),
@@ -566,7 +477,7 @@ impl DiscoveryCatalog {
                 // authoritative fingerprint is ONVIF WS-Discovery, which no catalog rule can
                 // express. An operator configures the address directly.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-frigate".to_string(),
+                    adapter_id: "frigate".to_string(),
                     rule_name: "mdns-frigate-nvr".to_string(),
                     display_name: "Frigate NVR (unverified: configure the address)".to_string(),
                     third_party: false,
@@ -577,7 +488,7 @@ impl DiscoveryCatalog {
                     properties_contains: BTreeMap::new(),
                 },
                 CatalogRule {
-                    adapter_id: "wrath-adapter-frigate".to_string(),
+                    adapter_id: "frigate".to_string(),
                     rule_name: "mdns-reolink-camera".to_string(),
                     display_name: "Reolink camera or NVR (unverified: configure the address)"
                         .to_string(),
@@ -592,7 +503,7 @@ impl DiscoveryCatalog {
                     )]),
                 },
                 CatalogRule {
-                    adapter_id: "wrath-adapter-frigate".to_string(),
+                    adapter_id: "frigate".to_string(),
                     rule_name: "ssdp-reolink-camera".to_string(),
                     display_name: "Reolink camera or NVR (unverified: configure the address)"
                         .to_string(),
@@ -613,7 +524,7 @@ impl DiscoveryCatalog {
                 // an operator configures the address when passive discovery finds nothing. NUT
                 // speaks no SSDP, so no SSDP rule is declared.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-ups".to_string(),
+                    adapter_id: "ups".to_string(),
                     rule_name: "mdns-nut-upsd".to_string(),
                     display_name: "NUT UPS Server".to_string(),
                     third_party: false,
@@ -628,7 +539,7 @@ impl DiscoveryCatalog {
                 // never appear through either. The authoritative fingerprint is the protocol
                 // itself (`GET /api/v2/robot/state`), which no catalog rule can express.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-vacuum".to_string(),
+                    adapter_id: "vacuum".to_string(),
                     rule_name: "mdns-valetudo".to_string(),
                     display_name: "Valetudo Robot Vacuum (unverified: configure the address)"
                         .to_string(),
@@ -640,7 +551,7 @@ impl DiscoveryCatalog {
                     properties_contains: BTreeMap::new(),
                 },
                 CatalogRule {
-                    adapter_id: "wrath-adapter-vacuum".to_string(),
+                    adapter_id: "vacuum".to_string(),
                     rule_name: "ssdp-valetudo".to_string(),
                     display_name: "Valetudo Robot Vacuum (unverified: configure the address)"
                         .to_string(),
@@ -654,11 +565,9 @@ impl DiscoveryCatalog {
                         "valetudo".to_string(),
                     )]),
                 },
-                // Sonoff LAN / eWeLink DIY devices announce `_ewelink._tcp` locally. The
-                // service type is the whole fingerprint the adapter's discovery module reads;
-                // the adapter still confirms a candidate by polling it on HTTP 8081.
+                // Sonoff LAN and eWeLink DIY devices announce a dedicated service type.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-sonoff".to_string(),
+                    adapter_id: "sonoff".to_string(),
                     rule_name: "mdns-ewelink".to_string(),
                     display_name: "Sonoff LAN / eWeLink DIY".to_string(),
                     third_party: false,
@@ -668,12 +577,10 @@ impl DiscoveryCatalog {
                     properties_equals: BTreeMap::new(),
                     properties_contains: BTreeMap::new(),
                 },
-                // Bambu Lab printers announce `_bambu._tcp` on newer firmware and answer an
-                // SSDP search for their own device type. Both are hints: the serial and LAN
-                // access code are not in either announcement, so the adapter must confirm a
-                // candidate on the printer's MQTT broker.
+                // Bambu Lab printers advertise over mDNS or SSDP. Setup still needs the
+                // printer's serial number and LAN access code.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-bambu".to_string(),
+                    adapter_id: "bambu".to_string(),
                     rule_name: "mdns-bambu".to_string(),
                     display_name: "Bambu Lab 3D Printer".to_string(),
                     third_party: false,
@@ -684,7 +591,7 @@ impl DiscoveryCatalog {
                     properties_contains: BTreeMap::new(),
                 },
                 CatalogRule {
-                    adapter_id: "wrath-adapter-bambu".to_string(),
+                    adapter_id: "bambu".to_string(),
                     rule_name: "ssdp-bambu-printer".to_string(),
                     display_name: "Bambu Lab 3D Printer (SSDP)".to_string(),
                     third_party: false,
@@ -698,7 +605,7 @@ impl DiscoveryCatalog {
                 // controllers are marketed as ColorTouch/Explorer. Neither vendor publishes a
                 // confirmed TXT schema, so these are address hints, not proof.
                 CatalogRule {
-                    adapter_id: "wrath-adapter-hvac".to_string(),
+                    adapter_id: "hvac".to_string(),
                     rule_name: "mdns-midea-ac".to_string(),
                     display_name: "Midea / MrCool / Carrier LAN Air Conditioner".to_string(),
                     third_party: false,
@@ -709,7 +616,7 @@ impl DiscoveryCatalog {
                     properties_contains: BTreeMap::new(),
                 },
                 CatalogRule {
-                    adapter_id: "wrath-adapter-hvac".to_string(),
+                    adapter_id: "hvac".to_string(),
                     rule_name: "mdns-venstar-thermostat".to_string(),
                     display_name: "Venstar ColorTouch / Explorer Thermostat".to_string(),
                     third_party: false,
@@ -839,7 +746,7 @@ mod tests {
         assert_eq!(wled.len(), 2);
         assert_eq!(wled[0].adapter_id, "community/wled");
         assert!(wled[0].third_party);
-        assert_eq!(wled[1].adapter_id, "wrath-adapter-wled");
+        assert_eq!(wled[1].adapter_id, "wled");
         assert!(!wled[1].third_party);
     }
 
@@ -863,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_rules_cover_the_wave_one_local_adapters() {
+    fn speakers_lights_and_mqtt_match_their_providers() {
         let catalog = DiscoveryCatalog::default_builtin();
         let empty = BTreeMap::new();
 
@@ -875,7 +782,7 @@ mod tests {
             &empty,
         );
         assert_eq!(sonos.len(), 1);
-        assert_eq!(sonos[0].adapter_id, "wrath-adapter-sonos");
+        assert_eq!(sonos[0].adapter_id, "sonos");
 
         // WLED: mDNS `_wled._tcp`, matched with or without a trailing `.local.`.
         for observed in ["_wled._tcp", "_wled._tcp.local."] {
@@ -886,7 +793,7 @@ mod tests {
                 &empty,
             );
             assert_eq!(wled.len(), 1, "unexpected matches for {observed}");
-            assert_eq!(wled[0].adapter_id, "wrath-adapter-wled");
+            assert_eq!(wled[0].adapter_id, "wled");
         }
 
         // LIFX: mDNS `_lifx._udp`.
@@ -897,7 +804,7 @@ mod tests {
             &empty,
         );
         assert_eq!(lifx.len(), 1);
-        assert_eq!(lifx[0].adapter_id, "wrath-adapter-lifx");
+        assert_eq!(lifx[0].adapter_id, "lifx");
 
         // A generic TP-Link announcement does not establish Kasa port 9999 support.
         let tplink = catalog.match_service(
@@ -935,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_rules_cover_the_wave_two_local_adapters() {
+    fn media_network_and_bluetooth_services_match_their_providers() {
         let catalog = DiscoveryCatalog::default_builtin();
         let empty = BTreeMap::new();
 
@@ -992,48 +899,35 @@ mod tests {
             &empty,
         );
         assert_eq!(roku.len(), 1);
-        assert_eq!(roku[0].adapter_id, "wrath-adapter-tv");
+        assert_eq!(roku[0].adapter_id, "tv");
         assert_eq!(roku[0].rule_name, "ssdp-roku-ecp");
 
-        // LG webOS: the vendor mDNS service, and the generic MediaRenderer target only when the
-        // `USN` names LG.
-        let lg = catalog.match_service(
-            DiscoveryTransport::Mdns,
-            "_lg-smartshare._tcp.local.",
-            "Living Room._lg-smartshare._tcp.local.",
-            &empty,
-        );
-        assert_eq!(lg.len(), 1);
-        assert_eq!(lg[0].rule_name, "mdns-lg-webos");
-
-        let lg_upnp = catalog.match_service(
-            DiscoveryTransport::Ssdp,
-            "urn:schemas-upnp-org:device:MediaRenderer:1",
-            "uuid:LG-00000000::urn:schemas-upnp-org:device:MediaRenderer:1",
-            &empty,
-        );
-        assert_eq!(lg_upnp.len(), 1, "{lg_upnp:?}");
-        assert_eq!(lg_upnp[0].rule_name, "ssdp-lg-webos");
-        assert!(catalog
-            .match_service(
+        // The TV integration cannot control LG webOS or Samsung Tizen.
+        for (transport, service) in [
+            (DiscoveryTransport::Mdns, "_lg-smartshare._tcp.local."),
+            (DiscoveryTransport::Mdns, "_samsungmsf._tcp.local."),
+            (
                 DiscoveryTransport::Ssdp,
                 "urn:schemas-upnp-org:device:MediaRenderer:1",
-                "uuid:00000000-0000-0000-0000-000000000000::urn:schemas-upnp-org:device:MediaRenderer:1",
-                &empty,
-            )
-            .is_empty());
-
-        // Samsung Tizen and Sony Bravia: vendor-namespaced records, one match each.
-        for (service_type, rule_name) in [
-            ("_samsungmsf._tcp.local.", "mdns-samsung-tizen"),
+            ),
             (
+                DiscoveryTransport::Ssdp,
                 "urn:samsung.com:device:RemoteControlReceiver:1",
-                "ssdp-samsung-tizen-remote",
             ),
             (
+                DiscoveryTransport::Ssdp,
                 "urn:samsung.com:device:MainTVServer2:1",
-                "ssdp-samsung-tizen-main-tv",
             ),
+        ] {
+            assert!(
+                catalog
+                    .match_service(transport, service, "uuid:LG-00000000", &empty)
+                    .is_empty(),
+                "{service}"
+            );
+        }
+
+        for (service_type, rule_name) in [
             (
                 "urn:schemas-sony-com:service:ScalarWebAPI:1",
                 "ssdp-sony-bravia-scalar",
@@ -1047,19 +941,14 @@ mod tests {
                 "ssdp-sony-bravia-video-screen",
             ),
         ] {
-            let transport = if service_type.starts_with("urn:") {
-                DiscoveryTransport::Ssdp
-            } else {
-                DiscoveryTransport::Mdns
-            };
             let matched = catalog.match_service(
-                transport,
+                DiscoveryTransport::Ssdp,
                 service_type,
                 "uuid:00000000::announcement",
                 &empty,
             );
             assert_eq!(matched.len(), 1, "unexpected matches for {service_type}");
-            assert_eq!(matched[0].adapter_id, "wrath-adapter-tv");
+            assert_eq!(matched[0].adapter_id, "tv");
             assert_eq!(matched[0].rule_name, rule_name);
         }
 
@@ -1071,7 +960,7 @@ mod tests {
             &empty,
         );
         assert_eq!(unifi.len(), 1, "{unifi:?}");
-        assert_eq!(unifi[0].adapter_id, "wrath-adapter-unifi");
+        assert_eq!(unifi[0].adapter_id, "unifi");
         assert!(unifi[0].display_name.contains("unverified"));
 
         let unifi_ssdp = catalog.match_service(
@@ -1081,7 +970,7 @@ mod tests {
             &BTreeMap::from([("server".to_string(), "Linux/5.4 Ubiquiti/1.0".to_string())]),
         );
         assert_eq!(unifi_ssdp.len(), 1, "{unifi_ssdp:?}");
-        assert_eq!(unifi_ssdp[0].adapter_id, "wrath-adapter-unifi");
+        assert_eq!(unifi_ssdp[0].adapter_id, "unifi");
         assert!(unifi_ssdp[0].display_name.contains("unverified"));
 
         // BLE: the only rule a passive decoder can match is a source, and it overlaps with the
@@ -1100,13 +989,12 @@ mod tests {
     }
 
     #[test]
-    fn builtin_rules_cover_the_wave_three_local_adapters() {
+    fn energy_camera_and_vacuum_services_match_their_integrations() {
         let catalog = DiscoveryCatalog::default_builtin();
         let empty = BTreeMap::new();
 
-        // Tuya and irrigation declare no passive fingerprint at all: neither can be expressed as
-        // an mDNS or SSDP rule, so no rule may claim them.
-        for adapter_id in ["wrath-adapter-tuya", "wrath-adapter-irrigation"] {
+        // Neither integration advertises a passive mDNS or SSDP fingerprint.
+        for adapter_id in ["tuya", "irrigation"] {
             assert!(
                 !catalog
                     .rules
@@ -1125,7 +1013,7 @@ mod tests {
             &empty,
         );
         assert_eq!(envoy.len(), 1, "{envoy:?}");
-        assert_eq!(envoy[0].adapter_id, "wrath-adapter-solar");
+        assert_eq!(envoy[0].adapter_id, "solar");
         assert_eq!(envoy[0].rule_name, "mdns-enphase-envoy");
         assert!(catalog
             .match_service(
@@ -1145,7 +1033,7 @@ mod tests {
             &empty,
         );
         assert_eq!(openevse.len(), 1, "{openevse:?}");
-        assert_eq!(openevse[0].adapter_id, "wrath-adapter-ev");
+        assert_eq!(openevse[0].adapter_id, "ev");
         assert_eq!(openevse[0].rule_name, "mdns-openevse");
 
         let openevse_http = catalog.match_service(
@@ -1155,6 +1043,7 @@ mod tests {
             &empty,
         );
         assert_eq!(openevse_http.len(), 1, "{openevse_http:?}");
+        assert_eq!(openevse_http[0].adapter_id, "ev");
         assert_eq!(openevse_http[0].rule_name, "mdns-http-openevse");
 
         // An unrelated HTTP service is attributed to neither OpenEVSE nor Frigate.
@@ -1175,7 +1064,7 @@ mod tests {
             &empty,
         );
         assert_eq!(frigate.len(), 1, "{frigate:?}");
-        assert_eq!(frigate[0].adapter_id, "wrath-adapter-frigate");
+        assert_eq!(frigate[0].adapter_id, "frigate");
         assert_eq!(frigate[0].rule_name, "mdns-frigate-nvr");
         assert!(frigate[0].display_name.contains("unverified"));
 
@@ -1186,6 +1075,7 @@ mod tests {
             &BTreeMap::from([("model".to_string(), "Reolink RLC-810A".to_string())]),
         );
         assert_eq!(reolink.len(), 1, "{reolink:?}");
+        assert_eq!(reolink[0].adapter_id, "frigate");
         assert_eq!(reolink[0].rule_name, "mdns-reolink-camera");
 
         // An RTSP service that names another model is deliberately left unattributed.
@@ -1205,6 +1095,7 @@ mod tests {
             &BTreeMap::from([("server".to_string(), "Reolink/1.0".to_string())]),
         );
         assert_eq!(reolink_ssdp.len(), 1, "{reolink_ssdp:?}");
+        assert_eq!(reolink_ssdp[0].adapter_id, "frigate");
         assert_eq!(reolink_ssdp[0].rule_name, "ssdp-reolink-camera");
 
         // NUT: the service type alone, with no TXT key required.
@@ -1215,7 +1106,7 @@ mod tests {
             &empty,
         );
         assert_eq!(ups.len(), 1, "{ups:?}");
-        assert_eq!(ups[0].adapter_id, "wrath-adapter-ups");
+        assert_eq!(ups[0].adapter_id, "ups");
         assert_eq!(ups[0].rule_name, "mdns-nut-upsd");
 
         // Valetudo: one mDNS rule and one SSDP rule, both unverified hints.
@@ -1226,7 +1117,7 @@ mod tests {
             &empty,
         );
         assert_eq!(valetudo.len(), 1, "{valetudo:?}");
-        assert_eq!(valetudo[0].adapter_id, "wrath-adapter-vacuum");
+        assert_eq!(valetudo[0].adapter_id, "vacuum");
         assert_eq!(valetudo[0].rule_name, "mdns-valetudo");
         assert!(valetudo[0].display_name.contains("unverified"));
 
@@ -1237,11 +1128,12 @@ mod tests {
             &BTreeMap::from([("server".to_string(), "Valetudo/2024.01".to_string())]),
         );
         assert_eq!(valetudo_ssdp.len(), 1, "{valetudo_ssdp:?}");
+        assert_eq!(valetudo_ssdp[0].adapter_id, "vacuum");
         assert_eq!(valetudo_ssdp[0].rule_name, "ssdp-valetudo");
     }
 
     #[test]
-    fn builtin_rules_cover_the_wave_five_local_adapters() {
+    fn switches_printers_and_climate_devices_match_their_integrations() {
         let catalog = DiscoveryCatalog::default_builtin();
         let empty = BTreeMap::new();
 
@@ -1249,31 +1141,31 @@ mod tests {
             (
                 DiscoveryTransport::Mdns,
                 "_ewelink._tcp.local.",
-                "wrath-adapter-sonoff",
+                "sonoff",
                 "mdns-ewelink",
             ),
             (
                 DiscoveryTransport::Mdns,
                 "_bambu._tcp.local.",
-                "wrath-adapter-bambu",
+                "bambu",
                 "mdns-bambu",
             ),
             (
                 DiscoveryTransport::Ssdp,
                 "urn:bambulab-com:device:3dprinter:1",
-                "wrath-adapter-bambu",
+                "bambu",
                 "ssdp-bambu-printer",
             ),
             (
                 DiscoveryTransport::Mdns,
                 "_midea._tcp.local.",
-                "wrath-adapter-hvac",
+                "hvac",
                 "mdns-midea-ac",
             ),
             (
                 DiscoveryTransport::Mdns,
                 "_venstar._tcp.local.",
-                "wrath-adapter-hvac",
+                "hvac",
                 "mdns-venstar-thermostat",
             ),
         ] {
@@ -1284,7 +1176,7 @@ mod tests {
         }
 
         // Nest is cloud-only and Meross uses its own protocol probe.
-        for adapter_id in ["wrath-adapter-nest", "wrath-adapter-meross"] {
+        for adapter_id in ["wrath-adapter-nest", "meross"] {
             assert!(
                 !catalog
                     .rules
