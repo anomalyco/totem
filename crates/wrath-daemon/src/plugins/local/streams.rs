@@ -28,7 +28,17 @@ pub(super) enum Stream {
     Speakers(super::events::Events),
     Printer(AsyncClient, Box<EventLoop>, String),
     Console(Box<Socket>),
-    Charger(TcpListener, Option<Box<WebSocketStream<TcpStream>>>),
+    Charger(ChargerState),
+}
+
+pub(super) enum ChargerState {
+    Listening {
+        listener: TcpListener,
+    },
+    Connected {
+        listener: TcpListener,
+        socket: Box<WebSocketStream<TcpStream>>,
+    },
 }
 
 impl Stream {
@@ -157,24 +167,32 @@ impl Stream {
                 *self = Self::Console(Box::new(ws));
             }
             "ev" if target.item["transport"] == "ocpp" => {
-                if let Self::Charger(_, socket) = self {
-                    *socket = None;
+                if matches!(self, Self::Charger(_)) {
                     return Ok(());
                 }
                 let bind = target.item["bind"]
                     .as_str()
                     .ok_or("Missing bind address")?
                     .trim();
-                *self = Self::Charger(
-                    TcpListener::bind((bind, target.port()))
-                        .await
-                        .map_err(|_| "Cannot listen on charger port")?,
-                    None,
-                );
+                let listener = TcpListener::bind((bind, target.port()))
+                    .await
+                    .map_err(|_| "Cannot listen on charger port")?;
+                *self = Self::Charger(ChargerState::Listening { listener });
             }
             _ => return Err("Stream not configured".into()),
         }
         Ok(())
+    }
+
+    // Move the bound listener only after the awaited operation finishes. A
+    // timed-out read must leave the current listener and connection in place.
+    fn switch_charger(&mut self, next: impl FnOnce(TcpListener) -> ChargerState) {
+        *self = match std::mem::take(self) {
+            Self::Charger(ChargerState::Listening { listener } | ChargerState::Connected { listener, .. }) => {
+                Self::Charger(next(listener))
+            }
+            other => other,
+        };
     }
 
     async fn read(&mut self, target: &Endpoint) -> Result<Value, String> {
@@ -202,55 +220,69 @@ impl Stream {
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     _ => return Err("Console disconnected".into()),
                 },
-                Self::Charger(listener, slot) => {
-                    if let Some(socket) = slot {
-                        tokio::select! {
-                            next=socket.next()=>match next{
-                                Some(Ok(Message::Text(text)))=>return serde_json::from_str(&text).map_err(|_|"Invalid charger frame".into()),
-                                Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,
-                                _=>return Err("Charger disconnected".into())
-                            },
-                            extra=listener.accept()=>if let Ok((mut tcp,_))=extra{
+                Self::Charger(ChargerState::Connected { listener, socket }) => {
+                    let frame = tokio::select! {
+                        next = socket.next() => next,
+                        extra = listener.accept() => {
+                            if let Ok((mut tcp, _)) = extra {
                                 use tokio::io::AsyncWriteExt;
-                                let _=tcp.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n").await;
+                                let _ = tcp.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"
+                                ).await;
                             }
-                        }
-                    } else {
-                        let (tcp, addr) = listener.accept().await.map_err(|_| "Listener closed")?;
-                        if !wrath_adapter_vault::network::ip_in_cidrs(addr.ip(), &target.ranges) {
                             continue;
                         }
-                        let expected = target.item["charge_point_id"].as_str();
-                        let callback = |req: &Request, mut response: Response| {
-                            let id = req.uri().path().trim_start_matches('/');
-                            if !crate::config::safe_id(id, 64, true)
-                                || expected.is_some_and(|e| e != id)
-                                || !req
-                                    .headers()
-                                    .get("sec-websocket-protocol")
-                                    .and_then(|v| v.to_str().ok())
-                                    .is_some_and(|v| v.split(',').any(|s| s.trim() == "ocpp1.6"))
-                            {
-                                return Err(axum::http::Response::builder()
-                                    .status(403)
-                                    .body(None)
-                                    .expect("status"));
-                            }
-                            response.headers_mut().insert(
-                                "sec-websocket-protocol",
-                                "ocpp1.6".parse().expect("constant"),
-                            );
-                            Ok(response)
-                        };
-                        if let Ok(ws) = tokio_tungstenite::accept_hdr_async_with_config(
-                            tcp,
-                            callback,
-                            Some(limits(65536)),
-                        )
-                        .await
-                        {
-                            *slot = Some(Box::new(ws));
+                    };
+                    let result = match frame {
+                        Some(Ok(Message::Text(text))) => {
+                            serde_json::from_str(&text).map_err(|_| "Invalid charger frame".into())
                         }
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                        _ => Err("Charger disconnected".into()),
+                    };
+                    if result.is_err() {
+                        self.switch_charger(|listener| ChargerState::Listening { listener });
+                    }
+                    return result;
+                }
+                Self::Charger(ChargerState::Listening { listener }) => {
+                    let (tcp, addr) = listener.accept().await.map_err(|_| "Listener closed")?;
+                    if !wrath_adapter_vault::network::ip_in_cidrs(addr.ip(), &target.ranges) {
+                        continue;
+                    }
+                    let expected = target.item["charge_point_id"].as_str();
+                    let callback = |req: &Request, mut response: Response| {
+                        let id = req.uri().path().trim_start_matches('/');
+                        if !crate::config::safe_id(id, 64, true)
+                            || expected.is_some_and(|e| e != id)
+                            || !req
+                                .headers()
+                                .get("sec-websocket-protocol")
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| v.split(',').any(|s| s.trim() == "ocpp1.6"))
+                        {
+                            return Err(axum::http::Response::builder()
+                                .status(403)
+                                .body(None)
+                                .expect("status"));
+                        }
+                        response.headers_mut().insert(
+                            "sec-websocket-protocol",
+                            "ocpp1.6".parse().expect("constant"),
+                        );
+                        Ok(response)
+                    };
+                    if let Ok(ws) = tokio_tungstenite::accept_hdr_async_with_config(
+                        tcp,
+                        callback,
+                        Some(limits(65536)),
+                    )
+                    .await
+                    {
+                        self.switch_charger(|listener| ChargerState::Connected {
+                            listener,
+                            socket: Box::new(ws),
+                        });
                     }
                 }
             }
@@ -279,10 +311,13 @@ impl Stream {
                             data,
                         )
                         .map_err(|_| "MQTT write failed")?,
-                    Self::Charger(_, Some(ws)) => ws
-                        .send(Message::Text(data.into()))
-                        .await
-                        .map_err(|_| "Charger disconnected")?,
+                    Self::Charger(ChargerState::Connected { socket, .. }) => {
+                        let sent = socket.send(Message::Text(data.into())).await;
+                        if sent.is_err() {
+                            self.switch_charger(|listener| ChargerState::Listening { listener });
+                            return Err("Charger disconnected".into());
+                        }
+                    }
                     _ => return Err("No writable stream".into()),
                 }
             }
@@ -335,4 +370,53 @@ fn packet(mut data: &[u8]) -> Option<Value> {
         data = &data[8 + size..];
     }
     data.is_empty().then_some(Value::Array(parts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reopening_preserves_the_charger_and_disconnect_keeps_the_bound_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = Endpoint {
+            id: "ev".into(),
+            item: json!({
+                "transport": "ocpp", "bind": "127.0.0.1", "port": addr.port(),
+                "charge_point_id": "charger"
+            }),
+            owner: wrath_core::PrincipalId::root(),
+            vault: None,
+            secret: None,
+            ranges: vec!["127.0.0.1/32".into()],
+        };
+        let mut stream = Stream::Charger(ChargerState::Listening { listener });
+        stream.open(&target, &Value::Null).await.unwrap();
+        assert!(stream.exchange(&target, "write", json!([])).await.is_err());
+
+        let connect = async {
+            let mut request = format!("ws://{addr}/charger").into_client_request().unwrap();
+            request.headers_mut().insert("sec-websocket-protocol", "ocpp1.6".parse().unwrap());
+            let (mut client, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            client.send(Message::Text("[2]".into())).await.unwrap();
+            client
+        };
+        let (mut client, first) = timeout(Duration::from_secs(5), async {
+            tokio::join!(connect, stream.read(&target))
+        }).await.unwrap();
+        assert_eq!(first.unwrap(), json!([2]));
+        stream.open(&target, &Value::Null).await.unwrap();
+        stream.exchange(&target, "write", json!([3])).await.unwrap();
+        let reply = timeout(Duration::from_secs(5), client.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(reply, Message::Text("[3]".into()));
+
+        client.close(None).await.unwrap();
+        let closed = timeout(Duration::from_secs(5), stream.read(&target)).await.unwrap();
+        assert_eq!(closed.unwrap_err(), "Charger disconnected");
+        let Stream::Charger(ChargerState::Listening { listener }) = stream else {
+            panic!("expected the listener after disconnect");
+        };
+        assert_eq!(listener.local_addr().unwrap(), addr);
+    }
 }
