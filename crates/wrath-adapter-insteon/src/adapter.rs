@@ -547,7 +547,7 @@ async fn run_plm_loop<T: ByteTransport>(
             result = &mut background, if !finished => {
                 finished = true;
                 if let Err(error) = result {
-                    tracing::warn!(%error, "Insteon discovery failed, keeping mounted devices");
+                    tracing::warn!(%error, "Insteon discovery failed, keeping known devices");
                 }
             }
             changed = shutdown.changed() => {
