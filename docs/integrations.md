@@ -1011,6 +1011,13 @@ Genie account, which the app can't do.
 reports it has finished moving before it says it is done, and asks you to confirm first.
 
 ```toml
+[clock]
+enabled = true
+
+[[clock.schedules]]
+name = "minute"
+interval_ms = 60000
+
 [aladdin]
 enabled = true
 api_mode = "genie_mobile"
@@ -1034,7 +1041,9 @@ wrathd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth --token
 | `allowed_hosts` | none | The service's host, matching `api_base_url`. Needed for `"genie_mobile"` and `"genie_oauth2"`; without it the hub sends the sign-in only to `127.0.0.1`. |
 | `api_key_secret_handle` | none | The service key from the vault, for `"genie_oauth2"`. |
 | `initial_doors` | none | Door IDs to show from the start: letters, digits, `-` and `_` only, like `"main"`. |
-| `confirm_timeout_secs` | `45` | How long to wait for a door to finish moving before reporting a problem, up to `60`. |
+| `clock_glob` | `"/adapters/clock/**"` | Selects when to refresh door status. Must match at least one schedule path on the enabled clock, such as `/adapters/clock/minute`. |
+| `startup_grace_secs` | `25` | How long the door can report its starting position before the hub treats the movement as reversed. |
+| `confirm_timeout_secs` | `45` | Total time to wait for a door to finish moving. Must be greater than `startup_grace_secs` and no more than `60` seconds. |
 
 ### Google Nest
 
