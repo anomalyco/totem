@@ -30,7 +30,7 @@ fn devices() -> Vec<(&'static str, Vec<&'static str>, Value, &'static str)> {
         ("/home/side/lock", vec!["lock.state@1", "lock.command.request@1"], json!({ "state": "LOCKED" }), "lock"),
         ("/home/front/lock", vec!["lock@1", "battery@1"], json!({ "locked": true }), "lock"),
         ("/home/yard/sprinkler", vec!["irrigation.status@1"], json!({ "running": false }), "valve"),
-        (LAMP, vec!["switch@1"], json!({ "on": false }), "switch"),
+        (LAMP, vec!["switch@1"], json!({ "on": false }), "light"),
     ]
 }
 
