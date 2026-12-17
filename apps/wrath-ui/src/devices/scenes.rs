@@ -165,6 +165,29 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
 
+    #[test]
+    fn home_grid_gives_labels_the_space_beside_compact_or_missing_controls() {
+        let mut s = State::default();
+        home(&mut s, true, HomeLayout::Grid, None);
+        let mut rt = Runtime::new(s, crate::view::view, (1080.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let elements = rt.elements();
+        let keyed = |key: &str| {
+            elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"))
+        };
+        for path in [paths::UPSTAIRS, paths::PATIO_LIGHTS] {
+            let name = rt.state.device_name(path);
+            let title = elements.iter().find(|e| e.text.as_deref() == Some(&name)).expect("device name");
+            let subtitle = keyed(&format!("device-subtitle-{path}"));
+            assert!(!title.text_cut, "{name} was truncated");
+            assert!(!subtitle.text_cut, "{name}: {:?} was truncated", subtitle.text);
+        }
+        let range = keyed(&format!("thermo-readout-{}", paths::UPSTAIRS));
+        assert!(range.rect[2] > 0.0 && !range.text_cut);
+        assert_eq!(keyed(&format!("dimmer-{}", paths::FLOOR_LAMP)).rect[2], 184.0);
+    }
+
     /// Renders every device scene at its own size and checks that no control spills out of
     /// the window, and no control in a row's slot spills out of that slot (it would be clipped).
     #[test]

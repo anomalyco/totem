@@ -210,7 +210,9 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>) -> El {
             .label(label)
             .center_y()
             .gap(2.0)
-            .padding(2.0)
+            // Four 44 pt touch targets and three 2 pt gaps leave 2 pt in a phone slot.
+            .px(if k.narrow { 1.0 } else { 2.0 })
+            .py(2.0)
             .radius(size / 2.0 + 2.0)
             .fill(k.c.layer_01)
             .border(1.0, k.c.border_muted),
