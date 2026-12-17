@@ -786,6 +786,10 @@ pub struct SessionRef {
     pub media_session_id: Option<u64>,
 }
 
+/// A single accepted announcement, unique across receiver reconnects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AnnouncementId(u64);
+
 /// Result of releasing an announcement's receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreOutcome {
@@ -976,7 +980,7 @@ enum ReceiverConn {
     Connected {
         requests_issued: u64,
         sessions: BTreeMap<String, SessionRef>,
-        announcement: Option<Announcement>,
+        announcement: Option<(AnnouncementId, Announcement)>,
     },
     Disconnected,
     ConnectFailed {
@@ -1037,17 +1041,7 @@ impl DeviceState {
         )
     }
 
-    fn disconnect(&mut self) {
-        if self.connected() {
-            self.conn = ReceiverConn::Disconnected;
-            if let ReceiverMedia::Observed(reading) = &mut self.media {
-                reading.clear_session();
-            }
-        }
-    }
-
     fn connect_failed(&mut self) {
-        self.disconnect();
         let consecutive_failures = match self.conn {
             ReceiverConn::ConnectFailed {
                 consecutive_failures,
@@ -1086,6 +1080,73 @@ impl CastState {
     #[must_use]
     pub fn devices(&self) -> &BTreeMap<String, DeviceState> {
         &self.devices
+    }
+
+    /// The token to retain when a start is accepted and return with its completion.
+    #[must_use]
+    pub fn active_announcement(&self, device: &str) -> Option<AnnouncementId> {
+        match &self.devices.get(device)?.conn {
+            ReceiverConn::Connected { announcement, .. } => announcement.as_ref().map(|a| a.0),
+            _ => None,
+        }
+    }
+
+    /// Only the current announcement may plan another load or restore.
+    #[must_use]
+    pub fn announcement_request_id(&self, device: &str, id: AnnouncementId) -> Option<u64> {
+        (self.active_announcement(device) == Some(id)).then(|| next_request_id(self, device))
+    }
+
+    fn finish_announcement(
+        &mut self,
+        device: &str,
+        id: AnnouncementId,
+        outcome: RestoreOutcome,
+        outputs: &mut Vec<CastOutput>,
+    ) {
+        let Some(ReceiverConn::Connected { announcement, .. }) =
+            self.devices.get_mut(device).map(|entry| &mut entry.conn)
+        else {
+            return;
+        };
+        let Some((_, finished)) = announcement.take_if(|(active, _)| *active == id) else {
+            return;
+        };
+        self.announcements_finished = self.announcements_finished.saturating_add(1);
+        if let Ok(key) = device_key(device) {
+            let phase = if outcome == RestoreOutcome::Failed {
+                "failed"
+            } else {
+                "finished"
+            };
+            outputs.push(CastOutput::Delta(ThingDelta::Emit {
+                key,
+                schema: tag(ANNOUNCE_SCHEMA_TAG),
+                payload: announce_payload(
+                    &finished,
+                    phase,
+                    Some(outcome == RestoreOutcome::Restored),
+                ),
+            }));
+        }
+    }
+
+    fn disconnect(
+        &mut self,
+        device: &str,
+        outputs: &mut Vec<CastOutput>,
+    ) -> Option<&mut DeviceState> {
+        if let Some(id) = self.active_announcement(device) {
+            self.finish_announcement(device, id, RestoreOutcome::Failed, outputs);
+        }
+        let entry = ensure_device(self, device)?;
+        if entry.connected() {
+            entry.conn = ReceiverConn::Disconnected;
+            if let ReceiverMedia::Observed(reading) = &mut entry.media {
+                reading.clear_session();
+            }
+        }
+        Some(entry)
     }
 }
 
@@ -1151,6 +1212,8 @@ pub enum CastInput {
     AnnouncementFinished {
         /// Device identifier.
         device: String,
+        /// Token assigned when this announcement started.
+        id: AnnouncementId,
         /// Outcome of the announcement and optional restoration.
         outcome: RestoreOutcome,
     },
@@ -1284,11 +1347,13 @@ pub fn announcement_started_input(
 /// [`AlgebraError::InvalidKey`] for an unsafe device identifier.
 pub fn announcement_finished_input(
     device: &str,
+    id: AnnouncementId,
     outcome: RestoreOutcome,
 ) -> Result<CastInput, AlgebraError> {
     validate_device_id(device)?;
     Ok(CastInput::AnnouncementFinished {
         device: device.to_owned(),
+        id,
         outcome,
     })
 }
@@ -1413,7 +1478,7 @@ impl PureReducer for CastCodec {
             }
             CastInput::Connected { device } => {
                 let request_id = 1u64;
-                if let Some(entry) = ensure_device(&mut next, &device) {
+                if let Some(entry) = next.disconnect(&device, &mut outputs) {
                     entry.conn = ReceiverConn::Connected {
                         requests_issued: request_id,
                         sessions: BTreeMap::new(),
@@ -1459,13 +1524,11 @@ impl PureReducer for CastCodec {
                 }
             }
             CastInput::Disconnected { device } => {
-                if let Some(entry) = ensure_device(&mut next, &device) {
-                    entry.disconnect();
-                }
+                next.disconnect(&device, &mut outputs);
                 touched.insert(device);
             }
             CastInput::ConnectFailed { device } => {
-                if let Some(entry) = ensure_device(&mut next, &device) {
+                if let Some(entry) = next.disconnect(&device, &mut outputs) {
                     entry.connect_failed();
                 }
                 touched.insert(device);
@@ -1532,54 +1595,35 @@ impl PureReducer for CastCodec {
                 device,
                 announcement,
             } => {
-                let mut started = false;
-                if let Some(ReceiverConn::Connected {
+                let Some(generation) = next.announcements_started.checked_add(1) else {
+                    return (next, outputs);
+                };
+                let Some(ReceiverConn::Connected {
                     announcement: slot, ..
                 }) = next.devices.get_mut(&device).map(|d| &mut d.conn)
-                {
-                    if slot.is_none() {
-                        *slot = Some(announcement.clone());
-                        started = true;
-                    }
+                else {
+                    return (next, outputs);
+                };
+                if slot.is_some() {
+                    return (next, outputs);
                 }
-                if started {
-                    next.announcements_started = next.announcements_started.saturating_add(1);
-                    if let Ok(key) = device_key(&device) {
-                        outputs.push(CastOutput::Delta(ThingDelta::Emit {
-                            key,
-                            schema: tag(ANNOUNCE_SCHEMA_TAG),
-                            payload: announce_payload(&announcement, "started", None),
-                        }));
-                    }
+                if let Ok(key) = device_key(&device) {
+                    outputs.push(CastOutput::Delta(ThingDelta::Emit {
+                        key,
+                        schema: tag(ANNOUNCE_SCHEMA_TAG),
+                        payload: announce_payload(&announcement, "started", None),
+                    }));
                 }
+                *slot = Some((AnnouncementId(generation), announcement));
+                next.announcements_started = generation;
                 touched.insert(device);
             }
-            CastInput::AnnouncementFinished { device, outcome } => {
-                let finished =
-                    next.devices
-                        .get_mut(&device)
-                        .and_then(|entry| match &mut entry.conn {
-                            ReceiverConn::Connected { announcement, .. } => announcement.take(),
-                            _ => None,
-                        });
-                if let Some(announcement) = finished {
-                    next.announcements_finished = next.announcements_finished.saturating_add(1);
-                    if let Ok(key) = device_key(&device) {
-                        outputs.push(CastOutput::Delta(ThingDelta::Emit {
-                            key,
-                            schema: tag(ANNOUNCE_SCHEMA_TAG),
-                            payload: announce_payload(
-                                &announcement,
-                                if outcome == RestoreOutcome::Failed {
-                                    "failed"
-                                } else {
-                                    "finished"
-                                },
-                                Some(outcome == RestoreOutcome::Restored),
-                            ),
-                        }));
-                    }
-                }
+            CastInput::AnnouncementFinished {
+                device,
+                id,
+                outcome,
+            } => {
+                next.finish_announcement(&device, id, outcome, &mut outputs);
                 touched.insert(device);
             }
         }
@@ -1638,9 +1682,7 @@ fn apply_event(
         }
         CastEvent::Connect | CastEvent::Pong | CastEvent::Unknown { .. } => {}
         CastEvent::Close => {
-            if let Some(entry) = next.devices.get_mut(device) {
-                entry.disconnect();
-            }
+            next.disconnect(device, outputs);
         }
         CastEvent::ReceiverStatus(status) => {
             apply_receiver_status(sender, next, device, status, outputs);
@@ -2089,7 +2131,7 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_drops_the_announcement_and_late_frames_cannot_revive_sessions() {
+    fn disconnect_fails_the_announcement_and_fences_late_frames_and_completions() {
         let codec = CastCodec::new();
         let announcement = Announcement {
             kind: AnnounceKind::Tts,
@@ -2103,8 +2145,18 @@ mod tests {
             &playing_state(),
             announcement_started_input(DEVICE, &announcement).unwrap(),
         );
-        assert!(state.devices[DEVICE].announcing());
+        let first = state.active_announcement(DEVICE).unwrap();
         for input in [
+            CastInput::Frame {
+                device: DEVICE.into(),
+                message: namespace::message(
+                    namespace::DEFAULT_RECEIVER_ID,
+                    namespace::DEFAULT_SENDER_ID,
+                    namespace::CONNECTION_NAMESPACE,
+                    &namespace::close_payload(),
+                )
+                .unwrap(),
+            },
             CastInput::Disconnected {
                 device: DEVICE.into(),
             },
@@ -2112,7 +2164,14 @@ mod tests {
                 device: DEVICE.into(),
             },
         ] {
-            let (state, _) = codec.step(&state, input);
+            let (state, outputs) = codec.step(&state, input);
+            assert_eq!(state.announcements_finished, 1);
+            assert!(deltas(&outputs).into_iter().any(|delta| matches!(
+                delta,
+                ThingDelta::Emit { schema, payload, .. }
+                    if schema.as_str() == ANNOUNCE_SCHEMA_TAG
+                        && payload["phase"] == "failed" && payload["restored"] == false
+            )));
             let (state, writes) = codec.step(
                 &state,
                 CastInput::Frame {
@@ -2135,6 +2194,30 @@ mod tests {
             );
             assert!(!state.devices[DEVICE].announcing());
             assert_eq!(state.devices[DEVICE].sessions().count(), 0);
+
+            // Even identical requests must be distinct when the first handler wakes.
+            let (state, _) = codec.step(
+                &state,
+                announcement_started_input(DEVICE, &announcement).unwrap(),
+            );
+            let second = state.active_announcement(DEVICE).unwrap();
+            assert!(second > first);
+            assert_eq!(state.announcement_request_id(DEVICE, first), None);
+            let (state, stale) = codec.step(
+                &state,
+                announcement_finished_input(DEVICE, first, RestoreOutcome::Restored).unwrap(),
+            );
+            assert!(stale.is_empty());
+            assert_eq!(state.active_announcement(DEVICE), Some(second));
+            assert!(state.announcement_request_id(DEVICE, second).is_some());
+            assert_eq!(state.announcements_started, 2);
+            assert_eq!(state.announcements_finished, 1);
+            let (state, _) = codec.step(
+                &state,
+                announcement_finished_input(DEVICE, second, RestoreOutcome::Restored).unwrap(),
+            );
+            assert_eq!(state.announcements_finished, 2);
+            assert_eq!(state.active_announcement(DEVICE), None);
         }
     }
 
@@ -3035,7 +3118,12 @@ mod tests {
 
         let (state, outputs) = codec.step(
             &state,
-            announcement_finished_input(DEVICE, RestoreOutcome::Restored).expect("input"),
+            announcement_finished_input(
+                DEVICE,
+                state.active_announcement(DEVICE).unwrap(),
+                RestoreOutcome::Restored,
+            )
+            .expect("input"),
         );
         let finished = deltas(&outputs)
             .into_iter()
@@ -3067,7 +3155,12 @@ mod tests {
         );
         let (_, outputs) = codec.step(
             &state,
-            announcement_finished_input(DEVICE, RestoreOutcome::NotRequested).unwrap(),
+            announcement_finished_input(
+                DEVICE,
+                state.active_announcement(DEVICE).unwrap(),
+                RestoreOutcome::NotRequested,
+            )
+            .unwrap(),
         );
         assert!(deltas(&outputs).iter().any(|delta| matches!(
             delta,
@@ -3093,7 +3186,12 @@ mod tests {
         );
         let (state, outputs) = codec.step(
             &state,
-            announcement_finished_input(DEVICE, RestoreOutcome::Failed).expect("input"),
+            announcement_finished_input(
+                DEVICE,
+                state.active_announcement(DEVICE).unwrap(),
+                RestoreOutcome::Failed,
+            )
+            .expect("input"),
         );
         let failed = deltas(&outputs)
             .into_iter()
