@@ -197,6 +197,8 @@ pub fn principal_is_or_descends_from(principal: &PrincipalId, ancestor: &Princip
             .is_some_and(|rest| rest.starts_with('/') && !ancestor.ends_with('/'))
 }
 
+mod mounts;
+
 /// Pure mount state: immutable `ThingId`s plus mutable path mounts (Invariant 1).
 ///
 /// Ordered maps throughout, so every derived list is deterministic. This is the single
@@ -214,6 +216,7 @@ pub struct KernelPathState {
     /// The identity each primary path last had, kept after its mounts go, so the same owner
     /// mounting the same path again gets the same `ThingId` (see [`KnownThing`]).
     known: BTreeMap<Path, KnownThing>,
+    unclaimed: BTreeSet<ThingId>,
 }
 
 impl KernelPathState {
@@ -319,6 +322,15 @@ impl KernelPathState {
         fresh: ThingId,
         now: DateTime<Utc>,
     ) -> Result<ThingId, CoreError> {
+        if let Some(id) = self.resolve(&primary_path) {
+            let record = self.things.get_mut(&id)
+                .filter(|r| owner.is_some() && r.owner == owner && r.primary_path == primary_path)
+                .ok_or_else(|| CoreError::PathAlreadyMounted(primary_path.to_string()))?;
+            record.schemas_emitted = schemas_emitted;
+            record.schemas_accepted = schemas_accepted;
+            self.unclaimed.remove(&id);
+            return Ok(id);
+        }
         let Some(known) = self.known_identity(&primary_path, owner.as_ref()).cloned() else {
             return self.register(
                 primary_path,
@@ -329,9 +341,6 @@ impl KernelPathState {
                 now,
             );
         };
-        if self.path_to_id.contains_key(&primary_path) {
-            return Err(CoreError::PathAlreadyMounted(primary_path.to_string()));
-        }
         // Never stamp a mount later than it happens, and never earlier than the identity was
         // first seen here: a remembered time from a clock that has since gone back is capped.
         let since = known.since.min(now);
@@ -477,10 +486,19 @@ impl KernelPathState {
             if &record.primary_path == path {
                 if !record.aliases.is_empty() {
                     record.primary_path = record.aliases.remove(0);
+                    let known = self.known.remove(path).unwrap_or_else(|| KnownThing {
+                        thing_id,
+                        owner: record.owner.clone(),
+                        since: record.created_at,
+                    });
+                    self.known.insert(record.primary_path.clone(), known);
                 }
             } else {
                 record.aliases.retain(|p| p != path);
             }
+        }
+        if !self.has_mounts(thing_id) {
+            self.unclaimed.remove(&thing_id);
         }
         Ok(thing_id)
     }
@@ -504,43 +522,6 @@ impl KernelPathState {
         }
         self.unmount(path)?;
         Ok((thing_id, !self.has_mounts(thing_id)))
-    }
-
-    /// Unmounts every path of every Thing whose registered owner is `owner` or a child
-    /// principal derived from it (`<owner>/<child>`), and returns each such Thing with the
-    /// paths it lost, ordered by `ThingId`.
-    ///
-    /// Only mounts go: every record keeps its immutable `ThingId` (Invariant 1), and the
-    /// identity stays remembered, so the same owner registering the same path again gets the
-    /// same Thing back (its Adapter was stopped and started again). Another owner
-    /// never does; [`Self::forget_owned_by`] makes the next registration a new identity.
-    /// Things with no mount left are not returned. The caller drops the retained state of
-    /// each returned Thing.
-    pub fn unmount_owned_by(&mut self, owner: &PrincipalId) -> Vec<(ThingId, Vec<Path>)> {
-        let owned: Vec<ThingId> = self
-            .things
-            .values()
-            .filter(|record| {
-                record
-                    .owner
-                    .as_ref()
-                    .is_some_and(|recorded| principal_is_or_descends_from(recorded, owner))
-            })
-            .map(|record| record.thing_id)
-            .collect();
-        let mut unmounted = Vec::new();
-        for thing_id in owned {
-            let paths = self.paths_for(thing_id);
-            if paths.is_empty() {
-                continue;
-            }
-            for path in &paths {
-                // Every path came from the reverse index of this same state, so it is mounted.
-                let _ = self.unmount(path);
-            }
-            unmounted.push((thing_id, paths));
-        }
-        unmounted
     }
 
     /// Explicitly replaces the backing hardware mounted at `path`.
@@ -596,6 +577,9 @@ impl KernelPathState {
             mount_timestamps.insert(p.as_str().to_string(), now);
         }
         self.id_to_paths.remove(&previous_id);
+        if self.unclaimed.remove(&previous_id) {
+            self.unclaimed.insert(new_id);
+        }
 
         let new_record = ThingRecord {
             thing_id: new_id,
@@ -3601,19 +3585,17 @@ pub(crate) fn finish_preview(
     event: &Event,
     correlation: CorrelationId,
     now: DateTime<Utc>,
+    claimed: bool,
     can_dispatch: impl FnOnce() -> Result<bool, CoreError>,
     can_ask: impl FnOnce(&GrantAskPayload) -> Result<(), CoreError>,
 ) -> Result<ActuationPlan, CoreError> {
     match plan.gate {
-        ActionGate::Allow => {
-            if !can_dispatch()? {
-                plan.gate = ActionGate::Refuse { refusal: PolicyRefusal::NoRoute };
-            }
-        }
-        ActionGate::Ask { ttl_ms, explicit } => {
+        ActionGate::Refuse { .. } => {}
+        ActionGate::Allow if claimed && can_dispatch()? => {}
+        ActionGate::Ask { ttl_ms, explicit } if claimed => {
             can_ask(&build_ask_payload(Uuid::nil(), event, correlation, now, ttl_ms, "", explicit))?;
         }
-        ActionGate::Refuse { .. } => {}
+        _ => plan.gate = ActionGate::Refuse { refusal: PolicyRefusal::NoRoute },
     }
     Ok(plan)
 }
@@ -4977,6 +4959,7 @@ impl KernelState {
             &event,
             correlation,
             now,
+            self.paths.is_claimed(event.thing_id),
             || Ok(self.prepare_dispatch(&event, &schema, &event.emitter, now)?.is_some()),
             |candidate| self.check_pending_ask(candidate, now),
         )
@@ -4996,6 +4979,9 @@ impl KernelState {
         charged_to: &PrincipalId,
         now: DateTime<Utc>,
     ) -> Result<Option<RequestDispatch>, CoreError> {
+        if !self.paths.is_claimed(event.thing_id) {
+            return Ok(None);
+        }
         let dispatched = Arc::new(prepare_dispatched_copy(&self.bus_id, event));
         let owner = self.paths.owner_of(event.thing_id);
         let decisions = self.deliveries(&dispatched, schema, now, owner.as_ref());
@@ -5152,6 +5138,8 @@ impl KernelState {
         };
         match plan.admission(approval_reason.is_some()) {
             Ok(false) => {}
+            // Dispatch charges the rate budget before rejecting an unclaimed Thing.
+            Ok(true) if !self.paths.is_claimed(event.thing_id) => {}
             Err(refusal) => {
                 let rejection = match decision {
                     GrantDecision::Deny(reason) => RejectionReason::Denied { detail: reason.to_string() },

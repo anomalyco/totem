@@ -28,8 +28,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use wrath_adapter_flow::{FlowSpec, SceneSpec};
 use wrath_adapter_sdk::wrath_core::{
-    CoreError, Grant, IdentityJournal, KnownThing, Path, PathTree, PrincipalId, SchemaName, ThingId,
-    ThingRecord,
+    CoreError, Grant, IdentityJournal, KnownThing, MountJournal, Path, PathTree, PrincipalId,
+    SchemaName, ThingId, ThingRecord,
 };
 use uuid::Uuid;
 
@@ -345,7 +345,7 @@ impl StateStore {
         self.upsert_thing_mount(&PersistedThingMount {
             thing_id: rec.thing_id,
             primary_path: rec.primary_path.clone(),
-            aliases: rec.aliases.clone(),
+            aliases: rec.aliases.iter().filter(|path| is_device_path(path)).cloned().collect(),
             schemas_emitted: rec.schemas_emitted.clone(),
             schemas_accepted: rec.schemas_accepted.clone(),
             owner: rec.owner.clone(),
@@ -430,39 +430,22 @@ impl StateStore {
         Ok(mounts)
     }
 
-    /// Synchronizes the persisted identity of every non-adapter mounted Thing in `tree`.
-    ///
-    /// `/system/**`, `/adapters/**`, and mounts owned by an Adapter principal
-    /// (`/adapters/...`) are skipped: built-in and hardware Adapters re-mount their own
-    /// control/hardware Things at boot, so persisting them would cause `PathAlreadyMounted`
-    /// collisions on restart. When a path is already persisted with the same owner and the
-    /// incoming generation is not newer, the persisted `ThingId` is preserved so a daemon
-    /// restart never silently transfers Thing-pinned Grants to new hardware.
+    /// Snapshot for hosts without a live journal. Keep an existing identity for the
+    /// same owner unless its generation advanced.
     pub fn sync_paths_from_tree(&self, tree: &PathTree) -> Result<usize, CoreError> {
         let mut written = 0usize;
-        for rec in tree.list() {
-            if is_ephemeral_adapter_mount(&rec.primary_path, rec.owner.as_ref()) {
+        for mut rec in tree.list() {
+            if rec.owner.is_none() || !is_device_path(&rec.primary_path) {
                 continue;
             }
             let existing = self.get_thing_by_path(&rec.primary_path)?;
-            let thing_id = match existing {
-                Some(existing)
-                    if existing.owner == rec.owner
-                        && rec.thing_id.generation <= existing.thing_id.generation =>
-                {
-                    existing.thing_id
-                }
-                _ => rec.thing_id,
-            };
-            self.upsert_thing_mount(&PersistedThingMount {
-                thing_id,
-                primary_path: rec.primary_path.clone(),
-                aliases: rec.aliases.clone(),
-                schemas_emitted: rec.schemas_emitted.clone(),
-                schemas_accepted: rec.schemas_accepted.clone(),
-                owner: rec.owner.clone(),
-                created_at: rec.created_at,
-            })?;
+            if let Some(existing) = existing.filter(|old| {
+                old.owner == rec.owner && rec.thing_id.generation <= old.thing_id.generation
+            }) {
+                rec.thing_id = existing.thing_id;
+                rec.created_at = existing.created_at;
+            }
+            self.upsert_thing_record(&rec)?;
             written += 1;
         }
         Ok(written)
@@ -937,6 +920,24 @@ impl IdentityJournal for StateStore {
     }
 }
 
+impl MountJournal for StateStore {
+    fn record_mount(&self, record: &ThingRecord) {
+        if record.owner.is_some() && is_device_path(&record.primary_path) {
+            if let Err(error) = self.upsert_thing_record(record) {
+                tracing::warn!(path = %record.primary_path, %error, "could not save the device path");
+            }
+        }
+    }
+
+    fn remove_mount(&self, path: &Path) {
+        if is_device_path(path) {
+            if let Err(error) = self.remove_thing_mount(path) {
+                tracing::warn!(%path, %error, "could not remove the saved device path");
+            }
+        }
+    }
+}
+
 const SELECT_MOUNT: &str = "SELECT primary_path, thing_uuid, generation, aliases_json,
     schemas_emitted_json, schemas_accepted_json, owner, created_at FROM thing_mounts";
 
@@ -1246,14 +1247,9 @@ fn decode_json<T: DeserializeOwned>(raw: &str, label: &str) -> Result<T, CoreErr
         .map_err(|e| CoreError::Adapter(format!("failed to decode {label}: {e}")))
 }
 
-/// Returns `true` for synthetic system mounts or Adapter-owned control/runtime Things
-/// that Adapters re-mount themselves at boot.
-pub(crate) fn is_ephemeral_adapter_mount(path: &Path, owner: Option<&PrincipalId>) -> bool {
-    let raw = path.as_str();
-    if raw == "/system/bus" || raw.starts_with("/system/") || raw == "/adapters" || raw.starts_with("/adapters/") {
-        return true;
-    }
-    owner.is_some_and(|o| o.as_str().starts_with("/adapters/"))
+/// Control paths are mounted by the hub and its adapters on every boot.
+pub(crate) fn is_device_path(path: &Path) -> bool {
+    !matches!(path.as_str().split('/').nth(1), Some("system" | "adapters"))
 }
 
 fn validate_household_principal_id(principal: &PrincipalId) -> Result<(), CoreError> {

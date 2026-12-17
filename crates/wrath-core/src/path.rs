@@ -450,6 +450,14 @@ pub trait IdentityJournal: Send + Sync {
     fn record(&self, path: &Path, known: Option<&KnownThing>);
 }
 
+/// Durable primary mounts, in mutation order. Claims last only for one adapter launch.
+pub trait MountJournal: Send + Sync {
+    /// Inserts or refreshes the mount at the record's primary path.
+    fn record_mount(&self, record: &ThingRecord);
+    /// Removes any saved mount at this primary path.
+    fn remove_mount(&self, path: &Path);
+}
+
 /// Result returned when hardware backing a Thing is explicitly replaced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ReplacementResult {
@@ -458,13 +466,18 @@ pub struct ReplacementResult {
     pub rebound_paths: Vec<Path>,
 }
 
-/// The host's [`IdentityJournal`], if one is attached.
 #[derive(Default)]
-struct JournalSlot(Option<Arc<dyn IdentityJournal>>);
+struct JournalSlot {
+    identities: Option<Arc<dyn IdentityJournal>>,
+    mounts: Option<Arc<dyn MountJournal>>,
+}
 
 impl fmt::Debug for JournalSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(if self.0.is_some() { "JournalSlot(attached)" } else { "JournalSlot(none)" })
+        f.debug_struct("JournalSlot")
+            .field("identities", &self.identities.is_some())
+            .field("mounts", &self.mounts.is_some())
+            .finish()
     }
 }
 
@@ -473,7 +486,7 @@ impl fmt::Debug for JournalSlot {
 /// Stores nothing on disk itself. This is the imperative shell around
 /// [`KernelPathState`]: it supplies the ambient clock and identity, and delegates every
 /// mount mutation to the pure core. Identities the core learns or forgets are handed to an
-/// attached [`IdentityJournal`], in order, so the host can keep them across restarts.
+/// attached [`IdentityJournal`] and primary mounts to the [`MountJournal`], in order.
 #[derive(Debug, Default)]
 pub struct PathTree {
     state: RwLock<KernelPathState>,
@@ -490,46 +503,58 @@ impl PathTree {
 
     /// Attaches the journal that keeps learned identities; replaces any earlier one.
     pub fn set_identity_journal(&self, journal: Arc<dyn IdentityJournal>) {
-        self.journal.write().0 = Some(journal);
+        self.journal.write().identities = Some(journal);
     }
 
-    /// Runs `change` under the write guard and journals every listed path whose remembered
-    /// identity it changed. `paths` names the paths `change` may affect, given its result.
+    /// Attaches the host's durable mount journal.
+    pub fn set_mount_journal(&self, journal: Arc<dyn MountJournal>) {
+        self.journal.write().mounts = Some(journal);
+    }
+
+    /// Each edit affects one Thing. Compare its primary record on both sides of the edit,
+    /// including when an alias becomes primary. A claim alone changes neither journal.
     fn mutate<T>(
         &self,
-        change: impl FnOnce(&mut KernelPathState) -> Result<T, CoreError>,
-        paths: impl FnOnce(&T, &KernelPathState) -> Vec<Path>,
-        before: &[Path],
+        path: &Path,
+        change: impl FnOnce(&mut KernelPathState) -> Result<(ThingId, T), CoreError>,
     ) -> Result<T, CoreError> {
-        let mut guard = self.state.write();
-        let earlier: Vec<(Path, Option<KnownThing>)> = before
-            .iter()
-            .map(|path| (path.clone(), guard.known(path).cloned()))
-            .collect();
-        let result = change(&mut guard)?;
-        let mut changed: Vec<(Path, Option<KnownThing>)> = Vec::new();
-        let mut touched = paths(&result, &guard);
-        touched.extend(before.iter().cloned());
-        touched.sort();
-        touched.dedup();
-        for path in touched {
-            let now = guard.known(&path).cloned();
-            let was = earlier
-                .iter()
-                .find(|(seen, _)| seen == &path)
-                .map(|(_, known)| known.clone());
-            if was.as_ref() != Some(&now) {
-                changed.push((path, now));
-            }
-        }
-        if changed.is_empty() {
+        let mut state = self.state.write();
+        let previous = state
+            .resolve(path)
+            .and_then(|id| state.get(id))
+            .filter(|r| state.resolve(&r.primary_path) == Some(r.thing_id));
+        let primary = previous.as_ref().map_or(path, |r| &r.primary_path);
+        let known = state.known(primary).cloned();
+        let (id, result) = change(&mut state)?;
+        let current = state
+            .get(id)
+            .filter(|r| state.resolve(&r.primary_path) == Some(id));
+        if previous == current {
             return Ok(result);
         }
+        let moved =
+            previous.is_some() && current.as_ref().is_some_and(|r| &r.primary_path != primary);
+        let identity = state.known(primary).cloned();
+        let new_identity = current
+            .as_ref()
+            .filter(|_| moved)
+            .and_then(|r| state.known(&r.primary_path).cloned());
         let journal = self.journal.write();
-        drop(guard);
-        if let Some(journal) = journal.0.as_ref() {
-            for (path, known) in &changed {
-                journal.record(path, known.as_ref());
+        drop(state);
+        if let Some(ids) = &journal.identities {
+            if known != identity {
+                ids.record(primary, identity.as_ref());
+            }
+            if let (Some(record), Some(new)) = (&current, &new_identity) {
+                ids.record(&record.primary_path, Some(new));
+            }
+        }
+        if let Some(mounts) = &journal.mounts {
+            if previous.is_some() && (moved || current.is_none()) {
+                mounts.remove_mount(primary);
+            }
+            if let Some(record) = &current {
+                mounts.record_mount(record);
             }
         }
         Ok(result)
@@ -556,12 +581,52 @@ impl PathTree {
     /// Forgets the identity of every unmounted Thing owned by `owner` or one of its children,
     /// so a later registration at those paths mints a new one. Returns the paths forgotten.
     pub fn forget_owned_by(&self, owner: &PrincipalId) -> Vec<Path> {
-        self.mutate(
-            |state| Ok(state.forget_owned_by(owner)),
-            |forgotten: &Vec<Path>, _| forgotten.clone(),
-            &[],
-        )
-        .unwrap_or_default()
+        let mut state = self.state.write();
+        let forgotten = state.forget_owned_by(owner);
+        let journal = self.journal.write();
+        drop(state);
+        for path in &forgotten {
+            if let Some(ids) = &journal.identities {
+                ids.record(path, None);
+            }
+            if let Some(mounts) = &journal.mounts {
+                mounts.remove_mount(path);
+            }
+        }
+        forgotten
+    }
+
+    /// Restores a remembered Thing before its Adapter starts. Nothing is journaled.
+    pub fn restore_owned_unclaimed(
+        &self,
+        path: Path,
+        emitted: Vec<SchemaName>,
+        accepted: Vec<SchemaName>,
+        owner: PrincipalId,
+        aliases: Vec<Path>,
+    ) -> Result<ThingId, CoreError> {
+        let mut state = self.state.write();
+        let id = state.restore_owned_unclaimed(path, emitted, accepted, owner)?;
+        for alias in aliases {
+            if let Err(error) = state.mount_alias(id, alias.clone(), monotonic_utc_now()) {
+                tracing::warn!(%alias, %error, "could not restore an alternate path");
+            }
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn read_mounts(&self) -> parking_lot::RwLockReadGuard<'_, KernelPathState> {
+        self.state.read()
+    }
+
+    /// Whether the mounted Thing has a live claim.
+    pub fn is_claimed(&self, id: ThingId) -> bool {
+        self.state.read().is_claimed(id)
+    }
+
+    /// Keeps the owner's mounts but stops accepting requests for them.
+    pub fn clear_claims_for_owner(&self, owner: &PrincipalId) {
+        self.state.write().clear_claims_for_owner(owner);
     }
 
     /// Registers a new Thing at `primary_path`, minting a fresh `ThingId`.
@@ -574,7 +639,7 @@ impl PathTree {
         self.register_with_owner(primary_path, schemas_emitted, schemas_accepted, None)
     }
 
-    /// Registers a new Thing at `primary_path` owned by `owner`, minting a fresh `ThingId`.
+    /// Claims a primary path for its owner, refreshing its schemas on repeated registration.
     pub fn register_owned(
         &self,
         primary_path: Path,
@@ -592,26 +657,17 @@ impl PathTree {
         schemas_accepted: Vec<SchemaName>,
         owner: Option<PrincipalId>,
     ) -> Result<ThingId, CoreError> {
-        // Identity and time are drawn here, in the shell — but only once the guard is held,
-        // so a mount is never stamped before it is actually visible (H3). The core takes the
-        // identity the path already had under this owner, if any, instead of the fresh one.
-        let before = [primary_path.clone()];
-        self.mutate(
-            |state| {
-                let thing_id = ThingId::mint();
-                let now = monotonic_utc_now();
-                state.register_known(
-                    primary_path,
-                    schemas_emitted,
-                    schemas_accepted,
-                    owner,
-                    thing_id,
-                    now,
-                )
-            },
-            |_, _| Vec::new(),
-            &before,
-        )
+        self.mutate(&primary_path, |state| {
+            let id = state.register_known(
+                primary_path.clone(),
+                schemas_emitted,
+                schemas_accepted,
+                owner,
+                ThingId::mint(),
+                monotonic_utc_now(),
+            )?;
+            Ok((id, id))
+        })
     }
 
     /// Returns the registered owner principal for `thing_id`, if any.
@@ -621,36 +677,64 @@ impl PathTree {
 
     /// Adds an additional alias path pointing to an existing `ThingId`.
     pub fn mount_alias(&self, thing_id: ThingId, alias: Path) -> Result<(), CoreError> {
-        let mut guard = self.state.write();
-        let now = monotonic_utc_now();
-        guard.mount_alias(thing_id, alias, now)
+        self.mutate(&alias, |state| {
+            state.mount_alias(thing_id, alias.clone(), monotonic_utc_now())?;
+            Ok((thing_id, ()))
+        })
     }
 
     /// Moves a mounted path `from` to `to`, keeping the exact same `ThingId`.
     pub fn rename(&self, from: &Path, to: Path) -> Result<ThingId, CoreError> {
-        let before = [from.clone(), to.clone()];
-        self.mutate(
-            |state| {
-                let now = monotonic_utc_now();
-                state.rename(from, to, now)
-            },
-            |_, _| Vec::new(),
-            &before,
-        )
+        self.mutate(from, |state| {
+            let id = state.rename(from, to, monotonic_utc_now())?;
+            Ok((id, id))
+        })
     }
 
     /// Removes a single path mount. If the primary path is removed and an alias
     /// exists, the first alias becomes primary; if no mounts remain, the Thing
     /// stays recorded by `ThingId` with no active mounts.
     pub fn unmount(&self, path: &Path) -> Result<ThingId, CoreError> {
-        self.state.write().unmount(path)
+        self.mutate(path, |state| {
+            let id = state.unmount(path)?;
+            Ok((id, id))
+        })
     }
 
     /// Removes every mount of every Thing owned by `owner` or by a child principal derived
     /// from it, under one guard. Records keep their `ThingId`s; see
     /// [`crate::kernel::KernelPathState::unmount_owned_by`].
     pub fn unmount_owned_by(&self, owner: &PrincipalId) -> Vec<(ThingId, Vec<Path>)> {
-        self.state.write().unmount_owned_by(owner)
+        self.unmount_many(|state| state.unmount_owned_by(owner))
+    }
+
+    /// Removes the unclaimed Things of exactly this owner after a full inventory.
+    pub fn unmount_unclaimed_owned_by(&self, owner: &PrincipalId) -> Vec<(ThingId, Vec<Path>)> {
+        self.unmount_many(|state| state.unmount_unclaimed_owned_by(owner))
+    }
+
+    fn unmount_many(
+        &self,
+        remove: impl FnOnce(&mut KernelPathState) -> Vec<(ThingId, Vec<Path>)>,
+    ) -> Vec<(ThingId, Vec<Path>)> {
+        let mut state = self.state.write();
+        let removed = remove(&mut state);
+        let primaries: Vec<_> = removed
+            .iter()
+            .filter_map(|(id, paths)| {
+                state
+                    .primary_path_of(*id)
+                    .filter(|primary| paths.contains(primary))
+            })
+            .collect();
+        let journal = self.journal.write();
+        drop(state);
+        if let Some(mounts) = &journal.mounts {
+            for primary in primaries {
+                mounts.remove_mount(&primary);
+            }
+        }
+        removed
     }
 
     /// Unmounts `path` only when its Thing is owned by exactly `owner`, under one guard.
@@ -660,7 +744,10 @@ impl PathTree {
         path: &Path,
         owner: &PrincipalId,
     ) -> Result<(ThingId, bool), CoreError> {
-        self.state.write().unmount_owned_path(path, owner)
+        self.mutate(path, |state| {
+            let result = state.unmount_owned_path(path, owner)?;
+            Ok((result.0, result))
+        })
     }
 
     /// Explicitly replaces the backing hardware mounted at `path`.
@@ -672,16 +759,10 @@ impl PathTree {
         // Only the fresh identity bits come from the shell; the pure core derives the
         // generation under the same guard that reads the previous identity, so two concurrent
         // replacements can never install the same generation or move it backwards.
-        let before = [path.clone()];
-        self.mutate(
-            |state| {
-                let new_uuid = Uuid::now_v7();
-                let now = monotonic_utc_now();
-                state.replace_hardware(path, new_uuid, now)
-            },
-            |result: &ReplacementResult, _| result.rebound_paths.clone(),
-            &before,
-        )
+        self.mutate(path, |state| {
+            let result = state.replace_hardware(path, Uuid::now_v7(), monotonic_utc_now())?;
+            Ok((result.new_id, result))
+        })
     }
 
     /// Resolves a path to its currently mounted `ThingId`.

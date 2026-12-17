@@ -23,8 +23,7 @@ use std::time::{Duration, Instant};
 use crate::pure::{SchemaTag, ThingDelta, ThingKey};
 use serde_json::Value;
 use wrath_core::{
-    AdapterContext, CoreError, Event, EventId, EventKind, GrantTarget, Origin, Path, PrincipalId,
-    Provenance, SchemaName, SchemaPattern, ThingId,
+    AdapterContext, Event, EventId, EventKind, Origin, Path, PrincipalId, Provenance, SchemaName, ThingId,
 };
 
 use super::egress::schema_name_from_tag;
@@ -305,22 +304,7 @@ impl DiffEngine {
         for tag in schemas {
             schema_names.push(schema_name_from_tag(tag)?);
         }
-        let thing_id = match ctx.register_thing(path.clone(), schema_names, self.accepted.clone()) {
-            Ok(id) => id,
-            Err(CoreError::PathAlreadyMounted(_)) => {
-                // Clean restart recovery via public AdapterContext API only.
-                let token = ctx.mint_stream_token(
-                    GrantTarget::ExactPath(path.clone()),
-                    SchemaPattern::Any,
-                    30,
-                )?;
-                let session = ctx.open_session(&token)?;
-                session
-                    .resolve_path(&path)
-                    .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?
-            }
-            Err(err) => return Err(err.into()),
-        };
+        let thing_id = ctx.register_thing(path.clone(), schema_names, self.accepted.clone())?;
         self.things.insert(
             key.clone(),
             TrackedThing {

@@ -20,10 +20,7 @@
 //! [`publish_health`] is the effect: it mounts the Thing on first use and emits the Fact.
 
 use serde::{Deserialize, Serialize};
-use wrath_core::{
-    AdapterContext, CoreError, Event, GrantTarget, Origin, Path, PathGlob, SchemaName,
-    SchemaPattern, ThingId,
-};
+use wrath_core::{AdapterContext, CoreError, Event, Origin, Path, SchemaName, ThingId};
 
 /// Leaf under the adapter's `owned_prefix` where its health is published.
 pub const HEALTH_THING_LEAF: &str = "connection";
@@ -267,17 +264,7 @@ pub fn health_path(owned_prefix: &Path) -> Result<Path, CoreError> {
 pub fn publish_health(ctx: &AdapterContext, report: &HealthReport) -> Result<ThingId, CoreError> {
     let path = health_path(&ctx.manifest().owned_prefix)?;
     let schema = SchemaName::adapter_health();
-    let thing_id = match ctx.register_thing(path.clone(), vec![schema.clone()], Vec::new()) {
-        Ok(thing_id) => thing_id,
-        Err(CoreError::PathAlreadyMounted(_)) => {
-            let token =
-                ctx.mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 30)?;
-            ctx.open_session(&token)?
-                .resolve_path(&path)
-                .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?
-        }
-        Err(err) => return Err(err),
-    };
+    let thing_id = ctx.register_thing(path.clone(), vec![schema.clone()], Vec::new())?;
     let payload =
         serde_json::to_value(report).map_err(|err| CoreError::Adapter(err.to_string()))?;
     ctx.emit(Event::fact(

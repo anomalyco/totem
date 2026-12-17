@@ -1,17 +1,18 @@
 //! Startup restore of persisted state into a live [`EventBus`].
 //!
-//! Kept identities go back first: each Thing takes back its persisted `ThingId` when it is
-//! mounted again, so a Grant pinned to it matches with no rebinding. Restoring mounts before
-//! Grants still matters for the map below, which stays the identity map in practice.
+//! Restore identities before mounts and grants. A pinned grant always names its original
+//! Thing, even if a different device has since taken over the path.
 
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
-use wrath_adapter_flow::{FlowSpec, SceneSpec};
-use wrath_adapter_sdk::wrath_core::{CoreError, EventBus, Grant, GrantEffect, GrantTarget, PrincipalId, ThingId};
 use uuid::Uuid;
+use wrath_adapter_flow::{FlowSpec, SceneSpec};
+use wrath_adapter_sdk::wrath_core::{
+    CoreError, EventBus, GrantTarget, KnownThing, PrincipalId, ThingId,
+};
 
-use crate::store::{PersistedThingMount, StateStore};
+use crate::store::{is_device_path, StateStore};
 
 /// Summary of a successful startup restore.
 #[derive(Debug, Clone, Default)]
@@ -42,7 +43,6 @@ pub fn restore_state_into_bus(
         bus.protect_load(id, true)?;
     }
     let mut report = StartupRestoreReport::default();
-    let mut restored_mounts: Vec<(PersistedThingMount, ThingId)> = Vec::new();
 
     // Every device takes back the id it had when its owner mounts it again, so ids saved by
     // a client, routines and grants pinned to a device keep matching after a restart.
@@ -53,69 +53,43 @@ pub fn restore_state_into_bus(
         report.identities_restored += 1;
     }
 
-    for persisted in store.list_thing_mounts()? {
-        let raw_path = persisted.primary_path.as_str();
-        // Never pre-mount synthetic bus or built-in Adapter control paths before
-        // their owning Adapters start and call `register_thing`.
-        if raw_path == "/system/bus"
-            || raw_path.starts_with("/system/")
-            || raw_path == "/adapters"
-            || raw_path.starts_with("/adapters/")
-        {
+    for mount in store.list_thing_mounts()? {
+        let Some(owner) = mount.owner else { continue };
+        let path = mount.primary_path;
+        if !is_device_path(&path) {
             continue;
         }
-
-        let runtime_id = match bus.paths().resolve(&persisted.primary_path) {
-            Some(existing) => existing,
-            None => match &persisted.owner {
-                Some(owner) => match bus.paths().register_owned(
-                    persisted.primary_path.clone(),
-                    persisted.schemas_emitted.clone(),
-                    persisted.schemas_accepted.clone(),
-                    owner.clone(),
-                ) {
-                    Ok(id) => id,
-                    Err(err) => {
-                        tracing::warn!(
-                            path = %persisted.primary_path,
-                            error = %err,
-                            "failed to restore owned Thing mount; continuing"
-                        );
-                        continue;
-                    }
+        // A mount can predate the identity journal. Never rebind a stale row or its
+        // pinned grants to another owner or a replacement at the same path.
+        match bus.paths().known(&path) {
+            Some(known) if known.thing_id != mount.thing_id || known.owner.as_ref() != Some(&owner) => {
+                tracing::warn!(%path, "skipping a saved device whose identity changed");
+                continue;
+            }
+            None => bus.paths().remember(
+                path.clone(),
+                KnownThing {
+                    thing_id: mount.thing_id,
+                    owner: Some(owner.clone()),
+                    since: mount.created_at,
                 },
-                None => match bus.paths().register(
-                    persisted.primary_path.clone(),
-                    persisted.schemas_emitted.clone(),
-                    persisted.schemas_accepted.clone(),
-                ) {
-                    Ok(id) => id,
-                    Err(err) => {
-                        tracing::warn!(
-                            path = %persisted.primary_path,
-                            error = %err,
-                            "failed to restore Thing mount; continuing"
-                        );
-                        continue;
-                    }
-                },
-            },
-        };
-
-        for alias in &persisted.aliases {
-            if bus.paths().resolve(alias).is_none() {
-                if let Err(err) = bus.paths().mount_alias(runtime_id, alias.clone()) {
-                    tracing::warn!(
-                        alias = %alias,
-                        error = %err,
-                        "failed to restore Thing alias; continuing"
-                    );
-                }
+            ),
+            Some(_) => {}
+        }
+        if bus.paths().resolve(&path) != Some(mount.thing_id) {
+            if let Err(error) = bus.paths().restore_owned_unclaimed(
+                path.clone(),
+                mount.schemas_emitted,
+                mount.schemas_accepted,
+                owner,
+                mount.aliases.into_iter().filter(is_device_path).collect(),
+            ) {
+                tracing::warn!(%path, %error, "could not restore the saved device");
+                continue;
             }
         }
-
-        report.thing_id_map.insert(persisted.thing_id, runtime_id);
-        restored_mounts.push((persisted, runtime_id));
+        known_ids.insert(mount.thing_id);
+        report.thing_id_map.insert(mount.thing_id, mount.thing_id);
         report.things_restored += 1;
     }
 
@@ -132,7 +106,8 @@ pub fn restore_state_into_bus(
         {
             return Err(CoreError::Denied("inconsistent household role".into()));
         }
-        bus.grants().register_household(principal.principal.clone(), principal.role);
+        bus.grants()
+            .register_household(principal.principal.clone(), principal.role);
         report.principals_restored += 1;
     }
 
@@ -152,50 +127,15 @@ pub fn restore_state_into_bus(
         if !present.insert(grant.id) {
             continue;
         }
-        let mut grant: Grant = grant;
-        let is_thing_pinned = grant.target.is_thing_pinned();
-        if let GrantTarget::Thing(persisted_id) = grant.target {
-            if let Some(runtime_id) = report.thing_id_map.get(&persisted_id) {
-                grant.target = GrantTarget::Thing(*runtime_id);
-            } else if !known_ids.contains(&persisted_id) {
-                tracing::warn!(
-                    grant_id = %grant.id,
-                    persisted_thing_id = %persisted_id,
-                    "persisted Thing-pinned Grant names a device the hub no longer knows"
-                );
-            }
-        }
-
-        // Preserve pre-restart authorization for already-known Things: a daemon reboot
-        // mints fresh in-memory mount timestamps, which would otherwise make wrath-core
-        // treat previously authorized Things as brand-new hardware on Critical schemas.
-        // Pinning a derived copy ONLY for persisted mounts whose `created_at <= grant.created_at`
-        // keeps brand-new post-boot Critical hardware strictly protected by `NewThingOnProtectedGrant`,
-        // while monotone `Deny` grants still override every `Allow`.
-        let mut derived_pins = Vec::new();
-        if !is_thing_pinned && grant.effect == GrantEffect::Allow {
-            for (persisted, runtime_id) in &restored_mounts {
-                if persisted.created_at <= grant.created_at
-                    && grant
-                        .target
-                        .matches(persisted.thing_id, &persisted.primary_path)
-                {
-                    let mut pinned = grant.clone();
-                    pinned.id = Uuid::now_v7();
-                    pinned.target = GrantTarget::Thing(*runtime_id);
-                    pinned.parent_grant_id = Some(grant.id);
-                    derived_pins.push(pinned);
-                }
+        if let GrantTarget::Thing(id) = &grant.target {
+            if !known_ids.contains(id) {
+                tracing::warn!(grant_id = %grant.id, persisted_thing_id = %id,
+                    "a saved permission names a device the hub no longer knows");
             }
         }
 
         match bus.grants().add_grant(grant) {
-            Ok(_) => {
-                report.grants_restored += 1;
-                for pinned in derived_pins {
-                    let _ = bus.grants().add_grant(pinned);
-                }
-            }
+            Ok(_) => report.grants_restored += 1,
             Err(err) => {
                 tracing::warn!(error = %err, "skipped Grant that the bus refused on restore")
             }

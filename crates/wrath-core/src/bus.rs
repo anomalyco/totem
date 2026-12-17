@@ -369,21 +369,17 @@ impl EventBus {
         kernel::retained_remove_thing(&mut self.retained.write(), thing_id);
     }
 
-    /// Removes every mount of every Thing `owner` (or a child of it) owns and drops their
-    /// retained state, so a Thing that lost its last mount keeps nothing (Invariant 1).
-    ///
-    /// Reached only through [`crate::Supervisor::retire_owned_things`], which first checks the
-    /// owner is no longer running.
-    pub(crate) fn unmount_owned_by(&self, owner: &PrincipalId) -> Vec<ThingId> {
-        let unmounted = self.paths.unmount_owned_by(owner);
+    /// Whether a mounted Thing has a live claim.
+    pub fn is_claimed(&self, id: ThingId) -> bool {
+        self.paths.is_claimed(id)
+    }
+
+    pub(crate) fn evict_unmounted(&self, removed: Vec<(ThingId, Vec<Path>)>) -> Vec<ThingId> {
         let mut retained = self.retained.write();
-        unmounted
-            .into_iter()
-            .map(|(thing_id, _)| {
-                kernel::retained_remove_thing(&mut retained, thing_id);
-                thing_id
-            })
-            .collect()
+        removed.into_iter().map(|(id, _)| {
+            kernel::retained_remove_thing(&mut retained, id);
+            id
+        }).collect()
     }
 
     /// Unmounts `path` for its owner `owner`; once the Thing has no mount left its retained
@@ -968,7 +964,7 @@ impl EventBus {
         let PreparedRequest { plan, now, rate_limits, .. } =
             self.prepare_request(&mut event, &schema, None, budget.as_deref())?;
         let plan = kernel::finish_preview(
-            plan, &event, correlation, now,
+            plan, &event, correlation, now, self.is_claimed(event.thing_id),
             || {
                 let dispatched = kernel::prepare_dispatched_copy(&self.bus_id, &event);
                 let (routes, deliveries, _) = self.request_routes(&dispatched, &schema, now);
@@ -1003,7 +999,7 @@ impl EventBus {
             return false;
         }
         self.prepare_request(&mut event, &schema, None, None)
-            .is_ok_and(|request| request.plan.admission(false) == Ok(true))
+            .is_ok_and(|request| request.plan.admission(false) == Ok(true) && self.is_claimed(event.thing_id))
     }
 
     fn bind_deputy(&self, event: &mut Event, schema_desc: &Schema, for_caller: bool)
@@ -1143,14 +1139,9 @@ impl EventBus {
         let request_schema = self.schemas.get_arc(&event.schema);
         let request_resolved = self.paths.resolve(&event.path);
         let schema_desc = kernel::validate_request_shape(&mut event, request_schema, request_resolved)?;
-        let (correlation_id, deadline_ms) = match event.kind {
-            EventKind::Request {
-                correlation_id,
-                deadline_ms,
-            } => (correlation_id, deadline_ms),
-            _ => return Err(CoreError::NotARequest),
+        let EventKind::Request { correlation_id, deadline_ms } = event.kind else {
+            return Err(CoreError::NotARequest);
         };
-
         let charged_to = event.emitter.clone();
         let deputy = self.bind_deputy(&mut event, &schema_desc, for_caller)?;
         // H2: Reject duplicate correlation_ids.
@@ -1176,10 +1167,14 @@ impl EventBus {
                 Err(other) => return Ok(self.emit_synthetic_rejection(&event, correlation_id,
                     RejectionReason::Denied { detail: other.to_string() })),
             };
+        // A missing claim skips the approval wait, never admission or the rate charge.
+        // Keep this snapshot through dispatch so a new claim cannot bypass approval.
+        let claimed = self.is_claimed(event.thing_id);
         // Undo can never create an approval, even if the grant changed.
         match plan.admission(approval.is_some()) {
             Ok(true) if restore_deadline.is_some() => return Err(CoreError::Denied("Undo requires a direct grant".into())),
             Ok(false) => {}
+            Ok(true) if !claimed => {}
             Err(refusal) => {
                 let rejection = match decision {
                     GrantDecision::Deny(reason) => RejectionReason::Denied { detail: reason.to_string() },
@@ -1313,6 +1308,10 @@ impl EventBus {
             }
         }
 
+        if !claimed {
+            return Ok(self.emit_synthetic_rejection(&event, correlation_id, RejectionReason::NoRoute));
+        }
+
         let dispatched = Arc::new(kernel::prepare_dispatched_copy(&self.bus_id, &event));
         let dispatch_now = Utc::now();
 
@@ -1320,11 +1319,7 @@ impl EventBus {
             self.request_routes(&dispatched, &schema_desc, dispatch_now);
 
         if handler_responders.is_empty() {
-            return Ok(self.emit_synthetic_rejection(
-                &event,
-                correlation_id,
-                RejectionReason::NoRoute,
-            ));
+            return Ok(self.emit_synthetic_rejection(&event, correlation_id, RejectionReason::NoRoute));
         }
 
         // H5: Enforce per-principal pending request cap and register waiter BEFORE dispatching.
@@ -1372,10 +1367,13 @@ impl EventBus {
                 now_ms: self.rate_now_ns()/1_000_000, expected,
             }, &event);
             let approved = matches!(plan.gate, ActionGate::Ask { .. }).then_some(plan.risk());
+            // Hold the claim through enqueue, so a stop cannot slip past the final check.
+            let mounts = self.paths.read_mounts();
             let result = match live.readmit(approved) {
                 _ if restore_deadline.is_some_and(|deadline| live.now_ms >= deadline) => Err(PolicyRefusal::GrantDenied),
                 Err(refusal) => Err(refusal),
-                _ if self.paths.resolve(&event.path) != Some(event.thing_id) => Err(PolicyRefusal::RevisionConflict),
+                _ if mounts.resolve(&event.path) != Some(event.thing_id) => Err(PolicyRefusal::RevisionConflict),
+                _ if !mounts.is_claimed(event.thing_id) => Err(PolicyRefusal::NoRoute),
                 _ => {
                     ledger.dispatch(&event, &retained, &live, &charged_to,
                         self.grants.current_epoch(&event.emitter), Uuid::now_v7)?;

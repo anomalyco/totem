@@ -193,3 +193,67 @@ fn a_remembered_identity_never_displaces_a_live_mount() {
     tree.remember(path.clone(), stale);
     assert_eq!(tree.known(&path).map(|known| known.thing_id), Some(live));
 }
+
+#[test]
+fn restore_and_reclaim_do_not_rewrite_unchanged_mounts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wrath_core::{MountJournal, SchemaName, ThingRecord};
+
+    #[derive(Default)]
+    struct Writes(AtomicUsize);
+
+    impl MountJournal for Writes {
+        fn record_mount(&self, _: &ThingRecord) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn remove_mount(&self, _: &Path) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let tree = PathTree::new();
+    let writes = Arc::new(Writes::default());
+    tree.set_mount_journal(writes.clone());
+    let path = p("/lights/desk");
+    let alias = p("/office/lamp");
+    let adapter = owner("/adapters/lights");
+    let known = KnownThing {
+        thing_id: wrath_core::ThingId::mint(),
+        owner: Some(adapter.clone()),
+        since: chrono::Utc::now(),
+    };
+    tree.remember(path.clone(), known.clone());
+    let id = tree
+        .restore_owned_unclaimed(path.clone(), vec![], vec![], adapter.clone(), vec![alias.clone()])
+        .unwrap();
+    assert_eq!(id, known.thing_id);
+    assert_eq!(tree.get(id).unwrap().created_at, known.since);
+    assert!(!tree.is_claimed(id));
+    assert!(tree
+        .register_owned(alias.clone(), vec![], vec![], adapter.clone())
+        .is_err());
+    assert!(!tree.is_claimed(id));
+    for _ in 0..2 {
+        assert_eq!(
+            tree.register_owned(path.clone(), vec![], vec![], adapter.clone())
+                .unwrap(),
+            id
+        );
+        assert!(tree.is_claimed(id));
+    }
+    assert_eq!(writes.0.load(Ordering::Relaxed), 0);
+    tree.register_owned(
+        path.clone(),
+        vec![],
+        vec![SchemaName::parse("switch@1").unwrap()],
+        adapter.clone(),
+    )
+    .unwrap();
+    tree.clear_claims_for_owner(&adapter);
+    assert_eq!(writes.0.load(Ordering::Relaxed), 1);
+    assert_eq!(tree.unmount_unclaimed_owned_by(&adapter).len(), 1);
+    assert_eq!(writes.0.load(Ordering::Relaxed), 2);
+    assert_eq!(tree.known(&path), Some(known));
+    assert!(tree.resolve(&alias).is_none());
+}

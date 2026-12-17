@@ -419,9 +419,8 @@ impl RunningDaemon {
         failed
     }
 
-    /// Persists the current non-adapter Path tree into durable state and checkpoints the WAL.
+    /// Checkpoint the live journals. Replaying a snapshot here could resurrect a concurrent removal.
     pub fn sync_state(&self) -> Result<(), DaemonError> {
-        self.state_store.sync_paths_from_tree(self.bus.paths())?;
         self.state_store.checkpoint_wal()?;
         Ok(())
     }
@@ -588,18 +587,7 @@ impl IntegrationContext {
     }
 }
 
-/// `true` when `owner` is one of the Adapters the app-managed integration `id` runs: its own
-/// (`/adapters/<id>`), a child of it, or, for an integration that runs one Adapter per device,
-/// a device's (`/adapters/<id>-<device>`).
-fn integration_owns(id: &str, owner: &PrincipalId) -> bool {
-    let base = format!("/adapters/{}", id.replace('_', "-"));
-    let raw = owner.as_str();
-    raw == base
-        || raw.strip_prefix(base.as_str()).is_some_and(|rest| {
-            rest.starts_with('/')
-                || (rest.starts_with('-') && crate::catalog::runs_one_adapter_per_device(id))
-        })
-}
+mod mounts;
 
 type StartedByIntegration = Arc<StdMutex<BTreeMap<String, std::collections::BTreeSet<PrincipalId>>>>;
 
@@ -789,7 +777,7 @@ impl IntegrationRuntime {
         // remembered under its Adapters' names too.
         let paths = self.context.bus.paths();
         for (_, known) in paths.known_identities() {
-            if let Some(owner) = known.owner.filter(|owner| integration_owns(id, owner)) {
+            if let Some(owner) = known.owner.filter(|owner| mounts::integration_owns(id, owner)) {
                 if !owners.contains(&owner) {
                     owners.push(owner);
                 }
@@ -1390,11 +1378,14 @@ impl DaemonRuntime {
 
         // Restore persisted mounts, principals, Grants, and Flows BEFORE bootstrapping
         // root grants so root's grants cover all restored mounts cleanly (H2).
-        let restore_report = restore_state_into_bus(state_store.as_ref(), bus.as_ref())?;
+        let mut restore_report = restore_state_into_bus(state_store.as_ref(), bus.as_ref())?;
         // From here on every id a device is given, or loses, is kept as it happens, so a
         // device has the same id after a restart, a crash or a restore from a backup.
         bus.paths().set_identity_journal(
             Arc::clone(&state_store) as Arc<dyn wrath_core::IdentityJournal>
+        );
+        bus.paths().set_mount_journal(
+            Arc::clone(&state_store) as Arc<dyn wrath_core::MountJournal>
         );
         bootstrap_root_grants(&bus)?;
         // The owner sees every device the moment it appears, locks and alarms included: asking
@@ -1476,6 +1467,7 @@ impl DaemonRuntime {
             let merge = crate::managed::merge_managed(&config);
             (config, merge)
         }).await.map_err(std::io::Error::other)?;
+        let started_principals = mounts::restored_owners(&bus, &merge, &mut restore_report);
         let config = merge.config.clone();
 
         // Activity history, routines and the clock are the hub's own parts, but none of them
@@ -1689,7 +1681,6 @@ impl DaemonRuntime {
             }
             None => None,
         }.unzip();
-        let started_principals: StartedByIntegration = Arc::default();
         let network = options.plugin_network.clone();
         let books = admin_view.borrow().books.clone();
         let current = config.clone();

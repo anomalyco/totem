@@ -286,27 +286,11 @@ impl<S> AdapterRuntime<S> {
         schemas_accepted: Vec<SchemaName>,
     ) -> SdkResult<ThingHandle> {
         let parsed_path = Path::new(path)?;
-        let thing_id = match self.ctx.register_thing(
+        let thing_id = self.ctx.register_thing(
             parsed_path.clone(),
             schemas_emitted,
             schemas_accepted,
-        ) {
-            Ok(id) => id,
-            Err(CoreError::PathAlreadyMounted(_)) => {
-                // Clean restart recovery via public AdapterContext API only.
-                let token = self.ctx.mint_stream_token(
-                    GrantTarget::PathGlob(PathGlob::any()),
-                    SchemaPattern::Any,
-                    30,
-                )?;
-                let session = self.ctx.open_session(&token)?;
-                session
-                    .resolve_path(&parsed_path)
-                    .ok_or_else(|| CoreError::PathNotFound(parsed_path.to_string()))?
-            }
-            Err(err) => return Err(err.into()),
-        };
-
+        )?;
         let handle = ThingHandle::new(
             thing_id,
             parsed_path.clone(),
@@ -314,6 +298,12 @@ impl<S> AdapterRuntime<S> {
         );
         self.things.write().insert(parsed_path, handle.clone());
         Ok(handle)
+    }
+
+    /// Retire devices this launch did not claim. Call only after a full, authoritative
+    /// listing, never after a timeout, partial result or discovery scan.
+    pub fn inventory_complete(&self) -> usize {
+        self.ctx.inventory_complete()
     }
 
     /// Looks up a previously mounted [`ThingHandle`] by exact path.

@@ -239,7 +239,7 @@ fn sync_preserves_persisted_identity_across_restart_and_skips_system_bus() {
     let tree = PathTree::new();
     let lamp = path("/zones/alpha/lamp");
     let first = tree
-        .register(lamp.clone(), Vec::new(), Vec::new())
+        .register_owned(lamp.clone(), Vec::new(), Vec::new(), principal("/adapters/fixture"))
         .expect("register");
     let system = tree
         .register(path("/system/bus"), Vec::new(), Vec::new())
@@ -264,7 +264,7 @@ fn sync_preserves_persisted_identity_across_restart_and_skips_system_bus() {
     // identity must win so Thing-pinned Grants never transfer.
     let restarted = PathTree::new();
     let second = restarted
-        .register(lamp.clone(), Vec::new(), Vec::new())
+        .register_owned(lamp.clone(), Vec::new(), Vec::new(), principal("/adapters/fixture"))
         .expect("register after restart");
     assert_ne!(first, second);
     store
@@ -283,7 +283,7 @@ fn sync_preserves_persisted_identity_across_restart_and_skips_system_bus() {
 }
 
 #[test]
-fn restores_thing_pinned_grants_rebound_to_the_runtime_identity() {
+fn restores_thing_pinned_grants_without_rebinding() {
     let store = StateStore::open(&StateStorage::InMemory).expect("open store");
     let mount = sample_mount();
     store.upsert_thing_mount(&mount).expect("write mount");
@@ -316,9 +316,7 @@ fn restores_thing_pinned_grants_rebound_to_the_runtime_identity() {
     assert!(restored
         .iter()
         .any(|grant| grant.target == GrantTarget::Thing(runtime_id)));
-    assert!(!restored
-        .iter()
-        .any(|grant| grant.target == GrantTarget::Thing(mount.thing_id)));
+    assert_eq!(runtime_id, mount.thing_id);
 }
 
 #[test]
@@ -525,7 +523,7 @@ fn guest_is_denied_critical_families_and_admin_is_allowed() {
 }
 
 #[test]
-fn rejects_privileged_or_non_household_principal_ids_and_skips_adapter_mounts_on_sync() {
+fn rejects_privileged_principal_ids_and_syncs_only_owned_device_paths() {
     let store = StateStore::open(&StateStorage::InMemory).expect("open store");
     for bad in [
         "/principals/root",
@@ -559,27 +557,10 @@ fn rejects_privileged_or_non_household_principal_ids_and_skips_adapter_mounts_on
             principal("/adapters/sun"),
         )
         .expect("register adapter-owned sun");
-    let household_lamp = tree
-        .register(path("/rooms/study/lamp"), Vec::new(), Vec::new())
-        .expect("register household lamp");
+    tree.register(path("/rooms/study/lamp"), Vec::new(), Vec::new()).unwrap();
 
     assert_eq!(store.sync_paths_from_tree(&tree).expect("sync"), 1);
-    assert!(store
-        .get_thing_by_path(&path("/adapters/flow"))
-        .expect("lookup")
-        .is_none());
-    assert!(store
-        .get_thing_by_path(&path("/astronomy/sun"))
-        .expect("lookup")
-        .is_none());
-    assert_eq!(
-        store
-            .get_thing_by_path(&path("/rooms/study/lamp"))
-            .expect("lookup")
-            .expect("lamp persisted")
-            .thing_id,
-        household_lamp
-    );
+    assert_eq!(store.list_thing_mounts().unwrap()[0].primary_path, path("/astronomy/sun"));
 }
 
 #[test]

@@ -1075,7 +1075,12 @@ async fn daemon_restart_preserves_thing_ids_grants_flows_and_principals() {
     daemon1
         .bus()
         .paths()
-        .register(lamp_path.clone(), vec![lamp_schema.clone()], Vec::new())
+        .register_owned(
+            lamp_path.clone(),
+            vec![lamp_schema.clone()],
+            Vec::new(),
+            principal("/adapters/flow"),
+        )
         .expect("mount /rooms/office/lamp");
     daemon1.sync_state().expect("persist the Path tree");
 
@@ -1086,7 +1091,7 @@ async fn daemon_restart_preserves_thing_ids_grants_flows_and_principals() {
         .expect("the mount is persisted");
     let persisted_thing_id: ThingId = persisted.thing_id;
 
-    // A Thing-pinned Grant survives path renames and is rebound on restore.
+    // A Thing-pinned Grant keeps the original identity across restore.
     let pinned_grant = Grant::new(
         household.clone(),
         BusAction::Request,
@@ -1153,7 +1158,9 @@ async fn daemon_restart_preserves_thing_ids_grants_flows_and_principals() {
         "the restored Path must resolve on the live bus"
     );
 
-    // The Thing-pinned Grant was rebound to the runtime ThingId and is active.
+    assert_eq!(runtime_thing_id, persisted_thing_id);
+    assert!(!daemon2.bus().is_claimed(runtime_thing_id));
+    // The Thing-pinned Grant is active on the original id.
     let active_grants = daemon2.bus().grants().list_for_principal(&household);
     assert!(
         active_grants.iter().any(|grant| {

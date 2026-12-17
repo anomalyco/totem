@@ -1621,6 +1621,86 @@ fn a_rejected_step_is_atomic_and_never_loses_expiry_effects() {
     assert_eq!(state.pending_ask_count(), 0);
 }
 
+#[tokio::test]
+async fn unclaimed_devices_still_require_authority_and_consume_the_rate_budget() {
+    use wrath_core::{CoreError, DenyReason, KnownThing, RateLimit, RejectionReason};
+
+    let c = cast();
+    let bus = EventBus::new("unclaimed");
+    let mut state = KernelState::new("unclaimed", SEED, t0());
+    let target = path("/zones/alpha/one");
+    let id = ThingId::mint();
+    let known = KnownThing { thing_id: id, owner: Some(c.sub.clone()), since: t0() };
+    bus.paths().remember(target.clone(), known.clone());
+    state.paths_mut().remember(target.clone(), known);
+    bus.paths()
+        .restore_owned_unclaimed(target.clone(), vec![], vec![], c.sub.clone(), vec![])
+        .unwrap();
+    state.paths_mut()
+        .restore_owned_unclaimed(target.clone(), vec![], vec![], c.sub.clone())
+        .unwrap();
+    bus.schemas().register(tick_schema()).unwrap();
+    state.schemas_mut().register(tick_schema()).unwrap();
+    bus.grants().register_principal(c.human.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    state.grants_mut().register_principal(c.human.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+
+    let command = || Event::request(
+        id, target.clone(), schema("tick@1"), json!({}), 1_000, c.human.clone(), Origin::Human,
+    );
+    let observe = |who| bus.subscribe(Route::observer(
+        who,
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::Thing(id), SchemaPattern::Exact(SchemaName::request_rejected())),
+        DeliveryClass::Latest { capacity: 4 },
+    ));
+    bus.grants().add_grant(allow(
+        &c.root, BusAction::Receive, GrantTarget::Thing(id), GrantEffect::Allow, 2,
+    )).unwrap();
+    let audit = observe(c.root.clone());
+    let rejections = observe(c.human.clone());
+    let request = command();
+    // A forged deputy request must fail without publishing a rejection or reserving the id.
+    assert!(matches!(bus.request_for_caller(request.clone()).await, Err(CoreError::Denied(_))));
+    assert!(audit.try_recv().is_none());
+    let forged = KernelInput::RequestForCaller { actor: c.human.clone(), event: request.clone() };
+    assert!(matches!(step(&mut state, forged, at(1)), Err(CoreError::Denied(_))));
+
+    let denied = ActionGate::Refuse { refusal: PolicyRefusal::GrantDenied };
+    assert_eq!(bus.preview(request.clone()).unwrap().gate, denied);
+    assert_eq!(state.preview(request.clone(), at(1), None).unwrap().gate, denied);
+    let answer = bus.request(request.clone()).await.unwrap();
+    assert!(matches!(&answer.kind, EventKind::Rejection {
+        reason: RejectionReason::Denied { detail }, ..
+    } if *detail == DenyReason::NoMatchingGrant.to_string()));
+    assert_eq!(audit.try_recv().unwrap().event.kind, answer.kind);
+    assert!(audit.try_recv().is_none());
+    assert!(rejections.try_recv().is_none(), "the caller has no receive permission");
+    let effects = step(&mut state, KernelInput::Request { event: request }, at(1)).unwrap();
+    assert!(matches!(effects.as_slice(), [
+        KernelEffect::SystemEvent { event: audit },
+        KernelEffect::ResolveRequest { event: result, .. },
+    ] if audit.kind == answer.kind && result.kind == answer.kind));
+
+    let mut grant = allow(&c.human, BusAction::Request, GrantTarget::Thing(id), GrantEffect::Allow, 1);
+    grant.constraints.max_rate = Some(RateLimit { max_events: 1, window_ms: 60_000, cooldown_ms: None });
+    bus.grants().add_grant(grant.clone()).unwrap();
+    state.grants_mut().add_grant(grant, at(1)).unwrap();
+    for limited in [false, true] {
+        let event = command();
+        let answer = bus.request(event.clone()).await.unwrap();
+        let effects = step(&mut state, KernelInput::Request { event }, at(1)).unwrap();
+        let Some(KernelEffect::ResolveRequest { event, .. }) = effects.last() else {
+            panic!("expected a rejection");
+        };
+        for kind in [&answer.kind, &event.kind] {
+            assert!(matches!((limited, kind),
+                (false, EventKind::Rejection { reason: RejectionReason::NoRoute, .. })
+                | (true, EventKind::Rejection { reason: RejectionReason::RateLimited { .. }, .. })
+            ));
+        }
+    }
+}
+
 #[test]
 fn bus_and_kernel_agree_on_request_routing_and_approval() {
     // Extends the parity proof beyond emit: a no-handler request must be rejected identically,

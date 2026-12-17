@@ -1,6 +1,6 @@
 # 0003, A device keeps its id across restarts
 
-Status: proposed, needs both founders
+Status: proposed, needs both founders. Amended by [0022, Durable device mounts and claims](0022-durable-device-mounts-and-claims.md).
 
 Records the change to `crates/wrath-core/src/kernel.rs` and `crates/wrath-core/src/path.rs`
 (2026-12-05) that makes a Thing's identity survive its owner stopping and starting, and a hub

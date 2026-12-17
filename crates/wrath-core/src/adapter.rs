@@ -269,32 +269,43 @@ impl AdapterContext {
             .unwrap_or(0)
     }
 
-    /// Registers a new Thing under this adapter's `owned_prefix`, recording this adapter
-    /// as its authoritative owner (H2).
+    /// Keep the launch current through a mount change, so stop cannot race retirement.
+    fn change_mount<T>(&self, path: &Path, change: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
+        if !path.is_under(&self.manifest.owned_prefix) {
+            return Err(CoreError::Denied(format!(
+                "path '{path}' is outside adapter owned_prefix '{}'", self.manifest.owned_prefix
+            )));
+        }
+        let supervisor = self.supervisor.upgrade();
+        let entries = supervisor.as_ref().map(|sup| sup.entries.read());
+        self.ensure_current(entries.as_deref())?;
+        change()
+    }
+
+    /// After an authoritative full listing, retire devices this launch did not claim.
+    /// Never call this after a partial listing, timeout or discovery scan.
+    pub fn inventory_complete(&self) -> usize {
+        let supervisor = self.supervisor.upgrade();
+        let entries = supervisor.as_ref().map(|sup| sup.entries.read());
+        if self.ensure_current(entries.as_deref()).is_err() {
+            return 0;
+        }
+        let removed = self.bus.paths().unmount_unclaimed_owned_by(self.principal());
+        self.bus.evict_unmounted(removed).len()
+    }
+
+    /// Claims or refreshes a primary Thing under this adapter's owned prefix (H2).
     pub fn register_thing(
         &self,
         path: Path,
         schemas_emitted: Vec<SchemaName>,
         schemas_accepted: Vec<SchemaName>,
     ) -> Result<ThingId, CoreError> {
-        if !path.is_under(&self.manifest.owned_prefix) {
-            return Err(CoreError::Denied(format!(
-                "path '{path}' is outside adapter owned_prefix '{}'",
-                self.manifest.owned_prefix
-            )));
-        }
-        // Held across the mount, so a stop (and the retiring of what this adapter mounted)
-        // happens either before the check or after the mount, never in between.
-        let supervisor = self.supervisor.upgrade();
-        let entries = supervisor.as_ref().map(|sup| sup.entries.read());
-        self.ensure_current(entries.as_deref())?;
-        let thing = self.bus.paths().register_owned(
-            path.clone(),
-            schemas_emitted,
-            schemas_accepted,
-            self.manifest.principal.clone(),
-        )?;
-        drop(entries);
+        let thing = self.change_mount(&path, || {
+            self.bus.paths().register_owned(
+                path.clone(), schemas_emitted, schemas_accepted, self.principal().clone(),
+            )
+        })?;
         if let Some(hook) = &self.mount_hook {
             hook(self, thing, &path);
         }
@@ -308,20 +319,15 @@ impl AdapterContext {
         &self,
         entries: Option<&HashMap<PrincipalId, SupervisedEntry>>,
     ) -> Result<(), CoreError> {
-        let current = entries
-            .and_then(|entries| entries.get(&self.manifest.principal))
-            .is_some_and(|entry| {
-                entry.generation == self.generation
-                    && matches!(entry.status, AdapterStatus::Starting | AdapterStatus::Running)
-            });
-        if current {
-            Ok(())
-        } else {
-            Err(CoreError::Denied(format!(
-                "adapter '{}' has stopped and can no longer mount anything",
-                self.manifest.principal
-            )))
+        if entries.and_then(|all| all.get(self.principal())).is_some_and(|entry| {
+            entry.generation == self.generation
+                && matches!(entry.status, AdapterStatus::Starting | AdapterStatus::Running)
+        }) {
+            return Ok(());
         }
+        Err(CoreError::Denied(format!(
+            "adapter '{}' has stopped and can no longer mount anything", self.principal()
+        )))
     }
 
     /// Mounts an alias path for `thing_id`, enforcing `BusAction::Mount` on BOTH source and destination.
@@ -341,29 +347,13 @@ impl AdapterContext {
     /// registered. Once the Thing has no mount left, its retained state is dropped, so a
     /// later subscriber is never replayed a value for something that is gone.
     pub fn unmount_owned(&self, path: &Path) -> Result<ThingId, CoreError> {
-        if !path.is_under(&self.manifest.owned_prefix) {
-            return Err(CoreError::Denied(format!(
-                "path '{path}' is outside adapter owned_prefix '{}'",
-                self.manifest.owned_prefix
-            )));
-        }
-        self.bus.unmount_owned_path(&self.manifest.principal, path)
+        self.change_mount(path, || self.bus.unmount_owned_path(self.principal(), path))
     }
 
     /// Explicitly replaces the backing hardware at `path`, minting a brand-new `ThingId`
     /// so old grants pinned to the previous identity never transfer.
     pub fn replace_hardware(&self, path: &Path) -> Result<ReplacementResult, CoreError> {
-        if !path.is_under(&self.manifest.owned_prefix) {
-            return Err(CoreError::Denied(format!(
-                "path '{path}' is outside adapter owned_prefix '{}'",
-                self.manifest.owned_prefix
-            )));
-        }
-        let supervisor = self.supervisor.upgrade();
-        let entries = supervisor.as_ref().map(|sup| sup.entries.read());
-        self.ensure_current(entries.as_deref())?;
-        let result = self.bus.paths().replace_hardware(path)?;
-        drop(entries);
+        let result = self.change_mount(path, || self.bus.paths().replace_hardware(path))?;
         self.bus.evict_retained_for_thing(result.previous_id);
         Ok(result)
     }
@@ -692,6 +682,11 @@ impl PrincipalSession {
     /// caller can tell what kind of Thing it is. Read-only.
     pub fn thing_record(&self, thing_id: ThingId) -> Option<ThingRecord> {
         self.bus.paths().get(thing_id)
+    }
+
+    /// Whether this Thing has a live claim.
+    pub fn is_claimed(&self, id: ThingId) -> bool {
+        self.bus.is_claimed(id)
     }
 
     /// Emits an event as this session's authenticated principal, enforcing token scope (M8).
@@ -1059,6 +1054,7 @@ struct SupervisedEntry {
 impl SupervisedEntry {
     fn finish(&mut self, bus: &EventBus) {
         let principal = &self.manifest.principal;
+        bus.paths().clear_claims_for_owner(principal);
         if let Some((thing, path, schema, value)) = self.stop_fact.take() {
             let event = Event::fact(thing, path, schema, value, principal.clone(), self.manifest.principal_kind.origin());
             if let Err(err) = bus.emit(event) {
@@ -1465,7 +1461,8 @@ impl Supervisor {
     /// its Things come back with the same ids. [`crate::PathTree::forget_owned_by`] is what
     /// makes the next mount a new Thing.
     pub fn retire_owned_things(&self, principal: &PrincipalId) -> Result<Vec<ThingId>, CoreError> {
-        let live = self.entries.read().iter().any(|(supervised, entry)| {
+        let entries = self.entries.read();
+        let live = entries.iter().any(|(supervised, entry)| {
             matches!(entry.status, AdapterStatus::Starting | AdapterStatus::Running)
                 && crate::kernel::principal_is_or_descends_from(supervised, principal)
         });
@@ -1474,7 +1471,8 @@ impl Supervisor {
                 "adapter '{principal}' is still running; stop it before retiring its Things"
             )));
         }
-        Ok(self.bus.unmount_owned_by(principal))
+        let removed = self.bus.paths().unmount_owned_by(principal);
+        Ok(self.bus.evict_unmounted(removed))
     }
 
     /// Stops all supervised adapters and cleans up their grants.

@@ -168,3 +168,28 @@ async fn a_device_keeps_its_id_through_off_and_on_and_a_restart_until_its_integr
     assert_ne!(again["/helpers/one"], first["/helpers/one"]);
     daemon.shutdown().await.expect("clean shutdown");
 }
+
+#[tokio::test]
+async fn an_integration_removed_while_the_hub_was_down_leaves_no_mounts() {
+    let dir = TempDir::new();
+    let daemon = start(&dir.0).await;
+    let api = Api::new(&daemon);
+    let (status, body) = api
+        .call(
+            reqwest::Method::POST,
+            "/v1/integrations/helpers",
+            Some(json!({"values": {"switches": [{"name": "Lamp"}]}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    api.listed(&["/helpers/lamp"]).await;
+    let lamp = wrath_core::Path::new("/helpers/lamp").unwrap();
+    assert!(daemon.state_store().get_thing_by_path(&lamp).unwrap().is_some());
+    daemon.shutdown().await.unwrap();
+
+    std::fs::remove_file(dir.0.join("integrations/helpers.toml")).unwrap();
+    let daemon = start(&dir.0).await;
+    assert!(daemon.bus().paths().resolve(&lamp).is_none());
+    assert!(daemon.state_store().get_thing_by_path(&lamp).unwrap().is_none());
+    daemon.shutdown().await.unwrap();
+}
