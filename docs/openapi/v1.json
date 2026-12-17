@@ -90,6 +90,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "protected": {
+            "description": "Independent of critical severity, which takes precedence in `hazard`.",
+            "type": "boolean"
+          },
           "rate_remaining": {
             "format": "int32",
             "minimum": 0,
