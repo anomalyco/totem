@@ -130,7 +130,7 @@ function remote(n, r, change, d) {
 }
 
 async function ocpp(ctx, d) {
-  let transaction = 0, sequence = 0;
+  let transaction = 0, sequence = 0, failures = 0;
   while (true) {
     const ports = new Map();
     let pending;
@@ -167,6 +167,7 @@ async function ocpp(ctx, d) {
             } else if (n !== 0) failure = "PropertyConstraintViolation";
           } else failure = ["Authorize", "DataTransfer", "DiagnosticsStatusNotification", "FirmwareStatusNotification"].includes(op) ? "NotSupported" : "NotImplemented";
           await ctx.stream.write(failure ? [4, id, failure, "", {}] : [3, id, result]);
+          if (!failure) failures = 0;
         } else if (pending && msg?.[1] === pending.id) {
           if (msg[0] === 3 && msg[2]?.status === "Accepted") {
             const { change, port, connector } = pending;
@@ -197,7 +198,7 @@ async function ocpp(ctx, d) {
     } catch {
       if (pending) await ctx.bus.refuse();
       for (const n of ports.keys()) await ctx.bus.emit("charger/" + n, "availability", { status: "down" });
-      await ctx.clock.sleep(1000);
+      await ctx.clock.sleep(wrath.backoff(failures++, 1000, 30000));
     }
   }
 }

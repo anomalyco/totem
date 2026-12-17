@@ -147,7 +147,7 @@ export async function run(ctx) {
       if (!reply.ok) throw Error("Write failed");
       const raw = reply.json();
       if (!raw || typeof raw !== "object" || (raw.id && raw.id !== player)) throw Error("Wrong player");
-      await ctx.bus.emit(cmd.id, "media_player", decode({ dialect: cmd.data.dialect, ...raw }));
+      await ctx.bus.emit(cmd.id, "media_player", decode({ dialect: cmd.data?.dialect ?? cmd.dialect, ...raw }));
       next = 0;
     } catch {
       await ctx.bus.refuse();

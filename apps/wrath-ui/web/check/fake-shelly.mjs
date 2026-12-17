@@ -1,6 +1,6 @@
 // A Shelly Gen2 relay on this computer, for the hub-features steps of the real-hub check: it
-// answers Shelly.GetStatus and Switch.Set the way a Shelly Plus 1 does (see the Shelly codec in
-// crates/wrath-adapter-shelly/src/codec.rs), until it is told to stop answering, so the hub sees
+// answers Shelly.GetStatus and Switch.Set the way a Shelly Plus 1 does (see
+// integrations/shelly/index.js), until it is told to stop answering, so the hub sees
 // a device that answered once and then went silent.
 //
 //   node fake-shelly.mjs <port>

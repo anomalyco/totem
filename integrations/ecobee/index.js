@@ -98,6 +98,9 @@ function decodeState(dev, reply) {
         return facts;
     }
     const r = t.runtime || {}, mode = modeOf((t.settings || {}).hvacMode);
+    if (![r.actualTemperature, r.actualHumidity, r.desiredHeat, r.desiredCool].every(Number.isFinite)) {
+        throw new Error("incomplete thermostat reading");
+    }
     const current_celsius = c(r.actualTemperature);
     const heat_setpoint_celsius = c(r.desiredHeat);
     const cool_setpoint_celsius = c(r.desiredCool);
