@@ -81,10 +81,38 @@ impl Default for InsteonConfig {
 }
 
 #[derive(Default)]
+struct DeviceRegistry {
+    by_address: HashMap<InsteonAddress, ManagedDevice>,
+    by_path: HashMap<Path, InsteonAddress>,
+}
+
+impl DeviceRegistry {
+    fn mount(&mut self, device: ManagedDevice) {
+        let address = device.address;
+        if let Some(previous) = self.by_address.remove(&address) {
+            self.by_path.remove(&previous.path);
+        }
+        if let Some(displaced) = self.by_path.insert(device.path.clone(), address) {
+            self.by_address.remove(&displaced);
+        }
+        self.by_address.insert(address, device);
+    }
+
+    fn at(&self, path: &Path) -> Option<&ManagedDevice> {
+        self.by_address.get(self.by_path.get(path)?)
+    }
+
+    /// An in-flight command may have targeted a previous mount.
+    fn current_mut(&mut self, address: InsteonAddress, path: &Path) -> Option<&mut ManagedDevice> {
+        self.by_address.get_mut(&address).filter(|entry| &entry.path == path)
+    }
+}
+
+#[derive(Default)]
 struct AdapterState {
     session: Mutex<Option<InsteonPlmSession>>,
-    by_address: RwLock<HashMap<InsteonAddress, ManagedDevice>>,
-    by_path: RwLock<HashMap<Path, InsteonAddress>>,
+    // LOCK-JUSTIFICATION: synchronous LastWord callbacks update the same cache as request handlers.
+    devices: RwLock<DeviceRegistry>,
     /// The ordered path every publish about a device goes through: what the event loop hears
     /// and what a command's Direct ACK confirms are published in the order the modem passed
     /// them on, never in the order two tasks happen to get there.
@@ -131,22 +159,16 @@ impl AdapterState {
     }
 
     fn device_by_path(&self, path: &Path) -> SdkResult<ManagedDevice> {
-        let addr = *self.by_path.read().get(path).ok_or_else(|| {
+        self.devices.read().at(path).cloned().ok_or_else(|| {
             SdkError::handler(
                 "unknown_device",
                 format!("no Insteon device mounted at '{path}'"),
-            )
-        })?;
-        self.by_address.read().get(&addr).cloned().ok_or_else(|| {
-            SdkError::handler(
-                "unknown_device",
-                format!("Insteon device '{addr}' missing from registry"),
             )
         })
     }
 
     fn device_by_address(&self, addr: InsteonAddress) -> Option<ManagedDevice> {
-        self.by_address.read().get(&addr).cloned()
+        self.devices.read().by_address.get(&addr).cloned()
     }
 }
 
@@ -432,7 +454,7 @@ fn apply_level(
 ) {
     let local = broadcast.is_some();
     state.say(device, position, local, &SwitchState { on }, || {
-        if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+        if let Some(entry) = state.devices.write().current_mut(device.address, &device.path) {
             entry.last_level = if on && device.category == DeviceCategory::Switch {
                 Some(0xff)
             } else {
@@ -461,6 +483,7 @@ async fn run_plm_loop<T: ByteTransport>(
     let mut shutdown = rt.shutdown();
     let (session, mut unsolicited_rx) =
         InsteonPlmSession::spawn(transport, session_cfg, shutdown.clone());
+    *state.devices.write() = DeviceRegistry::default();
     *state.session.lock() = Some(session.clone());
 
     let summary = match discover_and_mount(&rt, &session, &owned_prefix, &discovery, &state).await
@@ -593,14 +616,13 @@ async fn discover_and_mount(
             category.schemas_emitted(),
             category.schemas_accepted(),
         )?;
-        let path = thing.path().clone();
         let managed = ManagedDevice {
             address: addr,
             devcat,
             subcat,
             firmware,
             category,
-            path: path.clone(),
+            path: thing.path().clone(),
             thing,
             last_level: None,
             last_broadcast: None,
@@ -612,8 +634,7 @@ async fn discover_and_mount(
             hvac_action: None,
         };
         mounted_infos.push(managed.info());
-        state.by_address.write().insert(addr, managed.clone());
-        state.by_path.write().insert(path, addr);
+        state.devices.write().mount(managed.clone());
         if let Some(status) = initial {
             status.publish(state, &managed);
         }
@@ -692,7 +713,7 @@ async fn handle_switch_request(
         command,
         positioned.position,
         || {
-            if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+            if let Some(entry) = state.devices.write().current_mut(device.address, &device.path) {
                 entry.last_level = Some(confirmed_raw);
             }
             let _ = req.emit_typed_fact_caused_by(&confirmed);
@@ -749,7 +770,7 @@ async fn handle_brightness_request(
         command,
         positioned.position,
         || {
-            if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+            if let Some(entry) = state.devices.write().current_mut(device.address, &device.path) {
                 entry.last_level = Some(confirmed_raw);
             }
             let _ = req.emit_typed_fact_caused_by(&confirmed);
@@ -792,7 +813,7 @@ async fn handle_thermostat_request(
         state
             .words
             .confirm_in_order(device.path.as_str(), command, last_position, || {
-                if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                if let Some(entry) = state.devices.write().current_mut(device.address, &device.path) {
                     entry.thermostat_mode = Some(mode);
                 }
             });
@@ -818,7 +839,7 @@ async fn handle_thermostat_request(
         state
             .words
             .confirm_in_order(device.path.as_str(), command, last_position, || {
-                if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                if let Some(entry) = state.devices.write().current_mut(device.address, &device.path) {
                     let is_cool = cmd1 == CMD_THERMOSTAT_COOL_SETPOINT;
                     if is_cool {
                         entry.cool_setpoint_celsius = Some(confirmed_c);
@@ -1049,7 +1070,7 @@ fn apply_thermostat_reply(
         .words
         .confirm_in_order(device.path.as_str(), command, report.position, || {
             let current = (reply.ambient > 0).then(|| insteon_half_f_to_celsius(reply.ambient));
-            if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+            if let Some(entry) = state.devices.write().current_mut(device.address, &device.path) {
                 entry.current_celsius = current.or(entry.current_celsius);
                 entry.thermostat_mode = reply.mode.or(entry.thermostat_mode);
                 entry.heat_setpoint_celsius = reply
@@ -1104,8 +1125,8 @@ fn emit_fact<T: TypedSchema>(device: &ManagedDevice, req: Option<&RequestContext
 }
 
 fn current_thermostat_state(state: &AdapterState, address: InsteonAddress) -> ThermostatState {
-    let guard = state.by_address.read();
-    match guard.get(&address) {
+    let guard = state.devices.read();
+    match guard.by_address.get(&address) {
         Some(dev) => ThermostatState {
             mode: dev.thermostat_mode.map(|m| mode_name(m).to_string()),
             target_celsius: dev.target_celsius,
@@ -1168,11 +1189,25 @@ mod tests {
             hvac_action: None,
         };
         let state = AdapterState::default();
-        state
-            .by_address
-            .write()
-            .insert(device.address, device.clone());
+        state.devices.write().mount(device.clone());
         (harness, state, device)
+    }
+
+    #[tokio::test]
+    async fn remount_retires_both_the_previous_path_and_the_displaced_address() {
+        let (_harness, state, mut device) = fixture(DeviceCategory::Dimmer).await;
+        let original = device.path.clone();
+        let address = device.address;
+        device.path = Path::new("/test/replacement").unwrap();
+        state.devices.write().mount(device.clone());
+        assert!(state.device_by_path(&original).is_err());
+        assert_eq!(state.device_by_path(&device.path).unwrap().address, address);
+        assert!(state.devices.write().current_mut(address, &original).is_none());
+
+        device.address = InsteonAddress::new(4, 5, 6);
+        state.devices.write().mount(device.clone());
+        assert!(state.device_by_address(address).is_none());
+        assert_eq!(state.device_by_path(&device.path).unwrap().address, device.address);
     }
 
     #[tokio::test]
