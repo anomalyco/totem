@@ -33,6 +33,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -315,16 +316,63 @@ pub const MAX_SEEN_EVENTS: usize = 16;
 /// The longest event name; a fact with a longer or empty one is dropped.
 pub const MAX_EVENT_ID_BYTES: usize = 128;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Availability {
+    Unknown,
+    Up,
+    Down { misses: NonZeroU32 },
+}
+
+/// An unanswered poll schedules a retry even before the device is considered down.
+/// A cloud reply saying "down" clears this delay while the device remains offline.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    tick: u64,
+    attempts: NonZeroU32,
+}
+
+#[derive(Debug, Clone)]
+enum PollState {
+    Ready,
+    Backoff {
+        until: Retry,
+    },
+    Settling {
+        settle: Settle,
+        next_tick: Option<Retry>,
+    },
+}
+
+impl PollState {
+    fn retry(&self) -> Option<Retry> {
+        match self {
+            Self::Ready => None,
+            Self::Backoff { until } => Some(*until),
+            Self::Settling { next_tick, .. } => *next_tick,
+        }
+    }
+
+    fn due(&self, tick: u64) -> bool {
+        self.retry().is_none_or(|retry| retry.tick <= tick)
+    }
+}
+
+enum CodecHealth {
+    Healthy,
+    Degraded {
+        failures: NonZeroU32,
+        reason: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
     device: Device,
     last: BTreeMap<String, Value>,
     /// The events already published for each momentary trait; see [`EVENT_KEY`].
     seen: BTreeMap<String, VecDeque<String>>,
-    misses: u32,
-    available: Option<bool>,
-    skip_until: u64,
-    settle: Option<Settle>,
+    availability: Availability,
+    poll: PollState,
 }
 
 impl Entry {
@@ -333,11 +381,46 @@ impl Entry {
             device,
             last: BTreeMap::new(),
             seen: BTreeMap::new(),
-            misses: 0,
-            available: None,
-            skip_until: 0,
-            settle: None,
+            availability: Availability::Unknown,
+            poll: PollState::Ready,
         }
+    }
+
+    fn mark_down(&mut self, misses: NonZeroU32) -> bool {
+        let changed = !matches!(self.availability, Availability::Down { .. });
+        self.availability = Availability::Down { misses };
+        self.poll = PollState::Ready;
+        changed
+    }
+
+    fn missed(&mut self, retry: Retry, stale_after: u32) -> bool {
+        let changed = match self.availability {
+            Availability::Down { misses } => self.mark_down(misses.saturating_add(1)),
+            _ if retry.attempts.get() >= stale_after => self.mark_down(retry.attempts),
+            _ => false,
+        };
+        if let PollState::Settling { settle, next_tick } = &mut self.poll {
+            if settle.reads_left > 1 {
+                settle.reads_left -= 1;
+                *next_tick = Some(retry);
+                return changed;
+            }
+        }
+        self.poll = PollState::Backoff { until: retry };
+        changed
+    }
+
+    fn reported(&mut self, up: bool) -> bool {
+        if !up {
+            return self.mark_down(NonZeroU32::MIN);
+        }
+        let changed = self.availability != Availability::Up;
+        self.availability = Availability::Up;
+        match &mut self.poll {
+            PollState::Settling { next_tick, .. } => *next_tick = None,
+            _ => self.poll = PollState::Ready,
+        }
+        changed
     }
 }
 
@@ -358,10 +441,9 @@ pub struct EngineCore {
     target_cursor: usize,
     probe: Option<Vec<u8>>,
     asks: VecDeque<(Found, Option<Target>)>,
-    asked_last_tick: bool,
+    next_ask: u64,
     warned_profiles: BTreeSet<String>,
-    codec_failures: u32,
-    codec_degraded_reason: Option<String>,
+    codec_health: CodecHealth,
 }
 
 impl EngineCore {
@@ -389,10 +471,9 @@ impl EngineCore {
             target_cursor: 0,
             probe: None,
             asks: VecDeque::new(),
-            asked_last_tick: false,
+            next_ask: 1,
             warned_profiles: BTreeSet::new(),
-            codec_failures: 0,
-            codec_degraded_reason: None,
+            codec_health: CodecHealth::Healthy,
         };
         let ctx = core.ctx();
         core.probe = core
@@ -450,19 +531,28 @@ impl EngineCore {
 
     /// How many consecutive script calls failed or timed out without a success in between.
     pub fn codec_failures(&self) -> u32 {
-        self.codec_failures
+        match self.codec_health {
+            CodecHealth::Healthy => 0,
+            CodecHealth::Degraded { failures, .. } => failures.get(),
+        }
     }
 
     /// Plain-language reason while the plugin is degraded due to repeated script failures.
     pub fn codec_degraded_reason(&self) -> Option<&str> {
-        self.codec_degraded_reason.as_deref()
+        match &self.codec_health {
+            CodecHealth::Degraded { failures, reason }
+                if failures.get() >= CODEC_FAILURE_THRESHOLD =>
+            {
+                Some(reason)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn is_settling(&self, slug: &str, trait_name: &str) -> bool {
-        self.devices
-            .get(slug)
-            .and_then(|entry| entry.settle.as_ref())
-            .is_some_and(|settle| settle.trait_name == trait_name)
+        self.devices.get(slug).is_some_and(|entry| {
+            matches!(&entry.poll, PollState::Settling { settle, .. } if settle.trait_name == trait_name)
+        })
     }
 
     pub(crate) fn last_trait_value(&self, slug: &str, trait_name: &str) -> Option<&Value> {
@@ -472,7 +562,12 @@ impl EngineCore {
     }
 
     pub(crate) fn device_misses(&self, slug: &str) -> u32 {
-        self.devices.get(slug).map_or(0, |entry| entry.misses)
+        self.devices
+            .get(slug)
+            .map_or(0, |entry| match entry.availability {
+                Availability::Down { misses } => misses.get(),
+                _ => entry.poll.retry().map_or(0, |retry| retry.attempts.get()),
+            })
     }
 
     pub(crate) fn is_deferred(&self, slug: &str) -> bool {
@@ -480,8 +575,9 @@ impl EngineCore {
     }
 
     fn record_codec_success(&mut self) {
-        self.codec_failures = 0;
-        if self.codec_degraded_reason.take().is_some() {
+        let recovered = self.codec_degraded_reason().is_some();
+        self.codec_health = CodecHealth::Healthy;
+        if recovered {
             tracing::info!(
                 plugin = %self.derived.id,
                 "The {} plugin is reading device replies again",
@@ -491,21 +587,21 @@ impl EngineCore {
     }
 
     fn record_codec_failure(&mut self, err: &CodecError) {
-        self.codec_failures = self.codec_failures.saturating_add(1);
-        if self.codec_failures < CODEC_FAILURE_THRESHOLD {
-            return;
-        }
+        let failures = match self.codec_health {
+            CodecHealth::Healthy => NonZeroU32::MIN,
+            CodecHealth::Degraded { failures, .. } => failures.saturating_add(1),
+        };
         let detail = plain_codec_detail(err);
         let reason = format!(
             "The {} plugin failed repeatedly: {detail}",
             self.derived.name
         );
-        let changed = self.codec_degraded_reason.as_deref() != Some(reason.as_str());
-        self.codec_degraded_reason = Some(reason);
-        if changed {
+        let changed = self.codec_degraded_reason() != Some(reason.as_str());
+        self.codec_health = CodecHealth::Degraded { failures, reason };
+        if changed && failures.get() >= CODEC_FAILURE_THRESHOLD {
             tracing::warn!(
                 plugin = %self.derived.id,
-                failures = self.codec_failures,
+                failures = failures.get(),
                 error = %err,
                 "The {} plugin failed repeatedly: {detail}",
                 self.derived.name
@@ -604,15 +700,13 @@ impl EngineCore {
         self.tick += 1;
         // Found records are asked between polls: never two ticks running, and the tick after
         // is a poll, so mounted devices keep being read however many records are waiting.
-        let asks = if self.asked_last_tick {
-            Vec::new()
-        } else {
-            self.take_asks()
-        };
-        self.asked_last_tick = !asks.is_empty();
-        if self.asked_last_tick {
-            self.next_discovery = self.next_discovery.max(self.tick + 2);
-            return TickPlan::Discovery(asks);
+        if self.tick >= self.next_ask {
+            let asks = self.take_asks();
+            if !asks.is_empty() {
+                self.next_ask = self.tick.saturating_add(2);
+                self.next_discovery = self.next_discovery.max(self.next_ask);
+                return TickPlan::Discovery(asks);
+            }
         }
         if self.tick >= self.next_discovery {
             let jobs = self.plan_discovery();
@@ -774,7 +868,11 @@ impl EngineCore {
         let settling: Vec<String> = self
             .order
             .iter()
-            .filter(|s| self.devices.get(*s).is_some_and(|e| e.settle.is_some()))
+            .filter(|s| {
+                self.devices
+                    .get(*s)
+                    .is_some_and(|e| matches!(e.poll, PollState::Settling { .. }))
+            })
             .cloned()
             .collect();
         let deferred: Vec<String> = self.front.drain(..).collect();
@@ -785,7 +883,7 @@ impl EngineCore {
             if chosen.contains(&slug) {
                 continue;
             }
-            if entry.skip_until <= self.tick && chosen.len() < budget {
+            if entry.poll.due(self.tick) && chosen.len() < budget {
                 chosen.push(slug);
             } else if !leftover.contains(&slug) {
                 leftover.push_back(slug);
@@ -801,7 +899,7 @@ impl EngineCore {
             let Some(entry) = self.devices.get(&slug) else {
                 continue;
             };
-            if chosen.contains(&slug) || entry.skip_until > self.tick {
+            if chosen.contains(&slug) || !entry.poll.due(self.tick) {
                 continue;
             }
             chosen.push(slug);
@@ -1278,8 +1376,8 @@ impl EngineCore {
                 if entry.device.profile != found.profile {
                     entry.device.profile = found.profile;
                     entry.last.clear();
-                    entry.available = None;
-                    entry.settle = None;
+                    entry.availability = Availability::Unknown;
+                    entry.poll = PollState::Ready;
                     remount = Some(entry.device.clone());
                     changed = true;
                 }
@@ -1381,26 +1479,25 @@ impl EngineCore {
         let Some(entry) = self.devices.get_mut(slug) else {
             return Vec::new();
         };
-        entry.misses = entry.misses.saturating_add(1);
-        let backoff = 1u64.checked_shl(entry.misses).unwrap_or(cap).min(cap);
-        if entry.misses >= 2 {
+        let attempts = entry
+            .poll
+            .retry()
+            .map_or(NonZeroU32::MIN, |retry| retry.attempts.saturating_add(1));
+        let backoff = 1u64.checked_shl(attempts.get()).unwrap_or(cap).min(cap);
+        if attempts.get() >= 2 {
             tracing::warn!(
                 plugin = %self.derived.id,
                 device = %slug,
-                misses = entry.misses,
+                misses = attempts.get(),
                 retry_ticks = backoff,
                 "Device poll failed repeatedly"
             );
         }
-        entry.skip_until = tick.saturating_add(backoff);
-        if let Some(settle) = &mut entry.settle {
-            settle.reads_left = settle.reads_left.saturating_sub(1);
-            if settle.reads_left == 0 {
-                entry.settle = None;
-            }
-        }
-        if entry.misses >= stale_after && entry.available != Some(false) {
-            entry.available = Some(false);
+        let retry = Retry {
+            tick: tick.saturating_add(backoff),
+            attempts,
+        };
+        if entry.missed(retry, stale_after) {
             return vec![EngineEvent::Fact {
                 slug: slug.to_string(),
                 trait_name: "availability".to_string(),
@@ -1424,15 +1521,12 @@ impl EngineCore {
             return Vec::new();
         };
         let mut events = Vec::new();
-        entry.misses = 0;
-        entry.skip_until = 0;
         // A cloud may know a device is offline although the cloud itself answered.
         let up = match facts.remove("availability") {
             Some(payload) => payload.get("status").and_then(Value::as_str) != Some("down"),
             None => true,
         };
-        if entry.available != Some(up) {
-            entry.available = Some(up);
+        if entry.reported(up) {
             events.push(EngineEvent::Fact {
                 slug: slug.to_string(),
                 trait_name: "availability".to_string(),
@@ -1502,15 +1596,14 @@ impl EngineCore {
                 payload,
             });
         }
-        if let Some(settle) = entry.settle.clone() {
-            let reported = entry.last.get(&settle.trait_name).cloned();
-            let done = reported.is_some_and(|r| {
-                progress(&settle.trait_name, &settle.target, &r, None) == Progress::AtTarget
+        if let PollState::Settling { settle, .. } = &mut entry.poll {
+            let done = entry.last.get(&settle.trait_name).is_some_and(|r| {
+                progress(&settle.trait_name, &settle.target, r, None) == Progress::AtTarget
             });
             if done || settle.reads_left <= 1 {
-                entry.settle = None;
-            } else if let Some(s) = &mut entry.settle {
-                s.reads_left -= 1;
+                entry.poll = PollState::Ready;
+            } else {
+                settle.reads_left -= 1;
             }
         }
         events
@@ -1697,12 +1790,19 @@ impl EngineCore {
             match progress(&trait_name, &command.payload, &reported, previous.as_ref()) {
                 Progress::AtTarget => return (events, Answer::State(reported)),
                 Progress::Moving => {
-                    if let Some(entry) = self.devices.get_mut(slug) {
-                        entry.settle = Some(Settle {
-                            trait_name: trait_name.clone(),
-                            target: command.payload.clone(),
-                            reads_left: SETTLE_READS,
-                        });
+                    if let Some(entry) = self
+                        .devices
+                        .get_mut(slug)
+                        .filter(|e| e.availability == Availability::Up)
+                    {
+                        entry.poll = PollState::Settling {
+                            settle: Settle {
+                                trait_name: trait_name.clone(),
+                                target: command.payload.clone(),
+                                reads_left: SETTLE_READS,
+                            },
+                            next_tick: None,
+                        };
                     }
                     return (events, Answer::State(reported));
                 }
@@ -3077,8 +3177,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn push_only_http_stream_skips_poll_without_error() {
+    fn sensor_core() -> (EngineCore, Device) {
         let toml = r#"
 id = "push-only"
 name = "Push Only"
@@ -3129,6 +3228,67 @@ function decodeEvent(dev, raw) {
             .next()
             .expect("discovered device");
 
+        (core, dev)
+    }
+
+    #[test]
+    fn missed_and_offline_reports_stop_tracking_a_moving_device() {
+        let (mut core, dev) = sensor_core();
+        let slug = &dev.slug;
+        let moving = || PollState::Settling {
+            settle: Settle {
+                trait_name: "motion".to_string(),
+                target: json!(true),
+                reads_left: SETTLE_READS,
+            },
+            next_tick: None,
+        };
+        assert_eq!(core.reported(slug, FactMap::new()).len(), 1);
+        core.devices.get_mut(slug).unwrap().poll = moving();
+        assert!(core.missed(slug).is_empty());
+        assert!(core.is_settling(slug, "motion"));
+        assert!(!core.devices[slug].poll.due(core.tick));
+        assert!(core.devices[slug].poll.due(core.tick + 2));
+
+        for _ in 1..core.derived.poll.stale_after {
+            let _ = core.missed(slug);
+        }
+        assert!(matches!(
+            core.devices[slug].availability,
+            Availability::Down { .. }
+        ));
+        assert!(!core.is_settling(slug, "motion"));
+        assert!(core.missed(slug).is_empty());
+
+        assert_eq!(core.reported(slug, FactMap::new()).len(), 1);
+        assert!(matches!(core.devices[slug].poll, PollState::Ready));
+        core.devices.get_mut(slug).unwrap().poll = moving();
+        let offline = FactMap::from([("availability".into(), json!({"status":"down"}))]);
+        assert_eq!(core.reported(slug, offline.clone()).len(), 1);
+        assert!(!core.is_settling(slug, "motion"));
+        assert!(core.reported(slug, offline).is_empty());
+        assert_eq!(core.device_misses(slug), 1);
+        assert!(core.devices[slug].poll.due(core.tick));
+    }
+
+    #[test]
+    fn codec_health_reports_repeated_failures_and_clears_on_success() {
+        let (mut core, _) = sensor_core();
+        let err = CodecError::Malformed("invalid reply".into());
+        core.record_codec_failure(&err);
+        assert_eq!(core.codec_failures(), 1);
+        assert!(core.codec_degraded_reason().is_none());
+        core.record_codec_failure(&err);
+        assert_eq!(core.codec_failures(), 2);
+        assert!(core.codec_degraded_reason().is_some());
+        core.record_codec_success();
+        assert_eq!(core.codec_failures(), 0);
+        assert!(core.codec_degraded_reason().is_none());
+    }
+
+    #[test]
+    fn push_only_http_stream_skips_poll_without_error() {
+        let (mut core, dev) = sensor_core();
         assert_eq!(core.poll_wire(&dev), Ok(None));
         assert!(core.plan_poll().is_empty());
     }

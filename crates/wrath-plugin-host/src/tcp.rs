@@ -322,26 +322,21 @@ pub async fn read_frame<R: AsyncBufRead + Unpin>(
     }
 }
 
-struct PeerConn {
-    stream: Option<BufReader<TcpStream>>,
-    backoff: ReconnectBackoff,
-    next_retry: Option<Instant>,
-}
-
-impl PeerConn {
-    fn new(initial: Duration, max: Duration) -> Self {
-        Self {
-            stream: None,
-            backoff: ReconnectBackoff::new(initial, max),
-            next_retry: None,
-        }
-    }
+enum PeerState {
+    Connected {
+        stream: BufReader<TcpStream>,
+    },
+    Backoff {
+        until: Option<Instant>,
+        backoff: ReconnectBackoff,
+    },
 }
 
 /// One plugin's host-owned local TCP connection broker.
 pub struct TcpLanBroker {
     policy: TcpLanPolicy,
-    peers: SyncMutex<HashMap<SocketAddrV4, Arc<AsyncMutex<PeerConn>>>>,
+    // LOCK-JUSTIFICATION: Shared broker calls must serialize request/reply frames per TCP socket.
+    peers: SyncMutex<HashMap<SocketAddrV4, Arc<AsyncMutex<PeerState>>>>,
     initial_backoff: Duration,
     max_backoff: Duration,
 }
@@ -369,14 +364,20 @@ impl TcpLanBroker {
         &self.policy
     }
 
-    fn peer(&self, target: SocketAddrV4) -> Arc<AsyncMutex<PeerConn>> {
+    fn disconnected(&self) -> PeerState {
+        PeerState::Backoff {
+            until: None,
+            backoff: ReconnectBackoff::new(self.initial_backoff, self.max_backoff),
+        }
+    }
+
+    fn peer(&self, target: SocketAddrV4) -> Arc<AsyncMutex<PeerState>> {
         let mut peers = self.peers.lock();
-        Arc::clone(peers.entry(target).or_insert_with(|| {
-            Arc::new(AsyncMutex::new(PeerConn::new(
-                self.initial_backoff,
-                self.max_backoff,
-            )))
-        }))
+        Arc::clone(
+            peers
+                .entry(target)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(self.disconnected()))),
+        )
     }
 
     /// Closes any cached connection to `host:port`.
@@ -384,48 +385,50 @@ impl TcpLanBroker {
         if let Ok(target) = self.policy.check_target(host, port) {
             let peer = self.peer(target);
             let mut conn = peer.lock().await;
-            conn.stream = None;
+            if matches!(*conn, PeerState::Connected { .. }) {
+                *conn = self.disconnected();
+            }
         }
     }
 
     async fn connect(
-        conn: &mut PeerConn,
+        conn: &mut PeerState,
         target: SocketAddrV4,
         deadline: Instant,
         timeout_ms: u64,
-    ) -> Result<(), TcpError> {
-        if conn.stream.is_some() {
-            return Ok(());
-        }
-        let now = Instant::now();
-        if let Some(retry_at) = conn.next_retry {
-            if retry_at > now {
+    ) -> Result<&mut BufReader<TcpStream>, TcpError> {
+        if let PeerState::Backoff { until, backoff } = conn {
+            if let Some(retry_at) = *until {
                 if retry_at > deadline {
                     return Err(TcpError::Io(
                         "waiting before reconnecting to device".to_string(),
                     ));
                 }
-                tokio::time::sleep_until(retry_at).await;
+                if retry_at > Instant::now() {
+                    tokio::time::sleep_until(retry_at).await;
+                }
+            }
+            let result =
+                tokio::time::timeout_at(deadline, TcpStream::connect(SocketAddr::V4(target)))
+                    .await
+                    .map_err(|_| TcpError::Timeout(timeout_ms))
+                    .and_then(|result| result.map_err(|err| TcpError::Io(err.to_string())));
+            match result {
+                Err(err) => {
+                    *until = Some(Instant::now() + backoff.next_delay());
+                    return Err(err);
+                }
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    *conn = PeerState::Connected {
+                        stream: BufReader::new(stream),
+                    };
+                }
             }
         }
-        match tokio::time::timeout_at(deadline, TcpStream::connect(SocketAddr::V4(target))).await {
-            Err(_) => {
-                let delay = conn.backoff.next_delay();
-                conn.next_retry = Some(Instant::now() + delay);
-                Err(TcpError::Timeout(timeout_ms))
-            }
-            Ok(Err(err)) => {
-                let delay = conn.backoff.next_delay();
-                conn.next_retry = Some(Instant::now() + delay);
-                Err(TcpError::Io(err.to_string()))
-            }
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                conn.backoff.reset();
-                conn.next_retry = None;
-                conn.stream = Some(BufReader::new(stream));
-                Ok(())
-            }
+        match conn {
+            PeerState::Connected { stream } => Ok(stream),
+            PeerState::Backoff { .. } => unreachable!("a failed connection returns early"),
         }
     }
 
@@ -473,47 +476,23 @@ impl TcpLanBroker {
         let peer = self.peer(target);
         let mut conn = peer.lock().await;
 
-        let had_existing = conn.stream.is_some();
-        Self::connect(&mut conn, target, deadline, timeout_ms).await?;
-
-        let first = {
-            let reader = conn.stream.as_mut().expect("connected above");
-            Self::exchange_once(
+        // Only a reset on a reused connection permits one retry within this deadline.
+        loop {
+            let reused = matches!(*conn, PeerState::Connected { .. });
+            let reader = Self::connect(&mut conn, target, deadline, timeout_ms).await?;
+            let result = Self::exchange_once(
                 reader,
                 &wire_bytes,
                 self.policy.framing,
                 deadline,
                 timeout_ms,
             )
-            .await
-        };
-        match first {
-            Ok(frame) => Ok(frame),
-            Err(TcpError::TooLarge) => {
-                conn.stream = None;
-                Err(TcpError::TooLarge)
+            .await;
+            if result.is_err() {
+                *conn = self.disconnected();
             }
-            Err(err) if had_existing && matches!(err, TcpError::Io(_)) => {
-                // Idle connection was reset by the device; reconnect once within the deadline.
-                conn.stream = None;
-                Self::connect(&mut conn, target, deadline, timeout_ms).await?;
-                let reader = conn.stream.as_mut().expect("reconnected above");
-                let second = Self::exchange_once(
-                    reader,
-                    &wire_bytes,
-                    self.policy.framing,
-                    deadline,
-                    timeout_ms,
-                )
-                .await;
-                if second.is_err() {
-                    conn.stream = None;
-                }
-                second
-            }
-            Err(err) => {
-                conn.stream = None;
-                Err(err)
+            if !reused || !matches!(result, Err(TcpError::Io(_))) {
+                return result;
             }
         }
     }
@@ -575,6 +554,29 @@ mod tests {
         b.reset();
         assert_eq!(b.attempts(), 0);
         assert_eq!(b.next_delay(), Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn reconnect_discards_the_previous_retry_schedule() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(target) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let mut backoff = ReconnectBackoff::default();
+        backoff.next_delay();
+        let mut peer = PeerState::Backoff {
+            until: Some(Instant::now()),
+            backoff,
+        };
+        TcpLanBroker::connect(
+            &mut peer,
+            target,
+            Instant::now() + Duration::from_secs(2),
+            2000,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(peer, PeerState::Connected { .. }));
     }
 
     #[tokio::test]
