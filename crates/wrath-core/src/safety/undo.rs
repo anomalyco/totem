@@ -366,6 +366,7 @@ mod tests {
         let plan = ActuationPlan {
             revision: ledger.revision(id),
             hazard: HazardClass::Normal,
+            protected: false,
             gate: ActionGate::Allow,
             rate_remaining: None,
             active_override: None,

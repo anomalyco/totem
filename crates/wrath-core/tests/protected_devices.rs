@@ -321,9 +321,67 @@ async fn critical_mount_cannot_be_downgraded_through_a_standard_alias() {
             json!({"on":false}), 1000, who.clone(), Origin::Human);
         let preview = bus.preview(request.clone()).unwrap();
         assert_eq!(preview.hazard, HazardClass::Critical);
+        assert_eq!(preview.protected, protected);
         assert_eq!(preview.gate, ActionGate::Refuse { refusal: PolicyRefusal::CriticalTargetForbidden });
         assert!(matches!(bus.request(request).await.unwrap().kind, wrath_core::EventKind::Rejection { .. }));
         assert_eq!(bus.pending_ask_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn protected_critical_load_requires_the_hub_owner_even_for_an_adapter_with_allow() {
+    use wrath_core::household::{grant_owner_access, PrincipalRole};
+    use wrath_core::safety::{ActionGate, HazardClass};
+    use wrath_core::{DeliveryClass, Event, GrantApprovalPayload, GrantAskPayload, Route, RouteFilter};
+
+    let home = home();
+    let bus = &home.bus;
+    let actor = person(&home, "/adapters/control", None);
+    bus.grants().register_principal(actor.clone(), PrincipalKind::Adapter, SubscriberClass::Standard);
+    let admin = person(&home, "/principals/admin", None);
+    bus.grants().register_household(admin.clone(), PrincipalRole::Admin);
+    grant_owner_access(bus.grants()).unwrap();
+    let owner = PrincipalId::root();
+    let asks = bus.subscribe(Route::observer(
+        owner.clone(), SubscriberClass::Standard,
+        RouteFilter::new(any(), SchemaPattern::Exact(SchemaName::grant_ask())),
+        DeliveryClass::Reliable { capacity: 4 },
+    ));
+    let device = bus.subscribe(Route::new(
+        owner.clone(), SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::Thing(home.alarm), SchemaPattern::Exact(home.control.clone())),
+        DeliveryClass::Reliable { capacity: 4 },
+    ));
+    let request = Event::request(home.alarm, p("/security/panel"), home.control.clone(),
+        json!({}), 30_000, actor, Origin::Adapter);
+    assert_eq!(bus.preview(request.clone()).unwrap().gate, ActionGate::Allow);
+    bus.protect_load(home.alarm, true).unwrap();
+    let plan = bus.preview(request.clone()).unwrap();
+    assert_eq!(plan.hazard, HazardClass::Critical);
+    assert!(plan.protected);
+    assert!(matches!(plan.gate, ActionGate::Ask { explicit: false, .. }));
+
+    let mut waiting = std::pin::pin!(bus.request(request));
+    let notice = tokio::select! {
+        result = &mut waiting => panic!("expected an Ask: {result:?}"),
+        raised = asks.recv() => raised.unwrap(),
+    };
+    let ask: GrantAskPayload = serde_json::from_value(notice.event.payload).unwrap();
+    let answer = GrantApprovalPayload {
+        approval_id: ask.approval_id,
+        correlation_id: ask.correlation_id,
+        payload_hash: ask.payload_hash,
+        expires_at: ask.expires_at,
+        approved: true,
+        reason: None,
+    };
+    assert!(bus.submit_approval(&admin, answer.clone()).is_err());
+    assert_eq!(bus.pending_ask_count(), 1);
+    assert!(device.try_recv().is_none());
+    bus.submit_approval(&owner, answer).unwrap();
+    tokio::select! {
+        result = &mut waiting => panic!("expected dispatch: {result:?}"),
+        delivery = device.recv() => assert_eq!(delivery.unwrap().event.id, ask.request_event_id),
     }
 }
 
@@ -353,4 +411,12 @@ fn only_the_registered_exact_shutoff_may_preempt_an_unexpired_lease() {
     assert_eq!(view(&state, &change, 121).gate, ActionGate::Allow);
     change.payload = json!({"active":false,"priority":"emergency"});
     assert_eq!(view(&state, &change, 121).gate, blocked);
+
+    // A Critical observation cannot mask the protected-load taint check.
+    state.protect(home.alarm, true).unwrap();
+    change.inherit_taint(&Provenance::from_origin(Origin::ExternalUntrusted));
+    assert_eq!(
+        view(&state, &change, OVERRIDE_MS + 120).gate,
+        ActionGate::Refuse { refusal: PolicyRefusal::TaintedCausalChain }
+    );
 }

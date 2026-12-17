@@ -1212,6 +1212,62 @@ fn expired_and_tampered_approvals_are_rejected_by_the_pure_binding_check() {
 }
 
 #[test]
+fn protecting_an_already_critical_thing_invalidates_the_pending_approval() {
+    use wrath_core::household::PrincipalRole;
+    use wrath_core::safety::HazardClass;
+
+    let c = cast();
+    let mut state = KernelState::new("critical-load", SEED, t0());
+    let thing = bootstrap(&mut state, &c);
+    let target = path("/zones/alpha/one");
+    let report = fact(600, thing, &target, &schema("reading@1"), &c.emitter);
+    state.safety_mut().reported(&report, HazardClass::Critical, 0).unwrap();
+    state.grants_mut().set_critical_rule(c.emitter.clone(), wrath_core::CriticalRule::AskFirst);
+    for (who, n) in [(&c.human, 30), (&c.root, 31)] {
+        state.grants_mut().register_household(who.clone(), PrincipalRole::Admin);
+        let grant = allow(who, BusAction::Approve, GrantTarget::Thing(thing), GrantEffect::Allow, n);
+        step(&mut state, KernelInput::AddGrant { grant }, at(0)).unwrap();
+    }
+    let mut route = observer_route(99, &c.sub, SubscriberClass::Standard, GrantTarget::Thing(thing), false);
+    route.role = RouteRole::Handler;
+    step(&mut state, KernelInput::Subscribe { route }, at(0)).unwrap();
+
+    let mut request = fact(601, thing, &target, &schema("tick@1"), &c.emitter);
+    request.kind = EventKind::Request { correlation_id: CorrelationId(uuid(602)), deadline_ms: 30_000 };
+    step(&mut state, KernelInput::Request { event: request }, at(1)).unwrap();
+    let pending = state.pending_asks().values().next().unwrap();
+    assert_eq!(pending.hazard, HazardClass::Critical);
+    assert!(!pending.protected);
+    let ask = &pending.ask;
+    let approval = GrantApprovalPayload {
+        approval_id: ask.approval_id,
+        correlation_id: ask.correlation_id,
+        payload_hash: ask.payload_hash.clone(),
+        expires_at: ask.expires_at,
+        approved: true,
+        reason: None,
+    };
+    let answer = |approver| KernelInput::SubmitApproval {
+        approver, approval: approval.clone(), caused_by: None,
+    };
+
+    // The same administrator can release this request before protection.
+    let mut ordinary = state.clone();
+    step(&mut ordinary, answer(c.human.clone()), at(2)).unwrap();
+    assert_eq!(ordinary.pending_request_count(), 1);
+
+    state.safety_mut().protect(thing, true).unwrap();
+    assert!(step(&mut state, answer(c.human), at(2)).is_err());
+    assert_eq!(state.pending_ask_count(), 1);
+    let effects = step(&mut state, answer(c.root), at(2)).unwrap();
+    assert!(effects.iter().any(|effect| matches!(effect,
+        KernelEffect::ResolveRequest { event, .. } if matches!(&event.kind,
+            EventKind::Rejection { reason: wrath_core::RejectionReason::Denied { detail }, .. }
+                if detail == "grant denied"))), "{effects:?}");
+    assert_eq!(state.pending_request_count(), 0);
+}
+
+#[test]
 fn retained_state_survives_a_rename_and_dies_with_the_hardware() {
     // The two hardware-lifecycle invariants, exercised purely.
     let c = cast();

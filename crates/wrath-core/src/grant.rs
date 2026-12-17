@@ -342,7 +342,13 @@ impl EgressRule {
             (Self::HostPattern { hosts: c }, Self::HostPattern { hosts: p }) => {
                 let allowed: Vec<String> = c
                     .iter()
-                    .filter(|ch| p.iter().any(|ph| host_pattern_covers(ph, ch)))
+                    .filter(|ch| {
+                        HostPattern::parse(ch).is_some_and(|child| {
+                            p.iter()
+                                .filter_map(|ph| HostPattern::parse(ph))
+                                .any(|parent| parent.covers(child))
+                        })
+                    })
                     .cloned()
                     .collect();
                 if allowed.is_empty() {
@@ -355,14 +361,56 @@ impl EgressRule {
     }
 }
 
-fn host_pattern_covers(parent: &str, child: &str) -> bool {
-    if parent == "*" || parent == child {
-        return true;
+/// A host or a set of strict subdomains. Parse both sides before comparing:
+/// even two identical malformed patterns must confer no authority.
+#[derive(Clone, Copy)]
+struct HostPattern<'a> {
+    name: &'a str,
+    subdomains: bool,
+}
+
+impl<'a> HostPattern<'a> {
+    fn parse(raw: &'a str) -> Option<Self> {
+        let raw = raw.trim().trim_end_matches('.');
+        let suffix = raw.strip_prefix("*.");
+        let name = suffix.unwrap_or(raw);
+        if name.contains(':') {
+            let address = name
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(name);
+            if suffix.is_some() || address.parse::<std::net::Ipv6Addr>().is_err() {
+                return None;
+            }
+        } else if !name.split('.').all(|label| {
+            !label.is_empty()
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) {
+            return None;
+        }
+        Some(Self { name, subdomains: suffix.is_some() })
     }
-    if let Some(suffix) = parent.strip_prefix("*.") {
-        return child == suffix || child.ends_with(&format!(".{suffix}"));
+
+    fn covers(self, child: Self) -> bool {
+        if self.name.eq_ignore_ascii_case(child.name) {
+            // Equal wildcards cover one another, but never the apex.
+            return self.subdomains == child.subdomains;
+        }
+        let prefix = child.name.len().saturating_sub(self.name.len());
+        self.subdomains
+            && prefix > 1
+            && child.name.as_bytes()[prefix - 1] == b'.'
+            && child.name[prefix..].eq_ignore_ascii_case(self.name)
     }
-    false
+}
+
+/// Match a concrete destination against an exact host or a `*.domain` pattern.
+/// A bare `*` grants nothing. Wildcards cover one or more whole labels.
+pub fn host_matches_pattern(pattern: &str, host: &str) -> bool {
+    let (Some(parent), Some(target)) = (HostPattern::parse(pattern), HostPattern::parse(host)) else {
+        return false;
+    };
+    !target.subdomains && parent.covers(target)
 }
 
 /// Secret access mode declared in an adapter manifest.

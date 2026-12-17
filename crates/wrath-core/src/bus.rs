@@ -42,7 +42,7 @@ use crate::route::{Delivery, PushOutcome, Route, RouteId, RouteQueue};
 use crate::schema::{Schema, SchemaName, SchemaRegistry, SubscriberClass};
 use crate::settled::ChangeLedger;
 use crate::safety::{ActionGate, ActuationInputs, ActuationPlan, EmergencyShutoff, HazardClass,
-    NumericRule, PolicyRefusal, StateRevision};
+    LoadRisk, NumericRule, PolicyRefusal, StateRevision};
 
 /// Number of independent serialization stripes for retained emits.
 ///
@@ -73,6 +73,7 @@ enum AskOutcome {
 #[derive(Debug)]
 struct PendingAskEntry {
     ask: GrantAskPayload,
+    risk: LoadRisk,
     /// The held request's payload, exactly as it would be sent: what a person allows.
     payload: serde_json::Value,
     responder: oneshot::Sender<AskOutcome>,
@@ -446,9 +447,9 @@ impl EventBus {
     pub fn protect_load(&self, id: ThingId, protect: bool) -> Result<(), CoreError> {
         let changed = {
             let mut ledger = self.changes.write();
-            let before = ledger.safety.hazard(id, HazardClass::Normal);
+            let before = ledger.safety.risk(id, HazardClass::Normal);
             ledger.safety.protect(id, protect)?;
-            before != ledger.safety.hazard(id, HazardClass::Normal)
+            before != ledger.safety.risk(id, HazardClass::Normal)
         };
         if changed {
             // No observers is normal during restore.
@@ -1224,6 +1225,7 @@ impl EventBus {
                         approval_id,
                         PendingAskEntry {
                             ask: ask_payload.clone(),
+                            risk: plan.risk(),
                             payload: event.payload.clone(),
                             responder: ask_tx,
                         },
@@ -1369,7 +1371,7 @@ impl EventBus {
                 policy_active: self.grants.is_policy_active(), budget: Ok(None),
                 now_ms: self.rate_now_ns()/1_000_000, expected,
             }, &event);
-            let approved = matches!(plan.gate, ActionGate::Ask { .. }).then_some(plan.hazard);
+            let approved = matches!(plan.gate, ActionGate::Ask { .. }).then_some(plan.risk());
             let result = match live.readmit(approved) {
                 _ if restore_deadline.is_some_and(|deadline| live.now_ms >= deadline) => Err(PolicyRefusal::GrantDenied),
                 Err(refusal) => Err(refusal),
@@ -1460,15 +1462,13 @@ impl EventBus {
     ) -> Result<EventId, CoreError> {
         let (approver_kind, approver_class) = self.principal_view(approver);
         let parent = caused_by.and_then(|id| self.causality_ring.read().get(id).cloned());
-        let ask_snapshot = {
+        let pending = {
             let guard = self.pending_asks.read();
-            guard.get(&approval.approval_id).map(|entry| entry.ask.clone())
+            guard.get(&approval.approval_id).map(|entry| (entry.ask.clone(), entry.risk))
         };
-        let schema_desc = ask_snapshot
-            .as_ref()
-            .and_then(|ask| self.schemas.get_arc(&ask.schema));
+        let ask_snapshot = pending.as_ref().map(|(ask, _)| ask);
+        let schema_desc = ask_snapshot.and_then(|ask| self.schemas.get_arc(&ask.schema));
         let thing_mounted_at = ask_snapshot
-            .as_ref()
             .and_then(|ask| self.paths.mounted_at(ask.thing_id, &ask.path));
         let now = Utc::now();
 
@@ -1481,7 +1481,7 @@ impl EventBus {
                 approver_class: kernel::principal_subscriber_class(approver_class),
                 caused_by,
                 parent,
-                ask: ask_snapshot.as_ref(),
+                ask: ask_snapshot,
                 schema: schema_desc.as_deref(),
                 thing_mounted_at,
                 now,
@@ -1489,11 +1489,9 @@ impl EventBus {
             &approval,
         )?;
 
-        if let Some(ask) = &ask_snapshot {
-            if self.changes.read().safety.hazard(ask.thing_id, HazardClass::Normal) == HazardClass::ProtectedLoad
-                && !self.grants.acts_as_owner(approver) {
-                return Err(CoreError::Denied("only the owner can approve a protected load".into()));
-            }
+        if let Some((ask, risk)) = pending {
+            let live = self.changes.read().safety.risk(ask.thing_id, HazardClass::Normal);
+            risk.join(live).authorize_approval(approver, || self.grants.critical_rule(approver))?;
         }
         // Verify exact binding and consume atomically (single-use).
         let entry = {

@@ -40,7 +40,7 @@ use crate::grant::{
 };
 use crate::path::{KnownThing, Path, PathGlob, ReplacementResult, ThingId, ThingRecord};
 use crate::route::{Route, RouteFilter, RouteId, RouteRole};
-use crate::safety::{ActionGate, ActuationInputs, ActuationPlan, HazardClass, PolicyRefusal, SafetyState};
+use crate::safety::{ActionGate, ActuationInputs, ActuationPlan, HazardClass, LoadRisk, PolicyRefusal, SafetyState};
 use crate::schema::{SafetyClass, Schema, SchemaName, SchemaPattern, SubscriberClass};
 
 /// Upper bound on any single request deadline to prevent arithmetic overflow (H5).
@@ -4297,6 +4297,7 @@ pub struct PendingRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingAsk {
     pub hazard: HazardClass,
+    pub protected: bool,
     pub revision: crate::safety::StateRevision,
     pub ask: GrantAskPayload,
     /// Whose per-principal request cap the resumed request counts against.
@@ -5194,6 +5195,7 @@ impl KernelState {
                     approval_id,
                     PendingAsk {
                         hazard: plan.hazard,
+                        protected: plan.protected,
                         revision: plan.revision,
                         ask: ask.clone(),
                         charged_to: charged_to.clone(),
@@ -5394,7 +5396,8 @@ impl KernelState {
             self.emit_rejection(&event, correlation_id, crate::safety::PolicyRefusal::RevisionConflict.rejection(), now, effects);
             return;
         }
-        if let Err(refusal) = plan.readmit(Some(pending.hazard)) {
+        let approved = LoadRisk::new(pending.hazard, pending.protected);
+        if let Err(refusal) = plan.readmit(Some(approved)) {
             self.emit_rejection(&event, correlation_id, refusal.rejection(), now, effects);
             return;
         }
@@ -5436,15 +5439,10 @@ impl KernelState {
         let approver_kind = self.grants.principal_kind(&approver);
         let approver_class = self.grants.subscriber_class(&approver);
         let parent = caused_by.and_then(|id| self.causality.get(id).cloned());
-        let ask_snapshot = self
-            .pending_asks
-            .get(&approval.approval_id)
-            .map(|entry| entry.ask.clone());
-        let schema_desc = ask_snapshot
-            .as_ref()
-            .and_then(|ask| self.schemas.get_arc(&ask.schema));
+        let pending = self.pending_asks.get(&approval.approval_id);
+        let ask_snapshot = pending.map(|entry| &entry.ask);
+        let schema_desc = ask_snapshot.and_then(|ask| self.schemas.get_arc(&ask.schema));
         let thing_mounted_at = ask_snapshot
-            .as_ref()
             .and_then(|ask| self.paths.mounted_at(ask.thing_id, &ask.path));
 
         authorize_approval(
@@ -5456,7 +5454,7 @@ impl KernelState {
                 approver_class,
                 caused_by,
                 parent,
-                ask: ask_snapshot.as_ref(),
+                ask: ask_snapshot,
                 schema: schema_desc.as_deref(),
                 thing_mounted_at,
                 now,
@@ -5464,16 +5462,12 @@ impl KernelState {
             &approval,
         )?;
 
-        if let Some(ask) = &ask_snapshot {
-            if self.changes.safety.hazard(ask.thing_id, HazardClass::Normal) == HazardClass::ProtectedLoad
-                && !approver.is_root() && self.grants.critical_rule(&approver) != Some(CriticalRule::Owner) {
-                return Err(CoreError::Denied("only the owner can approve a protected load".into()));
-            }
-        }
+        let entry = pending.ok_or(CoreError::ApprovalNotFound(approval.approval_id))?;
+        let risk = LoadRisk::new(entry.hazard, entry.protected);
+        let live = self.changes.safety.risk(entry.ask.thing_id, HazardClass::Normal);
+        risk.join(live).authorize_approval(&approver, || self.grants.critical_rule(&approver))?;
+
         // Verify the exact binding and consume atomically (single-use).
-        let Some(entry) = self.pending_asks.get(&approval.approval_id) else {
-            return Err(CoreError::ApprovalNotFound(approval.approval_id));
-        };
         if let Err(binding) = verify_approval_binding(&entry.ask, &approval, now) {
             if binding.consume_pending {
                 self.pending_asks.remove(&approval.approval_id);

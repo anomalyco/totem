@@ -47,6 +47,57 @@ impl HazardClass {
     }
 }
 
+/// Policy keeps both dimensions. HazardClass is the compatibility summary
+/// for clients that only display the highest hazard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LoadRisk {
+    critical: bool,
+    protected: bool,
+}
+
+impl LoadRisk {
+    pub(crate) fn new(hazard: HazardClass, protected: bool) -> Self {
+        Self {
+            critical: hazard == HazardClass::Critical,
+            protected: protected || hazard == HazardClass::ProtectedLoad,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn join(self, other: Self) -> Self {
+        Self {
+            critical: self.critical || other.critical,
+            protected: self.protected || other.protected,
+        }
+    }
+
+    fn summary(self) -> HazardClass {
+        if self.critical {
+            HazardClass::Critical
+        } else if self.protected {
+            HazardClass::ProtectedLoad
+        } else {
+            HazardClass::Normal
+        }
+    }
+
+    pub(crate) fn authorize_approval(
+        self,
+        approver: &PrincipalId,
+        rule: impl FnOnce() -> Option<CriticalRule>,
+    ) -> Result<(), CoreError> {
+        // Admins inherit the Owner rule for ordinary Critical commands.
+        // Only the hub owner may decide an Ask for a protected Critical load.
+        if self.protected
+            && !approver.is_root()
+            && (self.critical || rule() != Some(CriticalRule::Owner))
+        {
+            return Err(CoreError::Denied("only the owner can approve a protected load".into()));
+        }
+        Ok(())
+    }
+}
+
 use crate::{
     CoreError, CriticalRule, DenyReason, Event, GrantDecision, PrincipalId, PrincipalKind,
     RejectionReason, Schema, ThingId,
@@ -81,7 +132,7 @@ struct Observation {
     action: Option<crate::EventId>,
     revision: u64,
     lease: Option<HumanOverrideLease>,
-    intrinsic: HazardClass,
+    intrinsic: LoadRisk,
     bounds: BTreeMap<String, (Option<f64>, Option<f64>)>,
 }
 
@@ -166,6 +217,9 @@ pub enum ActionGate {
 pub struct ActuationPlan {
     pub revision: StateRevision,
     pub hazard: HazardClass,
+    /// Independent of critical severity, which takes precedence in `hazard`.
+    #[serde(default)]
+    pub protected: bool,
     pub gate: ActionGate,
     pub rate_remaining: Option<u32>,
     pub active_override: Option<HumanOverrideLease>,
@@ -188,12 +242,17 @@ pub enum Admission {
 }
 
 impl ActuationPlan {
-    /// An approval authorizes the hazard originally presented to the owner.
+    pub(crate) fn risk(&self) -> LoadRisk {
+        LoadRisk::new(self.hazard, self.protected)
+    }
+
+    /// An approval authorizes only the severity and protection originally presented.
     /// No earlier Allow can satisfy a new Ask at commit time.
-    pub(crate) fn readmit(&self, approved: Option<HazardClass>) -> Result<(), PolicyRefusal> {
+    pub(crate) fn readmit(&self, approved: Option<LoadRisk>) -> Result<(), PolicyRefusal> {
         match self.gate {
             ActionGate::Refuse { refusal } => Err(refusal),
-            ActionGate::Ask { .. } if approved.is_none_or(|prior| self.hazard > prior) => {
+            ActionGate::Ask { .. } if approved.is_none() => Err(PolicyRefusal::GrantDenied),
+            _ if approved.is_some_and(|prior| prior.join(self.risk()) != prior) => {
                 Err(PolicyRefusal::GrantDenied)
             }
             _ => Ok(()),
@@ -294,17 +353,13 @@ impl SafetyState {
         Ok(())
     }
 
+    pub(crate) fn risk(&self, id: ThingId, intrinsic: HazardClass) -> LoadRisk {
+        let observed = self.observations.get(&id).map(|o| o.intrinsic).unwrap_or_default();
+        LoadRisk::new(intrinsic, self.protected.contains(&id)).join(observed)
+    }
+
     pub fn hazard(&self, id: ThingId, intrinsic: HazardClass) -> HazardClass {
-        let assigned = if self.protected.contains(&id) {
-            HazardClass::ProtectedLoad
-        } else {
-            HazardClass::Normal
-        };
-        intrinsic.join(assigned).join(
-            self.observations
-                .get(&id)
-                .map_or(HazardClass::Normal, |o| o.intrinsic),
-        )
+        self.risk(id, intrinsic).summary()
     }
 
     pub fn revision(&self, id: ThingId) -> StateRevision {
@@ -343,7 +398,7 @@ impl SafetyState {
         let revision = self.changed(id)?;
         self.confirm(event, revision, now_ms);
         let entry = self.observations.get_mut(&id).expect("recorded");
-        entry.intrinsic = entry.intrinsic.join(intrinsic);
+        entry.intrinsic = entry.intrinsic.join(LoadRisk::new(intrinsic, false));
         if event.provenance.origin == crate::Origin::PhysicalControl {
             let expires_at_ms = now_ms.saturating_add(OVERRIDE_MS);
             if entry
@@ -424,9 +479,11 @@ impl SafetyState {
     /// No id allocation, suspension, dispatch or debit.
     pub fn plan_actuation(&self, inputs: ActuationInputs<'_>, event: &Event) -> ActuationPlan {
         let id = event.thing_id;
+        let risk = self.risk(id, inputs.intrinsic);
         let mut plan = ActuationPlan {
             revision: self.revision(id),
-            hazard: self.hazard(id, inputs.intrinsic),
+            hazard: risk.summary(),
+            protected: risk.protected,
             gate: ActionGate::Allow,
             rate_remaining: inputs.budget.unwrap_or(Some(0)),
             active_override: self.active_override(id, inputs.now_ms),
@@ -448,8 +505,7 @@ impl SafetyState {
         use PolicyRefusal::*;
         let agent = inputs.kind == PrincipalKind::LlmAgent;
         let follows_agent = agent || event.provenance.llm_derived;
-        let protected = plan.hazard == HazardClass::ProtectedLoad;
-        let critical = plan.hazard == HazardClass::Critical;
+        let LoadRisk { protected, critical } = plan.risk();
         let grant_asks = matches!(inputs.grant, GrantDecision::Ask { .. });
         if event.provenance.tainted_by_external
             && (follows_agent

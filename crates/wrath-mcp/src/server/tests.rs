@@ -205,7 +205,7 @@ fn what_every_kind_of_device_says_it_can_do_is_what_it_takes() {
             schema:SchemaName::parse(name).unwrap(),
             plan:ActuationPlan {
                 revision:StateRevision { thing_id:wrath_core::ThingId { id:device.id,generation:1 },state_rev:0 },
-                gate:ActionGate::Allow,hazard:HazardClass::Normal,active_override:None,
+                gate:ActionGate::Allow,hazard:HazardClass::Normal,protected:false,active_override:None,
                 rate_remaining:None,clamps:vec![],now_ms:0,
             },
         }).collect();

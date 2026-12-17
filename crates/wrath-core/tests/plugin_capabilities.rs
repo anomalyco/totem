@@ -158,6 +158,39 @@ fn local_datagrams_never_stack_with_internet_egress() {
 }
 
 #[test]
+fn host_delegation_cannot_expand_the_parent_allowlist() {
+    use wrath_core::grant::host_matches_pattern;
+
+    let rule = |name: &str| EgressRule::HostPattern { hosts: vec![name.to_owned()] };
+    for (parent, host, allowed) in [
+        ("*", "evil.example", false),
+        ("*", "*", false),
+        ("*.*.example.com", "api.example.com", false),
+        ("*.example.com", "example.com", false),
+        ("*.example.com", "evil-example.com", false),
+        ("*.example.com", ".example.com", false),
+        ("*.Example.Com.", "api.example.com", true),
+        ("*.example.com", "a.b.EXAMPLE.com.", true),
+        ("example.com", "api.example.com", false),
+        ("example.com", "EXAMPLE.COM.", true),
+        ("2001:db8::1", "2001:db8::1", true),
+    ] {
+        assert_eq!(host_matches_pattern(parent, host), allowed, "{parent}: {host}");
+        assert_eq!(rule(host).intersect(&rule(parent)), allowed.then(|| rule(host)), "{parent}: {host}");
+    }
+
+    let parent = rule("*.example.com");
+    for name in ["*.example.com", "*.a.example.com"] {
+        let child = rule(name);
+        assert_eq!(child.intersect(&parent), Some(child));
+        assert!(!host_matches_pattern("*.example.com", name));
+    }
+    assert_eq!(parent.intersect(&rule("example.com")), None);
+    assert_eq!(parent.intersect(&rule("*.a.example.com")), None);
+    assert_eq!(rule("*.*.example.com").intersect(&parent), None);
+}
+
+#[test]
 fn a_child_gets_no_more_than_its_parent() {
     let parent = vec![
         udp(&["192.168.0.0/16"], &[38899, 9999], false),

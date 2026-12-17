@@ -4,6 +4,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+pub use wrath_core::grant::host_matches_pattern;
 use wrath_core::PrincipalId;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -211,36 +212,6 @@ pub fn is_valid_secret_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-/// Matches a destination `host` against a host allowlist pattern.
-///
-/// Supports exact case-insensitive hostname/IP matches and single-level or
-/// multi-level subdomain wildcards `*.example.com` (never matching bare `evil-example.com`).
-/// Wildcard `*` alone is rejected by default to prevent accidental open binding.
-pub fn host_matches_pattern(pattern: &str, host: &str) -> bool {
-    let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-
-    if pat.is_empty() || h.is_empty() || pat == "*" {
-        return false;
-    }
-
-    if pat == h {
-        return true;
-    }
-
-    if let Some(suffix) = pat.strip_prefix("*.") {
-        if suffix.is_empty() || suffix.contains('*') {
-            return false;
-        }
-        // Require a dot boundary so `evil-example.com` cannot match `*.example.com`.
-        return h.len() > suffix.len() + 1
-            && h.ends_with(suffix)
-            && h.as_bytes()[h.len() - suffix.len() - 1] == b'.';
-    }
-
-    false
 }
 
 /// Finds all `secret://<name>` placeholders embedded in a header value string.
