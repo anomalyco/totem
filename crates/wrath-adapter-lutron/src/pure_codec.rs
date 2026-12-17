@@ -12,7 +12,7 @@
 //! Every map is ordered (`BTreeMap`), so effect order is a deterministic function of input
 //! order and replaying a recorded script reproduces it exactly.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use wrath_adapter_sdk::{BrightnessState, OccupancyState, SwitchState};
 
@@ -160,6 +160,77 @@ struct ResolvedOccupancy {
     path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MountedId {
+    Zone(String),
+    Occupancy(String),
+}
+
+/// A snapshot owns a single path namespace for both kinds of resource.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LutronTopology {
+    zones_by_id: BTreeMap<String, ResolvedZone>,
+    occupancy_by_id: BTreeMap<String, ResolvedOccupancy>,
+    by_path: BTreeMap<String, MountedId>,
+}
+
+impl LutronTopology {
+    fn mount_zone(&mut self, zone: ResolvedZone) -> bool {
+        if self.zones_by_id.len() >= MAX_TRACKED_RESOURCES
+            || self.zones_by_id.contains_key(&zone.zone_id)
+            || self.by_path.contains_key(&zone.path)
+        {
+            return false;
+        }
+        self.by_path
+            .insert(zone.path.clone(), MountedId::Zone(zone.zone_id.clone()));
+        self.zones_by_id.insert(zone.zone_id.clone(), zone);
+        true
+    }
+
+    fn mount_group(&mut self, group: ResolvedOccupancy) -> bool {
+        if self.occupancy_by_id.len() >= MAX_TRACKED_RESOURCES
+            || self.occupancy_by_id.contains_key(&group.group_id)
+            || self.by_path.contains_key(&group.path)
+        {
+            return false;
+        }
+        self.by_path.insert(
+            group.path.clone(),
+            MountedId::Occupancy(group.group_id.clone()),
+        );
+        self.occupancy_by_id.insert(group.group_id.clone(), group);
+        true
+    }
+
+    fn zone_at(&self, path: &str) -> Option<&ResolvedZone> {
+        match self.by_path.get(path)? {
+            MountedId::Zone(id) => self.zones_by_id.get(id),
+            MountedId::Occupancy(_) => None,
+        }
+    }
+
+    fn forget(&mut self, path: &str) {
+        match self.by_path.remove(path) {
+            Some(MountedId::Zone(id)) => {
+                self.zones_by_id.remove(&id);
+            }
+            Some(MountedId::Occupancy(id)) => {
+                self.occupancy_by_id.remove(&id);
+            }
+            None => {}
+        }
+    }
+
+    // Preserve the reducer's effect order: zones by path, then groups by id.
+    fn paths(&self) -> impl Iterator<Item = &String> {
+        self.by_path
+            .iter()
+            .filter_map(|(path, id)| matches!(id, MountedId::Zone(_)).then_some(path))
+            .chain(self.occupancy_by_id.values().map(|group| &group.path))
+    }
+}
+
 /// The whole topology model plus the path policy it was built with.
 ///
 /// Requests and replies never mutate it; only a [`LutronInput::Topology`] input (which replaces
@@ -169,9 +240,7 @@ struct ResolvedOccupancy {
 pub struct LutronState {
     owned_prefix: String,
     friendly_paths: bool,
-    zone_ids_by_path: BTreeMap<String, String>,
-    zones_by_id: BTreeMap<String, ResolvedZone>,
-    occupancy_by_id: BTreeMap<String, ResolvedOccupancy>,
+    topology: LutronTopology,
 }
 
 impl LutronState {
@@ -180,9 +249,7 @@ impl LutronState {
         Self {
             owned_prefix: owned_prefix.into(),
             friendly_paths,
-            zone_ids_by_path: BTreeMap::new(),
-            zones_by_id: BTreeMap::new(),
-            occupancy_by_id: BTreeMap::new(),
+            topology: LutronTopology::default(),
         }
     }
 
@@ -198,22 +265,22 @@ impl LutronState {
 
     /// LEAP zone id mounted at `path`, if any.
     pub fn zone_id_for_path(&self, path: &str) -> Option<&str> {
-        self.zone_ids_by_path.get(path).map(String::as_str)
+        self.topology.zone_at(path).map(|zone| zone.zone_id.as_str())
     }
 
     /// Capability classification recorded for `zone_id`, if it is mounted.
     pub fn zone_kind(&self, zone_id: &str) -> Option<ZoneKind> {
-        self.zones_by_id.get(zone_id).map(|zone| zone.kind)
+        self.topology.zones_by_id.get(zone_id).map(|zone| zone.kind)
     }
 
     /// Wrath path `zone_id` is mounted at, if it is mounted.
     pub fn zone_path_for(&self, zone_id: &str) -> Option<&str> {
-        self.zones_by_id.get(zone_id).map(|zone| zone.path.as_str())
+        self.topology.zones_by_id.get(zone_id).map(|zone| zone.path.as_str())
     }
 
     /// Wrath path `group_id` is mounted at, if it is mounted.
     pub fn occupancy_path_for(&self, group_id: &str) -> Option<&str> {
-        self.occupancy_by_id
+        self.topology.occupancy_by_id
             .get(group_id)
             .map(|group| group.path.as_str())
     }
@@ -223,20 +290,20 @@ impl LutronState {
     /// Friendly paths are injective, so at most one group is mounted at any path; this returns
     /// that group id.
     pub fn occupancy_group_for_path(&self, path: &str) -> Option<&str> {
-        self.occupancy_by_id
-            .values()
-            .find(|group| group.path == path)
-            .map(|group| group.group_id.as_str())
+        match self.topology.by_path.get(path)? {
+            MountedId::Occupancy(id) => Some(id),
+            MountedId::Zone(_) => None,
+        }
     }
 
     /// Number of mounted zones.
     pub fn mounted_zone_count(&self) -> usize {
-        self.zones_by_id.len()
+        self.topology.zones_by_id.len()
     }
 
     /// Number of mounted occupancy groups.
     pub fn mounted_occupancy_count(&self) -> usize {
-        self.occupancy_by_id.len()
+        self.topology.occupancy_by_id.len()
     }
 }
 
@@ -377,7 +444,10 @@ fn reduce_in_place(state: &mut LutronState, input: LutronInput) -> Vec<LutronEff
         LutronInput::SwitchRequest { path, on } => plan_switch(state, &path, on),
         LutronInput::BrightnessRequest { path, level } => plan_brightness(state, &path, level),
         LutronInput::CommandReply { command, reply } => project_reply(&command, &reply),
-        LutronInput::Forget { path } => forget_path(state, &path),
+        LutronInput::Forget { path } => {
+            state.topology.forget(&path);
+            Vec::new()
+        }
     }
 }
 
@@ -395,8 +465,7 @@ fn apply_topology(
     // is still loading) is reporting a failed sync, not a bridge with no zones: keep the
     // current model and emit nothing, so control keeps working until the next reconnect.
     let incoming_empty = zones.zones.is_empty() && occupancy_groups.occupancy_groups.is_empty();
-    let current_populated = !state.zones_by_id.is_empty() || !state.occupancy_by_id.is_empty();
-    if incoming_empty && current_populated {
+    if incoming_empty && !state.topology.by_path.is_empty() {
         return effects;
     }
 
@@ -442,20 +511,13 @@ fn apply_topology(
 
     // A Topology input is a full snapshot, so the next model is built from scratch and swapped
     // in at the end: ids and paths the bridge no longer reports stop resolving.
-    let mut zone_ids_by_path: BTreeMap<String, String> = BTreeMap::new();
-    let mut zones_by_id: BTreeMap<String, ResolvedZone> = BTreeMap::new();
-    let mut occupancy_by_id: BTreeMap<String, ResolvedOccupancy> = BTreeMap::new();
-    // Friendly paths are injective: one path is mounted at most once.
-    let mut claimed_paths: BTreeSet<String> = BTreeSet::new();
+    let mut next = LutronTopology::default();
 
     for zone in &zones.zones {
         let Some(zone_id) = href_id(&zone.href) else {
             continue;
         };
         if !is_valid_id(zone_id) {
-            continue;
-        }
-        if !zones_by_id.contains_key(zone_id) && zones_by_id.len() >= MAX_TRACKED_RESOURCES {
             continue;
         }
         let kind = ZoneKind::classify(
@@ -473,15 +535,16 @@ fn apply_topology(
         } else {
             zone_path(&owned_prefix, zone_id)
         };
-        if claimed_paths.contains(&path) {
+        if next.by_path.contains_key(&path) {
             path = zone_path(&owned_prefix, zone_id);
         }
-        if claimed_paths.contains(&path) {
-            // Even the canonical path is taken (a repeated zone id): one path is never mounted
-            // twice, so this entry is dropped instead of shadowing the Thing already there.
+        if !next.mount_zone(ResolvedZone {
+            zone_id: zone_id.to_string(),
+            kind,
+            path: path.clone(),
+        }) {
             continue;
         }
-        claimed_paths.insert(path.clone());
         let (emitted, accepted) = match kind {
             ZoneKind::Dimmer => (
                 vec![LutronSchema::Switch, LutronSchema::Brightness],
@@ -490,19 +553,10 @@ fn apply_topology(
             ZoneKind::Switch => (vec![LutronSchema::Switch], vec![LutronSchema::Switch]),
         };
         effects.push(LutronEffect::MountThing {
-            path: path.clone(),
+            path,
             emitted,
             accepted,
         });
-        zone_ids_by_path.insert(path.clone(), zone_id.to_string());
-        zones_by_id.insert(
-            zone_id.to_string(),
-            ResolvedZone {
-                zone_id: zone_id.to_string(),
-                kind,
-                path,
-            },
-        );
     }
 
     for group in &occupancy_groups.occupancy_groups {
@@ -512,79 +566,37 @@ fn apply_topology(
         if !is_valid_id(group_id) {
             continue;
         }
-        if !occupancy_by_id.contains_key(group_id) && occupancy_by_id.len() >= MAX_TRACKED_RESOURCES
-        {
-            continue;
-        }
         if friendly && group.associated_sensors.is_empty() {
             continue;
         }
         let mut path =
             friendly_occupancy_path(&owned_prefix, friendly, group, group_id, &area_slug_by_href);
-        if claimed_paths.contains(&path) {
+        if next.by_path.contains_key(&path) {
             path = occupancy_path(&owned_prefix, group_id);
         }
-        if claimed_paths.contains(&path) {
+        if !next.mount_group(ResolvedOccupancy {
+            group_id: group_id.to_string(),
+            path: path.clone(),
+        }) {
             continue;
         }
-        claimed_paths.insert(path.clone());
         effects.push(LutronEffect::MountThing {
-            path: path.clone(),
+            path,
             emitted: vec![LutronSchema::Occupancy],
             accepted: Vec::new(),
         });
-        occupancy_by_id.insert(
-            group_id.to_string(),
-            ResolvedOccupancy {
-                group_id: group_id.to_string(),
-                path,
-            },
-        );
     }
 
     // Compare paths so a friendly rename retires the old mount and a path
     // still claimed by the new snapshot stays available.
-    for path in state
-        .zone_ids_by_path
-        .keys()
-        .chain(state.occupancy_by_id.values().map(|group| &group.path))
-    {
-        if !claimed_paths.contains(path) {
+    for path in state.topology.paths() {
+        if !next.by_path.contains_key(path) {
             effects.push(LutronEffect::UnmountThing { path: path.clone() });
         }
     }
-
-    state.zone_ids_by_path = zone_ids_by_path;
-    state.zones_by_id = zones_by_id;
-    state.occupancy_by_id = occupancy_by_id;
+    state.topology = next;
 
     effects
-}
-
-/// Drops every zone or occupancy entry mounted at `path`, from both the path and id maps.
-fn forget_path(state: &mut LutronState, path: &str) -> Vec<LutronEffect> {
-    let zone_ids: Vec<String> = state
-        .zones_by_id
-        .iter()
-        .filter(|(_, zone)| zone.path == path)
-        .map(|(zone_id, _)| zone_id.clone())
-        .collect();
-    for zone_id in zone_ids {
-        state.zones_by_id.remove(&zone_id);
-    }
-    state.zone_ids_by_path.remove(path);
-
-    let group_ids: Vec<String> = state
-        .occupancy_by_id
-        .iter()
-        .filter(|(_, group)| group.path == path)
-        .map(|(group_id, _)| group_id.clone())
-        .collect();
-    for group_id in group_ids {
-        state.occupancy_by_id.remove(&group_id);
-    }
-
-    Vec::new()
 }
 
 fn friendly_zone_path(
@@ -652,7 +664,7 @@ pub(crate) fn project_zone_statuses(
         let Some(zone_id) = status.zone.id() else {
             continue;
         };
-        let Some(zone) = state.zones_by_id.get(zone_id) else {
+        let Some(zone) = state.topology.zones_by_id.get(zone_id) else {
             continue;
         };
         let Some(reading) = status.reading() else {
@@ -684,7 +696,7 @@ pub(crate) fn project_occupancy_statuses(
         let Some(group_id) = status.occupancy_group.id() else {
             continue;
         };
-        let Some(group) = state.occupancy_by_id.get(group_id) else {
+        let Some(group) = state.topology.occupancy_by_id.get(group_id) else {
             continue;
         };
         let occupied = match status.occupancy_status {
@@ -716,11 +728,8 @@ pub(crate) fn project_push(state: &LutronState, message: &LeapMessage) -> Vec<Lu
 }
 
 pub(crate) fn plan_switch(state: &LutronState, path: &str, on: bool) -> Vec<LutronEffect> {
-    let Some(zone_id) = state.zone_ids_by_path.get(path) else {
+    let Some(zone) = state.topology.zone_at(path) else {
         return vec![unknown_zone_path(path)];
-    };
-    let Some(zone) = state.zones_by_id.get(zone_id.as_str()) else {
-        return vec![unknown_zone_id(zone_id)];
     };
     let leap_level: u8 = if on { 100 } else { 0 };
     vec![LutronEffect::SendLeap {
@@ -742,11 +751,8 @@ pub(crate) fn plan_brightness(state: &LutronState, path: &str, level: f64) -> Ve
             format!("brightness level must be in 0.0..=1.0, got {level}"),
         )];
     };
-    let Some(zone_id) = state.zone_ids_by_path.get(path) else {
+    let Some(zone) = state.topology.zone_at(path) else {
         return vec![unknown_zone_path(path)];
-    };
-    let Some(zone) = state.zones_by_id.get(zone_id.as_str()) else {
-        return vec![unknown_zone_id(zone_id)];
     };
     if zone.kind != ZoneKind::Dimmer {
         return vec![rejected(
@@ -819,13 +825,6 @@ fn rejected(code: &str, message: String) -> LutronEffect {
 
 fn unknown_zone_path(path: &str) -> LutronEffect {
     rejected("unknown_zone", format!("no LEAP zone at '{path}'"))
-}
-
-fn unknown_zone_id(zone_id: &str) -> LutronEffect {
-    rejected(
-        "unknown_zone",
-        format!("zone '{}' not mounted", sanitize_bridge_text(zone_id)),
-    )
 }
 
 /// Rebuilds the `leap_error` rejection from sanitised bridge text.
@@ -1677,6 +1676,42 @@ mod tests {
         let first = reducer.reduce(topology());
         let second = reducer.reduce(topology());
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn repeated_ids_cannot_create_aliases_or_orphaned_mounts() {
+        let mut reducer = LutronReducer::new("/lutron", true);
+        let group = serde_json::json!({
+            "href": "/occupancygroup/1",
+            "AssociatedAreas": [{ "Area": { "href": "/area/1" } }],
+            "AssociatedSensors": [{ "OccupancySensor": { "href": "/device/4" } }]
+        });
+        let effects = reducer.reduce(LutronInput::Topology {
+            areas: areas(serde_json::json!({
+                "Areas": [{ "href": "/area/1", "Name": "Hall" }]
+            })),
+            devices: devices(serde_json::json!({ "Devices": [] })),
+            zones: zones(serde_json::json!({
+                "Zones": [
+                    { "href": "/zone/1", "Name": "Lamp", "ControlType": "Switched" },
+                    { "href": "/zone/1", "Name": "Alias", "ControlType": "Dimmed" }
+                ]
+            })),
+            occupancy_groups: groups(serde_json::json!({ "OccupancyGroups": [group, group] })),
+        });
+        assert_eq!(
+            mounted_paths(&effects),
+            vec!["/lutron/lamp", "/lutron/hall/hall_occupancy"]
+        );
+        assert_eq!(reducer.state().zone_id_for_path("/lutron/alias"), None);
+        assert_eq!(reducer.state().zone_kind("1"), Some(ZoneKind::Switch));
+        for path in mounted_paths(&effects) {
+            reducer.reduce(LutronInput::Forget { path: path.clone() });
+            assert_eq!(reducer.state().zone_id_for_path(&path), None);
+            assert_eq!(reducer.state().occupancy_group_for_path(&path), None);
+        }
+        assert_eq!(reducer.state().mounted_zone_count(), 0);
+        assert_eq!(reducer.state().mounted_occupancy_count(), 0);
     }
 
     #[test]
