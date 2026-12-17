@@ -68,55 +68,107 @@ pub struct Positioned<T> {
     pub message: T,
 }
 
-type ExtendedReplies = HashMap<(InsteonAddress, u8), oneshot::Sender<Positioned<ExtendedMessage>>>;
+type DirectTx = oneshot::Sender<Positioned<StandardMessage>>;
+type ExtendedTx = oneshot::Sender<Positioned<ExtendedMessage>>;
+type BroadcastTx = oneshot::Sender<StandardMessage>;
 
-struct WaiterRegistry {
-    direct: Mutex<HashMap<InsteonAddress, oneshot::Sender<Positioned<StandardMessage>>>>,
-    extended: Mutex<ExtendedReplies>,
-    id_broadcast: Mutex<HashMap<InsteonAddress, oneshot::Sender<StandardMessage>>>,
+/// One reservation per device, including commands with two possible reply frames.
+/// Either frame can arrive first, even before the modem finishes its echo.
+enum PendingWaiter {
+    Direct { tx: DirectTx },
+    Extended { cmd: u8, tx: ExtendedTx, direct: Option<DirectTx> },
+    IdBroadcast { tx: BroadcastTx, direct: Option<DirectTx> },
+    // Keep the address reserved until the owning guard drops. A late drop
+    // can never remove a subsequent command's sender.
+    Delivered,
 }
 
-impl WaiterRegistry {
-    fn new() -> Self {
-        Self {
-            direct: Mutex::new(HashMap::new()),
-            extended: Mutex::new(HashMap::new()),
-            id_broadcast: Mutex::new(HashMap::new()),
+impl PendingWaiter {
+    fn remaining(direct: Option<DirectTx>) -> Self {
+        match direct {
+            Some(tx) => Self::Direct { tx },
+            None => Self::Delivered,
         }
     }
 }
 
-struct DirectWaiterGuard {
+#[derive(Default)]
+struct WaiterRegistry {
+    // LOCK-JUSTIFICATION: synchronous Drop must unregister a cancelled request before address reuse.
+    pending: Mutex<HashMap<InsteonAddress, PendingWaiter>>,
+}
+
+impl WaiterRegistry {
+    fn register(&self, addr: InsteonAddress, waiter: PendingWaiter) -> SdkResult<WaiterGuard<'_>> {
+        let mut pending = self.pending.lock();
+        let std::collections::hash_map::Entry::Vacant(slot) = pending.entry(addr) else {
+            return Err(SdkError::Protocol(format!("already waiting for device {addr}")));
+        };
+        slot.insert(waiter);
+        Ok(WaiterGuard { addr, registry: self })
+    }
+
+    fn take_direct(&self, addr: InsteonAddress) -> Option<DirectTx> {
+        use PendingWaiter::*;
+        let mut pending = self.pending.lock();
+        let slot = pending.get_mut(&addr)?;
+        match slot {
+            Extended { direct, .. } | IdBroadcast { direct, .. } => direct.take(),
+            Direct { .. } | Delivered => match std::mem::replace(slot, Delivered) {
+                Direct { tx } => Some(tx),
+                _ => None,
+            },
+        }
+    }
+
+    fn take_extended(&self, addr: InsteonAddress, command: u8) -> Option<ExtendedTx> {
+        use PendingWaiter::*;
+        let mut pending = self.pending.lock();
+        let slot = pending.get_mut(&addr)?;
+        match std::mem::replace(slot, Delivered) {
+            Extended { cmd, tx, direct } if cmd == command => {
+                *slot = PendingWaiter::remaining(direct);
+                Some(tx)
+            }
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    }
+
+    fn take_broadcast(&self, addr: InsteonAddress) -> Option<BroadcastTx> {
+        use PendingWaiter::*;
+        let mut pending = self.pending.lock();
+        let slot = pending.get_mut(&addr)?;
+        match std::mem::replace(slot, Delivered) {
+            IdBroadcast { tx, direct } => {
+                *slot = PendingWaiter::remaining(direct);
+                Some(tx)
+            }
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    }
+}
+
+struct WaiterGuard<'a> {
     addr: InsteonAddress,
-    registry: Arc<WaiterRegistry>,
+    registry: &'a WaiterRegistry,
 }
 
-impl Drop for DirectWaiterGuard {
+impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        self.registry.direct.lock().remove(&self.addr);
+        self.registry.pending.lock().remove(&self.addr);
     }
 }
 
-struct ExtendedWaiterGuard {
-    key: (InsteonAddress, u8),
-    registry: Arc<WaiterRegistry>,
-}
-
-impl Drop for ExtendedWaiterGuard {
-    fn drop(&mut self) {
-        self.registry.extended.lock().remove(&self.key);
-    }
-}
-
-struct IdWaiterGuard {
-    addr: InsteonAddress,
-    registry: Arc<WaiterRegistry>,
-}
-
-impl Drop for IdWaiterGuard {
-    fn drop(&mut self) {
-        self.registry.id_broadcast.lock().remove(&self.addr);
-    }
+struct ExtendedWaiter<'a> {
+    guard: WaiterGuard<'a>,
+    ack: oneshot::Receiver<Positioned<StandardMessage>>,
+    report: oneshot::Receiver<Positioned<ExtendedMessage>>,
 }
 
 /// Forwards an ALL-Link record to the ALDB walker without ever blocking the inbound router.
@@ -178,7 +230,7 @@ impl InsteonPlmSession {
         let (aldb_tx, aldb_rx) = mpsc::channel::<AllLinkRecord>(64);
         let (unsolicited_tx, unsolicited_rx) =
             mpsc::channel::<Positioned<UnsolicitedInsteonMessage>>(128);
-        let waiters = Arc::new(WaiterRegistry::new());
+        let waiters = Arc::new(WaiterRegistry::default());
 
         let router_waiters = Arc::clone(&waiters);
         let mut router_shutdown = shutdown;
@@ -204,7 +256,7 @@ impl InsteonPlmSession {
                                 let position = read;
                                 match msg.flags.message_type() {
                                     MessageType::DirectAck | MessageType::DirectNak => {
-                                        let waiter = router_waiters.direct.lock().remove(&msg.from);
+                                        let waiter = router_waiters.take_direct(msg.from);
                                         if let Some(tx) = waiter {
                                             let _ = tx.send(Positioned { position, message: msg });
                                         } else {
@@ -219,7 +271,7 @@ impl InsteonPlmSession {
                                     }
                                     MessageType::Broadcast => {
                                         let waiter =
-                                            router_waiters.id_broadcast.lock().remove(&msg.from);
+                                            router_waiters.take_broadcast(msg.from);
                                         if let Some(tx) = waiter {
                                             let _ = tx.send(msg);
                                         } else {
@@ -246,7 +298,7 @@ impl InsteonPlmSession {
                             PlmFrame::ExtendedMessageReceived(msg) => {
                                 read += 1;
                                 let position = read;
-                                let waiter = router_waiters.extended.lock().remove(&(msg.from, msg.cmd1));
+                                let waiter = router_waiters.take_extended(msg.from, msg.cmd1);
                                 if let Some(tx) = waiter {
                                     let _ = tx.send(Positioned { position, message: msg });
                                 } else {
@@ -396,7 +448,9 @@ impl InsteonPlmSession {
         cmd2: u8,
     ) -> SdkResult<Positioned<StandardMessage>> {
         let _guard = self.command_lock.lock().await;
-        self.send_direct_standard_locked(to, cmd1, cmd2).await
+        let (tx, rx) = oneshot::channel();
+        let _waiter = self.waiters.register(to, PendingWaiter::Direct { tx })?;
+        self.send_direct_standard_locked(to, cmd1, cmd2, rx).await
     }
 
     async fn send_direct_standard_locked(
@@ -404,14 +458,8 @@ impl InsteonPlmSession {
         to: InsteonAddress,
         cmd1: u8,
         cmd2: u8,
+        rx: oneshot::Receiver<Positioned<StandardMessage>>,
     ) -> SdkResult<Positioned<StandardMessage>> {
-        let (tx, rx) = oneshot::channel();
-        self.waiters.direct.lock().insert(to, tx);
-        let _waiter_guard = DirectWaiterGuard {
-            addr: to,
-            registry: Arc::clone(&self.waiters),
-        };
-
         self.transmit_standard_with_nak_retry(to, MessageFlags::direct_standard(), cmd1, cmd2)
             .await?;
 
@@ -443,21 +491,16 @@ impl InsteonPlmSession {
     fn extended_waiter(
         &self,
         to: InsteonAddress,
-        cmd1: u8,
-    ) -> (
-        ExtendedWaiterGuard,
-        oneshot::Receiver<Positioned<ExtendedMessage>>,
-    ) {
-        let (reply, rx) = oneshot::channel();
-        let key = (to, cmd1);
-        self.waiters.extended.lock().insert(key, reply);
-        (
-            ExtendedWaiterGuard {
-                key,
-                registry: Arc::clone(&self.waiters),
-            },
-            rx,
-        )
+        cmd: u8,
+    ) -> SdkResult<ExtendedWaiter<'_>> {
+        let (direct, ack) = oneshot::channel();
+        let (tx, report) = oneshot::channel();
+        let guard = self.waiters.register(to, PendingWaiter::Extended {
+            cmd,
+            tx,
+            direct: Some(direct),
+        })?;
+        Ok(ExtendedWaiter { guard, ack, report })
     }
 
     /// Sends a `0x62` Extended Direct Command, accepting either a standard or extended
@@ -470,14 +513,8 @@ impl InsteonPlmSession {
         user_data: [u8; 14],
     ) -> SdkResult<StandardMessage> {
         let _guard = self.command_lock.lock().await;
-        let (tx, rx) = oneshot::channel();
-        self.waiters.direct.lock().insert(to, tx);
-        let _waiter_guard = DirectWaiterGuard {
-            addr: to,
-            registry: Arc::clone(&self.waiters),
-        };
-
-        let (_ext_guard, ext_rx) = self.extended_waiter(to, cmd1);
+        let ExtendedWaiter { guard: _waiter, ack: rx, report: ext_rx } =
+            self.extended_waiter(to, cmd1)?;
         let mut plm_acked = false;
         for attempt in 0..=self.config.nak_retries {
             let reply = self
@@ -559,16 +596,13 @@ impl InsteonPlmSession {
     /// device's `0x50` Broadcast reply (`to = [devcat, subcat, firmware]`).
     pub async fn request_device_id(&self, to: InsteonAddress) -> SdkResult<(u8, u8, u8)> {
         let _guard = self.command_lock.lock().await;
-        let (id_tx, id_rx) = oneshot::channel();
-        self.waiters.id_broadcast.lock().insert(to, id_tx);
-        let _id_guard = IdWaiterGuard {
-            addr: to,
-            registry: Arc::clone(&self.waiters),
-        };
-
-        let _ack = self
-            .send_direct_standard_locked(to, CMD_ID_REQUEST, 0x00)
-            .await?;
+        let (direct, ack) = oneshot::channel();
+        let (tx, id_rx) = oneshot::channel();
+        let _waiter = self.waiters.register(to, PendingWaiter::IdBroadcast {
+            tx,
+            direct: Some(direct),
+        })?;
+        self.send_direct_standard_locked(to, CMD_ID_REQUEST, 0x00, ack).await?;
 
         let broadcast = tokio::time::timeout(self.config.device_ack_timeout, id_rx)
             .await
@@ -603,13 +637,8 @@ impl InsteonPlmSession {
         to: InsteonAddress,
     ) -> SdkResult<Positioned<ThermostatStatusReply>> {
         let _guard = self.command_lock.lock().await;
-        let (direct_tx, direct_rx) = oneshot::channel();
-        let (_ext_guard, ext_rx) = self.extended_waiter(to, CMD_THERMOSTAT_STATUS);
-        self.waiters.direct.lock().insert(to, direct_tx);
-        let _d_guard = DirectWaiterGuard {
-            addr: to,
-            registry: Arc::clone(&self.waiters),
-        };
+        let ExtendedWaiter { guard: _waiter, ack: direct_rx, report: ext_rx } =
+            self.extended_waiter(to, CMD_THERMOSTAT_STATUS)?;
 
         self.transmit_standard_with_nak_retry(
             to,
@@ -709,6 +738,58 @@ impl InsteonPlmSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn id_request_owns_both_replies_in_either_order_until_drop() {
+        let waiters = WaiterRegistry::default();
+        let addr = InsteonAddress::new(1, 2, 3);
+        for broadcast_first in [true, false] {
+            let (direct, _ack) = oneshot::channel();
+            let (tx, _id) = oneshot::channel();
+            let guard = waiters.register(addr, PendingWaiter::IdBroadcast {
+                tx,
+                direct: Some(direct),
+            }).unwrap();
+            let duplicate = || waiters.register(addr, PendingWaiter::Direct {
+                tx: oneshot::channel().0,
+            });
+            assert!(duplicate().is_err());
+            if broadcast_first {
+                assert!(waiters.take_broadcast(addr).is_some());
+            }
+            assert!(waiters.take_direct(addr).is_some());
+            assert!(waiters.take_direct(addr).is_none());
+            if !broadcast_first {
+                assert!(waiters.take_broadcast(addr).is_some());
+            }
+            assert!(waiters.take_broadcast(addr).is_none());
+            assert!(duplicate().is_err());
+            drop(guard);
+            assert!(duplicate().is_ok());
+        }
+    }
+
+    #[test]
+    fn cancellation_drops_only_the_reserved_devices_remaining_replies() {
+        let waiters = WaiterRegistry::default();
+        let addr = InsteonAddress::new(1, 2, 3);
+        let other = InsteonAddress::new(4, 5, 6);
+        let (tx, _ack) = oneshot::channel();
+        let _other = waiters.register(other, PendingWaiter::Direct { tx }).unwrap();
+        let (direct, _ack) = oneshot::channel();
+        let (tx, mut report) = oneshot::channel();
+        let guard = waiters.register(addr, PendingWaiter::Extended {
+            cmd: 0x6a,
+            tx,
+            direct: Some(direct),
+        }).unwrap();
+        assert!(waiters.take_extended(addr, 0x6b).is_none());
+        assert!(waiters.take_direct(addr).is_some());
+        drop(guard);
+        assert!(matches!(report.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        assert!(waiters.take_extended(addr, 0x6a).is_none());
+        assert!(waiters.take_direct(other).is_some());
+    }
 
     #[tokio::test]
     async fn extended_direct_accepts_an_extended_ack_without_a_standard_ack() {
