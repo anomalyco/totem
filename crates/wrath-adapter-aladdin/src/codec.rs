@@ -82,7 +82,7 @@
 //! This memory lives only in the running process. A door removed from the account while the hub
 //! is down was never seen by this process, so it is not removed after a restart.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -837,13 +837,20 @@ fn verification_verdict(
     CoverVerdict::Pending
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CommandGate {
+    #[default]
+    Accepted,
+    Rejected,
+}
+
 /// Door membership between polls and the command outcome needed during verification.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AladdinPollState {
     /// Relative thing keys seen in the last complete list, plus any seen since.
     seen: BTreeSet<String>,
-    /// The host finishes verification before the next poll or command replaces this flag.
-    command_rejected: bool,
+    /// Only exceptions to normal startup grace need storage. A successful poll resets them.
+    gates: BTreeMap<String, CommandGate>,
 }
 
 impl AladdinPollState {
@@ -852,8 +859,25 @@ impl AladdinPollState {
     pub const fn new() -> Self {
         Self {
             seen: BTreeSet::new(),
-            command_rejected: false,
+            gates: BTreeMap::new(),
         }
+    }
+
+    fn gate(&self, key: &ThingKey) -> CommandGate {
+        self.gates.get(key.as_str()).copied().unwrap_or_default()
+    }
+
+    fn with_gate(&self, key: &ThingKey, gate: CommandGate) -> Self {
+        let mut next = self.clone();
+        match gate {
+            CommandGate::Accepted => {
+                next.gates.remove(key.as_str());
+            }
+            CommandGate::Rejected => {
+                next.gates.insert(key.as_str().to_owned(), gate);
+            }
+        }
+        next
     }
 
     /// Relative thing keys the codec currently believes the account contains, in key order.
@@ -1425,8 +1449,7 @@ impl PollAdapter for AladdinCodec {
         // infer a position from an error body or from the previous poll.
         if status == 400 && self.mode.verifies_commands() {
             self.status_spec(key)?;
-            let mut next = state.clone();
-            next.command_rejected = true;
+            let next = state.with_gate(key, CommandGate::Rejected);
             return Ok((next, Vec::new(), None));
         }
         if !(200..300).contains(&status) {
@@ -1437,8 +1460,7 @@ impl PollAdapter for AladdinCodec {
         }
 
         if self.mode.verifies_commands() {
-            let mut next = state.clone();
-            next.command_rejected = false;
+            let next = state.with_gate(key, CommandGate::Accepted);
             // An accepted command is not a performed one. The reply may carry the door's current
             // state, may be an empty object, and is never the answer to the request: the
             // verification decides that. A parseable reply is still emitted as a progress fact,
@@ -1522,7 +1544,7 @@ impl PollAdapter for AladdinCodec {
             | CoverVerdict::Reversed
             | CoverVerdict::OpenTimeout
             | CoverVerdict::ClosedTimeout
-                if state.command_rejected && !moving_toward_target =>
+                if state.gate(key) == CommandGate::Rejected && !moving_toward_target =>
             {
                 VerificationStep::Failed {
                     deltas,
@@ -3393,6 +3415,31 @@ mod tests {
             AladdinCodec::new().decode_command_response(&NO_STATE, &door, 400, b"{}"),
             Err(AlgebraError::UnexpectedStatus { status: 400, .. })
         ));
+    }
+
+    #[test]
+    fn rejection_only_affects_the_commanded_door_until_the_next_poll() {
+        let codec = AladdinCodec::genie_oauth2();
+        let first = key("doors/dev-1-1");
+        let second = key("doors/dev-1-2");
+        let closed = br#"{"devices":[{"id":"dev-1","doors":[
+            {"index":1,"status":"closed"},{"index":2,"status":"closed"}
+        ]}]}"#;
+        let check = |state, door| {
+            codec
+                .decode_verification(state, door, &plan("open"), attempt(0, 0), 200, closed)
+                .unwrap()
+        };
+        let (state, _, _) = codec
+            .decode_command_response(&NO_STATE, &first, 400, b"")
+            .unwrap();
+        assert!(matches!(check(&state, &second), VerificationStep::Pending { .. }));
+        let (state, _, _) = codec
+            .decode_command_response(&state, &second, 200, b"")
+            .unwrap();
+        assert!(matches!(check(&state, &first), VerificationStep::Failed { .. }));
+        let (state, _) = codec.decode_poll(&state, 200, closed).unwrap();
+        assert!(matches!(check(&state, &first), VerificationStep::Pending { .. }));
     }
 
     #[test]
