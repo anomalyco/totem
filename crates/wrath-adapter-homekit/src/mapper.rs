@@ -1723,25 +1723,7 @@ fn switch_controls_light(rec: &ThingRecord, name: &str) -> bool {
     }) {
         return false;
     }
-    let mut fixture = false;
-    for text in [name, rec.primary_path.as_str()] {
-        let text = text.to_ascii_lowercase();
-        let mut previous = "";
-        for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
-            match word {
-                "outlet" | "plug" | "fan" | "pump" | "heater" | "coffee" | "kettle" | "charger"
-                | "tv" | "speaker" => return false,
-                "only" if previous == "switch" => return false,
-                "light" | "lights" | "lighting" | "lamp" | "lamps" | "chandelier" | "sconce"
-                | "overheads" | "overhead" | "pendant" | "lantern" | "floodlight" | "spotlight"
-                | "downlight" | "uplight" | "backlight" => fixture = true,
-                "cabinet" if previous == "under" => fixture = true,
-                _ => {}
-            }
-            previous = word;
-        }
-    }
-    fixture
+    traits::is_lighting_switch(name, rec.primary_path.as_str())
 }
 
 /// Information and battery services only describe an accessory.

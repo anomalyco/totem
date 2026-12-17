@@ -37,6 +37,7 @@ fn leaf(path: &str) -> &str {
 pub fn facts_for<'a>(s: &'a State, thing: &'a ThingRecord) -> DeviceFacts<'a> {
     let path = thing.primary_path.as_str();
     let mut facts = DeviceFacts {
+        path,
         emitted: &thing.schemas_emitted,
         accepted: &thing.schemas_accepted,
         level_override: s.effective_dimmer_level(path).map(f64::from),

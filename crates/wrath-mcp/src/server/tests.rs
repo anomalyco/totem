@@ -311,6 +311,55 @@ fn routines_are_listed_by_their_stored_name_or_the_name_their_id_carries() {
     assert_eq!(display_name(&json!({"id": "flow-porch-light-at-10-30-pm"})), "Porch light at 10:30 PM");
 }
 
+#[tokio::test(start_paused = true)]
+async fn offline_stdio_retries_verification_while_idle_and_stops_on_eof() {
+    use tokio::time::{timeout, Duration};
+    use wrath_client::client::local::Exchange;
+
+    let mut server = McpServer::new("http://simulation.invalid", "test");
+    let mut requests = server.client.isolate();
+    let (input, reader) = tokio::io::duplex(128);
+    let task = tokio::spawn(Arc::new(server).serve(tokio::io::BufReader::new(reader), tokio::io::sink()));
+    for _ in 0..2 {
+        let request = timeout(Duration::from_secs(1), requests.recv()).await.unwrap();
+        let Some(Exchange::Json { path, reply, .. }) = request else { panic!("expected verification") };
+        assert_eq!(path, "/v1/grants");
+        reply.send(Err(ClientError::Timeout(String::new()))).unwrap();
+    }
+    drop(input);
+    timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
+    assert!(timeout(Duration::from_secs(1), requests.recv()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn resource_reads_keep_http_timeouts_without_exposing_request_details() {
+    use wrath_client::client::local::Exchange;
+
+    let mut server = McpServer::new("http://simulation.invalid", "test");
+    let mut requests = server.client.isolate();
+    let read = server.handle_resources_read(json!(1), Some(json!({"uri":"wrath://home/access"})));
+    let (response, ()) = tokio::join!(read, async {
+        let Some(Exchange::Json { reply, .. }) = requests.recv().await else { panic!("expected grants") };
+        reply.send(Err(ClientError::Timeout("request details".into()))).unwrap();
+    });
+    let error = response.error.unwrap();
+    assert_eq!(error.message, TransportCause::Timeout.message(server.client.base_url()));
+    assert_eq!(error.data.unwrap(), json!({"code":"hub_unavailable","cause":{"kind":"timeout"}}));
+}
+
+#[tokio::test]
+async fn resource_reads_keep_the_device_stream_transport_cause() {
+    let server = McpServer::new("http://simulation.invalid", "test");
+    let cause = TransportCause::HostUnreachable { os_code: Some(65) };
+    server.index.invalidate(crate::index::Invalidation::Disconnected(Some(cause)));
+    for uri in ["wrath://home/devices", "wrath://device/home/lamp"] {
+        let reply = server.handle_resources_read(json!(1), Some(json!({"uri":uri}))).await;
+        let error = reply.error.unwrap();
+        assert_eq!(error.message, cause.message(server.client.base_url()));
+        assert_eq!(error.data.unwrap(), json!({"code":"hub_unavailable","cause":cause}));
+    }
+}
+
 #[tokio::test]
 async fn offline_discovery_cannot_negotiate_or_activate_a_session() {
     let server = McpServer::new("http://127.0.0.1:0", "test");

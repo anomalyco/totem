@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch};
-use wrath_client::{ClientError, WrathClient};
+use wrath_client::{error::TransportCause, ClientError, WrathClient};
 use wrath_protocol::{
     readings, CommandPolicy, Device, DeviceHealth, DevicePolicy, DevicesResponse, Event, GrantAskPayload,
 };
@@ -272,7 +272,7 @@ pub(crate) enum State {
     Starting,
     Refreshing(Arc<Inventory>),
     Connected(Arc<Inventory>),
-    Unavailable,
+    Unavailable(Option<TransportCause>),
     Revoked,
 }
 
@@ -287,7 +287,7 @@ impl State {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Invalidation {
-    Disconnected,
+    Disconnected(Option<TransportCause>),
     Revoked,
 }
 
@@ -313,7 +313,7 @@ impl McpIndex {
                 return false;
             }
             *state = Arc::new(match reason {
-                Invalidation::Disconnected => State::Unavailable,
+                Invalidation::Disconnected(cause) => State::Unavailable(cause),
                 Invalidation::Revoked => State::Revoked,
             });
             true
@@ -322,7 +322,7 @@ impl McpIndex {
 
     pub fn dirty(&self) {
         self.state.send_if_modified(|state| {
-            if matches!(**state, State::Revoked | State::Unavailable) {
+            if matches!(**state, State::Revoked | State::Unavailable(_)) {
                 return false;
             }
             *state = Arc::new(State::Refreshing(state.labels()));
@@ -343,6 +343,13 @@ impl McpIndex {
     #[cfg(test)]
     pub(crate) fn refreshing(&self) -> bool {
         matches!(&**self.state.borrow(), State::Refreshing(_))
+    }
+
+    pub fn disconnect_cause(&self) -> Option<TransportCause> {
+        match &**self.state.borrow() {
+            State::Unavailable(cause) => *cause,
+            _ => None,
+        }
     }
 
     pub fn revoked(&self) -> bool {
@@ -496,7 +503,7 @@ mod tests {
         assert!(index
             .publish(&third, Inventory::default(), &mut Pending::default())
             .is_none());
-        index.invalidate(Invalidation::Disconnected);
+        index.invalidate(Invalidation::Disconnected(None));
         index.reseed();
         assert!(matches!(index.read().await, Err(ClientError::MissingToken)));
     }
@@ -559,7 +566,7 @@ mod tests {
 
         // A slow command can finish after a disconnect. A stale conflict
         // cannot start an orphaned fetch without a connected pump.
-        index.invalidate(Invalidation::Disconnected);
+        index.invalidate(Invalidation::Disconnected(None));
         index.dirty();
         assert!(matches!(index.read().await, Err(ClientError::Sse(_))));
     }

@@ -477,7 +477,7 @@ impl McpServer {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        // Static discovery is available offline. A hub-backed call retries verification.
+        // Static discovery is available offline. Only verified agents can start the stream.
         match self.authenticate(false).await {
             Ok(()) | Err(AuthRefused::HubUnavailable(_)) => {}
             Err(err) => return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, err)),
@@ -499,9 +499,28 @@ impl McpServer {
         });
 
         let events = Arc::new(SessionEvents::new(out_tx.clone()));
-        self.activate(Some(&events), false, false);
         let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
         let mut tasks = JoinSet::new();
+        let reconnect = self.activate(Some(&events), false, false).is_none().then(|| {
+            let server = self.clone();
+            let events = events.clone();
+            tasks.spawn(async move {
+                let mut delay = crate::events::INITIAL_BACKOFF_MS;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    match server.authenticate(false).await {
+                        Ok(()) => {
+                            server.activate(Some(&events), false, false);
+                            break;
+                        }
+                        Err(AuthRefused::HubUnavailable(_)) => {
+                            delay = (delay * 2).min(crate::events::MAX_BACKOFF_MS);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        });
 
         loop {
             match read_bounded_line(&mut reader, MAX_JSONRPC_LINE_BYTES).await? {
@@ -577,6 +596,9 @@ impl McpServer {
         }
 
         // Stop the shared SSE pump and wait for all in-flight JSON-RPC requests before closing stdout.
+        if let Some(reconnect) = reconnect {
+            reconnect.abort();
+        }
         while tasks.join_next().await.is_some() {}
         if let Some(hub) = events.active() {
             hub.shutdown().await;
@@ -1028,6 +1050,11 @@ impl McpServer {
 
     /// A client error as a tool error: a stable `status` code and a plain `message`.
     fn client_err(&self, err: &ClientError) -> Value {
+        if matches!(err, ClientError::Sse(_)) {
+            if let Some(cause) = self.index.disconnect_cause() {
+                return unreachable_tool(cause, self.client.base_url());
+            }
+        }
         tool_client_err(err, self.client.base_url())
     }
 }
@@ -1311,13 +1338,16 @@ fn tool_error<T: serde::Serialize>(value: &T) -> Value {
     if body["status"] == "ambiguous_device" {
         body["candidates"] = body["did_you_mean"].clone();
     }
-    let text = json_text(&body);
-    json!({
-        "content": [
-            { "type": "text", "text": text }
-        ],
+    let mut error = json!({
+        "content": [{ "type": "text", "text": json_text(&body) }],
         "isError": true
-    })
+    });
+    // Resource reads share tool handlers. Keep safe connection details available
+    // without parsing display text or forwarding arbitrary hub errors.
+    if body.get("cause").is_some() && body["code"] == "hub_unavailable" {
+        error["structuredContent"] = body;
+    }
+    error
 }
 
 fn unreachable_tool(cause: TransportCause, url: &str) -> Value {
@@ -1366,6 +1396,7 @@ fn tool_client_err(err: &ClientError, url: &str) -> Value {
         ClientError::Sse(_) => tool_error(&json!({
             "status": "hub_unavailable",
             "message": "The device stream is disconnected. Try again after the hub reconnects.",
+            "cause": TransportCause::Other,
         })),
         ClientError::InvalidBaseUrl(_)
         | ClientError::Decode(_) => tool_error(&json!({

@@ -50,6 +50,7 @@ cargo test --locked -p wrath-daemon \
   --test docker_context \
   --test repo_paths \
   --test copy_rules \
+  --test plain_log_lines \
   --test backup_coverage_e2e \
   --test apple_home_e2e \
   --test schema_definitions \

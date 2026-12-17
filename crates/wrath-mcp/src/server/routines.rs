@@ -299,17 +299,6 @@ impl McpServer {
         Ok((scenes, payload.get("gone").cloned().unwrap_or(Value::Null)))
     }
 
-    /// Names devices by path: the name the hub has for it now, else words from its path (a
-    /// device no longer in the hub has no name there).
-    async fn device_namer(&self) -> impl Fn(&str) -> String {
-        let inventory = self.index.read().await.unwrap_or_default();
-        move |path: &str| {
-            inventory.get(path)
-                .map(|device| device.name.clone())
-                .unwrap_or_else(|| name_from_path(path))
-        }
-    }
-
     pub(super) async fn exec_list_scenes(
         &self,
         id: Value,
@@ -509,7 +498,10 @@ impl McpServer {
             .await
         {
             Ok(result) => {
-                let name_of = self.device_namer().await;
+                // Use the same scoped directory that resolved this activation.
+                let name_of = |path: &str| inventory.get(path)
+                    .map(|device| device.name.clone())
+                    .unwrap_or_else(|| name_from_path(path));
                 JsonRpcResponse::ok(id, scene_result(scene, &result, &name_of))
             }
             Err(result) => JsonRpcResponse::ok(id, result),

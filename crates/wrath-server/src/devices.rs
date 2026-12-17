@@ -159,8 +159,12 @@ pub fn hidden_protected_kind(record: &ThingRecord, may_receive: impl Fn(&SchemaN
     is_protected_kind(derive_kind(record)) && !protected_kind_schemas(record).all(may_receive)
 }
 
-/// Derives the kind of a device from its schemas (and, for covers, its name and integration).
+/// Derives a device kind from its schemas, path and integration before a display name is known.
 pub fn derive_kind(record: &ThingRecord) -> DeviceKind {
+    kind_for_name(record, "")
+}
+
+fn kind_for_name(record: &ThingRecord, name: &str) -> DeviceKind {
     let families: Vec<&str> = all_schemas(record).map(device_family).collect();
     let has = |names: &[&str]| families.iter().any(|f| names.contains(f));
     let has_prefix = |prefix: &str| families.iter().any(|f| f.starts_with(prefix));
@@ -225,7 +229,11 @@ pub fn derive_kind(record: &ThingRecord) -> DeviceKind {
         return DeviceKind::Outlet;
     }
     if has(&["switch", "group.switch"]) {
-        return DeviceKind::Switch;
+        return if wrath_protocol::traits::is_lighting_switch(name, record.primary_path.as_str()) {
+            DeviceKind::Light
+        } else {
+            DeviceKind::Switch
+        };
     }
     if has(&[
         "smoke",
@@ -313,7 +321,10 @@ fn derive_listed_device(
     integrations: &[String],
     layout: &HomeLayout,
 ) -> Device {
-    let kind = derive_kind(record);
+    let path = record.primary_path.as_str();
+    let own_name = display_name(record, retained, channels);
+    let name = rooms::device_name(path, &own_name, layout);
+    let kind = kind_for_name(record, name);
     let reading = wrath_protocol::readings::project(
         kind,
         retained,
@@ -330,14 +341,12 @@ fn derive_listed_device(
     capabilities.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     capabilities.dedup();
 
-    let path = record.primary_path.as_str();
     let owner = record.owner.as_ref().map(|o| o.as_str());
-    let own_name = display_name(record, retained, channels);
     let placement = rooms::place(path, owner, layout);
     Device {
         id: record.thing_id.id,
         path: record.primary_path.clone(),
-        name: rooms::device_name(path, &own_name, layout).to_owned(),
+        name: name.to_owned(),
         user_name: layout.device_names.get(path).cloned(),
         own_name,
         room: placement.room_name().map(str::to_owned),
@@ -598,9 +607,27 @@ mod tests {
     }
 
     #[test]
+    fn switch_only_lighting_uses_the_display_name_and_path() {
+        for (name, path, expected) in [
+            ("Kitchen Sink Light", "/home/lutron/kitchen/sink_light", DeviceKind::Light),
+            ("Under Cabinet", "/home/lutron/kitchen/under_cabinet", DeviceKind::Light),
+            ("Coffee Maker", "/home/kitchen/coffee", DeviceKind::Switch),
+            ("Light Switch Only", "/home/x/y", DeviceKind::Switch),
+            ("Porch Outlet", "/home/x/outlet", DeviceKind::Switch),
+            ("Desk Lamp", "/home/x/relay", DeviceKind::Light),
+            ("Disposal", "/home/kitchen/light", DeviceKind::Switch),
+            ("Porch Light", "/home/garbage", DeviceKind::Switch),
+        ] {
+            let rec = record(path, &["switch@1", "name@1"], &["switch.request@1"], None);
+            let d = device(&rec, &[("name", json!({"name": name}))]);
+            assert_eq!(d.kind, expected, "{name} at {path}");
+        }
+    }
+
+    #[test]
     fn no_retained_state_is_unknown_never_off_locked_or_closed() {
         for (path, emitted, kind) in [
-            ("/home/hall/lamp", vec!["switch@1"], DeviceKind::Switch),
+            ("/home/hall/lamp", vec!["switch@1"], DeviceKind::Light),
             ("/home/hall/front-door", vec!["lock@1"], DeviceKind::Lock),
             ("/home/hall/blind", vec!["cover@1"], DeviceKind::Cover),
             ("/home/hall/smoke", vec!["smoke@1"], DeviceKind::Sensor),

@@ -692,6 +692,12 @@ impl DiscoveryRun<'_> {
             };
             let managed = self.mount(addr, category, metadata)?;
             devices.push(managed.info());
+            if let Err(error) = managed.thing.emit(
+                schemas::availability(),
+                serde_json::json!({"status": "up"}),
+            ) {
+                tracing::warn!(%error, "could not report an available Insteon link");
+            }
             if let Some(status) = initial {
                 status.publish(self.state, &managed);
             }
@@ -1414,6 +1420,9 @@ mod tests {
             peer.write_bytes(&[2, 0x6a, 0x15]).await.unwrap();
             let summary = adapter.wait_discovered().await.unwrap();
             assert_eq!(summary.devices[0].address, device.address);
+            let found = state.device_by_address(device.address).unwrap();
+            let up = harness.bus().retained_event(found.thing.id(), &schemas::availability()).unwrap();
+            assert_eq!(up.payload["status"], "up");
             assert_eq!(catalog::load(&file, modem).await.unwrap().len(), 1);
         })
         .await

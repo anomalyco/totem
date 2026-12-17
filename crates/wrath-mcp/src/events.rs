@@ -21,7 +21,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use uuid::Uuid;
-use wrath_client::{ClientError, SseMessage, WrathClient};
+use wrath_client::{error::TransportCause, ClientError, SseMessage, WrathClient};
 use wrath_protocol::answer::kind_of_schema;
 use wrath_protocol::{
     DeviceHealth, DeviceKind, Event, EventFrame, EventKind, EventStreamQuery, GrantApprovalPayload,
@@ -54,9 +54,9 @@ const MAX_CURSOR_CHARS: usize = 256;
 /// Maximum tracked pending approval records for `approval.resolved` enrichment.
 const MAX_APPROVAL_CACHE: usize = 256;
 /// Initial reconnect backoff on transient hub SSE disconnects.
-const INITIAL_BACKOFF_MS: u64 = 100;
+pub(crate) const INITIAL_BACKOFF_MS: u64 = 100;
 /// Maximum reconnect backoff on transient hub SSE disconnects.
-const MAX_BACKOFF_MS: u64 = 5_000;
+pub(crate) const MAX_BACKOFF_MS: u64 = 5_000;
 /// Capacity requested on the live-only hub SSE stream.
 const LIVE_SSE_CAPACITY: usize = 256;
 
@@ -355,8 +355,8 @@ impl EventHub {
 
     /// Emits a recoverable `notifications/events/error` to all active streams and marks them
     /// so they receive a fresh `active` (`truncated: true`) when the hub reconnects.
-    async fn notify_transient_disconnect(&self, message: &str) -> bool {
-        self.index.invalidate(Invalidation::Disconnected);
+    async fn notify_transient_disconnect(&self, message: &str, cause: Option<TransportCause>) -> bool {
+        self.index.invalidate(Invalidation::Disconnected(cause));
         let ids: Vec<Value> = self
             .update(|guard| {
                 guard.pump = PumpLifecycle::Connecting;
@@ -459,6 +459,7 @@ impl EventHub {
                     if !self
                         .notify_transient_disconnect(
                             "Lost connection to the Wrath hub; reconnecting.",
+                            err.transport_cause(),
                         )
                         .await
                     {
@@ -498,10 +499,16 @@ impl EventHub {
                     .await;
                     break;
                 }
-                Err(_) | Ok(Some(Err(_)) | None) => {
+                failure @ (Err(_) | Ok(Some(Err(_)) | None)) => {
+                    let cause = match failure {
+                        Err(_) => Some(TransportCause::Timeout),
+                        Ok(Some(Err(err))) => err.transport_cause(),
+                        _ => None,
+                    };
                     if !self
                         .notify_transient_disconnect(
                             "Lost connection to the Wrath hub; reconnecting.",
+                            cause,
                         )
                         .await
                     {
@@ -572,7 +579,10 @@ impl EventHub {
                                     self.terminate_all_streams(message,reason).await;
                                     break 'reconnect;
                                 }
-                                if !self.notify_transient_disconnect("Cannot load the device directory. Reconnecting.").await {
+                                if !self.notify_transient_disconnect(
+                                    "Cannot load the device directory. Reconnecting.",
+                                    err.transport_cause(),
+                                ).await {
                                     break 'reconnect;
                                 }
                                 let wait = Duration::from_millis(backoff_ms);
@@ -652,9 +662,11 @@ impl EventHub {
                                 break 'reconnect;
                             }
                             Some(Ok(SseMessage::Control(StreamControl::Heartbeat { .. }))) => {}
-                            Some(Err(_)) | None => {
+                            failure @ (Some(Err(_)) | None) => {
+                                let cause = failure.and_then(Result::err).and_then(|err| err.transport_cause());
                                 if !self.notify_transient_disconnect(
                                     "Lost connection to the Wrath hub; reconnecting.",
+                                    cause,
                                 ).await {
                                     break 'reconnect;
                                 }

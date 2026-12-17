@@ -587,7 +587,7 @@ async fn compact_discovery_budget_and_stable_pages() {
     assert!(failed, "{refused}");
     assert_eq!(refused["status"], "denied", "{refused}");
     assert_eq!(call(&assistant, "list_devices", json!({"cursor":"not-a-page"})).await.1["code"],"invalid_cursor");
-    let one = call(&assistant,"list_devices",json!({"query":"ceiling","kind":"switch","room":"Living Room",
+    let one = call(&assistant,"list_devices",json!({"query":"ceiling","kind":"light","room":"Living Room",
         "has_issue":false,"overridden":false,"available":true,"hazard":"normal","limit":0,"include_actions":true})).await.1;
     assert_eq!(one["total_matched"],1,"{one}");
     assert_eq!(one["items"][0]["id"],json!(home.lamp.id));

@@ -1,5 +1,15 @@
 use super::*;
 
+fn resource_error(id: Value, error: &Value) -> JsonRpcResponse {
+    let details = &error["structuredContent"];
+    if let Some(message) = details["message"].as_str() {
+        return JsonRpcResponse::err(id, ERR_INTERNAL, message, Some(json!({
+            "code": details["code"], "cause": details["cause"],
+        })));
+    }
+    JsonRpcResponse::err(id, ERR_INTERNAL, "The requested home resource is unavailable.", None)
+}
+
 impl McpServer {
     /// Returns static MCP tool definitions.
     ///
@@ -419,8 +429,9 @@ impl McpServer {
             ResourceUri::HomeRoutines | ResourceUri::Routines => self.exec_list_routines(id.clone(),json!({})).await,
             ResourceUri::Scenes => self.exec_list_scenes(id.clone(),json!({"include_members":true}),None).await,
             ResourceUri::Room(name) => {
-                let Ok((inventory, rooms)) = tokio::try_join!(self.index.read(),self.client.list_rooms()) else {
-                    return JsonRpcResponse::err(id, ERR_INTERNAL, "The room could not be read.",None);
+                let (inventory, rooms) = match tokio::try_join!(self.index.read(), self.client.list_rooms()) {
+                    Ok(data) => data,
+                    Err(err) => return resource_error(id, &self.client_err(&err)),
                 };
                 let Found::One(room) = find::find_room(&rooms.rooms,&name) else {
                     return JsonRpcResponse::err(id,ERR_INVALID_PARAMS,"Choose one room from home_status.",None);
@@ -433,8 +444,9 @@ impl McpServer {
             }
             ResourceUri::Routine(wanted) => JsonRpcResponse::ok(id.clone(),self.get_routine(&wanted).await),
             ResourceUri::Device(_) | ResourceUri::DeviceId(_) => {
-                let Ok(inventory) = self.index.read().await else {
-                    return JsonRpcResponse::err(id,ERR_INTERNAL,"The device could not be read.",None);
+                let inventory = match self.index.read().await {
+                    Ok(data) => data,
+                    Err(err) => return resource_error(id, &self.client_err(&err)),
                 };
                 let device = inventory.devices.iter().find(|d| match &parsed {
                     ResourceUri::Device(path) => d.path == *path,
@@ -447,8 +459,9 @@ impl McpServer {
                 JsonRpcResponse::ok(id.clone(),tool_ok(&inventory.detail(d)))
             }
             ResourceUri::Access => {
-                let Ok((access,inventory)) = tokio::try_join!(self.client.list_grants(),self.index.read()) else {
-                    return JsonRpcResponse::err(id,ERR_INTERNAL,"The assistant's access could not be read.",None);
+                let (access, inventory) = match tokio::try_join!(self.client.list_grants(), self.index.read()) {
+                    Ok(data) => data,
+                    Err(err) => return resource_error(id, &self.client_err(&err)),
                 };
                 let mut gates = std::collections::BTreeSet::new();
                 let mut budget = None;
@@ -488,7 +501,7 @@ impl McpServer {
         };
         let Some(result) = body.result else { return body };
         if result["isError"] == true {
-            return JsonRpcResponse::err(id,ERR_INTERNAL,"The requested home resource is unavailable.",None);
+            return resource_error(id, &result);
         }
         JsonRpcResponse::ok(id,json!({"contents":[{"uri":uri_str,"mimeType":"application/json",
             "text":result["content"][0]["text"]}]}))

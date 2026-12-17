@@ -28,6 +28,30 @@ pub enum DeviceKind {
     Energy,
 }
 
+/// Whether a switch controls a non-dimming fixture. Equipment names in either
+/// the display name or the path take precedence over lighting terms.
+pub fn is_lighting_switch(name: &str, path: &str) -> bool {
+    let mut fixture = false;
+    for text in [name, path] {
+        let text = text.to_ascii_lowercase();
+        let mut previous = "";
+        for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+            match word {
+                "outlet" | "plug" | "fan" | "pump" | "heater" | "coffee" | "kettle" | "charger"
+                | "tv" | "speaker" | "disposal" | "garbage" => return false,
+                "only" if previous == "switch" => return false,
+                "light" | "lights" | "lighting" | "lamp" | "lamps" | "chandelier" | "sconce"
+                | "overheads" | "overhead" | "pendant" | "lantern" | "floodlight" | "spotlight"
+                | "downlight" | "uplight" | "backlight" => fixture = true,
+                "cabinet" if previous == "under" => fixture = true,
+                _ => {}
+            }
+            previous = word;
+        }
+    }
+    fixture
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAffordance {
     Toggle,

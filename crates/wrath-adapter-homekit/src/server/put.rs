@@ -287,7 +287,13 @@ impl PutBatch {
                 let reply = if let Some(gate) = gate {
                     let direct_door = matches!(kind, RequestKind::DirectDoor);
                     let Some(reply) = self.protected_request(event, direct_door, (slot, gate)).await else {
-                        return Ok(WriteResponse::NoContent);
+                        // The snapshot still holds the last confirmed target. Acknowledge
+                        // the requested target without changing the reported door state.
+                        return Ok(if item.r.unwrap_or(false) {
+                            WriteResponse::ReadBack(item.value.clone())
+                        } else {
+                            WriteResponse::NoContent
+                        });
                     };
                     reply
                 } else {

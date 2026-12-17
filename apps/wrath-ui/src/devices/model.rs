@@ -19,6 +19,7 @@ use crate::protocol::{human_time_12h, title_case_word};
 /// latest payloads of sibling Things that belong to the same physical device.
 #[derive(Debug, Clone, Default)]
 pub struct DeviceFacts<'a> {
+    pub path: &'a str,
     pub emitted: &'a [String],
     pub accepted: &'a [String],
     /// Latest payload per schema on the device's own path.
@@ -91,8 +92,7 @@ use wrath_traits::thermostat_fields as thermostat;
 /// Classifies a device. The most specific surface wins: a panel that also emits `switch@1` for
 /// its siren is still an alarm.
 pub fn classify(f: &DeviceFacts<'_>, name: &str) -> DeviceKind {
-    if f.has("security_system@1") || f.accepts("alarm.control") || f.accepts("security_system")
-    {
+    if f.has("security_system@1") || f.accepts("alarm.control") || f.accepts("security_system") {
         return DeviceKind::Alarm;
     }
     if f.has("printer3d@1") {
@@ -144,15 +144,15 @@ pub fn classify(f: &DeviceFacts<'_>, name: &str) -> DeviceKind {
     if f.accepts("brightness") || f.accepts("color") || f.accepts("color_temp") {
         return DeviceKind::Light;
     }
-    if f.accepts("outlet") {
+    let switch = f.accepts("switch");
+    if f.accepts("outlet") || switch && (f.has("power@1") || f.has("energy@1")) {
         return DeviceKind::Outlet;
     }
-    if f.accepts("switch") {
-        return if f.has("power@1") || f.has("energy@1") {
-            DeviceKind::Outlet
-        } else {
-            DeviceKind::Switch
-        };
+    if switch && wrath_traits::is_lighting_switch(name, f.path) {
+        return DeviceKind::Light;
+    }
+    if switch {
+        return DeviceKind::Switch;
     }
     // Controllable number/select/helper entities stay operable even if they also report a
     // battery or other sensor sibling.
@@ -1901,8 +1901,22 @@ mod tests {
     }
 
     #[test]
+    fn switch_only_lights_keep_their_on_off_control() {
+        let accepted = ["switch.request@1".to_owned()];
+        let facts = DeviceFacts {
+            path: "/home/lutron/kitchen/sink_light",
+            accepted: &accepted,
+            ..DeviceFacts::default()
+        };
+        let light = device_view(&facts, "Sink");
+        assert_eq!(light.kind, DeviceKind::Light);
+        assert!(matches!(light.detail, Detail::Light(LightView { dimmable: false, on: None, .. })));
+        assert_eq!(classify(&facts, "Disposal"), DeviceKind::Switch);
+    }
+
+    #[test]
     fn unknown_state_is_no_data_never_off_locked_or_closed() {
-        let switch = Fixture::new(&["switch@1"], &["switch@1"]).view("Lamp");
+        let switch = Fixture::new(&["switch@1"], &["switch@1"]).view("Relay");
         assert_eq!(switch.presence, Presence::NoData);
         assert_eq!(switch.subtitle.as_deref(), Some("No data"));
         assert_eq!(switch.detail, Detail::Switch { on: None });
@@ -1982,7 +1996,7 @@ mod tests {
             f.view("All lights")
         };
         let mixed = group(json!({"any_on": true, "all_on": false, "on_count": 1, "member_count": 2, "unknown_count": 0}), Some(true));
-        assert_eq!(mixed.kind, DeviceKind::Switch);
+        assert_eq!(mixed.kind, DeviceKind::Light);
         assert_eq!(mixed.subtitle.as_deref(), Some("On, 1 of 2 on"));
         assert!(mixed.operable());
         let all = group(json!({"any_on": true, "all_on": true, "on_count": 2, "member_count": 2, "unknown_count": 0}), Some(true));

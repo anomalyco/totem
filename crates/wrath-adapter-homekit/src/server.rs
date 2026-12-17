@@ -5699,6 +5699,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn garage_ack_reads_back_the_requested_target_while_confirmation_is_pending() {
+        let scene = open_garage(true).await;
+        let body = serde_json::to_vec(&json!({
+            "characteristics": [{ "aid": scene.aid, "iid": scene.iid, "value": 1, "r": true }]
+        })).unwrap();
+        let response = handle_put_characteristics(
+            &put_request(body),
+            scene.conn,
+            &verified_admin(b"ios-iphone"),
+            &scene.state,
+            &CancellationToken::new(),
+        ).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap(), json!({
+            "characteristics": [{ "aid": scene.aid, "iid": scene.iid, "status": 0, "value": 1 }]
+        }));
+        assert_eq!(scene.h.bus.pending_request_count(), 1);
+        scene.release.send_replace(Some(json!({ "state": "closed", "confirmed": true })));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn garage_ack_returns_a_fast_adapter_error() {
         let scene = open_garage(true).await;
         scene.release.send_replace(Some(json!({ "ok": false, "code": "invalid_value" })));

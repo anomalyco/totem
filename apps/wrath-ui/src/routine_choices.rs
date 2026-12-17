@@ -167,7 +167,7 @@ pub struct ActionTarget {
 
 fn kind_of(state: &State, thing: &ThingRecord) -> DeviceKind {
     let facts = crate::devices::facts_for(state, thing);
-    classify(&facts, &human_thing_name(&thing.primary_path))
+    classify(&facts, &state.device_name(&thing.primary_path))
 }
 
 /// Every device in the home a routine can tell to do something, by name.
