@@ -5,7 +5,7 @@ use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvI
 use base64::{engine::general_purpose::STANDARD, Engine};
 use md5::{Digest, Md5};
 use subtle::ConstantTimeEq;
-use wrath_adapter_vault::{SecretKind, SecretValue};
+use wrath_adapter_vault::SecretValue;
 
 pub(super) struct Envelope {
     mode: BodyAuth,
@@ -50,11 +50,8 @@ pub(super) async fn seal(
         req.headers.push(("x-wrath-signature".into(), signature));
         return Ok(None);
     }
-    let Some(entry) = broker
-        .store()
-        .get(&d.principal(), field)
-        .map_err(|_| invalid())?
-    else {
+    let host = host.host_str().ok_or_else(invalid)?;
+    let Some(key) = super::static_token(script, broker, host, field)? else {
         if *mode == BodyAuth::EncryptedCbc
             && d.fields.iter().any(|f| f.key == *field && !f.required)
         {
@@ -62,22 +59,7 @@ pub(super) async fn seal(
         }
         return Err(invalid());
     };
-    if entry.metadata.kind != SecretKind::StaticToken
-        || entry
-            .metadata
-            .expires_at
-            .is_some_and(|t| t <= chrono::Utc::now())
-        || !entry
-            .metadata
-            .allows_host(host.host_str().ok_or_else(invalid)?)
-        || entry.value.is_empty()
-    {
-        return Err(invalid());
-    }
-    let auth = Envelope {
-        mode: *mode,
-        key: entry.value,
-    };
+    let auth = Envelope { mode: *mode, key };
     let body = req.body.as_mut().ok_or_else(invalid)?;
     let mut json: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
     auth.protect(&mut json)?;

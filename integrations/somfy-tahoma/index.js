@@ -11,7 +11,7 @@ const spec = {
     capabilities: {
         lanHttp: {
             port: 8443,
-            tls: true,
+            tls: { pinByHost: true },
             headers: { Authorization: "Bearer secret://token" },
         },
     },
@@ -21,6 +21,22 @@ const spec = {
     },
     profiles: { blind: ["blind"] },
     fields: [
+        {
+            key: "hubs",
+            label: "Hubs",
+            kind: "group",
+            required: true,
+            items: [
+                { key: "name", label: "Name", kind: "text", required: true },
+                { key: "host", label: "Address", kind: "host", required: true },
+                {
+                    key: "tls_spki_pin",
+                    label: "Hub public key (SHA-256)",
+                    kind: "text",
+                    help: "For a self-signed hub, enter its verified SPKI SHA-256 digest as 64 hex digits. Leave blank for public certificate authorities.",
+                },
+            ],
+        },
         {
             key: "token",
             label: "Developer token",

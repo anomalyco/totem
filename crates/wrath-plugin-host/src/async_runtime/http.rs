@@ -11,7 +11,9 @@ use serde_json::Value;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use url::Url;
-use wrath_adapter_vault::{manifest_allows_host, EgressBroker, EgressRequest, SystemDnsResolver};
+use wrath_adapter_vault::{
+    manifest_allows_host, EgressBroker, EgressRequest, SecretKind, SecretValue, SystemDnsResolver,
+};
 
 pub(super) const MAX_BODY: usize = 512 * 1024;
 
@@ -193,8 +195,41 @@ fn request(script: &ScriptPackage, req: &V) -> Result<EgressRequest, V> {
     })
 }
 
+// The manifest binds each field to a vault handle. Check the stored credential
+// again for the exact address before using it for a body or pinned header.
+pub(super) fn static_token(
+    script: &ScriptPackage,
+    broker: &EgressBroker,
+    host: &str,
+    field: &str,
+) -> Result<Option<SecretValue>, V> {
+    let denied = || error("HTTP credential denied");
+    if !script.derived.secret_fields.iter().any(|key| key == field) {
+        return Err(denied());
+    }
+    let Some(entry) = broker
+        .store()
+        .get(&script.manifest.principal, field)
+        .map_err(|_| denied())?
+    else {
+        return Ok(None);
+    };
+    if entry.metadata.kind != SecretKind::StaticToken
+        || entry
+            .metadata
+            .expires_at
+            .is_some_and(|t| t <= chrono::Utc::now())
+        || !entry.metadata.allows_host(host)
+        || entry.value.is_empty()
+    {
+        return Err(denied());
+    }
+    Ok(Some(entry.value))
+}
+
 pub(super) async fn fetch(
     script: &ScriptPackage,
+    settings: &Value,
     broker: &EgressBroker,
     kv: &mut KvStore,
     args: &[V],
@@ -204,14 +239,13 @@ pub(super) async fn fetch(
         args.first().ok_or_else(|| error("expected request"))?,
     )?;
     let auth = envelope::seal(script, broker, &mut req).await?;
-    let mut response = if let Some(tls) = script
-        .tls
-        .as_ref()
-        .filter(|t| t.tofu || t.spki_sha256.is_some())
-    {
-        tokio::time::timeout(script.derived.request_timeout, tls_pin::fetch(tls, kv, req))
-            .await
-            .map_err(|_| error("HTTPS timeout"))??
+    let mut response = if let Some(tls) = tls_pin::policy(script, settings, &req.url)? {
+        tokio::time::timeout(
+            script.derived.request_timeout.min(broker.config().max_timeout),
+            tls_pin::fetch(script, broker, tls, kv, req),
+        )
+        .await
+        .map_err(|_| error("HTTPS timeout"))??
     } else {
         broker
             .execute_with(&script.manifest, req, &script.derived.egress_options())

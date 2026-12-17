@@ -2,7 +2,7 @@
 //! application statements or kit code run during inspection. The live program receives
 //! the checked value as data, so it never evaluates that initializer a second time.
 
-use crate::manifest::{Derived, PluginManifest, Transport};
+use crate::manifest::{Derived, FieldKind, PluginManifest, Transport};
 use crate::package::{PluginProblem, MAX_CODEC_BYTES, MAX_MANIFEST_BYTES};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Declaration, Statement, VariableDeclarationKind};
@@ -15,12 +15,14 @@ use wrath_core::{AdapterManifest, EgressRule, SandboxCapability};
 
 pub(crate) const KIT: &str = include_str!("kit.js");
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Tls {
     #[serde(default)]
     pub tofu: bool,
     pub spki_sha256: Option<String>,
+    #[serde(default)]
+    pub pin_by_host: bool,
 }
 
 /// Compiled code and its immutable authority. Only `compile` can create this pair.
@@ -239,13 +241,13 @@ impl ScriptPackage {
                 }
                 if let Some(raw) = options.remove("tls") {
                     let policy: Tls = if raw == Value::Bool(true) {
-                        Tls {
-                            tofu: false,
-                            spki_sha256: None,
-                        }
+                        Tls::default()
                     } else {
                         serde_json::from_value(raw).map_err(invalid)?
                     };
+                    if policy.pin_by_host && (policy.tofu || policy.spki_sha256.is_some()) {
+                        return Err(invalid("pinByHost cannot be combined with another TLS pin"));
+                    }
                     if policy.spki_sha256.as_ref().is_some_and(|s| {
                         policy.tofu || !wrath_adapter_sdk::tls_pin::is_certificate_fingerprint(s)
                     }) {
@@ -302,8 +304,27 @@ impl ScriptPackage {
             && !derived.secret_fields.is_empty()
         {
             return Err(invalid(
-                "the vault cannot authenticate a custom-pinned endpoint",
+                "vault credentials require public roots or a host-supplied pin",
             ));
+        }
+        if tls.as_ref().is_some_and(|t| t.pin_by_host) {
+            let targets = derived.discovery.targets.as_ref();
+            let has_pin = derived.fields.iter().any(|group| {
+                Some(&group.key) == targets
+                    && group.items.iter().any(|item| {
+                        item.key == "tls_spki_pin" && item.kind == FieldKind::Text
+                    })
+            });
+            if !has_pin {
+                return Err(invalid("pinByHost needs a tls_spki_pin text field per target"));
+            }
+            let http = &derived.http;
+            if http.auth.is_some()
+                || http.body_auth.is_some()
+                || http.query.values().any(|value| value.contains("secret://"))
+            {
+                return Err(invalid("pinByHost supports static header secrets only"));
+            }
         }
         if kind == "cloudHttp" {
             let Transport::CloudHttp { host, .. } = &derived.transport else {

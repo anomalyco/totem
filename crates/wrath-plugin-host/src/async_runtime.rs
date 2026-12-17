@@ -302,7 +302,9 @@ impl Adapter for ScriptAdapter {
                             .map(|value| V::from_json(&value))
                             .map_err(|_| error("local exchange failed"))
                     }
-                    Op::Method("fetch") => http::fetch(&self.script, &broker, &mut kv, &args).await,
+                    Op::Method("fetch") => {
+                        http::fetch(&self.script, &self.settings, &broker, &mut kv, &args).await
+                    }
                     Op::Method(
                         name @ ("send" | "recv" | "connect" | "close" | "broadcast" | "crypt"),
                     ) => {

@@ -28,7 +28,11 @@
 //! sibling `egressHosts`), `udp` or `tcp`. LAN hosts are IPv4 literals within
 //! declared private ranges. Set `lanHttp.tls` to `true` for public roots,
 //! `{ tofu: true }` to remember the first key, or `{ spkiSha256: hex }` for a
-//! fixed key. Custom pins currently require an endpoint without vault credentials.
+//! fixed key. Only credential-free scripts may choose or learn their own pins.
+//! With `{ pinByHost: true }`, declare a `tls_spki_pin` text item in the targets
+//! group. The host reads each address's SHA-256 SPKI hex digest from setup,
+//! never from a fetch call. An omitted pin retains public roots. This mode
+//! supports static header secrets, including bearer tokens.
 //! Put `secret://` placeholders in spec headers or query values, or declare
 //! `auth` there. The guest cannot move a bound credential to another header.
 //!
