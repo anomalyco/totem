@@ -62,7 +62,11 @@ struct PersistedBootstrap {
     username: String,
     password_b64: String,
 }
-/// Sealed OAuth 2.0 credential record held exclusively by the vault broker.
+
+/// OAuth 2.0 credential at the broker and refresher API boundary.
+///
+/// The flat fields keep existing callers compatible. The broker validates them together
+/// before sealing or accepting a persisted grant.
 ///
 /// The refresh token and optional client secret never leave the vault or enter
 /// adapter memory.
@@ -85,6 +89,97 @@ pub struct OAuthCredential {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+/// Borrow the secrets from the zeroizing record for the lifetime of one operation.
+/// Public clients can still have an identifier. An empty one selects the JSON broker.
+#[derive(Clone, Copy)]
+enum OAuthClient<'a> {
+    Public {
+        client_id: &'a str,
+    },
+    Confidential {
+        client_id: &'a str,
+        client_secret: &'a SecretValue,
+    },
+}
+
+impl<'a> OAuthClient<'a> {
+    fn parts(self) -> (&'a str, Option<&'a SecretValue>) {
+        match self {
+            Self::Public { client_id } => (client_id, None),
+            Self::Confidential {
+                client_id,
+                client_secret,
+            } => (client_id, Some(client_secret)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OAuthGrant<'a> {
+    RefreshToken {
+        refresh_token: &'a SecretValue,
+        pkce_bootstrap: Option<&'a PkceBootstrap>,
+    },
+    PkceBootstrapOnly {
+        pkce_bootstrap: &'a PkceBootstrap,
+    },
+}
+
+impl<'a> OAuthGrant<'a> {
+    fn parts(self) -> (Option<&'a SecretValue>, Option<&'a PkceBootstrap>) {
+        match self {
+            Self::RefreshToken {
+                refresh_token,
+                pkce_bootstrap,
+            } => (Some(refresh_token), pkce_bootstrap),
+            Self::PkceBootstrapOnly { pkce_bootstrap } => (None, Some(pkce_bootstrap)),
+        }
+    }
+}
+
+struct OAuthOffer<'a> {
+    token_url: &'a str,
+    auth: TokenAuthMethod,
+    client: OAuthClient<'a>,
+    grant: OAuthGrant<'a>,
+}
+
+impl<'a> TryFrom<&'a OAuthCredential> for OAuthOffer<'a> {
+    type Error = VaultError;
+
+    fn try_from(cred: &'a OAuthCredential) -> Result<Self, VaultError> {
+        let client_id = cred.client_id.as_str();
+        if client_id.trim().is_empty()
+            && (cred.token_auth == TokenAuthMethod::Basic || cred.client_secret.is_some())
+        {
+            return Err(refresh_failed("client authentication needs a client id"));
+        }
+        let client = match &cred.client_secret {
+            Some(client_secret) => OAuthClient::Confidential {
+                client_id,
+                client_secret,
+            },
+            None => OAuthClient::Public { client_id },
+        };
+        let token = cred.refresh_token.as_ref().filter(|t| !t.is_empty());
+        let grant = match (token, cred.pkce_bootstrap.as_ref()) {
+            (Some(refresh_token), pkce_bootstrap) => OAuthGrant::RefreshToken {
+                refresh_token,
+                pkce_bootstrap,
+            },
+            (None, Some(pkce_bootstrap)) => OAuthGrant::PkceBootstrapOnly { pkce_bootstrap },
+            (None, None) => return Err(refresh_failed("no refresh token or PKCE bootstrap")),
+        };
+        Ok(Self {
+            token_url: &cred.token_url,
+            auth: cred.token_auth,
+            client,
+            grant,
+        })
+    }
+}
+
+/// The flat, base64-encoded format is shared with older vaults.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct PersistedOAuthBundle {
     #[zeroize(skip)]
@@ -106,35 +201,38 @@ struct PersistedOAuthBundle {
     expires_at: Option<DateTime<Utc>>,
 }
 
-impl PersistedOAuthBundle {
-    fn from_credential(cred: &OAuthCredential) -> Self {
-        Self {
-            token_url: cred.token_url.clone(),
-            token_auth: cred.token_auth,
-            pkce_bootstrap: cred.pkce_bootstrap.as_ref().map(|p| PersistedBootstrap {
+impl TryFrom<&OAuthCredential> for PersistedOAuthBundle {
+    type Error = VaultError;
+
+    fn try_from(cred: &OAuthCredential) -> Result<Self, VaultError> {
+        let offer = OAuthOffer::try_from(cred)?;
+        let (client_id, secret) = offer.client.parts();
+        let (token, bootstrap) = offer.grant.parts();
+        Ok(Self {
+            token_url: offer.token_url.to_owned(),
+            token_auth: offer.auth,
+            pkce_bootstrap: bootstrap.map(|p| PersistedBootstrap {
                 auth_code_url: p.auth_code_url.clone(),
                 redirect_uri: p.redirect_uri.clone(),
                 username: p.username.clone(),
                 password_b64: BASE64.encode(p.password.as_bytes()),
             }),
-            client_id: cred.client_id.clone(),
-            client_secret_b64: cred
-                .client_secret
-                .as_ref()
-                .map(|s| BASE64.encode(s.as_bytes())),
+            client_id: client_id.to_owned(),
+            client_secret_b64: secret.map(|s| BASE64.encode(s.as_bytes())),
             access_token_b64: BASE64.encode(cred.access_token.as_bytes()),
-            refresh_token_b64: cred
-                .refresh_token
-                .as_ref()
-                .map(|s| BASE64.encode(s.as_bytes())),
+            refresh_token_b64: token.map(|s| BASE64.encode(s.as_bytes())),
             scopes: cred.scopes.clone(),
             allowed_hosts: cred.allowed_hosts.clone(),
             expires_at: cred.expires_at,
-        }
+        })
     }
+}
 
-    fn into_credential(self) -> Result<OAuthCredential, VaultError> {
-        let client_secret = match &self.client_secret_b64 {
+impl TryFrom<PersistedOAuthBundle> for OAuthCredential {
+    type Error = VaultError;
+
+    fn try_from(bundle: PersistedOAuthBundle) -> Result<Self, VaultError> {
+        let client_secret = match &bundle.client_secret_b64 {
             Some(b64) => {
                 Some(SecretValue::new(BASE64.decode(b64).map_err(|_| {
                     VaultError::Crypto("corrupt oauth client_secret".into())
@@ -144,10 +242,10 @@ impl PersistedOAuthBundle {
         };
         let access_token = SecretValue::new(
             BASE64
-                .decode(&self.access_token_b64)
+                .decode(&bundle.access_token_b64)
                 .map_err(|_| VaultError::Crypto("corrupt oauth access_token".into()))?,
         );
-        let refresh_token = match &self.refresh_token_b64 {
+        let refresh_token = match &bundle.refresh_token_b64 {
             Some(b64) => {
                 Some(SecretValue::new(BASE64.decode(b64).map_err(|_| {
                     VaultError::Crypto("corrupt oauth refresh_token".into())
@@ -156,10 +254,10 @@ impl PersistedOAuthBundle {
             None => None,
         };
 
-        Ok(OAuthCredential {
-            token_url: self.token_url.clone(),
-            token_auth: self.token_auth,
-            pkce_bootstrap: match &self.pkce_bootstrap {
+        let cred = Self {
+            token_url: bundle.token_url.clone(),
+            token_auth: bundle.token_auth,
+            pkce_bootstrap: match &bundle.pkce_bootstrap {
                 Some(p) => Some(PkceBootstrap {
                     auth_code_url: p.auth_code_url.clone(),
                     redirect_uri: p.redirect_uri.clone(),
@@ -172,31 +270,31 @@ impl PersistedOAuthBundle {
                 }),
                 None => None,
             },
-            client_id: self.client_id.clone(),
+            client_id: bundle.client_id.clone(),
             client_secret,
             access_token,
-            refresh_token,
-            scopes: self.scopes.clone(),
-            allowed_hosts: self.allowed_hosts.clone(),
-            expires_at: self.expires_at,
-        })
+            refresh_token: refresh_token.filter(|token| !token.is_empty()),
+            scopes: bundle.scopes.clone(),
+            allowed_hosts: bundle.allowed_hosts.clone(),
+            expires_at: bundle.expires_at,
+        };
+        OAuthOffer::try_from(&cred)?;
+        Ok(cred)
     }
 }
 
-impl OAuthCredential {
-    /// Everything a token endpoint is offered at a refresh: where it is, who asks, and the
-    /// grant. Two credentials that agree here would be answered alike.
-    fn offered(&self) -> impl PartialEq + '_ {
-        fn bytes(secret: &Option<SecretValue>) -> Option<&[u8]> {
-            secret.as_ref().map(SecretValue::as_bytes)
-        }
+impl<'a> OAuthOffer<'a> {
+    /// Include only what goes to the provider. A host allowlist edit can keep a rotation.
+    fn identity(&self) -> impl PartialEq + 'a {
+        let (client_id, secret) = self.client.parts();
+        let (token, bootstrap) = self.grant.parts();
         (
-            &self.token_url,
-            self.token_auth,
-            &self.client_id,
-            bytes(&self.client_secret),
-            bytes(&self.refresh_token),
-            self.pkce_bootstrap.as_ref().map(|p| {
+            self.token_url,
+            self.auth,
+            client_id,
+            secret.map(SecretValue::as_bytes),
+            token.map(SecretValue::as_bytes),
+            bootstrap.map(|p| {
                 (
                     &p.auth_code_url,
                     &p.redirect_uri,
@@ -280,36 +378,30 @@ impl HttpOAuthRefresher {
     }
     fn post<'a>(
         &self,
-        cred: &'a OAuthCredential,
+        offer: &OAuthOffer<'a>,
         url: &str,
         mut form: Vec<(&str, &'a str)>,
     ) -> Result<reqwest::RequestBuilder, VaultError> {
         let mut request = self.client.post(url);
-        let secret = cred
-            .client_secret
-            .as_ref()
-            .map(SecretValue::as_str)
-            .transpose()?;
-        match cred.token_auth {
+        let (client_id, secret) = offer.client.parts();
+        let secret = secret.map(SecretValue::as_str).transpose()?;
+        match offer.auth {
             TokenAuthMethod::Body => {
-                if !cred.client_id.is_empty() {
-                    form.push(("client_id", &cred.client_id));
+                if !client_id.is_empty() {
+                    form.push(("client_id", client_id));
                 }
                 if let Some(secret) = secret {
                     form.push(("client_secret", secret));
                 }
             }
             TokenAuthMethod::Basic => {
-                if cred.client_id.is_empty() {
-                    return Err(refresh_failed("Basic authentication needs a client id"));
-                }
                 // RFC 6749 section 2.3.1: encode each component before joining with ':'.
                 let encode = |s: &str| {
                     Zeroizing::new(
                         url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>(),
                     )
                 };
-                let id = encode(&cred.client_id);
+                let id = encode(client_id);
                 let password = encode(secret.unwrap_or_default());
                 request = request.basic_auth(id.as_str(), Some(password.as_str()));
             }
@@ -317,11 +409,11 @@ impl HttpOAuthRefresher {
         Ok(request.form(&form))
     }
 
-    async fn bootstrap(&self, cred: &OAuthCredential) -> Result<reqwest::Response, VaultError> {
-        let pkce = cred
-            .pkce_bootstrap
-            .as_ref()
-            .ok_or_else(|| refresh_failed("no refresh token is sealed"))?;
+    async fn bootstrap(
+        &self,
+        offer: &OAuthOffer<'_>,
+        pkce: &PkceBootstrap,
+    ) -> Result<reqwest::Response, VaultError> {
         if !is_allowed_token_url(&pkce.auth_code_url) || !is_allowed_token_url(&pkce.redirect_uri) {
             return Err(refresh_failed(
                 "auth_code_url and redirect_uri must use https or loopback",
@@ -342,10 +434,10 @@ impl HttpOAuthRefresher {
             ("state", state.as_str()),
             ("nonce", nonce.as_str()),
         ];
-        if cred.token_auth == TokenAuthMethod::Basic {
-            form.push(("client_id", &cred.client_id));
+        if offer.auth == TokenAuthMethod::Basic {
+            form.push(("client_id", offer.client.parts().0));
         }
-        let response = send(self.post(cred, &pkce.auth_code_url, form)?).await?;
+        let response = send(self.post(offer, &pkce.auth_code_url, form)?).await?;
         if !response.status().is_success() {
             return Err(refresh_failed("authorization code request was refused"));
         }
@@ -360,8 +452,8 @@ impl HttpOAuthRefresher {
             ));
         }
         send(self.post(
-            cred,
-            &cred.token_url,
+            offer,
+            offer.token_url,
             vec![
                 ("grant_type", "authorization_code"),
                 ("redirect_uri", &pkce.redirect_uri),
@@ -407,44 +499,49 @@ impl OAuthRefresher for HttpOAuthRefresher {
                 "token_url must use https:// or loopback http://",
             ));
         }
+        let offer = OAuthOffer::try_from(cred)?;
         let mut keep_refresh = None;
-        let response = if let Some(token) = cred.refresh_token.as_ref().filter(|t| !t.is_empty()) {
-            let token = token.as_str()?;
-            let request = if cred.client_id.is_empty()
-                && cred.client_secret.is_none()
-                && cred.token_auth == TokenAuthMethod::Body
-                && cred.pkce_bootstrap.is_none()
-            {
-                // Preserve the existing clientless JSON broker protocol.
-                self.client
-                    .post(&cred.token_url)
-                    .json(&HashMap::from([("refresh_token", token)]))
-            } else {
-                self.post(
-                    cred,
-                    &cred.token_url,
-                    vec![("grant_type", "refresh_token"), ("refresh_token", token)],
-                )?
-            };
-            let response = send(request).await?;
-            if matches!(response.status().as_u16(), 400 | 401) && cred.pkce_bootstrap.is_some() {
-                // Only a rejected grant warrants sending the account password again.
-                if !response
-                    .json::<GrantError>()
-                    .await
-                    .is_ok_and(|e| e.error == "invalid_grant")
-                {
-                    return Err(refresh_failed("token endpoint refused refresh"));
-                }
-                self.bootstrap(cred).await?
-            } else {
-                if cred.pkce_bootstrap.is_some() {
-                    keep_refresh = cred.refresh_token.clone();
-                }
-                response
+        let response = match offer.grant {
+            OAuthGrant::PkceBootstrapOnly { pkce_bootstrap } => {
+                self.bootstrap(&offer, pkce_bootstrap).await?
             }
-        } else {
-            self.bootstrap(cred).await?
+            OAuthGrant::RefreshToken {
+                refresh_token,
+                pkce_bootstrap,
+            } => {
+                let token = refresh_token.as_str()?;
+                let request = if matches!(offer.client, OAuthClient::Public { client_id: "" })
+                    && pkce_bootstrap.is_none()
+                {
+                    // Preserve the clientless JSON broker protocol.
+                    self.client
+                        .post(offer.token_url)
+                        .json(&HashMap::from([("refresh_token", token)]))
+                } else {
+                    self.post(
+                        &offer,
+                        offer.token_url,
+                        vec![("grant_type", "refresh_token"), ("refresh_token", token)],
+                    )?
+                };
+                let response = send(request).await?;
+                if let (400 | 401, Some(pkce)) = (response.status().as_u16(), pkce_bootstrap) {
+                    // Only a rejected grant warrants sending the account password again.
+                    if !response
+                        .json::<GrantError>()
+                        .await
+                        .is_ok_and(|e| e.error == "invalid_grant")
+                    {
+                        return Err(refresh_failed("token endpoint refused refresh"));
+                    }
+                    self.bootstrap(&offer, pkce).await?
+                } else {
+                    if pkce_bootstrap.is_some() {
+                        keep_refresh = Some(refresh_token.clone());
+                    }
+                    response
+                }
+            }
         };
         if !response.status().is_success() {
             return Err(refresh_failed(&format!(
@@ -571,6 +668,7 @@ impl OAuthBroker {
         credential: &OAuthCredential,
         write: OAuthWrite<'_>,
     ) -> Result<(), VaultError> {
+        let bundle = PersistedOAuthBundle::try_from(credential)?;
         let kind = SecretKind::OAuthToken {
             token_url: credential.token_url.clone(),
             scopes: credential.scopes.clone(),
@@ -583,7 +681,6 @@ impl OAuthBroker {
             credential.access_token.clone(),
             credential.expires_at,
         );
-        let bundle = PersistedOAuthBundle::from_credential(credential);
         let serialized =
             Zeroizing::new(serde_json::to_vec(&bundle).map_err(|e| {
                 VaultError::Crypto(format!("failed serializing oauth bundle: {e}"))
@@ -623,7 +720,7 @@ impl OAuthBroker {
         };
         let bundle: PersistedOAuthBundle = serde_json::from_slice(entry.value.as_bytes())
             .map_err(|_| VaultError::Crypto("corrupt persisted oauth bundle".into()))?;
-        Ok(Some((bundle.into_credential()?, entry)))
+        Ok(Some((OAuthCredential::try_from(bundle)?, entry)))
     }
 
     /// Registers an OAuth credential scoped to `(adapter_id, secret_name)` and seals
@@ -778,11 +875,6 @@ impl OAuthBroker {
         if !is_expiring(&offered, issued.metadata.updated_at) {
             return Ok(true);
         }
-        if offered.refresh_token.is_none() && offered.pkce_bootstrap.is_none() {
-            return Err(failed(
-                "access token expired and no refresh token is sealed".to_string(),
-            ));
-        }
 
         let refreshed = self
             .refresher
@@ -794,14 +886,15 @@ impl OAuthBroker {
         let Some((mut sealed, previous)) = self.read_bundle(adapter_id, secret_name)? else {
             return Ok(false);
         };
-        if sealed.offered() != offered.offered() {
+        if OAuthOffer::try_from(&sealed)?.identity() != OAuthOffer::try_from(&offered)?.identity() {
             return Err(failed(
                 "the sign-in was replaced while it was being refreshed".to_string(),
             ));
         }
         sealed.access_token = refreshed.access_token;
-        if refreshed.refresh_token.is_some() || sealed.pkce_bootstrap.is_some() {
-            sealed.refresh_token = refreshed.refresh_token;
+        let rotated = refreshed.refresh_token.filter(|token| !token.is_empty());
+        if rotated.is_some() || sealed.pkce_bootstrap.is_some() {
+            sealed.refresh_token = rotated;
         }
         sealed.expires_at = refreshed.expires_at;
         self.seal(
@@ -891,14 +984,21 @@ mod tests {
             }),
         ))
         .await;
-        let mut legacy =
-            serde_json::to_value(PersistedOAuthBundle::from_credential(&cred)).unwrap();
-        legacy.as_object_mut().unwrap().remove("token_auth");
-        legacy.as_object_mut().unwrap().remove("pkce_bootstrap");
-        let old: PersistedOAuthBundle = serde_json::from_value(legacy).unwrap();
+        // A pre-PKCE vault has neither token_auth nor pkce_bootstrap.
+        let old: PersistedOAuthBundle = serde_json::from_value(json!({
+            "token_url": cred.token_url,
+            "client_id": "key",
+            "client_secret_b64": null,
+            "access_token_b64": "",
+            "refresh_token_b64": BASE64.encode("initial"),
+            "allowed_hosts": ["api.example.test"],
+            "scopes": [],
+            "expires_at": null
+        }))
+        .unwrap();
         let refresher = HttpOAuthRefresher::new();
         refresher
-            .refresh(&old.into_credential().unwrap())
+            .refresh(&OAuthCredential::try_from(old).unwrap())
             .await
             .unwrap();
         basic(&mut cred);
@@ -914,6 +1014,48 @@ mod tests {
             username: "account".into(),
             password: SecretValue::from_utf8("private-password"),
         });
+    }
+
+    #[tokio::test]
+    async fn invalid_grants_are_refused_before_either_record_is_written() {
+        let store = Arc::new(VaultStore::in_memory());
+        let principal = PrincipalId::new("/adapters/test").unwrap();
+        let broker = OAuthBroker::disabled(store.clone());
+        let mut cred = serve(Router::new()).await;
+        cred.access_token = SecretValue::from_utf8("access");
+        for token in [None, Some(SecretValue::from_utf8(""))] {
+            cred.refresh_token = token;
+            assert!(broker
+                .register(principal.clone(), "access", cred.clone())
+                .is_err());
+        }
+        cred.refresh_token = Some(SecretValue::from_utf8("initial"));
+        basic(&mut cred);
+        cred.client_id.clear();
+        assert!(broker.register(principal.clone(), "access", cred).is_err());
+        assert!(store.get(&principal, "access").unwrap().is_none());
+        assert!(sealed(&store, &principal).is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_bundles_validate_the_client_and_normalize_empty_tokens() {
+        let mut cred = serve(Router::new()).await;
+        let mut bundle = PersistedOAuthBundle::try_from(&cred).unwrap();
+        bundle.refresh_token_b64 = Some(String::new());
+        assert!(OAuthCredential::try_from(bundle).is_err());
+
+        bootstrap(&mut cred);
+        let mut bundle = PersistedOAuthBundle::try_from(&cred).unwrap();
+        bundle.refresh_token_b64 = Some(String::new());
+        let restored = OAuthCredential::try_from(bundle).unwrap();
+        assert!(restored.refresh_token.is_none());
+        let offer = OAuthOffer::try_from(&restored).unwrap();
+        assert!(matches!(offer.grant, OAuthGrant::PkceBootstrapOnly { .. }));
+        assert!(matches!(offer.client, OAuthClient::Confidential { .. }));
+
+        let mut bundle = PersistedOAuthBundle::try_from(&restored).unwrap();
+        bundle.client_id.clear();
+        assert!(OAuthCredential::try_from(bundle).is_err());
     }
 
     #[tokio::test]
