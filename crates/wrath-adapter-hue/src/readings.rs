@@ -403,7 +403,9 @@ mod tests {
                 button: Some(1)
             })
         );
-        assert_eq!(button_press(&press("initial_press"), one), None);
+        let mut down = press("initial_press");
+        down.last_event = Some("short_release".to_string());
+        assert_eq!(button_press(&down, one), None);
         assert_eq!(button_press(&press("bogus"), one), None);
         for (event, word) in [
             ("double_short_release", "double_press"),

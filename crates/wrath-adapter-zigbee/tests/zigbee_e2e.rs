@@ -11,7 +11,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use wrath_adapter_sdk::testing::TestHarness;
 use wrath_adapter_sdk::wrath_core::{
-    Adapter, BusAction, EventKind, PrincipalId, SchemaName, SchemaPattern,
+    Adapter, BusAction, EventKind, Origin, PrincipalId, SchemaName, SchemaPattern,
 };
 use wrath_adapter_zigbee::{
     zigbee_schemas, ChannelTransport, DeclaredDevice, ZigbeeAdapter, ZigbeeCapability,
@@ -537,6 +537,16 @@ async fn a_button_press_becomes_a_button_fact() {
         .await
         .expect("button fact");
     assert_eq!(fact.payload, json!({ "action": "double_press" }));
+    assert_eq!(fact.provenance().origin, Origin::PhysicalControl);
+
+    rig.publish("zigbee2mqtt/remote", r#"{"action":"brightness_up"}"#)
+        .await;
+    let other = rig
+        .harness
+        .next_fact_matching("/zigbee/remote/button", schema("button@1"), FACT_TIMEOUT)
+        .await
+        .expect("remote action");
+    assert_eq!(other.provenance().origin, Origin::Adapter);
 }
 
 #[tokio::test]

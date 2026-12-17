@@ -706,7 +706,10 @@ impl ZigbeeCodec {
                 }
             }
             InboundTopic::DeviceState { friendly_name } => {
-                let fields = parse_state_payload(&frame.payload)?;
+                let mut fields = parse_state_payload(&frame.payload)?;
+                if frame.retained {
+                    fields.remove("action");
+                }
                 self.apply_fields(&mut next, &friendly_name, fields)
             }
             InboundTopic::NativeZcl { cluster, device } => {
@@ -859,11 +862,10 @@ impl ZigbeeCodec {
             next.slugs = assigned;
         }
 
-        let deltas = {
-            let mut out = device_upserts(&device, next.bridge_online);
-            out.extend(device_events(&device));
-            out
-        };
+        let mut deltas = device_upserts(&device, next.bridge_online);
+        deltas.extend(device_events(&device));
+        // A later battery report must never replay a previous press.
+        device.fields.remove("action");
         next.devices.insert(friendly_name.to_string(), device);
         deltas
     }
@@ -1816,18 +1818,12 @@ fn thermostat_action(raw: &str) -> Option<&'static str> {
 
 /// The bounded action word of a stateless button press.
 fn button_action(fields: &BTreeMap<String, Value>) -> Option<String> {
-    let raw = field_str(fields, "action")?;
-    let word: String = raw
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
-        .take(MAX_ACTION_BYTES)
-        .collect();
-    if word.is_empty() {
-        return None;
-    }
-    Some(word)
+    let word = field_str(fields, "action")?.trim();
+    // Dropping punctuation or truncating could turn an unrelated word into a press.
+    (!word.is_empty()
+        && word.len() <= MAX_ACTION_BYTES
+        && word.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        .then(|| word.to_ascii_lowercase())
 }
 
 /// The shared `button@1` words for a bridge action word, and the button it names.
@@ -2568,7 +2564,7 @@ mod tests {
 
     #[test]
     fn a_button_press_is_an_event_not_state() {
-        let (_, deltas) = codec()
+        let (state, deltas) = codec()
             .decode_frame(
                 &ZigbeeState::default(),
                 frame("zigbee2mqtt/remote", r#"{"action":"double"}"#),
@@ -2582,6 +2578,17 @@ mod tests {
                     && payload == &json!({ "action": "double_press" })
         )));
         assert!(upsert_state(&deltas, "remote/button").is_none());
+
+        let mut replay = frame("zigbee2mqtt/remote", r#"{"action":"double"}"#);
+        replay.retained = true;
+        for next in [
+            replay,
+            frame("zigbee2mqtt/remote", r#"{"battery":95}"#),
+            frame("zigbee2mqtt/remote", r#"{"action":"single?"}"#),
+        ] {
+            let (_, deltas) = codec().decode_frame(&state, next).unwrap();
+            assert!(!deltas.iter().any(|d| matches!(d, ThingDelta::Emit { .. })));
+        }
     }
 
     #[test]

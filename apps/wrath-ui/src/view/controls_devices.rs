@@ -659,7 +659,7 @@ pub(super) fn strips(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, view: 
         if matches!(view.detail, Detail::Camera(_)) {
             out.push(camera_strip(s, k, dark, thing));
         } else if crate::devices::history::supports_history(view.kind, thing) {
-            out.push(history_strip(s, k, thing));
+            out.push(history_strip(s, k, dark, thing));
         }
         out.push(super::rooms::device_strip(s, k, dark, thing));
     }
@@ -686,10 +686,13 @@ fn chart_summary(chart: &crate::devices::history::Chart, unit: format::TempUnit)
     summary
 }
 
-fn history_strip(s: &State, k: &Kit, thing: &ThingRecord) -> El {
+fn history_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
     let path = &thing.primary_path;
     let history = s.statistics.get(path).filter(|h| h.device_id == thing.thing_id.id);
-    let active = history.map_or("1h", |h| h.bucket);
+    let active = history.map_or("1h", |h| match &h.chart {
+        Some(chart) if h.failed => chart.bucket,
+        _ => h.bucket,
+    });
     let options = [("24h", "1h"), ("7d", "1d")].into_iter().map(|(label, bucket)| {
         let path = path.clone();
         let mut option = Segment::new(label, bucket == active, move |s, tx| {
@@ -698,7 +701,7 @@ fn history_strip(s: &State, k: &Kit, thing: &ThingRecord) -> El {
         option.disabled = s.connection.is_demo() && history.is_none();
         option
     }).collect();
-    let chart = history.and_then(|h| h.chart.as_ref());
+    let chart = history.and_then(|h| h.chart.as_ref()).filter(|c| c.bucket == active);
     let label = match chart.map(|c| c.metric.as_str()) {
         Some("current_temp" | "current_celsius" | "celsius") => "Temperature".to_owned(),
         Some("kwh" | "energy_kwh") => "Energy".to_owned(),
@@ -711,10 +714,21 @@ fn history_strip(s: &State, k: &Kit, thing: &ThingRecord) -> El {
         .child(row().w_full().center_y().gap(8.0)
             .child(text(label).font(ty_value()).color(k.c.text_base).min_w(0.0).grow(1.0).truncate())
             .child(segmented(k, format!("history-range-{path}"), "Time range", options)));
-    let Some(chart) = chart else {
+    let body = if let Some(h) = history.filter(|h| h.failed) {
+        let range = if h.bucket == "1d" { "7 days" } else { "24 hours" };
+        let message = format!("Couldn't load the last {range}.");
+        let bucket = h.bucket;
+        let path = path.clone();
+        body.child(row().w_full().center_y().gap(8.0)
+            .child(text(message).key(format!("history-error-{path}")).role("status")
+                .font(ty_label()).color(k.c.text_base).min_w(0.0).grow(1.0).wrap())
+            .child(button(k, dark, format!("history-retry-{path}"), "Retry", false, false,
+                move |s, tx| dispatch(s, Msg::SelectHistory { path: path.clone(), bucket }, tx))))
+    } else if chart.is_none() {
         let message = if history.is_some_and(|h| h.loading) { "Loading history…" } else { "No history available" };
         return body.child(text(message).font(ty_label()).color(k.c.text_muted));
-    };
+    } else { body };
+    let Some(chart) = chart else { return body };
     let summary = chart_summary(chart, s.devices.unit);
     let floor = if chart.total.is_some() { 0.0 } else { chart.low };
     let span = chart.high - floor;
@@ -745,10 +759,13 @@ fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
             .role("img").label(format!("{} snapshot", s.device_name(&path)))
             .pixels_fit(image.pixels(), rune::SurfaceFit::Fit))
     } else { body };
-    let label = if loading { "Loading snapshot…" }
-        else if frame.is_some() { "Snapshot" }
-        else if snapshot.is_some() { "Couldn't load the snapshot." }
-        else { "No snapshot available" };
+    let label = match snapshot {
+        _ if loading => "Loading snapshot…".to_owned(),
+        Some(entry) if frame.is_some() => format!("Loaded at {}", s.clock_at_home_ms(entry.loaded_at_ms)),
+        Some(_) => "Couldn't load the snapshot.".to_owned(),
+        None if s.connection.is_demo() => "Snapshots aren't available in the demo.".to_owned(),
+        None => "No snapshot available".to_owned(),
+    };
     body.child(row().w_full().center_y().gap(8.0)
         .child(text(label).key(format!("camera-status-{path}")).role("status")
             .font(ty_label()).color(k.c.text_muted).min_w(0.0).grow(1.0).wrap())

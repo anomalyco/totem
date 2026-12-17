@@ -32,8 +32,8 @@ use tokio::sync::watch;
 
 use wrath_adapter_sdk::pure::{AlgebraError, SchemaTag, ThingDelta, ThingKey};
 use wrath_adapter_sdk::wrath_core::{
-    Adapter, AdapterContext, AdapterManifest, CoreError, DeliveryClass, EgressRule, EventKind, Path,
-    SchemaName, SchemaPattern,
+    Adapter, AdapterContext, AdapterManifest, CoreError, DeliveryClass, EgressRule, Event, EventKind,
+    Path, SchemaName, SchemaPattern,
 };
 use wrath_adapter_sdk::{
     adapter_ack_name, adapter_ack_schema, AdapterApp, AdapterRuntime, HandlerResponse,
@@ -742,7 +742,28 @@ fn emit_delta(
     };
     let prefix = rt.ctx().manifest().owned_prefix.as_str().trim_end_matches('/');
     let Some(handle) = rt.thing(format!("{prefix}/{key}")) else { return };
-    match (handle.emit(schema, payload.clone()), delta) {
+    let result = if matches!(&delta, ThingDelta::Emit { .. })
+        && schema == crate::schemas::button()
+        && payload
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|word| wrath_adapter_sdk::schemas::BUTTON_ACTIONS.contains(&word))
+    {
+        let event = Event::fact(
+            handle.id(),
+            handle.path().clone(),
+            schema,
+            payload.clone(),
+            rt.principal().clone(),
+            rt.ctx().manifest().principal_kind.origin(),
+        );
+        rt.ctx()
+            .report_physical_control(event)
+            .map_err(SdkError::from)
+    } else {
+        handle.emit(schema, payload.clone())
+    };
+    match (result, delta) {
         (Ok(_), ThingDelta::Upsert { key, state, .. }) => {
             last.insert(key, state);
         }

@@ -589,7 +589,7 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &HueFact) {
             .map(|_| ()),
         HueFact::Illuminance(reading) => handle.emit_typed(reading).map(|_| ()),
         HueFact::Battery(reading) => handle.emit_typed(reading).map(|_| ()),
-        HueFact::Button(press) => handle.emit_typed(press).map(|_| ()),
+        HueFact::Button(press) => handle.physical_control(press).map(|_| ()),
         HueFact::Name(display_name) => names::publish(handle, display_name),
         HueFact::Identify(_) => Ok(()),
     };

@@ -27,7 +27,7 @@ use wrath_adapter_hue::transport::BridgeTransport;
 use wrath_adapter_hue::{HueAdapter, HueAdapterConfig, HUE_APP_KEY_HEADER};
 use wrath_adapter_sdk::schemas::{self, AdapterErrorPayload};
 use wrath_adapter_sdk::{SdkError, TestHarness};
-use wrath_core::{EventKind, Path};
+use wrath_core::{EventKind, Origin, Path};
 
 const KEY: &str = "test-hue-app-key-color";
 const WAIT: Duration = Duration::from_secs(2);
@@ -298,11 +298,13 @@ async fn start_bridge() -> (String, MockBridge) {
 }
 
 async fn fact(harness: &TestHarness, path: &str, schema: wrath_core::SchemaName) -> Value {
-    harness
+    let button = schema == schemas::button();
+    let event = harness
         .next_fact_matching(path, schema, WAIT)
         .await
-        .unwrap_or_else(|err| panic!("no fact at {path}: {err}"))
-        .payload
+        .unwrap_or_else(|err| panic!("no fact at {path}: {err}"));
+    assert_eq!(event.provenance().origin == Origin::PhysicalControl, button, "{path}");
+    event.payload
 }
 
 fn assert_unit_xy(body: &Value) {

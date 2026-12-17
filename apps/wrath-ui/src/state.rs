@@ -2054,20 +2054,11 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::SelectHistory { path, bucket } => crate::devices::history::load(state, path, bucket),
         Msg::RefreshCamera(path) => crate::devices::history::load(state, path, "1h"),
         Msg::StatisticsLoaded { generation, result } => {
-            if let Some(history) = state.statistics.get_mut(&result.path)
-                && history.generation == generation
-            {
-                history.loading = false;
-                history.chart = history.chart(result);
-            }
+            state.finish_history(generation, Ok(result));
             Vec::new()
         }
         Msg::StatisticsFailed { path, generation } => {
-            if let Some(history) = state.statistics.get_mut(&path)
-                && history.generation == generation
-            {
-                history.loading = false;
-            }
+            state.finish_history(generation, Err(path));
             Vec::new()
         }
         Msg::CameraSnapshotLoaded { path, generation, image } => {
@@ -2075,6 +2066,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 && snapshot.generation == generation
             {
                 snapshot.loading = false;
+                snapshot.loaded_at_ms = state.clock_ms;
                 snapshot.image = image;
             }
             Vec::new()
@@ -2143,6 +2135,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::SetTempUnit(unit) => {
             state.devices.unit = unit;
+            refresh_routine_rooms(state);
             vec![Effect::SavePreferences(state.preferences())]
         }
         Msg::LoadErrorLogs => maybe_load_error_logs(state),
@@ -3353,8 +3346,8 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             } else {
                 custom_name.to_owned()
             };
-            let trigger_summary = spec.trigger_summary();
-            let action_summary = spec.action_summary();
+            let trigger_summary = spec.trigger_summary_in(state.devices.unit);
+            let action_summary = spec.action_summary_in(state.devices.unit, Some(state));
 
             // The hub keeps a routine's id and no other name, so the id carries the name. A new
             // routine, or one given a new name, is saved under the id its name gives, with a
@@ -4018,6 +4011,8 @@ pub fn dispatch(state: &mut State, msg: Msg, tx: &mut Tx) {
     let effects = update(state, msg);
     if state.color_scheme != scheme_before {
         tx.set_color_scheme(state.color_scheme);
+        #[cfg(target_arch = "wasm32")]
+        crate::browser::set_theme(state.color_scheme == ColorScheme::Light);
         if let Some(handle) = &state.app_handle {
             handle.set_color_scheme(state.color_scheme);
         }
@@ -5216,7 +5211,7 @@ pub(crate) fn refresh_scene_labels(state: &mut State) {
         if let Some(spec) = &mut flow.spec
             && rename(spec)
         {
-            flow.action_summary = spec.action_summary();
+            flow.action_summary = spec.action_summary_in(state.devices.unit, None);
         }
     }
     rename(&mut state.routine_builder.spec);
@@ -5484,7 +5479,7 @@ fn flow_summary_from_spec(state: &State, spec: &Value) -> Option<FlowSummary> {
         active: bool_field(spec, "enabled").unwrap_or(true),
         trigger_summary: read
             .as_ref()
-            .map(RoutineSpec::trigger_summary)
+            .map(|spec| spec.trigger_summary_in(state.devices.unit))
             .unwrap_or_else(|| describe_trigger_spec(state, spec)),
         action_summary: read
             .as_ref()
@@ -5512,17 +5507,9 @@ fn routine_spec_from_raw(state: &State, raw: &Value) -> RoutineSpec {
         ..RoutineSpec::default()
     };
 
-    let filter = raw.get("trigger_route").and_then(|route| route.get("filter"));
-    let schema_value = filter
-        .and_then(|f| f.get("schema"))
-        .and_then(|s| s.get("value"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let target_value = filter
-        .and_then(|f| f.get("target"))
-        .and_then(|t| t.get("value"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let filter = &raw["trigger_route"]["filter"];
+    let schema_value = str_field(&filter["schema"], "value").unwrap_or_default();
+    let target_value = str_field(&filter["target"], "value").unwrap_or_default();
     let predicates = array_field(raw, "filter_predicates");
     let room = trigger_room(state, target_value).unwrap_or_default();
 
@@ -5703,47 +5690,25 @@ pub(crate) fn refresh_routine_rooms(state: &mut State) {
 
 /// Plain-English trigger clause derived from `trigger_route`, predicates and transform.
 fn describe_trigger_spec(state: &State, spec: &Value) -> String {
-    let filter = spec
-        .get("trigger_route")
-        .and_then(|route| route.get("filter"));
-    let schema = filter.and_then(|f| f.get("schema"));
-    let schema_kind = schema
-        .and_then(|s| s.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or("any");
-    let schema_value = schema
-        .and_then(|s| s.get("value"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let target_value = filter
-        .and_then(|f| f.get("target"))
-        .and_then(|t| t.get("value"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let filter = &spec["trigger_route"]["filter"];
+    let schema_kind = str_field(&filter["schema"], "kind").unwrap_or("any");
+    let schema_value = str_field(&filter["schema"], "value").unwrap_or_default();
+    let target_value = str_field(&filter["target"], "value").unwrap_or_default();
     let predicates = array_field(spec, "filter_predicates");
 
     let mut room = trigger_room(state, target_value);
     let mut summary = match schema_value {
-        "sun@1" => {
-            if predicate_equals_bool(predicates, "above_horizon", true) {
-                "At sunrise".to_owned()
-            } else {
-                "At sunset".to_owned()
-            }
-        }
+        "temperature@1" => predicates.first()
+            .and_then(|p| crate::routine_model::DeviceChange::from_wire(schema_value, p))
+            .map_or_else(|| "Temperature changes".to_owned(), |c| c.sentence("Temperature", state.devices.unit)),
+        "sun@1" if predicate_equals_bool(predicates, "above_horizon", true) => "At sunrise".to_owned(),
+        "sun@1" => "At sunset".to_owned(),
         "clock.tick@1" => match find_time_of_day(predicates) {
-            Some((hour, minute)) => {
-                format!("Every day at {}", format_time_12h(hour, minute))
-            }
+            Some((hour, minute)) => format!("Every day at {}", format_time_12h(hour, minute)),
             None => "On a daily schedule".to_owned(),
         },
-        "motion@1" => {
-            if predicate_equals_bool(predicates, "detected", false) {
-                "Motion cleared".to_owned()
-            } else {
-                "Motion detected".to_owned()
-            }
-        }
+        "motion@1" if predicate_equals_bool(predicates, "detected", false) => "Motion cleared".to_owned(),
+        "motion@1" => "Motion detected".to_owned(),
         "occupancy@1" => {
             let area = room.take().unwrap_or_else(|| "Area".to_owned());
             if predicate_equals_bool(predicates, "occupied", true) {
@@ -5754,13 +5719,8 @@ fn describe_trigger_spec(state: &State, spec: &Value) -> String {
                 format!("{area} occupancy changes")
             }
         }
-        other => {
-            if schema_kind == "any" || other.is_empty() {
-                "Any change".to_owned()
-            } else {
-                format!("{} changes", human_schema_label(other))
-            }
-        }
+        other if schema_kind == "any" || other.is_empty() => "Any change".to_owned(),
+        other => format!("{} changes", human_schema_label(other)),
     };
 
     if let Some(room) = room {
@@ -5788,7 +5748,7 @@ fn describe_emit_actions(state: &State, spec: &Value) -> String {
     let mut parts: Vec<String> = actions
         .iter()
         .take(MAX_DESCRIBED_ACTIONS)
-        .map(describe_emit_action)
+        .map(|action| describe_emit_action(action, state.devices.unit))
         .collect();
     let remaining = actions.len().saturating_sub(MAX_DESCRIBED_ACTIONS);
     if remaining > 0 {
@@ -5797,7 +5757,7 @@ fn describe_emit_actions(state: &State, spec: &Value) -> String {
     parts.join(", then ")
 }
 
-fn describe_emit_action(action: &Value) -> String {
+fn describe_emit_action(action: &Value, unit: TempUnit) -> String {
     let target = str_field(action, "target_path").unwrap_or_default();
     let schema = str_field(action, "schema").unwrap_or_default();
     let payload = action.get("payload_override");
@@ -5809,6 +5769,12 @@ fn describe_emit_action(action: &Value) -> String {
     let field = |key: &str| payload.and_then(|p| p.get(key));
 
     match schema {
+        "thermostat@1" | "thermostat.request@1" if str_field(action, "kind") == Some("emit_request") => {
+            let request = crate::routine_model::ActionRequest {
+                schema: schema.into(), payload: payload.cloned().unwrap_or_default(),
+            };
+            crate::routine_model::request_summary(&name, &request, unit)
+        }
         "switch@1" => match field("on").and_then(Value::as_bool) {
             Some(false) => format!("Turn off {name}"),
             _ => format!("Turn on {name}"),
@@ -7627,7 +7593,7 @@ mod tests {
     #[test]
     fn routines_and_timeline_describe_the_requested_movement() {
         let action = json!({"target_path":"/home/room/shade", "schema":"blind.request@1","payload_override":{"target_position":0.4}});
-        assert_eq!(describe_emit_action(&action), "Move Shade to 40%");
+        assert_eq!(describe_emit_action(&action, TempUnit::Celsius), "Move Shade to 40%");
         let mut event = adapter_error_event("move", "/home/room/shade", "x", "x");
         event.schema = "cover@1".into();
         event.kind = EventKind::Request { correlation_id: "c".into(), deadline_ms: 1000 };
@@ -8045,6 +8011,26 @@ mod tests {
         ))));
         assert!(s.dry_run.running());
         assert!(s.dry_run.report().is_none());
+    }
+
+    #[test]
+    fn unsupported_routine_parts_do_not_freeze_the_temperature_unit() {
+        let mut s = connected_state();
+        let mut raw = sample_flow_spec("heating", true);
+        raw["trigger_route"]["filter"]["schema"]["value"] = json!("temperature@1");
+        raw["filter_predicates"] = json!([{"op":"less_than","pointer":"celsius","threshold":20}]);
+        raw["emit_actions"] = json!([{
+            "kind":"emit_request", "target_path":"/home/hall/thermostat", "schema":"thermostat@1",
+            "payload_override":{"target_celsius":21}, "idempotency_key_template":"heating"
+        }]);
+        assert!(crate::routine_wire::read(&raw).is_none());
+        install_live_flow(&mut s, "temperature-flow", raw);
+        let _ = update(&mut s, Msg::SetTempUnit(TempUnit::Fahrenheit));
+        assert!(s.flows[0].trigger_summary.contains("68°F"));
+        assert!(s.flows[0].action_summary.contains("70°F"));
+        let _ = update(&mut s, Msg::SetTempUnit(TempUnit::Celsius));
+        assert!(s.flows[0].trigger_summary.contains("20.0°C"));
+        assert!(s.flows[0].action_summary.contains("21.0°C"));
     }
 
     #[test]

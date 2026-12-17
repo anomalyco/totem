@@ -474,6 +474,8 @@ fn newer_detail_requests_win_and_closing_drops_frames() {
     let mut rt = rune::Runtime::new(s, crate::view::view, (390.0, 844.0), rune::Env::new(true, 2.0));
     rt.frame(0.0);
     assert!(rt.presented(&format!("camera-frame-{path}")).is_some());
+    let loaded = format!("Loaded at {}", rt.state.clock_at_home_ms(rt.state.clock_ms));
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(loaded.as_str())));
     assert!(rt.presented(&format!("camera-refresh-{path}")).is_some());
     expand(&mut rt.state, &path);
     assert!(!rt.state.snapshots.contains_key(&path));
@@ -482,7 +484,8 @@ fn newer_detail_requests_win_and_closing_drops_frames() {
 #[test]
 fn history_switches_windows_discards_stale_answers_and_draws_counter_gaps() {
     use crate::state::Effect;
-    let mut s = State { connection: crate::state::SessionState::connecting(), ..demo() };
+    let mut s = demo();
+    crate::connected_demo_scene(&mut s, rune::ColorScheme::Dark);
     let path = paths::WASHER.to_owned();
     s.thing_search = TextEdit::new("Washer");
     expand(&mut s, &path);
@@ -502,14 +505,26 @@ fn history_switches_windows_discards_stale_answers_and_draws_counter_gaps() {
     let chart = s.statistics[&path].chart.as_ref().unwrap();
     assert_eq!(&chart.values[..3], &[Some(2.0), None, Some(4.0)]);
     assert_eq!(chart.total, Some(6.0));
-    s.connection = crate::state::SessionState::Demo;
+    let effects = update(&mut s, Msg::SelectHistory { path: path.clone(), bucket: "1h" });
+    let [Effect::LoadStatistics { generation, .. }] = effects.as_slice() else { panic!("refresh") };
+    update(&mut s, Msg::StatisticsFailed { path: path.clone(), generation: *generation });
+    assert_eq!(s.statistics[&path].chart.as_ref().unwrap().bucket, "1d");
+    assert!(s.statistics[&path].failed);
     let mut rt = rune::Runtime::new(s, crate::view::view, (390.0, 844.0), rune::Env::new(true, 2.0));
     rt.frame(0.0);
     for key in ["history-range-/home/laundry/washer-24h", "history-range-/home/laundry/washer-7d",
+        "history-error-/home/laundry/washer", "history-retry-/home/laundry/washer",
         "history-chart-/home/laundry/washer"] {
         let [x, _, width, _] = rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
         assert!(x >= 0.0 && width > 0.0 && x + width <= 390.0);
     }
+    let (x, y) = rt.find(&format!("history-retry-{path}")).expect("retry");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    let retry = &rt.state.statistics[&path];
+    assert!(retry.loading && !retry.failed);
+    assert_eq!(retry.bucket, "1h");
 }
 
 #[test]

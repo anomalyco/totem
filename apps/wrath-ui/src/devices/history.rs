@@ -35,6 +35,7 @@ pub struct History {
     pub metric: Option<&'static str>,
     pub device_id: String,
     pub loading: bool,
+    pub failed: bool,
     pub chart: Option<Chart>,
 }
 
@@ -42,11 +43,14 @@ pub struct Snapshot {
     pub generation: u64,
     pub device_id: String,
     pub loading: bool,
+    /// When the app received the image, independent of the camera's capture time.
+    pub loaded_at_ms: u64,
     /// Retains the cache's Pixels while the worker decodes and until this row closes.
     pub image: Option<rune::Image>,
 }
 
 pub struct Chart {
+    pub bucket: &'static str,
     pub metric: String,
     pub values: Vec<Option<f64>>,
     pub low: f64,
@@ -106,6 +110,7 @@ pub fn load(s: &mut State, path: String, bucket: &'static str) -> Vec<Effect> {
                 generation,
                 device_id: device_id.clone(),
                 loading: true,
+                loaded_at_ms: 0,
                 image: None,
             },
         );
@@ -124,6 +129,12 @@ pub fn load(s: &mut State, path: String, bucket: &'static str) -> Vec<Effect> {
             .as_f64()
             .map(|_| field)
     });
+    // Keep the last chart through a refresh, even when switching time ranges.
+    let chart = s
+        .statistics
+        .remove(&path)
+        .filter(|h| h.device_id == device_id && h.metric == metric)
+        .and_then(|h| h.chart);
     s.statistics.insert(
         path.clone(),
         History {
@@ -132,7 +143,8 @@ pub fn load(s: &mut State, path: String, bucket: &'static str) -> Vec<Effect> {
             metric,
             device_id,
             loading: true,
-            chart: None,
+            failed: false,
+            chart,
         },
     );
     vec![Effect::LoadStatistics {
@@ -141,6 +153,24 @@ pub fn load(s: &mut State, path: String, bucket: &'static str) -> Vec<Effect> {
         metric,
         generation,
     }]
+}
+
+impl State {
+    pub(crate) fn finish_history(&mut self, generation: u64, reply: Result<Statistics, String>) {
+        let path = match &reply {
+            Ok(result) => &result.path,
+            Err(path) => path,
+        };
+        let Some(history) = self.statistics.get_mut(path).filter(|h| h.generation == generation)
+        else {
+            return;
+        };
+        history.loading = false;
+        history.failed = reply.is_err();
+        if let Ok(result) = reply {
+            history.chart = history.chart(result);
+        }
+    }
 }
 
 impl History {
@@ -189,6 +219,7 @@ impl History {
         }
         let total = counter.then(|| values.iter().flatten().sum());
         Some(Chart {
+            bucket: self.bucket,
             metric: series.metric,
             values,
             low,

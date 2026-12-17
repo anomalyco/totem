@@ -14,6 +14,9 @@ Editing an integration (**Change settings** or `wrath integrations change <id>`)
 the fields you pass. If you change the name of a device whose path comes from that name,
 check the room, routines and scenes that use it.
 
+A physical override starts only when a device clearly reports a local button or paddle press.
+A status update from a poll, a bridge or an app such as Apple Home cannot start one.
+
 ## Bundled integrations
 
 In **Settings > Integrations > Add an integration**, choose a name below, fill in the
@@ -1042,6 +1045,8 @@ wrathd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth --token
 | `api_key_secret_handle` | none | The service key from the vault, for `"genie_oauth2"`. |
 | `initial_doors` | none | Door IDs to show from the start: letters, digits, `-` and `_` only, like `"main"`. |
 | `clock_glob` | `"/adapters/clock/**"` | Selects when to refresh door status. Must match at least one schedule path on the enabled clock, such as `/adapters/clock/minute`. |
+| `confirm_poll_interval_ms` | `2000` | Milliseconds between door checks after a command. Must be positive and fit within the confirmation timeout. |
+| `friendly_paths` | none | Maps door IDs to paths under `owned_prefix` (default `/aladdin`). For example, `friendly_paths = { main = "garage" }` puts that door at `/aladdin/garage`. |
 | `startup_grace_secs` | `25` | How long the door can report its starting position before the hub treats the movement as reversed. |
 | `confirm_timeout_secs` | `45` | Total time to wait for a door to finish moving. Must be greater than `startup_grace_secs` and no more than `60` seconds. |
 

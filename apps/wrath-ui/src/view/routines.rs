@@ -274,7 +274,7 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
             // The status line says why there is nothing to show; "none yet" would be a guess.
             return el().key("routines-card");
         }
-        return card.child(empty_state(k));
+        return card.child(super::empty::no_routines(k));
     }
 
     // A family member or an assistant sees what each routine does, and why it can't change it.
@@ -306,25 +306,6 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
     }
 
     card
-}
-
-fn empty_state(k: &Kit) -> El {
-    col()
-        .key("routines-empty")
-        .w_full()
-        .py(56.0)
-        .center()
-        .gap(4.0)
-        .child(
-            text("No routines yet")
-                .font(k.ty.ui_medium)
-                .color(k.c.text_muted),
-        )
-        .child(
-            text("Add a routine and your home will take care of the rest.")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_faint),
-        )
 }
 
 /// One tappable routine row: name and summary, Run now, and its on/off switch. After Run now the

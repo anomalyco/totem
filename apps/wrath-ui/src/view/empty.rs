@@ -1,5 +1,4 @@
-//! What Home shows before there is anything to control: still connecting, cut off from the
-//! hub, or a new hub with no devices yet. Each state names the next step.
+//! Empty states for Home and Routines.
 
 use rune::{Align, El, col, text};
 
@@ -63,4 +62,23 @@ pub(super) fn no_devices(s: &State, k: &Kit, dark: bool) -> El {
         )));
     }
     block
+}
+
+pub(super) fn no_routines(k: &Kit) -> El {
+    col()
+        .key("routines-empty")
+        .w_full()
+        .py(56.0)
+        .center()
+        .gap(4.0)
+        .child(
+            text("No routines yet")
+                .font(k.ty.ui_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            text("Add a routine and your home will take care of the rest.")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_faint),
+        )
 }

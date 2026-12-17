@@ -591,7 +591,10 @@ fn endpoints(
             "sonos" => String::new(),
             _ => digest::key(item, digest::credential_name(id)).ok_or("Invalid device name")?,
         };
-        if !old {
+        let ranges = if old {
+            serde_json::from_value(item["allowed_cidrs"].clone())
+                .map_err(|_| "Invalid home networks")?
+        } else {
             let (name, prefix) = if matches!(id, "unifi" | "sonos") {
                 (id.into(), format!("/{id}"))
             } else {
@@ -599,19 +602,15 @@ fn endpoints(
                     .ok_or("Invalid name")?;
                 (format!("{id}-{slug}"), format!("/{id}/{slug}"))
             };
-            item["name"] = name.into();
+            let ranges = policies.get(&name).cloned().unwrap_or_else(|| defaults.to_vec());
+            // Bambu publishes the configured name on the printer.
+            if id != "bambu" {
+                item["name"] = name.into();
+            }
             item["owned_prefix"] = prefix.into();
             item["pinned_ca_pem"] = all["pins"]["pinned_ca_pem"].clone();
             item["pinned_cert_sha256"] = all["pins"][&key]["pinned_cert_sha256"].clone();
-        }
-        let ranges = if old {
-            serde_json::from_value(item["allowed_cidrs"].clone())
-                .map_err(|_| "Invalid home networks")?
-        } else {
-            policies
-                .get(item["name"].as_str().ok_or("Invalid name")?)
-                .cloned()
-                .unwrap_or_else(|| defaults.to_vec())
+            ranges
         };
         let owner = PrincipalId::new(owner(id, settings, &key)).map_err(|e| e.to_string())?;
         let secret = settings.secrets.contains(&key).then(|| {
@@ -646,11 +645,12 @@ pub(super) fn start(
     let mut instances: Vec<Arc<dyn Adapter>> = Vec::new();
     for endpoint in endpoints(&d.id, settings, vault, ranges)? {
         let item = &endpoint.item;
-        let owner = PrincipalId::new(format!(
-            "/adapters/{}",
-            item["name"].as_str().ok_or("Missing name")?.trim()
-        ))
-        .map_err(|e| e.to_string())?;
+        let owner = if d.id == "bambu" {
+            endpoint.owner.clone()
+        } else {
+            let name = item["name"].as_str().ok_or("Missing name")?.trim();
+            PrincipalId::new(format!("/adapters/{name}")).map_err(|e| e.to_string())?
+        };
         let path = Path::new(item["owned_prefix"].as_str().ok_or("Missing path")?.trim())
             .map_err(|e| e.to_string())?;
         let mut target = item.clone();
@@ -814,6 +814,16 @@ pub(crate) async fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printer_keeps_its_display_name_separate_from_its_owner() {
+        let mut settings = PluginSettings::default();
+        settings.values.insert("devices".into(), json!([{"name":"Studio Printer"}]));
+        let targets = endpoints("bambu", &settings, None, &[]).unwrap();
+        assert_eq!(targets[0].item["name"], "Studio Printer");
+        assert_eq!(targets[0].owner.as_str(), "/adapters/bambu-studio-printer");
+        assert_eq!(targets[0].item["owned_prefix"], "/bambu/studio-printer");
+    }
 
     #[test]
     fn migrated_network_policies_survive_validation_and_follow_the_endpoint() {
