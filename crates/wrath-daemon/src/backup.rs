@@ -309,10 +309,8 @@ pub const LEFT_OUT_OF_BACKUPS: &[(&str, &str)] = &[
         "config/history/",
         "earlier versions of the home's configuration; the current files are in the backup",
     ),
-    (
-        "config/.lock",
-        "it only marks that the configuration is being changed",
-    ),
+    ("config/.lock", "it only marks that the configuration is being changed"),
+    (crate::runtime::INSTEON_CATALOG_FILE, "rebuilt from the connected Insteon modem"),
     (
         "logs/",
         "local error logs are diagnostic output kept on this computer and are not needed to restore the hub",

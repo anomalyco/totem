@@ -10,12 +10,15 @@
 //! two commands the older one's ACK is never published last. Nothing changes on the wire.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
 use wrath_adapter_sdk::schemas::{
-    BrightnessState, HumidityReading, SwitchState, TemperatureReading, ThermostatState, TypedSchema,
+    self, BrightnessState, HumidityReading, SwitchState, TemperatureReading, ThermostatState,
+    TypedSchema,
 };
 use wrath_adapter_sdk::traits::UnitFloat;
 use wrath_adapter_sdk::wrath_core::{Path, SchemaPattern};
@@ -24,13 +27,14 @@ use wrath_adapter_sdk::{
     SdkResult, WordStamp,
 };
 
+use crate::catalog::{self, Identities};
 use crate::device::{
     hvac_action_from_wire, mode_control_byte, mode_from_wire, mode_name, DeviceCategory,
-    DiscoverySummary, ManagedDevice, ThermostatMode, ThermostatWrite,
+    DiscoverySummary, ManagedDevice, ModemInfo, ThermostatMode, ThermostatWrite,
 };
 use crate::plm::{
     InsteonPlmSession, PlmSessionConfig, Positioned, ThermostatStatusReply,
-    UnsolicitedInsteonMessage,
+    UnsolicitedInsteonMessage, WalkOutcome,
 };
 use crate::protocol::{
     celsius_to_insteon_half_f, encode_level, insteon_half_f_to_celsius, insteon_to_brightness,
@@ -63,6 +67,8 @@ pub struct InsteonConfig {
     /// Whether to poll each discovered device (`0x19` / `0x6A`) in the background after
     /// startup ALDB walk so initial brightness/switch/thermostat state is populated.
     pub poll_initial_status: bool,
+    /// Optional file for the modem's last complete device inventory.
+    pub catalog_path: Option<PathBuf>,
 }
 
 impl Default for InsteonConfig {
@@ -75,18 +81,30 @@ impl Default for InsteonConfig {
             device_paths: BTreeMap::new(),
             ignore_addresses: Vec::new(),
             hide_unresponsive: false,
-            poll_initial_status: false,
+            poll_initial_status: true,
+            catalog_path: None,
         }
     }
 }
 
 #[derive(Default)]
 struct DeviceRegistry {
+    modem: Option<InsteonAddress>,
     by_address: HashMap<InsteonAddress, ManagedDevice>,
     by_path: HashMap<Path, InsteonAddress>,
 }
 
 impl DeviceRegistry {
+    fn bind(&mut self, modem: InsteonAddress, ignored: &BTreeSet<InsteonAddress>) {
+        let changed = self.modem.replace(modem).is_some_and(|old| old != modem);
+        self.by_address.retain(|addr, device| {
+            device.last_broadcast = None;
+            !changed && !ignored.contains(addr)
+        });
+        self.by_path
+            .retain(|_, addr| self.by_address.contains_key(addr));
+    }
+
     fn mount(&mut self, device: ManagedDevice) {
         let address = device.address;
         if let Some(previous) = self.by_address.remove(&address) {
@@ -117,6 +135,7 @@ struct AdapterState {
     /// and what a command's Direct ACK confirms are published in the order the modem passed
     /// them on, never in the order two tasks happen to get there.
     words: LastWord,
+    positions: Arc<AtomicU64>,
 }
 
 impl AdapterState {
@@ -266,6 +285,7 @@ impl InsteonAdapter {
             ignore_addresses,
             hide_unresponsive,
             poll_initial_status,
+            catalog_path,
         } = config;
         let state = Arc::new(AdapterState::default());
         let (discovery_tx, discovery_rx) =
@@ -281,6 +301,7 @@ impl InsteonAdapter {
             ignored: ignore_addresses.iter().map(|addr| addr.parse()).collect::<SdkResult<_>>()?,
             hide_unresponsive,
             poll_initial_status,
+            catalog_path,
         };
 
         let dimmer_glob = if discovery.paths.is_empty() {
@@ -304,6 +325,8 @@ impl InsteonAdapter {
 
         let app = AdapterApp::builder(name, owned_prefix)?
             .hardware(hardware_spec)
+            .register_schema(schemas::availability_schema())
+            .emit_schema(schemas::availability())
             .emit_typed_schema::<TemperatureReading>()
             .emit_typed_schema::<HumidityReading>()
             .on_request_typed::<SwitchState, _, _>(all_glob, move |req, desired| {
@@ -373,7 +396,7 @@ impl InsteonAdapter {
         Arc::clone(&self.app)
     }
 
-    /// Waits until startup `0x60` Get IM Info + ALDB walk finishes mounting discovered Things.
+    /// Waits until the modem answers and cached or newly discovered Things are mounted.
     pub async fn wait_discovered(&self) -> SdkResult<DiscoverySummary> {
         let mut rx = self.discovery_rx.clone();
         loop {
@@ -411,6 +434,7 @@ struct Discovery {
     ignored: BTreeSet<InsteonAddress>,
     hide_unresponsive: bool,
     poll_initial_status: bool,
+    catalog_path: Option<PathBuf>,
 }
 
 enum Status {
@@ -481,57 +505,51 @@ async fn run_plm_loop<T: ByteTransport>(
     discovery_tx: watch::Sender<Option<Result<DiscoverySummary, String>>>,
 ) -> SdkResult<()> {
     let mut shutdown = rt.shutdown();
-    let (session, mut unsolicited_rx) =
-        InsteonPlmSession::spawn(transport, session_cfg, shutdown.clone());
-    *state.devices.write() = DeviceRegistry::default();
-    *state.session.lock() = Some(session.clone());
-
-    let summary = match discover_and_mount(&rt, &session, &owned_prefix, &discovery, &state).await
-    {
-        Ok(summary) => {
-            rt.connected();
-            let _ = discovery_tx.send(Some(Ok(summary.clone())));
-            summary
-        }
+    let (session, mut unsolicited_rx) = InsteonPlmSession::spawn_router(
+        transport,
+        session_cfg,
+        shutdown.clone(),
+        Arc::clone(&state.positions),
+    );
+    let _ = discovery_tx.send_replace(None);
+    *state.session.lock() = None;
+    let run = DiscoveryRun {
+        rt: &rt,
+        session: &session,
+        config: &discovery,
+        state: &state,
+        prefix: &owned_prefix,
+    };
+    let (summary, cached) = match run.start().await {
+        Ok(ready) => ready,
         Err(err) => {
             rt.not_connected(&err);
             let _ = discovery_tx.send(Some(Err(err.to_string())));
             return Err(err);
         }
     };
+    rt.connected();
     tracing::info!(
         modem = %summary.modem.address,
         devices = summary.devices.len(),
-        "Insteon 2413S PLM discovery complete"
+        cached = cached.is_some(),
+        "Insteon 2413S PLM ready"
     );
+    let _ = discovery_tx.send(Some(Ok(summary.clone())));
 
-    if discovery.poll_initial_status && !discovery.hide_unresponsive {
-        let poll_session = session.clone();
-        let poll_state = Arc::clone(&state);
-        let poll_devices: Vec<InsteonAddress> =
-            summary.devices.iter().map(|d| d.address).collect();
-        let mut poll_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            for addr in poll_devices {
-                if *poll_shutdown.borrow() {
-                    break;
-                }
-                let Some(device) = poll_state.device_by_address(addr) else {
-                    continue;
-                };
-                if let Ok(status) = Status::query(&poll_session, addr, device.category).await {
-                    status.publish(&poll_state, &device);
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {}
-                    _ = poll_shutdown.changed() => break,
-                }
-            }
-        });
-    }
-
+    // Keep one pinned future across unsolicited messages. Dropping this loop
+    // cancels discovery, the idle wait and status polling together.
+    let background = run.finish(summary, cached);
+    tokio::pin!(background);
+    let mut finished = false;
     loop {
         tokio::select! {
+            result = &mut background, if !finished => {
+                finished = true;
+                if let Err(error) = result {
+                    tracing::warn!(%error, "Insteon discovery failed, keeping mounted devices");
+                }
+            }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -557,65 +575,184 @@ async fn run_plm_loop<T: ByteTransport>(
     Ok(())
 }
 
-async fn discover_and_mount(
-    rt: &AdapterRuntime,
-    session: &InsteonPlmSession,
-    owned_prefix: &str,
-    discovery: &Discovery,
-    state: &AdapterState,
-) -> SdkResult<DiscoverySummary> {
-    let modem = session.get_im_info().await?;
-    let records = session.walk_aldb().await?;
+struct DiscoveryRun<'a> {
+    rt: &'a AdapterRuntime,
+    session: &'a InsteonPlmSession,
+    config: &'a Discovery,
+    state: &'a AdapterState,
+    prefix: &'a str,
+}
 
-    // Collapse duplicate controller/responder ALDB entries per 3-byte address.
-    let collapsed = collapse_aldb_records(&records);
-    let mut mounted_infos = Vec::new();
-
-    for (addr, candidate) in collapsed {
-        if discovery.ignored.contains(&addr) {
-            continue;
+impl DiscoveryRun<'_> {
+    /// A cache returned alongside the summary still needs a complete ALDB walk.
+    async fn start(&self) -> SdkResult<(DiscoverySummary, Option<Identities>)> {
+        let modem = self.session.get_im_info().await?;
+        self.state
+            .devices
+            .write()
+            .bind(modem.address, &self.config.ignored);
+        *self.state.session.lock() = Some(self.session.clone());
+        let cache = match &self.config.catalog_path {
+            Some(path) => catalog::load(path, modem.address).await,
+            None => None,
+        };
+        if let Some(identities) = cache.as_ref().filter(|_| !self.config.hide_unresponsive) {
+            let mut devices = Vec::new();
+            for (&addr, id) in identities {
+                if self.config.ignored.contains(&addr) {
+                    continue;
+                }
+                if let Some(category) = DeviceCategory::from_devcat(id.devcat) {
+                    devices.push(self.mount(addr, category, id.metadata())?.info());
+                }
+            }
+            if !devices.is_empty() {
+                return Ok((DiscoverySummary { modem, devices }, cache));
+            }
         }
-        let (devcat, subcat, firmware) = if DeviceCategory::from_devcat(candidate.0).is_some() {
-            candidate
-        } else {
-            match session.request_device_id(addr).await {
-                Ok(id) => id,
-                Err(err) => {
-                    tracing::debug!(address = %addr, error = %err, "skipping unidentified ALDB device");
-                    continue;
-                }
-            }
-        };
+        let records = self.session.walk_aldb().await?;
+        let summary = self
+            .discover_and_mount(modem, records, cache.as_ref())
+            .await?;
+        Ok((summary, None))
+    }
 
-        let Some(category) = DeviceCategory::from_devcat(devcat) else {
-            tracing::debug!(
-                address = %addr,
-                devcat = format!("0x{devcat:02X}"),
-                "skipping unsupported Insteon device category"
-            );
-            continue;
-        };
-
-        let initial = if discovery.hide_unresponsive {
-            match Status::query(session, addr, category).await {
-                Ok(status) => Some(status),
-                Err(err) => {
-                    tracing::debug!(address = %addr, error = %err, "skipping unresponsive ALDB device");
-                    continue;
+    async fn finish(
+        &self,
+        mut summary: DiscoverySummary,
+        cached: Option<Identities>,
+    ) -> SdkResult<()> {
+        if let Some(cache) = cached {
+            let records = loop {
+                match self.session.walk_aldb_cancellable().await? {
+                    WalkOutcome::Complete(records) => break records,
+                    WalkOutcome::Preempted => self.session.wait_for_idle().await,
                 }
+            };
+            summary = self
+                .discover_and_mount(summary.modem, records, Some(&cache))
+                .await?;
+        }
+        if self.config.poll_initial_status && !self.config.hide_unresponsive {
+            for info in summary.devices {
+                let Some(device) = self.state.device_by_address(info.address) else {
+                    continue;
+                };
+                if let Ok(status) = Status::query(self.session, info.address, device.category).await
+                {
+                    status.publish(self.state, &device);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             }
-        } else {
-            None
-        };
-        let path_str = discovery.paths
+        }
+        Ok(())
+    }
+
+    async fn discover_and_mount(
+        &self,
+        modem: ModemInfo,
+        records: Vec<AllLinkRecord>,
+        cache: Option<&Identities>,
+    ) -> SdkResult<DiscoverySummary> {
+        let links = collapse_aldb_records(&records);
+        let mut devices = Vec::new();
+        for (&addr, &candidate) in &links {
+            if self.config.ignored.contains(&addr) {
+                continue;
+            }
+            let metadata = if DeviceCategory::from_devcat(candidate.0).is_some() {
+                candidate
+            } else if let Some(device) = self.state.device_by_address(addr) {
+                (device.devcat, device.subcat, device.firmware)
+            } else if let Some(id) = cache.and_then(|ids| ids.get(&addr)) {
+                id.metadata()
+            } else {
+                match self.session.request_device_id(addr).await {
+                    Ok(id) => id,
+                    Err(err) => {
+                        tracing::debug!(address = %addr, error = %err, "skipping unidentified ALDB device");
+                        continue;
+                    }
+                }
+            };
+            let Some(category) = DeviceCategory::from_devcat(metadata.0) else {
+                tracing::debug!(address = %addr, devcat = metadata.0, "skipping unsupported Insteon device category");
+                continue;
+            };
+            let initial = if self.config.hide_unresponsive {
+                match Status::query(self.session, addr, category).await {
+                    Ok(status) => Some(status),
+                    Err(err) => {
+                        tracing::debug!(address = %addr, error = %err, "skipping unresponsive ALDB device");
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let managed = self.mount(addr, category, metadata)?;
+            devices.push(managed.info());
+            if let Some(status) = initial {
+                status.publish(self.state, &managed);
+            }
+        }
+
+        // Only an exhaustive walk proves a link is gone. Keep its command path
+        // mounted for this run, but exclude it from the next boot's catalog.
+        let absent: Vec<_> = self
+            .state
+            .devices
+            .read()
+            .by_address
+            .iter()
+            .filter(|(addr, _)| !links.contains_key(*addr))
+            .map(|(_, device)| device.thing.clone())
+            .collect();
+        for thing in absent {
+            if let Err(error) = thing.emit(
+                schemas::availability(),
+                serde_json::json!({"status": "down"}),
+            ) {
+                tracing::warn!(%error, "could not report missing Insteon link");
+            }
+        }
+        if let Some(path) = &self.config.catalog_path {
+            catalog::save_if_changed(path, modem.address, cache, &devices).await;
+        }
+        Ok(DiscoverySummary { modem, devices })
+    }
+
+    fn mount(
+        &self,
+        addr: InsteonAddress,
+        category: DeviceCategory,
+        (devcat, subcat, firmware): (u8, u8, u8),
+    ) -> SdkResult<ManagedDevice> {
+        let path = self
+            .config
+            .paths
             .get(&addr)
             .cloned()
-            .unwrap_or_else(|| category.thing_path(owned_prefix, addr));
-        let thing = rt.mount_thing(
-            &path_str,
-            category.schemas_emitted(),
-            category.schemas_accepted(),
-        )?;
+            .unwrap_or_else(|| category.thing_path(self.prefix, addr));
+        let thing = match self.rt.thing(&path) {
+            Some(thing) => thing,
+            None => {
+                let mut emitted = category.schemas_emitted();
+                emitted.push(schemas::availability());
+                self.rt
+                    .mount_thing(&path, emitted, category.schemas_accepted())?
+            }
+        };
+        let mut registry = self.state.devices.write();
+        if let Some(entry) = registry
+            .current_mut(addr, thing.path())
+            .filter(|d| d.category == category)
+        {
+            entry.thing = thing;
+            entry.subcat = subcat;
+            entry.firmware = firmware;
+            return Ok(entry.clone());
+        }
         let managed = ManagedDevice {
             address: addr,
             devcat,
@@ -633,17 +770,9 @@ async fn discover_and_mount(
             current_celsius: None,
             hvac_action: None,
         };
-        mounted_infos.push(managed.info());
-        state.devices.write().mount(managed.clone());
-        if let Some(status) = initial {
-            status.publish(state, &managed);
-        }
+        registry.mount(managed.clone());
+        Ok(managed)
     }
-
-    Ok(DiscoverySummary {
-        modem,
-        devices: mounted_infos,
-    })
 }
 
 fn collapse_aldb_records(records: &[AllLinkRecord]) -> BTreeMap<InsteonAddress, (u8, u8, u8)> {
@@ -1191,6 +1320,203 @@ mod tests {
         let state = AdapterState::default();
         state.devices.write().mount(device.clone());
         (harness, state, device)
+    }
+
+    fn catalog_file(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("wrath-insteon-{label}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir.join("insteon-catalog.json")
+    }
+
+    #[tokio::test]
+    async fn catalog_round_trips_atomically_and_only_replaces_changed_identities() {
+        let (_harness, _, device) = fixture(DeviceCategory::Dimmer).await;
+        let file = catalog_file("roundtrip");
+        let modem = InsteonAddress::new(4, 5, 6);
+        let mut devices = [device.info()];
+        assert!(catalog::load(&file, modem).await.is_none());
+        catalog::save_if_changed(&file, modem, None, &devices).await;
+        let loaded = catalog::load(&file, modem).await.unwrap();
+        assert_eq!(loaded[&device.address].metadata(), (1, 0, 0));
+        assert!(catalog::load(&file, device.address).await.is_none());
+
+        // Whitespace survives only if a no-op reconciliation leaves the file alone.
+        let mut original = std::fs::read(&file).unwrap();
+        original.push(b'\n');
+        std::fs::write(&file, &original).unwrap();
+        catalog::save_if_changed(&file, modem, Some(&loaded), &devices).await;
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        devices[0].firmware = 9;
+        catalog::save_if_changed(&file, modem, Some(&loaded), &devices).await;
+        assert_eq!(
+            catalog::load(&file, modem).await.unwrap()[&device.address].firmware,
+            9
+        );
+        assert_eq!(
+            std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+            1
+        );
+
+        for invalid in [
+            "{",
+            r#"{"version":2,"modem":"04.05.06","devices":{}}"#,
+            r#"{"version":1,"modem":"04.05.06","devices":{"bad":{"devcat":1,"subcat":0,"firmware":0}}}"#,
+        ] {
+            std::fs::write(&file, invalid).unwrap();
+            assert!(catalog::load(&file, modem).await.is_none());
+        }
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnect_keeps_paths_during_discovery_and_rejects_another_modems_catalog() {
+        let (_previous, _, device) = fixture(DeviceCategory::Dimmer).await;
+        let file = catalog_file("reconnect");
+        std::fs::write(
+            &file,
+            br#"{"version":1,"modem":"07.08.09","devices":{
+            "0a.0b.0c":{"devcat":2,"subcat":0,"firmware":0}
+        }}"#,
+        )
+        .unwrap();
+        let modem = InsteonAddress::new(4, 5, 6);
+        let (port, peer) = wrath_adapter_sdk::ByteChannel::pair(256);
+        let config = InsteonConfig {
+            catalog_path: Some(file.clone()),
+            poll_initial_status: false,
+            ..InsteonConfig::default()
+        };
+        let adapter = InsteonAdapter::build(port, config).unwrap();
+        let state = &adapter.state;
+        state.devices.write().bind(modem, &BTreeSet::new());
+        state.devices.write().mount(device.clone());
+        let harness = wrath_adapter_sdk::TestHarness::new();
+        harness.mount_app(adapter.app()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            assert_eq!(peer.read_chunk(2).await.unwrap(), [2, 0x60]);
+            peer.write_bytes(&[2, 0x60, 4, 5, 6, 3, 0, 1, 6])
+                .await
+                .unwrap();
+            assert_eq!(peer.read_chunk(2).await.unwrap(), [2, 0x69]);
+            assert!(adapter.discovery_rx.borrow().is_none());
+            assert!(state
+                .device_by_address(InsteonAddress::new(10, 11, 12))
+                .is_none());
+            assert_eq!(
+                state.device_by_path(&device.path).unwrap().address,
+                device.address
+            );
+            peer.write_bytes(&[2, 0x69, 6, 2, 0x57, 0xa2, 1, 1, 2, 3, 0, 0, 0])
+                .await
+                .unwrap();
+            assert_eq!(peer.read_chunk(2).await.unwrap(), [2, 0x6a]);
+            peer.write_bytes(&[2, 0x6a, 0x15]).await.unwrap();
+            let summary = adapter.wait_discovered().await.unwrap();
+            assert_eq!(summary.devices[0].address, device.address);
+            assert_eq!(catalog::load(&file, modem).await.unwrap().len(), 1);
+        })
+        .await
+        .unwrap();
+        harness.shutdown();
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+
+        let mut registry = state.devices.write();
+        registry.bind(modem, &BTreeSet::from([device.address]));
+        assert!(registry.by_address.is_empty() && registry.by_path.is_empty());
+        registry.mount(device);
+        registry.bind(InsteonAddress::new(7, 8, 9), &BTreeSet::new());
+        assert!(registry.by_address.is_empty() && registry.by_path.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cached_switch_answers_before_discovery_and_only_a_complete_walk_changes_the_catalog() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+        use wrath_adapter_sdk::{ByteChannel, TestHarness};
+
+        let file = catalog_file("startup");
+        let original = br#"{"version":1,"modem":"04.05.06","devices":{
+            "01.02.03":{"devcat":2,"subcat":1,"firmware":9},
+            "02.03.04":{"devcat":2,"subcat":2,"firmware":9},
+            "03.04.05":{"devcat":2,"subcat":3,"firmware":9}
+        }}"#;
+        std::fs::write(&file, original).unwrap();
+        let path = "/insteon/hall";
+        let config = InsteonConfig {
+            catalog_path: Some(file.clone()),
+            device_paths: BTreeMap::from([("010203".into(), path.into())]),
+            ignore_addresses: vec!["030405".into()],
+            ..InsteonConfig::default()
+        };
+        let harness = TestHarness::new();
+        let (port, peer) = ByteChannel::pair(256);
+        let adapter = InsteonAdapter::build(port, config).unwrap();
+        harness.mount_app(adapter.app()).await.unwrap();
+        timeout(Duration::from_secs(4), async {
+            assert_eq!(peer.read_chunk(2).await.unwrap(), [2, 0x60]);
+            peer.write_bytes(&[2, 0x60, 4, 5, 6, 3, 0, 1, 6])
+                .await
+                .unwrap();
+            let summary = adapter.wait_discovered().await.unwrap();
+            assert_eq!(summary.devices.len(), 2);
+            assert_eq!(summary.devices[0].path, path);
+            assert!(adapter
+                .state
+                .device_by_address(InsteonAddress::new(3, 4, 5))
+                .is_none());
+            assert_eq!(peer.read_chunk(2).await.unwrap(), [2, 0x69]);
+            peer.write_bytes(&[2, 0x69, 6]).await.unwrap();
+            let command = harness.request(path, schemas::switch(), serde_json::json!({"on":true}));
+            let device = async {
+                let mut echo = peer.read_chunk(8).await.unwrap();
+                assert_eq!(echo, [2, 0x62, 1, 2, 3, 0x0f, 0x11, 0xff]);
+                echo.extend([6, 2, 0x50, 1, 2, 3, 4, 5, 6, 0x2f, 0x11, 0xff]);
+                peer.write_bytes(&echo).await.unwrap();
+            };
+            let (response, ()) = tokio::join!(command, device);
+            assert_eq!(response.unwrap().payload["on"], true);
+            assert_eq!(std::fs::read(&file).unwrap(), original.as_slice());
+
+            // Restart from First. No identity request for the zeroed, known link.
+            assert_eq!(peer.read_chunk(2).await.unwrap(), [2, 0x69]);
+            peer.write_bytes(&[2, 0x69, 6, 2, 0x57, 0xa2, 1, 1, 2, 3, 0, 0, 0])
+                .await
+                .unwrap();
+            assert_eq!(peer.read_chunk(2).await.unwrap(), [2, 0x6a]);
+            peer.write_bytes(&[2, 0x6a, 6, 2, 0x57, 0xa2, 1, 7, 8, 9, 1, 4, 5])
+                .await
+                .unwrap();
+            assert_eq!(peer.read_chunk(2).await.unwrap(), [2, 0x6a]);
+            peer.write_bytes(&[2, 0x6a, 0x15]).await.unwrap();
+
+            // The initial poll starts only after the new catalog is durable.
+            assert_eq!(
+                peer.read_chunk(8).await.unwrap(),
+                [2, 0x62, 1, 2, 3, 0x0f, 0x19, 0]
+            );
+            let current = catalog::load(&file, summary.modem.address).await.unwrap();
+            assert_eq!(current.len(), 2);
+            assert_eq!(current[&InsteonAddress::new(1, 2, 3)].metadata(), (2, 1, 9));
+            assert_eq!(current[&InsteonAddress::new(7, 8, 9)].metadata(), (1, 4, 5));
+            assert!(adapter
+                .state
+                .device_by_address(InsteonAddress::new(7, 8, 9))
+                .is_some());
+            let missing = adapter
+                .state
+                .device_by_address(InsteonAddress::new(2, 3, 4))
+                .unwrap();
+            let down = harness
+                .bus()
+                .retained_event(missing.thing.id(), &schemas::availability())
+                .unwrap();
+            assert_eq!(down.payload["status"], "down");
+        })
+        .await
+        .unwrap();
+        harness.shutdown();
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]

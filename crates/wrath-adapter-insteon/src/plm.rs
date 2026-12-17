@@ -2,11 +2,12 @@
 //! [`SerialFrameClient`].
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify};
 use wrath_adapter_sdk::{
     ByteTransport, SdkError, SdkResult, SerialFrameClient, SerialFrameConfig,
 };
@@ -18,6 +19,13 @@ use crate::protocol::{
 };
 
 const MAX_ALDB_RECORDS: usize = 4096;
+
+/// Result of a background ALL-Link Database walk.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WalkOutcome {
+    Complete(Vec<AllLinkRecord>),
+    Preempted,
+}
 
 /// Unsolicited Insteon message delivered from the PLM to the adapter event loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +218,8 @@ pub struct InsteonPlmSession {
     client: SerialFrameClient<PlmFrame>,
     config: PlmSessionConfig,
     command_lock: Arc<AsyncMutex<()>>,
+    command_epoch: Arc<AtomicU64>,
+    command_started: Arc<Notify>,
     aldb_rx: Arc<AsyncMutex<mpsc::Receiver<AllLinkRecord>>>,
     waiters: Arc<WaiterRegistry>,
 }
@@ -220,6 +230,16 @@ impl InsteonPlmSession {
         transport: T,
         config: PlmSessionConfig,
         shutdown: watch::Receiver<bool>,
+    ) -> (Self, mpsc::Receiver<Positioned<UnsolicitedInsteonMessage>>) {
+        Self::spawn_router(transport, config, shutdown, Arc::default())
+    }
+
+    // LastWord outlives a reconnect, so the next router must keep counting.
+    pub(crate) fn spawn_router<T: ByteTransport>(
+        transport: T,
+        config: PlmSessionConfig,
+        shutdown: watch::Receiver<bool>,
+        positions: Arc<AtomicU64>,
     ) -> (Self, mpsc::Receiver<Positioned<UnsolicitedInsteonMessage>>) {
         let (client, mut inbound_rx) = SerialFrameClient::spawn(
             transport,
@@ -235,7 +255,6 @@ impl InsteonPlmSession {
         let router_waiters = Arc::clone(&waiters);
         let mut router_shutdown = shutdown;
         tokio::spawn(async move {
-            let mut read: u64 = 0;
             loop {
                 tokio::select! {
                     changed = router_shutdown.changed() => {
@@ -252,8 +271,7 @@ impl InsteonPlmSession {
                                 forward_aldb_record(&aldb_tx, rec);
                             }
                             PlmFrame::StandardMessageReceived(msg) => {
-                                read += 1;
-                                let position = read;
+                                let position = positions.fetch_add(1, Ordering::Relaxed) + 1;
                                 match msg.flags.message_type() {
                                     MessageType::DirectAck | MessageType::DirectNak => {
                                         let waiter = router_waiters.take_direct(msg.from);
@@ -296,8 +314,7 @@ impl InsteonPlmSession {
                                 }
                             }
                             PlmFrame::ExtendedMessageReceived(msg) => {
-                                read += 1;
-                                let position = read;
+                                let position = positions.fetch_add(1, Ordering::Relaxed) + 1;
                                 let waiter = router_waiters.take_extended(msg.from, msg.cmd1);
                                 if let Some(tx) = waiter {
                                     let _ = tx.send(Positioned { position, message: msg });
@@ -327,6 +344,8 @@ impl InsteonPlmSession {
             client,
             config,
             command_lock: Arc::new(AsyncMutex::new(())),
+            command_epoch: Arc::new(AtomicU64::new(0)),
+            command_started: Arc::new(Notify::new()),
             aldb_rx: Arc::new(AsyncMutex::new(aldb_rx)),
             waiters,
         };
@@ -370,62 +389,103 @@ impl InsteonPlmSession {
         ))
     }
 
-    /// Walks the PLM's ALL-Link Database (`0x69` First + repeated `0x6A` Next -> `0x57` records).
+    /// Walks the PLM's ALL-Link Database exclusively during first discovery.
     pub async fn walk_aldb(&self) -> SdkResult<Vec<AllLinkRecord>> {
+        let mut rx = self.aldb_rx.lock().await;
         let _guard = self.command_lock.lock().await;
-        let mut aldb_rx = self.aldb_rx.lock().await;
-        while aldb_rx.try_recv().is_ok() {}
-
         let mut records = Vec::new();
-        let first = self
+        while let Some(record) = self.read_link(&mut rx, records.len()).await? {
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    /// A direct command can invalidate the PLM cursor. Discard the entire partial
+    /// walk so the next attempt always starts at Get First, never Get Next.
+    pub async fn walk_aldb_cancellable(&self) -> SdkResult<WalkOutcome> {
+        let mut rx = self.aldb_rx.lock().await;
+        let interrupted = self.command_started.notified();
+        let start_epoch = self.command_epoch.load(Ordering::Acquire);
+        let walk = async {
+            let mut records = Vec::new();
+            loop {
+                if self.command_epoch.load(Ordering::Acquire) != start_epoch {
+                    return Ok(WalkOutcome::Preempted);
+                }
+                let _guard = self.command_lock.lock().await;
+                if self.command_epoch.load(Ordering::Acquire) != start_epoch {
+                    return Ok(WalkOutcome::Preempted);
+                }
+                match self.read_link(&mut rx, records.len()).await? {
+                    Some(record) => records.push(record),
+                    None => return Ok(WalkOutcome::Complete(records)),
+                }
+            }
+        };
+        // The serial client finishes an outstanding echo before taking another
+        // command. Do not hold up commands waiting for the separate 0x57 report.
+        tokio::select! {
+            biased;
+            _ = interrupted => Ok(WalkOutcome::Preempted),
+            result = walk => result,
+        }
+    }
+
+    pub(crate) async fn wait_for_idle(&self) {
+        let idle = Duration::from_millis(500);
+        while tokio::time::timeout(idle, self.command_started.notified())
+            .await
+            .is_ok()
+        {}
+    }
+
+    async fn direct_command(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.command_epoch.fetch_add(1, Ordering::AcqRel);
+        self.command_started.notify_waiters();
+        let guard = self.command_lock.lock().await;
+        // A new walk could have started between announcing and queuing this command.
+        self.command_epoch.fetch_add(1, Ordering::Release);
+        guard
+    }
+
+    async fn read_link(
+        &self,
+        rx: &mut mpsc::Receiver<AllLinkRecord>,
+        index: usize,
+    ) -> SdkResult<Option<AllLinkRecord>> {
+        let first = index == 0;
+        let request = if first {
+            while rx.try_recv().is_ok() {}
+            PlmFrame::GetFirstAllLinkRecordRequest
+        } else {
+            PlmFrame::GetNextAllLinkRecordRequest
+        };
+        let reply = self
             .client
-            .exchange(PlmFrame::GetFirstAllLinkRecordRequest, |f| {
-                matches!(f, PlmFrame::GetFirstAllLinkRecordResponse { .. })
+            .exchange(request, move |frame| {
+                matches!(
+                    (first, frame),
+                    (true, PlmFrame::GetFirstAllLinkRecordResponse { .. })
+                        | (false, PlmFrame::GetNextAllLinkRecordResponse { .. })
+                )
             })
             .await?;
-        let PlmFrame::GetFirstAllLinkRecordResponse { ack } = first else {
-            return Err(SdkError::Protocol(
-                "unexpected frame replying to 0x69 Get First ALL-Link Record".to_string(),
-            ));
-        };
-        // Get First ALL-Link Record deliberately returns 0x15 for an empty database.
-        // SmartLabs Modem Developer's Guide, 0x69:
-        // https://www.rototron.info/wp-content/uploads/PLM_Repair_Developer_Guide.pdf
-        if !ack {
-            return Ok(records);
+        match reply {
+            // A NAK on Get First means an empty database; on Get Next it marks the end.
+            PlmFrame::GetFirstAllLinkRecordResponse { ack: false }
+            | PlmFrame::GetNextAllLinkRecordResponse { ack: false } => return Ok(None),
+            PlmFrame::GetFirstAllLinkRecordResponse { ack: true }
+            | PlmFrame::GetNextAllLinkRecordResponse { ack: true } => {}
+            _ => return Err(SdkError::Protocol("unexpected ALL-Link reply".into())),
         }
-
-        loop {
-            let rec = tokio::time::timeout(self.config.aldb_record_timeout, aldb_rx.recv())
-                .await
-                .map_err(|_| {
-                    SdkError::Timeout("timed out waiting for 0x57 ALL-Link Record".to_string())
-                })?
-                .ok_or_else(|| SdkError::Disconnected("PLM inbound router closed".to_string()))?;
-            records.push(rec);
-
-            if records.len() >= MAX_ALDB_RECORDS {
-                tracing::warn!(limit = MAX_ALDB_RECORDS, "stopped ALDB walk at safety cap");
-                break;
-            }
-
-            let next = self
-                .client
-                .exchange(PlmFrame::GetNextAllLinkRecordRequest, |f| {
-                    matches!(f, PlmFrame::GetNextAllLinkRecordResponse { .. })
-                })
-                .await?;
-            let PlmFrame::GetNextAllLinkRecordResponse { ack } = next else {
-                return Err(SdkError::Protocol(
-                    "unexpected frame replying to 0x6A Get Next ALL-Link Record".to_string(),
-                ));
-            };
-            if !ack {
-                break;
-            }
+        if index >= MAX_ALDB_RECORDS {
+            return Err(SdkError::Protocol("ALDB exceeds record limit".into()));
         }
-
-        Ok(records)
+        tokio::time::timeout(self.config.aldb_record_timeout, rx.recv())
+            .await
+            .map_err(|_| SdkError::Timeout("timed out waiting for 0x57 ALL-Link Record".into()))?
+            .map(Some)
+            .ok_or_else(|| SdkError::Disconnected("PLM inbound router closed".into()))
     }
 
     /// Sends a `0x62` Insteon Standard Direct Command, retries on `0x15` NAK, and awaits
@@ -447,7 +507,7 @@ impl InsteonPlmSession {
         cmd1: u8,
         cmd2: u8,
     ) -> SdkResult<Positioned<StandardMessage>> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.direct_command().await;
         let (tx, rx) = oneshot::channel();
         let _waiter = self.waiters.register(to, PendingWaiter::Direct { tx })?;
         self.send_direct_standard_locked(to, cmd1, cmd2, rx).await
@@ -512,7 +572,7 @@ impl InsteonPlmSession {
         cmd2: u8,
         user_data: [u8; 14],
     ) -> SdkResult<StandardMessage> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.direct_command().await;
         let ExtendedWaiter { guard: _waiter, ack: rx, report: ext_rx } =
             self.extended_waiter(to, cmd1)?;
         let mut plm_acked = false;
@@ -595,7 +655,7 @@ impl InsteonPlmSession {
     /// Sends `cmd1 = 0x10` ID Request and extracts `(devcat, subcat, firmware)` from the
     /// device's `0x50` Broadcast reply (`to = [devcat, subcat, firmware]`).
     pub async fn request_device_id(&self, to: InsteonAddress) -> SdkResult<(u8, u8, u8)> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.direct_command().await;
         let (direct, ack) = oneshot::channel();
         let (tx, id_rx) = oneshot::channel();
         let _waiter = self.waiters.register(to, PendingWaiter::IdBroadcast {
@@ -636,7 +696,7 @@ impl InsteonPlmSession {
         &self,
         to: InsteonAddress,
     ) -> SdkResult<Positioned<ThermostatStatusReply>> {
-        let _guard = self.command_lock.lock().await;
+        let _guard = self.direct_command().await;
         let ExtendedWaiter { guard: _waiter, ack: direct_rx, report: ext_rx } =
             self.extended_waiter(to, CMD_THERMOSTAT_STATUS)?;
 
@@ -738,6 +798,40 @@ impl InsteonPlmSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_command_discards_a_partial_walk_and_next_walk_starts_at_first() {
+        let (port, peer) = wrath_adapter_sdk::ByteChannel::pair(256);
+        let (_stop, shutdown) = watch::channel(false);
+        let (session, _events) =
+            InsteonPlmSession::spawn(port, PlmSessionConfig::default(), shutdown);
+        let command = async {
+            assert_eq!(peer.read_chunk(2).await.unwrap(), [2, 0x69]);
+            peer.write_bytes(&[2, 0x69, 6, 2, 0x57, 0xa2, 1, 1, 2, 3, 2, 0, 0])
+                .await
+                .unwrap();
+            assert_eq!(peer.read_chunk(2).await.unwrap(), [2, 0x6a]);
+            // Hold back the second record. A user should not have to wait for it.
+            peer.write_bytes(&[2, 0x6a, 6]).await.unwrap();
+            let device = async {
+                let mut echo = peer.read_chunk(8).await.unwrap();
+                assert_eq!(echo, [2, 0x62, 1, 2, 3, 0x0f, 0x11, 0xff]);
+                echo.extend([6, 2, 0x50, 1, 2, 3, 4, 5, 6, 0x2f, 0x11, 0xff]);
+                peer.write_bytes(&echo).await.unwrap();
+            };
+            let addr = InsteonAddress::new(1, 2, 3);
+            let (reply, ()) = tokio::join!(session.send_direct_standard(addr, 0x11, 0xff), device);
+            reply.unwrap();
+        };
+        let (walk, ()) = tokio::join!(session.walk_aldb_cancellable(), command);
+        assert_eq!(walk.unwrap(), WalkOutcome::Preempted);
+        let empty = async {
+            assert_eq!(peer.read_chunk(2).await.unwrap(), [2, 0x69]);
+            peer.write_bytes(&[2, 0x69, 0x15]).await.unwrap();
+        };
+        let (walk, ()) = tokio::join!(session.walk_aldb_cancellable(), empty);
+        assert_eq!(walk.unwrap(), WalkOutcome::Complete(Vec::new()));
+    }
 
     #[test]
     fn id_request_owns_both_replies_in_either_order_until_drop() {

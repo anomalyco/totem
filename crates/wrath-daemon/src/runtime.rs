@@ -1111,7 +1111,9 @@ pub(crate) async fn start_builtin(
             start_hue_adapter(supervisor, grants, &hue, &config.daemon.data_dir, vault).await
         }
         Lutron => start_lutron_adapter(supervisor, grants, section!(lutron), vault).await,
-        Insteon => start_insteon_adapter(supervisor, grants, section!(insteon)).await,
+        Insteon => {
+            start_insteon_adapter(supervisor, grants, section!(insteon), &config.daemon.data_dir).await
+        }
         HomeKit => start_homekit_adapter(ctx, config, section!(homekit)),
         HomeKitController => {
             for controller in config.all_homekit_controllers() {
@@ -2615,10 +2617,13 @@ async fn start_lutron_adapter(
     Ok(())
 }
 
+pub(crate) const INSTEON_CATALOG_FILE: &str = "insteon-catalog.json";
+
 async fn start_insteon_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     insteon: &crate::config::InsteonSection,
+    data_dir: &FsPath,
 ) -> Result<(), DaemonError> {
     let transport = SerialPortTransport::open_plm(&insteon.serial_port).map_err(|err| {
         DaemonError::Startup(format!(
@@ -2634,6 +2639,7 @@ async fn start_insteon_adapter(
         ignore_addresses: insteon.ignore_addresses.clone(),
         hide_unresponsive: insteon.hide_unresponsive,
         poll_initial_status: insteon.poll_initial_status,
+        catalog_path: Some(data_dir.join(INSTEON_CATALOG_FILE)),
         ..InsteonConfig::default()
     };
     let adapter =

@@ -225,7 +225,11 @@ fn sources_with(history: wrath_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             wrath_adapter_http::schemas::builtin_http_schemas(),
         ),
         source("wrath-adapter-hue", "Hue", wrath_adapter_hue::payloads::hue_schemas()),
-        source("wrath-adapter-insteon", "Insteon", sdk::common_schemas()),
+        source("wrath-adapter-insteon", "Insteon", {
+            let mut all = sdk::common_schemas();
+            all.push(sdk::availability_schema());
+            all
+        }),
         source("wrath-adapter-lutron", "Lutron", sdk::common_schemas()),
         source("wrath-adapter-matter", "Matter", {
             let mut all = wrath_adapter_matter::schemas::matter_schemas();

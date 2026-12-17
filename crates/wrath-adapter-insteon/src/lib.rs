@@ -12,6 +12,7 @@
 //!   [`InsteonAdapter::open_serial`] for a physical 2413S PLM.
 
 pub mod adapter;
+mod catalog;
 pub mod device;
 pub mod plm;
 pub mod protocol;
@@ -24,7 +25,7 @@ pub use device::{
 };
 pub use plm::{
     InsteonPlmSession, PlmSessionConfig, Positioned, ThermostatStatusReply,
-    UnsolicitedInsteonMessage,
+    UnsolicitedInsteonMessage, WalkOutcome,
 };
 pub use protocol::{
     brightness_to_insteon, celsius_to_insteon_half_f, compute_i2cs_checksum,

@@ -424,6 +424,8 @@ fn encode_extended_rx(
 
 fn fast_test_config() -> InsteonConfig {
     InsteonConfig {
+        // Tests that assert exact command and event sequences opt into polling explicitly.
+        poll_initial_status: false,
         session: PlmSessionConfig {
             serial: SerialFrameConfig::default().with_timeout_and_retries(
                 Duration::from_millis(250),

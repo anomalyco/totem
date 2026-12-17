@@ -194,7 +194,7 @@ pub struct DiscoveredDeviceInfo {
     pub path: String,
 }
 
-/// Summary returned once startup Get IM Info + ALDB discovery finishes.
+/// Devices mounted at startup, from a matching catalog or the live ALDB.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoverySummary {
     pub modem: ModemInfo,
