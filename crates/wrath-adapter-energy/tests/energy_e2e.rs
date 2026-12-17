@@ -1144,6 +1144,9 @@ async fn restart_restores_the_checkpoint_and_counts_the_gap_once() {
     config.bindings[0].role = EnergyRole::GridExport;
     assert_eq!(build_energy_app(config.clone()).unwrap().1.tracked_source_count(), 0);
     config.bindings[0].role = EnergyRole::GridImport;
-    std::fs::write(path, b"invalid").unwrap();
+    // A pending shutdown flush can still replace energy.json.
+    let corrupt = dir.path().join("corrupt-energy.json");
+    std::fs::write(&corrupt, b"invalid").unwrap();
+    config.snapshot = Some(corrupt);
     assert_eq!(build_energy_app(config).unwrap().1.tracked_source_count(), 0);
 }
