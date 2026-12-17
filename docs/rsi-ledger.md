@@ -45,3 +45,25 @@ writes reached the Hue, Lutron and Insteon codecs. Hue accepted 454 mireds.
 Nest accepted both thresholds, display units and the combined mode and
 temperature write. The refused door write returned `-70401` and sent no
 command. Both new tests passed eight more runs, two at a time.
+
+## rsi-wrath-003: Preflight and repeatable integration checks
+
+**Status:** awaiting verification
+
+**Baseline:** Repository checks ran separately. The Matter test could send
+its first command before the adapter accepted commands. The CLI released
+its offline port between setup and use. Browsers warned about an ignored
+opener policy on plain HTTP over the local network.
+
+**Prediction:** One preflight checks the working tree, commit signature,
+restricted changes and file sizes when the size check is available, then
+runs nine invariant suites. A live Matter report signals readiness. A bound
+socket reserves the offline port for both CLI calls. Plain HTTP on the local
+network omits the opener policy.
+
+**Counter-metric:** All 100 Matter rounds must retain the exact Off report.
+The offline CLI still returns exit code 3 and reports `hub_unreachable` in
+JSON. Loopback, HTTPS and forwarded HTTPS keep the same-origin opener policy.
+Frame and resource protections remain in place for every origin.
+
+**Observed:** Shell syntax and target names checked. Runtime results pending.
