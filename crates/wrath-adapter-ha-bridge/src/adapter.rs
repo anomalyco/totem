@@ -565,6 +565,42 @@ impl HaRegistryItem {
 }
 
 impl BridgeRegistryState {
+    // Both stable keys must still exist and the registry must confirm the reverse
+    // move. Otherwise a reused wire id can represent replacement hardware.
+    fn swap_wire_ids(&mut self, ha_id: &str, incoming_key: &str) -> bool {
+        let Some(old_key) = self.mounts.key_for(ha_id) else {
+            return false;
+        };
+        let Some(incoming) = self.mounts.binding(incoming_key) else {
+            return false;
+        };
+        if old_key == incoming_key
+            || !old_key.starts_with("uid:")
+            || !incoming_key.starts_with("uid:")
+            || stable_ha_key(&incoming.ha_id, self.registry.get(&incoming.ha_id)) != old_key
+        {
+            return false;
+        }
+
+        let old_key = old_key.to_owned();
+        let mut incoming = incoming.clone();
+        let mut displaced = self.mounts.binding(&old_key).expect("mounted key").clone();
+
+        // put retires an occupied destination. Temporarily vacate the first route
+        // inside this synchronous update so both Things keep their pending facts.
+        displaced.ha_id.clear();
+        while self.mounts.key_for(&displaced.ha_id).is_some() {
+            displaced.ha_id.push('_');
+        }
+        self.mounts
+            .put(Some(&old_key), old_key.clone(), displaced.clone());
+        displaced.ha_id = std::mem::replace(&mut incoming.ha_id, ha_id.to_owned());
+        self.mounts
+            .put(Some(incoming_key), incoming_key.to_owned(), incoming);
+        self.mounts.put(Some(&old_key), old_key.clone(), displaced);
+        true
+    }
+
     fn device_for(&self, ha_id: &str) -> Option<&HaDeviceItem> {
         let reg = self.registry.get(ha_id)?;
         let dev_id = non_empty_str(reg.device_id.as_deref())?;
@@ -1526,7 +1562,8 @@ impl HaBridgeAdapter {
             old != canonical_key
                 && canonical_key.starts_with("uid:")
                 && (old.starts_with("uid:") || state.mounts.binding(&canonical_key).is_some())
-        }) {
+        }) && !state.swap_wire_ids(&snapshot.ha_id, &canonical_key)
+        {
             self.retire(ctx, state, &snapshot.ha_id);
         }
         let resolved_key = state.mounts.resolve(&snapshot.ha_id, &canonical_key);
@@ -2108,6 +2145,65 @@ fn emit_error_response(ctx: &AdapterContext, request: &Event, code: &str, messag
 mod tests {
     use super::*;
     use wrath_adapter_sdk::wrath_core::ThingId;
+
+    #[test]
+    fn swapping_wire_ids_keeps_both_stable_mounts_and_pending_facts() {
+        let mut state = BridgeRegistryState::default();
+        let first = ThingId::mint();
+        let second = ThingId::mint();
+        for (id, uid, next_uid) in [(first, "a", "b"), (second, "b", "a")] {
+            let ha_id = format!("lock.{uid}");
+            let path = Path::new(format!("/test/{uid}")).unwrap();
+            state.mounts.put(
+                None,
+                format!("uid:lock:{uid}"),
+                ThingBinding {
+                    thing_id: id,
+                    path: path.clone(),
+                    ha_id: ha_id.clone(),
+                    domain: HaDomain::Lock,
+                    temperature_unit: None,
+                    supports_brightness: false,
+                    base_area: None,
+                    base_leaf: uid.into(),
+                },
+            );
+            state.mounts.defer(Event::fact(
+                id,
+                path,
+                schema_lock(),
+                json!({}),
+                PrincipalId::root(),
+                Origin::Adapter,
+            ));
+            state.registry.insert(
+                ha_id.clone(),
+                HaRegistryItem {
+                    ha_id,
+                    unique_id: Some(next_uid.into()),
+                    ..HaRegistryItem::default()
+                },
+            );
+        }
+
+        // A one-sided move must still take the hardware replacement path.
+        let peer = state.registry.remove("lock.a").unwrap();
+        assert!(!state.swap_wire_ids("lock.b", "uid:lock:a"));
+        state.registry.insert("lock.a".into(), peer);
+        assert!(state.swap_wire_ids("lock.b", "uid:lock:a"));
+        assert_eq!(state.mounts.key_for("lock.a"), Some("uid:lock:b"));
+        assert_eq!(state.mounts.key_for("lock.b"), Some("uid:lock:a"));
+        assert_eq!(state.binding_by_thing(first).unwrap().ha_id, "lock.b");
+        assert_eq!(state.binding_by_thing(second).unwrap().ha_id, "lock.a");
+        let mut retried = 0;
+        state.mounts.retry(|binding, event| {
+            assert_eq!(binding.thing_id, event.thing_id);
+            assert_eq!(binding.path, event.path);
+            retried += 1;
+            true
+        });
+        assert_eq!(retried, 2);
+    }
 
     #[test]
     fn partial_registry_keeps_the_previous_join_and_missing_config_is_an_error() {
