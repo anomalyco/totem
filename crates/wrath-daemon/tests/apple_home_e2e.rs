@@ -184,6 +184,12 @@ impl Drop for Bridge {
 
 impl Bridge {
     async fn start() -> Self {
+        let code = wrath_daemon::homekit_setup::generate_setup_code().unwrap();
+        let store = Arc::new(InMemoryPairingStore::with_random_id(code).unwrap());
+        Self::boot(store, ControllerIdentity::generate(b"controller")).await
+    }
+
+    async fn boot(store: Arc<InMemoryPairingStore>, identity: ControllerIdentity) -> Self {
         let bus = EventBus::new("apple-home");
         // The daemon's policy and the SDK's canonical wrath-traits descriptors.
         schemas::install_home_safety(&bus);
@@ -195,11 +201,11 @@ impl Bridge {
             bus.schemas().register(schema).unwrap();
         }
         let supervisor = Supervisor::new(bus.clone());
-        let code = wrath_daemon::homekit_setup::generate_setup_code().unwrap();
-        let store = Arc::new(InMemoryPairingStore::with_random_id(&code).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = HomeKitBridgeConfig {
+            // Two discovery batches must fit comfortably inside the cooldown test.
+            discovery_quiet_window: Duration::from_millis(25),
             scope: PathGlob::new("/home/**").unwrap(),
             ..Default::default()
         };
@@ -213,16 +219,12 @@ impl Bridge {
         .unwrap();
         supervisor.start_root_adapter(Arc::new(adapter)).unwrap();
 
-        let identity = ControllerIdentity::generate(b"controller");
         let mut home = HapControllerClient::connect(addr, identity).await.unwrap();
-        home.pair_setup(&code).await.unwrap();
-        home.pair_verify().await.unwrap();
-        Self {
-            bus,
-            supervisor,
-            store,
-            home,
+        if !store.is_paired() {
+            home.pair_setup(&store.setup_code()).await.unwrap();
         }
+        home.pair_verify().await.unwrap();
+        Self { bus, supervisor, store, home }
     }
 
     fn grant(&self, who: PrincipalId, action: BusAction, target: GrantTarget) {
@@ -419,7 +421,7 @@ fn mount_lamp(bridge: &Bridge) -> HueReducer {
     });
     assert_eq!(hue.state().light_path("lamp"), Some(LAMP));
     let traits = vec![schemas::switch(), schemas::brightness(), schemas::color_temp()];
-    bridge.mount(LAMP, traits.clone(), traits);
+    bridge.mount(LAMP, traits.iter().cloned().chain([names::name()]).collect(), traits);
     for effect in effects {
         let HueEffect::EmitFact { path, fact } = effect else {
             continue;
@@ -519,7 +521,7 @@ async fn first_accessories_read_hydrates_devices_mounted_during_discovery_cooldo
 
     let (_, name) = mount_nest(&bridge, &NestCodec::new("example-project").unwrap());
     mount_lamp(&bridge);
-    assert!(start.elapsed() < Duration::from_millis(100));
+    assert!(start.elapsed() < DEFAULT_UNMAPPED_REFRESH_COOLDOWN / 2);
     // Drain the observers during the cooldown. The GET must hydrate both
     // accessories from events delivered before they had an accessory ID.
     tokio::time::pause();
@@ -549,6 +551,80 @@ async fn first_accessories_read_hydrates_devices_mounted_during_discovery_cooldo
     let services = sink["services"].as_array().unwrap();
     assert!(services.iter().any(|s| s["type"] == hap::full_uuid("43")));
     assert!(!services.iter().any(|s| s["type"] == hap::full_uuid("49")));
+}
+
+// Keep the wire schema (including all AIDs, primary services and IIDs) and labels.
+fn accessory_schema(mut db: Value) -> Value {
+    for accessory in db["accessories"].as_array_mut().unwrap() {
+        for service in accessory["services"].as_array_mut().unwrap() {
+            if service["type"] != hap::full_uuid(hap::ACCESSORY_INFORMATION) {
+                for ch in service["characteristics"].as_array_mut().unwrap() {
+                    ch.as_object_mut().unwrap().remove("value");
+                }
+            }
+        }
+    }
+    db
+}
+
+#[tokio::test]
+async fn staggered_restart_keeps_the_paired_accessory_database() {
+    let codec = NestCodec::new("example-project").unwrap();
+    let mount = |bridge: &Bridge, path: &str| match path {
+        SINK => { mount_sink(bridge); names::name_payload("Kitchen Sink Light") }
+        LAMP => { mount_lamp(bridge); names::name_payload("Reading Lamp") }
+        NEST => mount_nest(bridge, &codec).1,
+        _ => unreachable!(),
+    };
+    let mut first = Bridge::start().await;
+    let store = first.store.clone();
+    let before = store.bridge_identity().config_number;
+    for path in [SINK, LAMP, NEST] {
+        let label = mount(&first, path);
+        first.fact(path, names::name(), label);
+    }
+    first.wait_for_change(before).await;
+    let db = first.accessories().await;
+    assert_eq!(db["accessories"].as_array().unwrap().len(), 4);
+    let lamp = first.accessory(&db, LAMP);
+    assert_eq!(characteristic(lamp, hap::NAME)["value"], "Reading Lamp");
+    let id = format!("{}.{}", lamp["aid"], characteristic(lamp, hap::ON)["iid"]);
+    let write = write_body(lamp, &[(hap::ON, json!(false))]);
+    let schema = accessory_schema(db);
+    let generation = store.bridge_identity().config_number;
+    let identity = first.home.identity().clone();
+    let known = first.bus.paths().known_identities();
+    drop(first);
+
+    let mut bridge = Bridge::boot(store.clone(), identity).await;
+    // Replay the daemon's identity journal without mounting anything.
+    for (path, known) in known {
+        bridge.bus.paths().remember(path, known);
+    }
+    assert_eq!(accessory_schema(bridge.accessories().await), schema);
+    assert_eq!(store.bridge_identity().config_number, generation);
+    let (status, body) = bridge.home.get_characteristics(&id).await.unwrap();
+    assert_eq!(status, 207);
+    assert_eq!(body["characteristics"][0]["status"], -70402);
+    let put = bridge.home.put_characteristics(&write);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(1), put).await.unwrap().unwrap();
+    assert_eq!(status, 207);
+    assert_eq!(body.unwrap()["characteristics"][0]["status"], -70402);
+
+    for path in [LAMP, NEST, SINK] {
+        let label = mount(&bridge, path);
+        assert_eq!(accessory_schema(bridge.accessories().await), schema);
+        bridge.fact(path, names::name(), label);
+        assert_eq!(accessory_schema(bridge.accessories().await), schema);
+        assert_eq!(store.bridge_identity().config_number, generation);
+    }
+    let (status, body) = bridge.home.get_characteristics(&id).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["characteristics"][0]["value"], true);
+    bridge.put(&schema, LAMP, &[(hap::ON, json!(false))], |req| req.payload.clone()).await;
+    let (_, body) = bridge.home.get_characteristics(&id).await.unwrap();
+    assert_eq!(body["characteristics"][0]["value"], false);
+    assert_eq!(store.bridge_identity().config_number, generation);
 }
 
 fn hue_reply(hue: &mut HueReducer, input: HueInput, expected: clip::ClipLightUpdate) -> Value {

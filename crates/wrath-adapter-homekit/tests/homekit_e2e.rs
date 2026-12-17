@@ -3266,19 +3266,21 @@ async fn live_mdns_sf_and_config_number_transitions_through_the_real_bridge() {
         assert!(after_add.config_number > 1);
         assert_eq!(after_add.status_flags, 0);
 
-        // Removing it bumps c# again.
+        // An unmount changes reachability only. Exclusion retires the accessory.
         bus.paths().unmount(&lamp_path).unwrap();
-        assert_eq!(bounded(client.get_accessories()).await.unwrap().0, 200);
-        let after_remove = advertiser.latest().unwrap();
-        assert!(after_remove.config_number > after_add.config_number);
-        assert_eq!(after_remove.status_flags, 0);
+        let (status, db) = bounded(client.get_accessories()).await.unwrap();
+        assert_eq!(status, 200);
+        assert!(find_char_iid(&db, "lamp", hap_uuid::ON).is_some());
+        let offline = advertiser.latest().unwrap();
+        assert_eq!(offline.config_number, after_add.config_number);
+        assert_eq!(offline.status_flags, 0);
 
         // Removing the last pairing flips sf back to 1.
         bounded(client.remove_pairing(&admin_id.id)).await.unwrap();
         assert_eq!(advertiser.latest().unwrap().status_flags, 1);
         assert_eq!(
             advertiser.txt_transitions(),
-            vec![(1, 1), (0, 1), (0, 2), (0, 3), (1, 3)],
+            vec![(1, 1), (0, 1), (0, 2), (1, 2)],
             "exact live sf/c# transition sequence"
         );
 

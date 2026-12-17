@@ -66,7 +66,9 @@ use wrath_adapter_sdk::schemas::traits::{
 use wrath_adapter_sdk::wrath_core::{Path, PathGlob, SafetyClass, SchemaName, ThingId, ThingRecord};
 
 use crate::mdns::BridgeMode;
-use crate::store::PairingStore;
+use crate::store::{PairingStore, PersistedAidEntry};
+
+mod ledger;
 
 /// Reserved AID for the root HomeKit Bridge accessory (HAP R2 Section 6.6).
 pub const BRIDGE_ROOT_AID: u64 = 1;
@@ -2558,7 +2560,7 @@ pub enum PendingAidWrite {
         /// The HAP accessory instance id allocated for `thing_id`.
         aid: u64,
     },
-    /// `aid` was reclaimed from an unmounted or excluded Thing.
+    /// `aid` was retired by explicitly excluding its Thing.
     Remove {
         /// The Thing that previously held `aid`, when it is still known.
         thing_id: Option<ThingId>,
@@ -2602,7 +2604,8 @@ pub struct BridgeMapper {
     /// How this accessory presents itself: a `ci=2` bridge with bridged accessories, or a
     /// single standalone accessory (camera, doorbell, television).
     mode: BridgeMode,
-    thing_to_aid: HashMap<ThingId, u64>,
+    ledger: Arc<BTreeMap<ThingId, PersistedAidEntry>>,
+    hydrating: HashSet<ThingId>,
     next_aid: u64,
     // A snapshot shares unchanged accessories. Only the device receiving a fact is copied.
     accessories: BTreeMap<u64, Arc<LiveAccessory>>,
@@ -2648,7 +2651,8 @@ impl BridgeMapper {
             exclude: Arc::default(),
             persist_aids: false,
             mode,
-            thing_to_aid: HashMap::new(),
+            ledger: Arc::default(),
+            hydrating: HashSet::new(),
             next_aid: MIN_BRIDGED_AID,
             accessories: BTreeMap::new(),
             cached_values: HashMap::new(),
@@ -2664,9 +2668,8 @@ impl BridgeMapper {
     /// Creates a `BridgeMapper` backed by `store` so `ThingId -> AID` assignments
     /// persist across restarts even when the mounted Thing set changes.
     ///
-    /// Persisted assignments are read here, once, at construction. Later changes are only
-    /// *recorded* by [`BridgeMapper::sync_things`]; the caller must drain them with
-    /// [`BridgeMapper::take_pending_aid_writes`] and write them to the store off-thread.
+    /// The ledger is read once at construction. After discovery the owner commits
+    /// [`BridgeMapper::ledger`] and the topology fingerprint together off-thread.
     pub fn with_store(
         metadata: BridgeMetadata,
         registry: ProjectionRegistry,
@@ -2682,10 +2685,20 @@ impl BridgeMapper {
         store: Arc<dyn PairingStore>,
         mode: BridgeMode,
     ) -> Self {
-        let persisted = store.load_aid_assignments();
-        let next_aid = persisted
+        let mut labels = crate::labels::DeviceLabels::default();
+        let ledger: BTreeMap<_, _> = store
+            .load_ledger()
+            .into_iter()
+            .map(|entry| {
+                if let Some(label) = &entry.label {
+                    labels.restore(entry.thing_id, label);
+                }
+                (entry.thing_id, entry)
+            })
+            .collect();
+        let next_aid = ledger
             .values()
-            .copied()
+            .map(|entry| entry.aid)
             .filter(|&a| (MIN_BRIDGED_AID..=MAX_BRIDGED_AID).contains(&a))
             .max()
             .map(|m| (m + 1).min(MAX_BRIDGED_AID + 1))
@@ -2693,7 +2706,8 @@ impl BridgeMapper {
 
         Self {
             persist_aids: true,
-            thing_to_aid: persisted,
+            ledger: Arc::new(ledger),
+            labels: Arc::new(labels),
             next_aid,
             ..Self::new_with_mode(metadata, registry, mode)
         }
@@ -2769,12 +2783,12 @@ impl BridgeMapper {
     /// exhausted are **not** silently lost: their number is recorded for
     /// [`BridgeMapper::dropped_thing_count`] and logged with `tracing::warn!`.
     ///
-    /// This method performs **no** I/O. When the mapper was built with
-    /// [`BridgeMapper::with_store`], any `ThingId -> AID` assignment or reclamation is only
-    /// *recorded* as a [`PendingAidWrite`]; the caller must drain the queue with
-    /// [`BridgeMapper::take_pending_aid_writes`] and persist it off-thread.
+    /// Performs no I/O. A persistent bridge keeps absent devices unreachable until
+    /// remount. Only explicit exclusion retires their reserved slots. Commit the
+    /// complete ledger even when the only change is new projection metadata.
     pub fn sync_things(&mut self, records: &[ThingRecord]) -> bool {
-        let mut sorted: Vec<&ThingRecord> = records.iter().collect();
+        let missing = self.placeholders(records);
+        let mut sorted: Vec<&ThingRecord> = records.iter().chain(&missing).collect();
         sorted.sort_by(|a, b| a.primary_path.cmp(&b.primary_path));
 
         let prev_signature = self.topology_signature();
@@ -2797,7 +2811,9 @@ impl BridgeMapper {
             if self.exclude.iter().any(|glob| glob.matches(&rec.primary_path)) {
                 // After a restart the old AID may be the only evidence of a removal.
                 // Retire it once so even an empty bridge announces the new c#.
-                if let Some(aid) = self.thing_to_aid.remove(&rec.thing_id) {
+                if let Some(entry) = Arc::make_mut(&mut self.ledger).remove(&rec.thing_id) {
+                    let aid = entry.aid;
+                    self.hydrating.remove(&rec.thing_id);
                     removed_excluded = true;
                     self.cached_values.remove(&rec.thing_id);
                     if self.persist_aids {
@@ -2825,6 +2841,13 @@ impl BridgeMapper {
             let mut all_schemas: HashSet<SchemaName> = HashSet::new();
             all_schemas.extend(rec.schemas_emitted.iter().cloned());
             all_schemas.extend(rec.schemas_accepted.iter().cloned());
+
+            // Live hierarchy filters depend on which siblings have mounted so far.
+            // The stored device has already passed them.
+            if self.is_placeholder(rec.thing_id) {
+                eligible.push((rec, registry.project(&all_schemas)));
+                continue;
+            }
 
             // A scene, environment feed or integration status is not an accessory.
             // A real device can also report these facts or be named "status".
@@ -2888,8 +2911,9 @@ impl BridgeMapper {
             // the accessory at `AID = 1`. Everything else is counted as dropped so an
             // operator learns about it instead of losing it silently.
             if let Some((rec, rules)) = eligible.first() {
+                let mut entry = PersistedAidEntry::new(rec.thing_id, BRIDGE_ROOT_AID);
                 let mut acc = self.build_bridged_accessory(
-                    BRIDGE_ROOT_AID, rec, rules, &availability_by_parent,
+                    &mut entry, rec, rules, &availability_by_parent,
                 );
                 // A standalone accessory is a complete HAP accessory, so it carries its own
                 // `Protocol Information` service in addition to `Accessory Information`.
@@ -2910,9 +2934,10 @@ impl BridgeMapper {
                     )],
                 });
 
-                let previous = self.thing_to_aid.get(&rec.thing_id).copied();
-                self.thing_to_aid.retain(|_, aid| *aid == BRIDGE_ROOT_AID);
-                self.thing_to_aid.insert(rec.thing_id, BRIDGE_ROOT_AID);
+                let previous = self.ledger.get(&rec.thing_id).map(|e| e.aid);
+                let ledger = Arc::make_mut(&mut self.ledger);
+                ledger.clear();
+                ledger.insert(rec.thing_id, entry);
                 if self.persist_aids && previous != Some(BRIDGE_ROOT_AID) {
                     self.pending_aid_writes.push(PendingAidWrite::Assign {
                         thing_id: rec.thing_id,
@@ -2923,28 +2948,29 @@ impl BridgeMapper {
             }
             dropped_at_cap = eligible.len().saturating_sub(1);
         } else {
-            for (index, (rec, rules)) in eligible.iter().enumerate() {
-                let aid = match self.thing_to_aid.get(&rec.thing_id).copied() {
-                    Some(existing) => existing,
+            for (rec, rules) in &eligible {
+                let mut entry = match Arc::make_mut(&mut self.ledger).remove(&rec.thing_id) {
+                    Some(saved) if self.persist_aids => saved,
+                    Some(saved) => PersistedAidEntry::new(rec.thing_id, saved.aid),
                     None => {
-                        let Some(fresh) = self.allocate_aid(&active_thing_ids) else {
-                            // Reached the HAP 149-accessory cap: this Thing and every
-                            // remaining eligible Thing cannot be bridged.
-                            dropped_at_cap = eligible.len() - index;
-                            break;
+                        let Some(aid) = self.allocate_aid(&active_thing_ids) else {
+                            // Later records may already own a slot.
+                            dropped_at_cap += 1;
+                            continue;
                         };
-                        self.thing_to_aid.insert(rec.thing_id, fresh);
                         if self.persist_aids {
                             self.pending_aid_writes.push(PendingAidWrite::Assign {
                                 thing_id: rec.thing_id,
-                                aid: fresh,
+                                aid,
                             });
                         }
-                        fresh
+                        PersistedAidEntry::new(rec.thing_id, aid)
                     }
                 };
-
-                let acc = self.build_bridged_accessory(aid, rec, rules, &availability_by_parent);
+                let aid = entry.aid;
+                let acc =
+                    self.build_bridged_accessory(&mut entry, rec, rules, &availability_by_parent);
+                Arc::make_mut(&mut self.ledger).insert(rec.thing_id, entry);
                 new_accessories.insert(aid, Arc::new(acc));
             }
         }
@@ -2975,54 +3001,9 @@ impl BridgeMapper {
         self.dropped_things
     }
 
-    fn allocate_aid(&mut self, active_things: &HashSet<ThingId>) -> Option<u64> {
-        let active_aids: HashSet<u64> = self
-            .thing_to_aid
-            .iter()
-            .filter(|(tid, _)| active_things.contains(tid))
-            .map(|(_, aid)| *aid)
-            .collect();
-
-        // 1. Prefer strictly unused AIDs (never colliding with any persisted ThingId -> AID).
-        for candidate in self.next_aid..=MAX_BRIDGED_AID {
-            if !active_aids.contains(&candidate)
-                && !self.thing_to_aid.values().any(|&a| a == candidate)
-            {
-                self.next_aid = (candidate + 1).min(MAX_BRIDGED_AID + 1);
-                return Some(candidate);
-            }
-        }
-        for candidate in MIN_BRIDGED_AID..self.next_aid.min(MAX_BRIDGED_AID + 1) {
-            if !active_aids.contains(&candidate)
-                && !self.thing_to_aid.values().any(|&a| a == candidate)
-            {
-                return Some(candidate);
-            }
-        }
-        // 2. Reclaim freed AIDs from unmounted Things only when all 148 slots are exhausted.
-        for candidate in MIN_BRIDGED_AID..=MAX_BRIDGED_AID {
-            if !active_aids.contains(&candidate) {
-                let reclaimed = self
-                    .thing_to_aid
-                    .iter()
-                    .find(|(_, aid)| **aid == candidate)
-                    .map(|(tid, _)| *tid);
-                self.thing_to_aid.retain(|_, a| *a != candidate);
-                if self.persist_aids {
-                    self.pending_aid_writes.push(PendingAidWrite::Remove {
-                        thing_id: reclaimed,
-                        aid: candidate,
-                    });
-                }
-                return Some(candidate);
-            }
-        }
-        None
-    }
-
     fn build_bridged_accessory(
         &self,
-        aid: u64,
+        entry: &mut PersistedAidEntry,
         rec: &ThingRecord,
         rules: &[&SchemaProjectionRule],
         availability_by_parent: &HashMap<&str, &ThingRecord>,
@@ -3032,10 +3013,13 @@ impl BridgeMapper {
             .iter()
             .find(|r| can_be_primary(&r.service_type))
             .map_or_else(|| "Device".to_string(), |r| crate::labels::kind_words(&r.name));
-        let label = self
-            .labels
-            .label(rec.thing_id, rec.primary_path.as_str(), &kind);
+        let label = entry.label.as_ref().filter(|_| self.is_placeholder(rec.thing_id))
+            .map(|saved| saved.accessory_label(rec.thing_id))
+            .unwrap_or_else(|| self.labels.label(rec.thing_id, rec.primary_path.as_str(), &kind));
 
+        if self.persist_aids && self.mode.is_bridge() && !self.is_placeholder(rec.thing_id) {
+            entry.record(rec, &label);
+        }
         let mut services = Vec::with_capacity(1 + rules.len());
         services.push(LiveService {
             iid: 1,
@@ -3081,14 +3065,7 @@ impl BridgeMapper {
         // service, so a colour bulb must not get several `Lightbulb` services.
         let mut grouped: Vec<(String, Vec<&CharacteristicRule>)> = Vec::new();
         for rule in rules {
-            let service_type = if rule.service_type == hap_uuid::SWITCH
-                && rule.name == "switch"
-                && switch_controls_light(rec, &label.name)
-            {
-                hap_uuid::LIGHTBULB.to_owned()
-            } else {
-                norm_hap_type(&rule.service_type)
-            };
+            let service_type = entry.service_type(rule, rec, &label.name);
             let index = match grouped.iter().position(|(t, _)| *t == service_type) {
                 Some(existing) => existing,
                 None => {
@@ -3106,6 +3083,8 @@ impl BridgeMapper {
             }
         }
 
+        entry.keep_switch(&mut grouped);
+
         // HAP treats the first non-`Accessory Information` service as the
         // accessory's primary service (HAP R2 Section 2.3.2.3), so the Battery
         // service is always emitted last.
@@ -3115,17 +3094,19 @@ impl BridgeMapper {
             grouped.push(battery);
         }
 
-        let mut next_iid = 8u64;
+        if entry.pinned_service.is_none() {
+            entry.pinned_service = grouped
+                .iter()
+                .find(|(kind, _)| can_be_primary(kind))
+                .map(|(kind, _)| kind.clone());
+        }
         for (service_type, char_rules) in grouped {
-            let service_iid = next_iid;
-
-            // Assign every characteristic IID up front: the pure adaptive-lighting TLV8
-            // codecs name the ColorTemperature characteristic by IID, so all IIDs of a
-            // service must be known before any value is computed.
-            let char_iids: Vec<u64> = (1..=char_rules.len() as u64)
-                .map(|offset| service_iid + offset)
+            let service_iid = entry.iid(format!("svc:{service_type}"));
+            // Adaptive lighting TLVs need all characteristic IIDs up front.
+            let char_iids: Vec<u64> = char_rules
+                .iter()
+                .map(|ch| entry.iid(format!("ch:{service_type}:{}", norm_hap_type(&ch.hap_type))))
                 .collect();
-            next_iid = service_iid + 1 + char_rules.len() as u64;
             let service_char_iids: Vec<(String, u64)> = char_rules
                 .iter()
                 .zip(char_iids.iter())
@@ -3179,6 +3160,7 @@ impl BridgeMapper {
                 });
             }
 
+            chars.sort_by_key(|ch| ch.iid);
             services.push(LiveService {
                 iid: service_iid,
                 hap_type: service_type,
@@ -3186,8 +3168,16 @@ impl BridgeMapper {
             });
         }
 
+        // Canonical wire order keeps a registry reorder out of the fingerprint.
+        services[1..].sort_by_key(|svc| {
+            (
+                entry.pinned_service.as_ref() != Some(&svc.hap_type),
+                svc.hap_type == hap_uuid::BATTERY_SERVICE,
+                svc.iid,
+            )
+        });
         LiveAccessory {
-            aid,
+            aid: entry.aid,
             thing_id: Some(rec.thing_id),
             sibling_availability: rec
                 .primary_path
@@ -3370,7 +3360,7 @@ impl BridgeMapper {
             && [acc.thing_id, acc.sibling_availability]
                 .into_iter()
                 .flatten()
-                .any(|id| self.unavailable.contains(&id))
+                .any(|id| self.hydrating.contains(&id) || self.unavailable.contains(&id))
         {
             return Err(HapStatus::ServiceCommunicationFailure);
         }
@@ -3399,6 +3389,9 @@ impl BridgeMapper {
         let Some(acc) = self.accessories.get(&aid) else {
             return WriteResolution::Error(HapStatus::ResourceDoesNotExist);
         };
+        if self.is_hydrating(aid) {
+            return WriteResolution::Error(HapStatus::ServiceCommunicationFailure);
+        }
         let identify_type = norm_hap_type(hap_uuid::IDENTIFY);
         for svc in &acc.services {
             for ch in &svc.characteristics {
@@ -3520,7 +3513,7 @@ impl BridgeMapper {
         payload: &Value,
         from_response: bool,
     ) -> Vec<(u64, u64, Value)> {
-        let Some(&aid) = self.thing_to_aid.get(&thing_id) else {
+        let Some(aid) = self.aid_for_thing(thing_id) else {
             return Vec::new();
         };
         let Some(acc) = self.accessories.get_mut(&aid) else {
@@ -3563,7 +3556,7 @@ impl BridgeMapper {
     /// Returns the AID assigned to `thing_id`, if currently bridged.
     pub fn aid_for_thing(&self, thing_id: ThingId) -> Option<u64> {
         // A saved assignment reserves a slot even before its device mounts.
-        let aid = *self.thing_to_aid.get(&thing_id)?;
+        let aid = self.ledger.get(&thing_id)?.aid;
         (self.accessories.get(&aid)?.thing_id == Some(thing_id)).then_some(aid)
     }
 
@@ -3572,7 +3565,7 @@ impl BridgeMapper {
     /// `hap_char_type` may be the short hex form (`"25"`) or the full canonical
     /// HAP UUID (`"00000025-0000-1000-8000-0026BB765291"`), in any case.
     pub fn find_characteristic(&self, thing_id: ThingId, hap_char_type: &str) -> Option<(u64, u64)> {
-        let aid = *self.thing_to_aid.get(&thing_id)?;
+        let aid = self.aid_for_thing(thing_id)?;
         let acc = self.accessories.get(&aid)?;
         let wanted = norm_hap_type(hap_char_type);
         for svc in &acc.services {
@@ -5398,6 +5391,116 @@ mod tests {
             persisted.get(&sensor_id),
             mapper.aid_for_thing(sensor_id).as_ref()
         );
+    }
+
+    #[test]
+    fn ledger_pins_the_service_and_preserves_iids_through_schema_and_rule_changes() {
+        let tree = PathTree::new();
+        let id = tree
+            .register(
+                Path::new("/rooms/hall/relay").unwrap(),
+                vec![schema("switch@1"), schema("battery@1")],
+                vec![],
+            )
+            .unwrap();
+        let code = crate::format_setup_code(0).unwrap();
+        let store = Arc::new(crate::store::InMemoryPairingStore::with_random_id(code).unwrap());
+        let mut registry = ProjectionRegistry::with_builtins();
+        let mut mapper =
+            BridgeMapper::with_store(BridgeMetadata::default(), registry.clone(), store.clone());
+        let mut records = tree.list();
+        mapper.sync_things(&records);
+        let original = mapper.ledger().pop().unwrap();
+        mapper.apply_label_fact(id, &schema("name@1"), &json!({"name": "Hall Lamp"}));
+        mapper.sync_things(&records);
+        assert_eq!(
+            service_types(&accessory_services(&mapper, original.aid))[1],
+            hap_uuid::SWITCH
+        );
+        records[0].schemas_emitted.push(schema("brightness@1"));
+        mapper.sync_things(&records);
+        let expanded = mapper.ledger();
+        assert!(expanded[0].next_iid > original.next_iid);
+        for (key, iid) in original.iid_map {
+            assert_eq!(expanded[0].iid_map[&key], iid);
+        }
+        store.commit_topology(&expanded, [1; 32], true).unwrap();
+        registry.rules.reverse();
+        let mut restarted = BridgeMapper::with_store(BridgeMetadata::default(), registry, store);
+        restarted.sync_things(&[]);
+        assert_eq!(restarted.accessories_json(), mapper.accessories_json());
+        restarted.apply_wrath_event(id, &schema("availability@1"), &json!({"status":"down"}));
+        assert!(!restarted.sync_things(&records));
+        let (aid, iid) = restarted.find_characteristic(id, hap_uuid::ON).unwrap();
+        assert_eq!(
+            restarted.read_characteristic(aid, iid),
+            Err(HapStatus::ServiceCommunicationFailure)
+        );
+        restarted.apply_wrath_event(id, &schema("availability@1"), &json!({"status":"up"}));
+        assert_eq!(restarted.read_characteristic(aid, iid), Ok(json!(false)));
+        restarted.exclude = Arc::from([PathGlob::new("/rooms/hall/**").unwrap()]);
+        assert!(restarted.sync_things(&[]));
+        assert!(restarted.ledger().is_empty());
+    }
+
+    #[test]
+    fn a_full_ledger_reserves_absent_slots_until_exclusion() {
+        let code = crate::format_setup_code(0).unwrap();
+        let store = Arc::new(crate::store::InMemoryPairingStore::with_random_id(code).unwrap());
+        let mut ledger: Vec<_> = (MIN_BRIDGED_AID..=MAX_BRIDGED_AID)
+            .map(|aid| {
+                let mut entry = PersistedAidEntry::new(ThingId::mint(), aid);
+                entry.primary_path = Some(format!("/rooms/a/kept-{aid}"));
+                entry.schemas_emitted.push("switch@1".to_owned());
+                entry
+            })
+            .collect();
+        ledger[0].primary_path = Some("/rooms/a/old".to_owned());
+        store.commit_topology(&ledger, [1; 32], true).unwrap();
+        let tree = PathTree::new();
+        let new = tree.register(Path::new("/rooms/a/new").unwrap(), vec![schema("switch@1")], vec![]).unwrap();
+        let mut mapper = BridgeMapper::with_store(
+            BridgeMetadata::default(), ProjectionRegistry::with_builtins(), store,
+        );
+        mapper.sync_things(&tree.list());
+        assert_eq!(mapper.dropped_thing_count(), 1);
+        assert_eq!(mapper.aid_for_thing(new), None);
+        assert_eq!(mapper.aid_for_thing(ledger[0].thing_id), Some(MIN_BRIDGED_AID));
+        mapper.exclude = Arc::from([PathGlob::new("/rooms/a/old").unwrap()]);
+        mapper.sync_things(&tree.list());
+        assert_eq!(mapper.aid_for_thing(new), Some(MIN_BRIDGED_AID));
+    }
+
+    #[test]
+    fn a_full_ledger_reclaims_unprojectable_slots_only() {
+        let code = crate::format_setup_code(0).unwrap();
+        let store = Arc::new(crate::store::InMemoryPairingStore::with_random_id(code).unwrap());
+        let mut ledger: Vec<_> = (MIN_BRIDGED_AID..=MAX_BRIDGED_AID)
+            .map(|aid| {
+                let mut entry = PersistedAidEntry::new(ThingId::mint(), aid);
+                entry.primary_path = Some(format!("/rooms/a/kept-{aid}"));
+                entry.schemas_emitted.push("switch@1".to_owned());
+                entry
+            })
+            .collect();
+        let legacy_aid = ledger[1].aid;
+        ledger[1].primary_path = None;
+        let bad_schema_aid = ledger[2].aid;
+        ledger[2].schemas_emitted = vec!["not a valid schema".to_owned()];
+        store.commit_topology(&ledger, [1; 32], true).unwrap();
+        let tree = PathTree::new();
+        let a = tree.register(Path::new("/rooms/a/new-a").unwrap(), vec![schema("switch@1")], vec![]).unwrap();
+        let b = tree.register(Path::new("/rooms/a/new-b").unwrap(), vec![schema("switch@1")], vec![]).unwrap();
+        let c = tree.register(Path::new("/rooms/a/new-c").unwrap(), vec![schema("switch@1")], vec![]).unwrap();
+        let mut mapper = BridgeMapper::with_store(
+            BridgeMetadata::default(), ProjectionRegistry::with_builtins(), store,
+        );
+        mapper.sync_things(&tree.list());
+        assert_eq!(mapper.aid_for_thing(a), Some(legacy_aid));
+        assert_eq!(mapper.aid_for_thing(b), Some(bad_schema_aid));
+        assert_eq!(mapper.aid_for_thing(c), None);
+        assert_eq!(mapper.dropped_thing_count(), 1);
+        assert_eq!(mapper.aid_for_thing(ledger[0].thing_id), Some(MIN_BRIDGED_AID));
     }
 
     #[test]

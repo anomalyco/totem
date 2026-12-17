@@ -64,6 +64,9 @@
 //! 3. No `parking_lot` guard is ever held across an `.await`, so one connection cannot
 //!    stall the shared subscriber table or mapper.
 
+mod discovery;
+
+use discovery::Discovery;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -74,7 +77,6 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
@@ -91,7 +93,7 @@ use crate::http::{
     encode_hap_event, try_parse_request, HapHttpRequest, HapHttpResponse, HttpError,
 };
 use crate::mapper::{
-    hap_uuid, BridgeMapper, BridgeMetadata, HapStatus, PendingAidWrite, ProjectionRegistry, WriteResolution,
+    hap_uuid, BridgeMapper, BridgeMetadata, HapStatus, ProjectionRegistry, WriteResolution,
 };
 use crate::mdns::{Advertiser, BridgeMode, HapServiceAdvertisement};
 use crate::pairing::{
@@ -100,7 +102,7 @@ use crate::pairing::{
 use crate::session::{
     HapFrameReader, HapFrameWriter, SessionPlaintextBudget, MAX_SESSION_PLAINTEXT_BYTES,
 };
-use crate::store::{PairingStore, PairingStoreError};
+use crate::store::PairingStore;
 use crate::tlv8::{TlvErrorCode, TlvList, TlvTag};
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -195,12 +197,8 @@ pub const DEFAULT_PUT_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// failed while it was still moving.
 pub const DEFAULT_CRITICAL_REQUEST_DEADLINE_MS: u64 = 90_000;
 
-/// Minimum time between two accessory-database refreshes triggered by events from Things that
-/// are not (yet) mapped to a HAP AID.
-///
-/// A burst of events from one unmapped Thing must not force a full rebuild per event. A later
-/// event, or any `GET /accessories` / `GET /characteristics`, still refreshes unconditionally, so
-/// no topology change is lost — only delayed by at most this cooldown.
+/// Minimum interval for background scans triggered by unmapped facts.
+/// An explicit accessories read can flush the pending batch sooner.
 pub const DEFAULT_UNMAPPED_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// Unprojectable devices can keep reporting indefinitely.
@@ -428,6 +426,10 @@ pub struct HomeKitBridgeConfig {
     /// How long one `PUT /characteristics` may take in total before every unanswered item is
     /// reported as `-70408 OperationTimedOut` (see [`DEFAULT_PUT_TOTAL_TIMEOUT`]).
     pub put_total_timeout: Duration,
+    /// Settle a burst of label and discovery facts before committing the database.
+    pub discovery_quiet_window: Duration,
+    /// Bound the wait even when discovery reports keep arriving.
+    pub discovery_max_wait: Duration,
     /// Maximum concurrent HAP-IP TCP connections accepted by the bridge.
     pub max_connections: usize,
     /// Maximum number of simultaneous connections accepted from one peer IP address.
@@ -479,6 +481,8 @@ impl Default for HomeKitBridgeConfig {
             critical_request_deadline_ms: DEFAULT_CRITICAL_REQUEST_DEADLINE_MS,
             garage_target_ack_wait: Duration::from_millis(2_500),
             put_total_timeout: DEFAULT_PUT_TOTAL_TIMEOUT,
+            discovery_quiet_window: Duration::from_millis(250),
+            discovery_max_wait: Duration::from_secs(2),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_connections_per_peer: DEFAULT_MAX_CONNECTIONS_PER_PEER,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
@@ -603,6 +607,7 @@ pub(crate) struct BridgeState {
 
 #[derive(Clone)]
 struct Snapshot {
+    discovery: Discovery,
     mapper: BridgeMapper,
     timed_writes: HashMap<u64, TimedWriteSession>,
 }
@@ -623,7 +628,6 @@ pub(crate) struct BridgeOwner {
     commands: mpsc::Receiver<(Command, oneshot::Sender<Result<(), HapStatus>>)>,
     snapshots: watch::Sender<Arc<Snapshot>>,
     current: Arc<Snapshot>,
-    topology: Option<Value>,
     last_unmapped_refresh: Option<tokio::time::Instant>,
     unmapped_facts: BTreeMap<(ThingId, SchemaName), Value>,
     unmapped_order: VecDeque<(ThingId, SchemaName)>,
@@ -658,6 +662,7 @@ impl BridgeOwner {
         mapper.include_groups = config.include_groups;
         mapper.exclude = Arc::from(config.exclude.as_slice());
         let current = Arc::new(Snapshot {
+            discovery: Discovery::Initial,
             mapper,
             timed_writes: HashMap::new(),
         });
@@ -684,7 +689,6 @@ impl BridgeOwner {
             commands,
             snapshots,
             current,
-            topology: None,
             last_unmapped_refresh: None,
             unmapped_facts: BTreeMap::new(),
             unmapped_order: VecDeque::new(),
@@ -695,10 +699,17 @@ impl BridgeOwner {
 
     pub(crate) async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
         loop {
-            let (command, reply) = tokio::select! {
+            let deadline = self.current.discovery.deadline();
+            let request = tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|stop| *stop) => break,
-                Some(request) = self.commands.recv() => request,
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
+                    if deadline.is_some() => None,
+                Some(request) = self.commands.recv() => Some(request),
+            };
+            let Some((command, reply)) = request else {
+                self.refresh_and_advertise().await;
+                continue;
             };
             let mut result = Ok(());
             match command {
@@ -708,12 +719,12 @@ impl BridgeOwner {
                     result = self.open_timed_write(conn, pid, expiry);
                 }
                 Command::Label(event) => {
-                    if self.apply_label_fact(&event) {
-                        self.refresh_and_advertise().await;
+                    if self.apply_label_fact(&event) || self.current.mapper.is_placeholder(event.thing_id) {
+                        self.mark_dirty(false);
                     }
                 }
                 Command::ReconcileDoor(door) => self.reconcile_door_target(door),
-                Command::Event(event, writer) => self.handle_bus_event(&event, writer).await,
+                Command::Event(event, writer) => self.handle_bus_event(&event, writer),
             }
             let _ = reply.send(result);
         }
@@ -749,49 +760,6 @@ impl BridgeOwner {
         }
     }
 
-    /// Discover accessories and return whether a new configuration number was committed.
-    pub(crate) async fn refresh_accessories(&mut self) -> bool {
-        let visible = self.state.list_visible_things();
-        let mapper = &mut Arc::make_mut(&mut self.current).mapper;
-        // Labels are already keyed by ThingId in the mapper, even before an AID exists.
-        let mapped = mapper.sync_things(&visible);
-        self.unmapped_order.retain(|key| {
-            let (thing, schema) = key;
-            if mapper.aid_for_thing(*thing).is_none() {
-                return true;
-            }
-            if let Some(payload) = self.unmapped_facts.remove(key) {
-                mapper.apply_wrath_event(*thing, schema, &payload);
-            }
-            false
-        });
-        let topology = structural_fingerprint(mapper.accessories_json());
-        let pending = mapper.take_pending_aid_writes();
-        if pending.is_empty() && !mapped && self.topology.as_ref() == Some(&topology) {
-            return false;
-        }
-        let hash = Sha256::digest(topology.to_string()).into();
-        match self.state.flush_store_writes(pending, hash, mapped).await {
-            Ok(changed) => {
-                self.topology = Some(topology);
-                changed
-            }
-            Err(err) => {
-                warn!(error = %err, "failed to persist HAP topology and configuration number");
-                false
-            }
-        }
-    }
-
-    /// Serialize live topology changes, including the durable c# bump, before acknowledging GET.
-    async fn refresh_and_advertise(&mut self) {
-        let changed = self.refresh_accessories().await;
-        self.snapshots.send_replace(self.current.clone());
-        if changed {
-            self.publish_advertisement().await;
-        }
-    }
-
     /// No controllers are connected yet. Publish one snapshot for the whole replay,
     /// including availability changes that produce no characteristic updates.
     pub(crate) fn drain_initial_state(&mut self, subs: &[Subscription]) {
@@ -799,8 +767,9 @@ impl BridgeOwner {
             while let Some(delivery) = sub.try_recv() {
                 let event = delivery.event;
                 if matches!(event.kind, EventKind::Fact) {
-                    if self.current.mapper.aid_for_thing(event.thing_id).is_none() {
+                    if !self.current.mapper.is_live(event.thing_id) {
                         self.remember_unmapped_fact(&event);
+                        self.mark_dirty(true);
                     }
                     Arc::make_mut(&mut self.current).mapper
                         .apply_wrath_event(event.thing_id, &event.schema, &event.payload);
@@ -833,20 +802,19 @@ impl BridgeState {
         }
     }
 
-    /// Queries visible Wrath Things strictly via `AdapterContext::mint_stream_token` +
-    /// `AdapterContext::open_session` + `PrincipalSession::list_paths`.
-    pub(crate) fn list_visible_things(&self) -> Vec<ThingRecord> {
-        let Ok(token) = self.ctx.mint_stream_token(
+    fn scoped_session(&self) -> Option<wrath_adapter_sdk::wrath_core::PrincipalSession> {
+        let token = self.ctx.mint_stream_token(
             GrantTarget::PathGlob(self.config.scope.clone()),
             SchemaPattern::Any,
             60,
-        ) else {
-            return Vec::new();
-        };
-        let Ok(session) = self.ctx.open_session(&token) else {
-            return Vec::new();
-        };
-        session.list_paths().unwrap_or_default()
+        ).ok()?;
+        self.ctx.open_session(&token).ok()
+    }
+
+    fn list_visible_things(&self) -> Vec<ThingRecord> {
+        self.scoped_session()
+            .and_then(|session| session.list_paths().ok())
+            .unwrap_or_default()
     }
 
     /// Tells the hub, as this integration's connection health, that the bridge stopped taking
@@ -866,36 +834,6 @@ impl BridgeState {
                 PAIRING_LOCKED_REASON,
             ),
         );
-    }
-
-    /// Persist AID assignments and the c# bump together, off the async worker.
-    /// Never advertise a config number that the store failed to commit.
-    async fn flush_store_writes(
-        &self,
-        pending: Vec<PendingAidWrite>,
-        topology_hash: [u8; 32],
-        mapped: bool,
-    ) -> Result<bool, PairingStoreError> {
-        let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || {
-            for write in &pending {
-                match *write {
-                    PendingAidWrite::Assign { thing_id, aid } => {
-                        if let Err(err) = store.save_aid_assignment(thing_id, aid) {
-                            warn!(%thing_id, aid, error = %err, "failed to persist ThingId -> AID assignment");
-                        }
-                    }
-                    PendingAidWrite::Remove { aid, .. } => {
-                        if let Err(err) = store.remove_aid_assignment(aid) {
-                            warn!(aid, error = %err, "failed to remove persisted AID assignment");
-                        }
-                    }
-                }
-            }
-            store.sync_topology(topology_hash, mapped)
-        })
-        .await
-        .map_err(std::io::Error::other)?
     }
 
     /// Returns `true` when a malformed-request warning may be logged for `peer` right now.
@@ -1034,7 +972,7 @@ impl BridgeOwner {
         self.state.broadcast_characteristic_updates(&[(aid, iid, target)], None);
     }
 
-    async fn handle_bus_event(&mut self, event: &Event, writer: Option<Uuid>) {
+    fn handle_bus_event(&mut self, event: &Event, writer: Option<Uuid>) {
         let exclude = match event.kind {
             EventKind::Fact => None,
             EventKind::Response { correlation_id } if error_response_status(event).is_none() => {
@@ -1042,21 +980,13 @@ impl BridgeOwner {
             }
             _ => return,
         };
-        let unmapped = self.current.mapper.aid_for_thing(event.thing_id).is_none();
+        let unmapped = !self.current.mapper.is_live(event.thing_id);
         let deferred = unmapped && matches!(event.kind, EventKind::Fact);
         if deferred {
             self.remember_unmapped_fact(event);
         }
-        // Only observer deliveries trigger discovery. A correlated write reply
-        // already has a mapped target and must not consume the cooldown.
-        if writer.is_none()
-            && unmapped
-            && self.last_unmapped_refresh.is_none_or(|last| {
-                last.elapsed() >= DEFAULT_UNMAPPED_REFRESH_COOLDOWN
-            })
-        {
-            self.last_unmapped_refresh = Some(tokio::time::Instant::now());
-            self.refresh_and_advertise().await;
+        if writer.is_none() && unmapped {
+            self.mark_dirty(true);
         }
         // Availability can belong to a sibling that never gets an AID.
         if deferred && event.schema.as_str() != "availability@1" {
@@ -2383,16 +2313,15 @@ async fn handle_verified_request(
 ) -> (HapHttpResponse, bool) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/accessories") => {
-            if state.submit(Command::Refresh).await.is_err() {
+            let Ok(snapshot) = state.accessories_snapshot().await else {
                 return (HapHttpResponse::bad_request_json(&json!({
                     "status": HapStatus::ServiceCommunicationFailure.as_i32()
                 })), true);
-            }
-            let snapshot = state.snapshot.borrow().clone();
+            };
             let payload = snapshot.mapper.accessories_json();
             (HapHttpResponse::ok_json(&payload), false)
         }
-        ("GET", "/characteristics") => (handle_get_characteristics(&req, state).await, false),
+        ("GET", "/characteristics") => (handle_get_characteristics(&req, state), false),
         ("PUT", "/characteristics") => (
             handle_put_characteristics(&req, conn_id, controller, state, conn_cancel).await,
             false,
@@ -2439,7 +2368,7 @@ async fn handle_verified_request(
     }
 }
 
-async fn handle_get_characteristics(
+fn handle_get_characteristics(
     req: &HapHttpRequest,
     state: &BridgeState,
 ) -> HapHttpResponse {
@@ -2470,9 +2399,6 @@ async fn handle_get_characteristics(
         return invalid_value_response();
     }
 
-    if let Err(status) = state.submit(Command::Refresh).await {
-        return HapHttpResponse::bad_request_json(&json!({ "status": status.as_i32() }));
-    }
     let snapshot = state.snapshot.borrow().clone();
     let mut results = Vec::with_capacity(targets.len());
     let mut any_error = false;
@@ -2803,7 +2729,9 @@ async fn handle_put_characteristics(
         let mut rejected = false;
 
         // 1. Handle EVENT/1.0 notification subscription toggle (`ev`).
-        if let Some(ev_enabled) = item.ev {
+        if snapshot.mapper.is_hydrating(item.aid) {
+            item_status = HapStatus::ServiceCommunicationFailure;
+        } else if let Some(ev_enabled) = item.ev {
             match snapshot.mapper.supports_events(item.aid, item.iid) {
                 Ok(true) => {
                     state.set_subscription(conn_id, item.aid, item.iid, ev_enabled);
@@ -2842,6 +2770,15 @@ async fn handle_put_characteristics(
                     }
                     WriteResolution::Error(status) => {
                         item_status = status;
+                    }
+                    // A silent unmount can race the last discovery snapshot.
+                    WriteResolution::WrathRequest(target)
+                        if state
+                            .scoped_session()
+                            .and_then(|session| session.resolve_path(&target.path))
+                            != Some(target.thing_id) =>
+                    {
+                        item_status = HapStatus::ServiceCommunicationFailure;
                     }
                     WriteResolution::WrathRequest(target) => {
                         let direct_door = protected && single_write && state.config.allow_critical_control
@@ -3545,7 +3482,7 @@ mod tests {
             "a bridged accessory appearing is a topology change: c# must increase, sf stays 0"
         );
 
-        // Removing the accessory is also a topology change and bumps c# again.
+        // A temporary unmount keeps the persisted accessory and its c#.
         h.bus
             .paths()
             .unmount(&Path::new("/rooms/living/lamp").expect("static path valid"))
@@ -3553,7 +3490,7 @@ mod tests {
         h.state.submit(Command::Refresh).await.unwrap();
         assert_eq!(
             h.advertiser.txt_transitions(),
-            vec![(1, 1), (0, 1), (0, 2), (0, 3)]
+            vec![(1, 1), (0, 1), (0, 2)]
         );
     }
 
@@ -3782,8 +3719,7 @@ mod tests {
                 body: Vec::new(),
             },
             &h.state,
-        )
-        .await;
+        );
         assert_eq!(resp.status, 400);
         assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
 
@@ -3793,7 +3729,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         assert!(long_id.len() > MAX_ID_QUERY_BYTES);
-        let resp = handle_get_characteristics(&get_request(&long_id), &h.state).await;
+        let resp = handle_get_characteristics(&get_request(&long_id), &h.state);
         assert_eq!(resp.status, 400);
         assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
 
@@ -3803,7 +3739,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         assert!(many_ids.len() <= MAX_ID_QUERY_BYTES);
-        let resp = handle_get_characteristics(&get_request(&many_ids), &h.state).await;
+        let resp = handle_get_characteristics(&get_request(&many_ids), &h.state);
         assert_eq!(resp.status, 400);
         assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
 
@@ -3812,11 +3748,11 @@ mod tests {
             .map(|i| format!("2.{i}"))
             .collect::<Vec<_>>()
             .join(",");
-        let resp = handle_get_characteristics(&get_request(&at_cap), &h.state).await;
+        let resp = handle_get_characteristics(&get_request(&at_cap), &h.state);
         assert_eq!(resp.status, 207);
 
         // Malformed pair still rejected.
-        let resp = handle_get_characteristics(&get_request("2"), &h.state).await;
+        let resp = handle_get_characteristics(&get_request("2"), &h.state);
         assert_eq!(resp.status, 400);
         assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
     }
@@ -5317,6 +5253,7 @@ mod tests {
             id, lamp, schema("switch@1"), json!({"on": true}), emitter.clone(), Origin::Adapter,
         ), None)).await.unwrap();
 
+        h.state.submit(Command::Refresh).await.unwrap();
         tokio::time::advance(DEFAULT_UNMAPPED_REFRESH_COOLDOWN / 2).await;
         let path = Path::new("/rooms/hall/thermostat/0").unwrap();
         let id = h.bus.paths().register(
@@ -5356,16 +5293,66 @@ mod tests {
         let event = Event::fact(tid, path, schema("switch@1"), json!({ "on": true }),
             h.state.ctx.principal().clone(), Origin::Adapter);
         let mut snapshots = h.state.snapshot.clone();
-        for (delay, refreshed) in [
-            (Duration::ZERO, true),
-            (Duration::from_millis(10), false),
-            (DEFAULT_UNMAPPED_REFRESH_COOLDOWN, true),
-        ] {
-            tokio::time::advance(delay).await;
+        let quiet = h.state.config.discovery_quiet_window;
+        for _ in 0..3 {
             h.state.submit(Command::Event(event.clone(), None)).await.unwrap();
-            assert_eq!(snapshots.has_changed().unwrap(), refreshed);
-            snapshots.borrow_and_update();
+            tokio::time::advance(quiet / 2).await;
+            assert!(snapshots.borrow().discovery.deadline().is_some());
         }
+        tokio::time::advance(quiet).await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            snapshots.wait_for(|s| matches!(s.discovery, Discovery::Clean(_))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        h.state.submit(Command::Event(event, None)).await.unwrap();
+        tokio::time::advance(quiet).await;
+        assert!(
+            snapshots.borrow().discovery.deadline().is_some(),
+            "cooldown"
+        );
+        h.state.submit(Command::Refresh).await.unwrap();
+        assert!(snapshots.borrow().discovery.deadline().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn characteristic_reads_never_flush_pending_discovery() {
+        let h = harness().await;
+        h.state.submit(Command::Refresh).await.unwrap();
+        let path = Path::new("/rooms/hall/relay").unwrap();
+        let id = h
+            .bus
+            .paths()
+            .register(path.clone(), vec![schema("switch@1")], vec![])
+            .unwrap();
+        for name in ["Relay", "Hall Lamp"] {
+            h.state
+                .submit(Command::Label(Event::fact(
+                    id,
+                    path.clone(),
+                    schema("name@1"),
+                    json!({"name": name}),
+                    h.state.ctx.principal().clone(),
+                    Origin::Adapter,
+                )))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            handle_get_characteristics(&get_request("2.9"), &h.state).status,
+            207
+        );
+        assert!(h.store.load_aid_assignments().is_empty());
+        let first = h.state.accessories_snapshot().await.unwrap();
+        assert_eq!(h.store.bridge_identity().config_number, 2);
+        assert_eq!(
+            handle_get_characteristics(&get_request("2.9"), &h.state).status,
+            200
+        );
+        let second = h.state.accessories_snapshot().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[tokio::test]
@@ -5384,10 +5371,7 @@ mod tests {
         let before = h.store.bridge_identity().config_number;
         h.state
             .flush_store_writes(
-                vec![PendingAidWrite::Assign {
-                    thing_id: lamp_tid,
-                    aid: 7,
-                }],
+                vec![crate::store::PersistedAidEntry::new(lamp_tid, 7)],
                 [1; 32],
                 true,
             )
@@ -5406,7 +5390,11 @@ mod tests {
         );
 
         // A no-op flush touches nothing at all.
-        assert!(!h.state.flush_store_writes(Vec::new(), [1; 32], false).await.unwrap());
+        assert!(!h
+            .state
+            .flush_store_writes(h.store.load_ledger(), [1; 32], false)
+            .await
+            .unwrap());
         assert_eq!(h.store.bridge_identity().config_number, before + 1);
     }
 

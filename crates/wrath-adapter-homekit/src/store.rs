@@ -51,6 +51,9 @@ pub enum PairingStoreError {
     #[error("pairing store is full: at most {0} pairings may be stored")]
     MaxPeers(usize),
 
+    #[error("accessory identifier {0} is already assigned")]
+    AidInUse(u64),
+
     #[error("I/O error in pairing store: {0}")]
     Io(#[from] std::io::Error),
 
@@ -200,9 +203,46 @@ impl PairedController {
 
 /// Persisted `ThingId -> AID` assignment entry ensuring bridged accessories never renumber on restart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PersistedAidEntry {
-    thing_id: ThingId,
-    aid: u64,
+pub struct PersistedAidEntry {
+    pub thing_id: ThingId,
+    pub aid: u64,
+    #[serde(default)]
+    pub primary_path: Option<String>,
+    #[serde(default)]
+    pub schemas_emitted: Vec<String>,
+    #[serde(default)]
+    pub schemas_accepted: Vec<String>,
+    #[serde(default)]
+    pub pinned_service: Option<String>,
+    #[serde(default)]
+    pub iid_map: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub next_iid: u64,
+    #[serde(default)]
+    pub label: Option<PersistedLabel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedLabel {
+    pub name: String,
+    pub manufacturer: String,
+    pub model: String,
+}
+
+impl PersistedAidEntry {
+    pub fn new(thing_id: ThingId, aid: u64) -> Self {
+        Self {
+            thing_id,
+            aid,
+            primary_path: None,
+            schemas_emitted: Vec::new(),
+            schemas_accepted: Vec::new(),
+            pinned_service: None,
+            iid_map: BTreeMap::new(),
+            next_iid: 0,
+            label: None,
+        }
+    }
 }
 
 /// Pluggable adapter-owned storage for HAP bridge identity, paired controllers,
@@ -247,11 +287,44 @@ pub trait PairingStore: Send + Sync + 'static {
         Ok(mapped)
     }
 
+    /// Load projection metadata when available. Legacy stores still reserve every AID.
+    fn load_ledger(&self) -> Vec<PersistedAidEntry> {
+        self.load_aid_assignments()
+            .into_iter()
+            .map(|(id, aid)| PersistedAidEntry::new(id, aid))
+            .collect()
+    }
+
+    /// Replace the complete ledger and fingerprint together. Returns whether c# advanced.
+    /// Custom stores implementing only the assignment API retain their original semantics.
+    fn commit_topology(
+        &self,
+        ledger: &[PersistedAidEntry],
+        fingerprint: [u8; 32],
+        mapped: bool,
+    ) -> Result<bool, PairingStoreError> {
+        let previous = self.load_aid_assignments();
+        for (&id, &aid) in &previous {
+            if !ledger
+                .iter()
+                .any(|entry| entry.thing_id == id && entry.aid == aid)
+            {
+                self.remove_aid_assignment(aid)?;
+            }
+        }
+        for entry in ledger {
+            if previous.get(&entry.thing_id) != Some(&entry.aid) {
+                self.save_aid_assignment(entry.thing_id, entry.aid)?;
+            }
+        }
+        self.sync_topology(fingerprint, mapped)
+    }
+
     /// Loads all persisted `ThingId -> AID` assignments so restarts keep stable HAP AIDs.
     fn load_aid_assignments(&self) -> HashMap<ThingId, u64>;
     /// Persists a `ThingId -> AID` assignment.
     fn save_aid_assignment(&self, thing_id: ThingId, aid: u64) -> Result<(), PairingStoreError>;
-    /// Removes any persisted assignment currently bound to `aid` (used only on slot reclamation).
+    /// Removes any persisted assignment currently bound to `aid` on explicit removal.
     fn remove_aid_assignment(&self, aid: u64) -> Result<(), PairingStoreError>;
 
     /// Wrong setup codes tried since the bridge was created or last paired.
@@ -345,7 +418,7 @@ impl fmt::Debug for PersistedState {
             .field("setup_code", &"<redacted>")
             .field("config_number", &self.config_number)
             .field("controllers", &self.controllers)
-            .field("aid_assignments", &self.aid_assignments)
+            .field("aid_assignments", &self.aid_assignments.len())
             .field("failed_setup_attempts", &self.failed_setup_attempts)
             .finish()
     }
@@ -399,6 +472,20 @@ impl PersistedState {
         Some(bump)
     }
 
+    fn commit_topology(
+        &mut self,
+        ledger: &[PersistedAidEntry],
+        fingerprint: [u8; 32],
+        mapped: bool,
+    ) -> Option<bool> {
+        let changed = self.aid_assignments != ledger;
+        if changed {
+            self.aid_assignments = ledger.to_vec();
+        }
+        self.sync_topology(fingerprint, mapped)
+            .or(changed.then_some(false))
+    }
+
     fn aid_map(&self) -> HashMap<ThingId, u64> {
         self.aid_assignments
             .iter()
@@ -406,11 +493,25 @@ impl PersistedState {
             .collect()
     }
 
-    fn set_aid(&mut self, thing_id: ThingId, aid: u64) {
-        self.aid_assignments
-            .retain(|e| e.thing_id != thing_id && e.aid != aid);
-        self.aid_assignments
-            .push(PersistedAidEntry { thing_id, aid });
+    fn set_aid(&mut self, thing_id: ThingId, aid: u64) -> Result<Option<()>, PairingStoreError> {
+        if let Some(entry) = self.aid_assignments.iter().find(|e| e.aid == aid) {
+            return if entry.thing_id == thing_id {
+                Ok(None)
+            } else {
+                Err(PairingStoreError::AidInUse(aid))
+            };
+        }
+        if let Some(entry) = self
+            .aid_assignments
+            .iter_mut()
+            .find(|e| e.thing_id == thing_id)
+        {
+            entry.aid = aid;
+        } else {
+            self.aid_assignments
+                .push(PersistedAidEntry::new(thing_id, aid));
+        }
+        Ok(Some(()))
     }
 
     fn remove_aid(&mut self, aid: u64) -> bool {
@@ -507,13 +608,29 @@ impl PairingStore for InMemoryPairingStore {
         Ok(self.state.write().sync_topology(fingerprint, mapped).unwrap_or(false))
     }
 
+    fn load_ledger(&self) -> Vec<PersistedAidEntry> {
+        self.state.read().aid_assignments.clone()
+    }
+
+    fn commit_topology(
+        &self,
+        ledger: &[PersistedAidEntry],
+        fingerprint: [u8; 32],
+        mapped: bool,
+    ) -> Result<bool, PairingStoreError> {
+        Ok(self
+            .state
+            .write()
+            .commit_topology(ledger, fingerprint, mapped)
+            .unwrap_or(false))
+    }
+
     fn load_aid_assignments(&self) -> HashMap<ThingId, u64> {
         self.state.read().aid_map()
     }
 
     fn save_aid_assignment(&self, thing_id: ThingId, aid: u64) -> Result<(), PairingStoreError> {
-        self.state.write().set_aid(thing_id, aid);
-        Ok(())
+        self.state.write().set_aid(thing_id, aid).map(|_| ())
     }
 
     fn remove_aid_assignment(&self, aid: u64) -> Result<(), PairingStoreError> {
@@ -745,16 +862,26 @@ impl PairingStore for FilePairingStore {
             .map(Option::unwrap_or_default)
     }
 
+    fn load_ledger(&self) -> Vec<PersistedAidEntry> {
+        self.state.read().aid_assignments.clone()
+    }
+
+    fn commit_topology(
+        &self,
+        ledger: &[PersistedAidEntry],
+        fingerprint: [u8; 32],
+        mapped: bool,
+    ) -> Result<bool, PairingStoreError> {
+        self.apply(|state| Ok(state.commit_topology(ledger, fingerprint, mapped)))
+            .map(Option::unwrap_or_default)
+    }
+
     fn load_aid_assignments(&self) -> HashMap<ThingId, u64> {
         self.state.read().aid_map()
     }
 
     fn save_aid_assignment(&self, thing_id: ThingId, aid: u64) -> Result<(), PairingStoreError> {
-        self.apply(|state| {
-            state.set_aid(thing_id, aid);
-            Ok(Some(()))
-        })
-        .map(|_| ())
+        self.apply(|state| state.set_aid(thing_id, aid)).map(|_| ())
     }
 
     fn remove_aid_assignment(&self, aid: u64) -> Result<(), PairingStoreError> {
@@ -914,6 +1041,14 @@ mod tests {
             state.identity().verifying_key().to_bytes(),
             "the long-term key must survive a reload"
         );
+    }
+
+    #[test]
+    fn legacy_aid_entries_reserve_their_slot_without_projection_metadata() {
+        let thing = ThingId::mint();
+        let old = serde_json::json!({ "thing_id": thing, "aid": 7 });
+        let entry: PersistedAidEntry = serde_json::from_value(old).unwrap();
+        assert_eq!(entry, PersistedAidEntry::new(thing, 7));
     }
 
     /// The cap refuses a new identifier but never an update of one already stored.

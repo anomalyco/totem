@@ -112,6 +112,40 @@ fn slot_names_are_parsed_not_trusted() {
 }
 
 #[test]
+fn a_topology_batch_seals_once_and_an_unchanged_batch_never_seals() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wrath_adapter_homekit::store::PersistedAidEntry;
+    use wrath_core::ThingId;
+
+    let vault = Arc::new(VaultStore::in_memory());
+    let seals = Arc::new(AtomicUsize::new(0));
+    let counter = seals.clone();
+    let counted = slot(&vault).with_clock(Arc::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        fixed_clock()()
+    }));
+    let store = VaultPairingStore::load_or_create(counted, None, SETUP_CODE).unwrap();
+    let mut ledger: Vec<_> = (2..=4)
+        .map(|aid| PersistedAidEntry::new(ThingId::mint(), aid))
+        .collect();
+    seals.store(0, Ordering::Relaxed);
+    assert!(store.commit_topology(&ledger, [1; 32], true).unwrap());
+    assert_eq!(seals.load(Ordering::Relaxed), 1);
+    assert!(!store.commit_topology(&ledger, [1; 32], true).unwrap());
+    store.save_aid_assignment(ledger[0].thing_id, 2).unwrap();
+    store.remove_aid_assignment(5).unwrap();
+    assert_eq!(seals.load(Ordering::Relaxed), 1);
+
+    // Metadata alone must survive reload without advancing c#.
+    ledger[0].primary_path = Some("/rooms/hall/lamp".to_string());
+    assert!(!store.commit_topology(&ledger, [1; 32], false).unwrap());
+    assert_eq!(seals.load(Ordering::Relaxed), 2);
+    let reloaded = VaultPairingStore::load_or_create(slot(&vault), None, SETUP_CODE).unwrap();
+    assert_eq!(reloaded.load_ledger(), ledger);
+    assert_eq!(reloaded.bridge_identity().config_number, 2);
+}
+
+#[test]
 fn pairings_round_trip_through_the_vault() {
     let vault = Arc::new(VaultStore::in_memory());
     let store =

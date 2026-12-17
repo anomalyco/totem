@@ -74,6 +74,19 @@ pub struct DeviceLabels {
 }
 
 impl DeviceLabels {
+    /// Seed the last advertised fields until retained device facts arrive. A live
+    /// layout override still wins, and partial maker reports preserve the other field.
+    pub(crate) fn restore(&mut self, id: ThingId, label: &crate::store::PersistedLabel) {
+        self.own_names.insert(id, label.name.clone());
+        self.makers.insert(
+            id,
+            Maker {
+                manufacturer: Some(label.manufacturer.clone()),
+                model: Some(label.model.clone()),
+            },
+        );
+    }
+
     /// Takes in one fact. Returns `true` when what Apple Home shows may have changed.
     pub fn apply(&mut self, thing_id: ThingId, schema: &str, payload: &Value) -> bool {
         match schema {

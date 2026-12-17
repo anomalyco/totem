@@ -291,16 +291,26 @@ impl PairingStore for VaultPairingStore {
             .map(Option::unwrap_or_default)
     }
 
+    fn load_ledger(&self) -> Vec<PersistedAidEntry> {
+        self.state.read().aid_assignments.clone()
+    }
+
+    fn commit_topology(
+        &self,
+        ledger: &[PersistedAidEntry],
+        fingerprint: [u8; 32],
+        mapped: bool,
+    ) -> Result<bool, PairingStoreError> {
+        self.apply(|state| Ok(state.commit_topology(ledger, fingerprint, mapped)))
+            .map(Option::unwrap_or_default)
+    }
+
     fn load_aid_assignments(&self) -> HashMap<ThingId, u64> {
         self.state.read().aid_map()
     }
 
     fn save_aid_assignment(&self, thing_id: ThingId, aid: u64) -> Result<(), PairingStoreError> {
-        self.apply(|state| {
-            state.set_aid(thing_id, aid);
-            Ok(Some(()))
-        })
-        .map(|_| ())
+        self.apply(|state| state.set_aid(thing_id, aid)).map(|_| ())
     }
 
     fn remove_aid_assignment(&self, aid: u64) -> Result<(), PairingStoreError> {
