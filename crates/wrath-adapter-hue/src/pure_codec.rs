@@ -115,6 +115,11 @@ pub const SERVICE_COLLECTIONS: [&str; 10] = [
     CONNECTIVITY_RTYPE,
 ];
 
+pub(crate) fn complete_collection(kind: &str, items: &[ClipEventItem]) -> bool {
+    items.len() <= MAX_TRACKED_RESOURCES
+        && items.iter().all(|item| item.rtype == kind && is_valid_resource_id(&item.id))
+}
+
 /// Upper bound on how many sensor and button services one device may carry.
 ///
 /// A Hue dimmer has four buttons and a battery; a motion sensor has four services. Anything
@@ -831,6 +836,17 @@ impl HueState {
     /// Returns the path a scene was allocated, if it is still mounted.
     pub fn scene_path(&self, scene_id: &str) -> Option<&str> {
         self.scenes.get(scene_id).map(|scene| scene.path.as_str())
+    }
+
+    /// Skipped records and failed mounts (Forget) leave this count short.
+    pub(crate) fn inventory_len(&self) -> usize {
+        self.devices
+            .len()
+            .saturating_add(self.lights.len())
+            .saturating_add(self.groups.len())
+            .saturating_add(self.scenes.len())
+            .saturating_add(self.services.len())
+            .saturating_add(self.connectivity.len())
     }
 
     /// Number of sensor and button services currently tracked.

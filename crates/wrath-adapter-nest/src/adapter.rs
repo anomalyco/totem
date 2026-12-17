@@ -706,14 +706,9 @@ impl Shared {
         };
         match update {
             Update::Devices { body, stamp } => {
-                let mut effects = Vec::new();
-                self.codec.apply_devices(
-                    Arc::make_mut(&mut next.state),
-                    &mut effects,
-                    &body,
-                    |key| fence.is_current(key, stamp),
-                );
-                self.apply_effects(rt, Arc::make_mut(&mut next.state), effects);
+                self.apply_listing(rt, Arc::make_mut(&mut next.state), &body, |key| {
+                    fence.is_current(key, stamp)
+                });
                 publish(next, fence);
             }
             Update::Events { body, ack } => {
@@ -859,7 +854,7 @@ impl Shared {
             .execute(rt.ctx().manifest(), egress)
             .await
             .map_err(|err| SdkError::HttpTransport(err.to_string()))?;
-        if !(200..300).contains(&response.status) {
+        if !(200..300).contains(&response.status) || response.status == 206 {
             let detail =
                 String::from_utf8_lossy(&response.body[..response.body.len().min(256)]).to_string();
             return Err(SdkError::HttpStatus {
@@ -947,6 +942,24 @@ impl Shared {
         };
         let (mut state, effects) = self.codec.reduce(&self.snapshot().state, input);
         self.apply_effects(rt, &mut state, effects);
+    }
+
+    fn apply_listing(
+        &self,
+        rt: &AdapterRuntime,
+        state: &mut NestState,
+        body: &[u8],
+        current: impl Fn(&str) -> bool,
+    ) {
+        let mut effects = Vec::new();
+        let complete = self.codec.apply_devices(state, &mut effects, body, current);
+        let expected = state.slots.len();
+        self.apply_effects(rt, state, effects);
+        // A failed mount rolls back its slot. Retry completion on a later poll.
+        if complete && !state.inventory_claimed && state.slots.len() == expected {
+            rt.inventory_complete();
+            state.inventory_claimed = true;
+        }
     }
 
     async fn fetch_devices(&self, rt: &AdapterRuntime) -> Option<Vec<u8>> {
@@ -1247,13 +1260,9 @@ pub fn build_nest_adapter_with_broker(
             let shared = Arc::clone(&init_shared);
             async move {
                 let mut state = NestState::default();
-                let mut effects = Vec::new();
                 if let Some(body) = shared.fetch_devices(&rt).await {
-                    shared
-                        .codec
-                        .apply_devices(&mut state, &mut effects, &body, |_| true);
+                    shared.apply_listing(&rt, &mut state, &body, |_| true);
                 }
-                shared.apply_effects(&rt, &mut state, effects);
                 shared.initialize(state);
                 Ok(())
             }

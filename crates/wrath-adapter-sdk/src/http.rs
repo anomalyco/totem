@@ -483,7 +483,10 @@ impl HttpClient {
         let status = response.status();
         let bytes = read_capped_body(response, self.max_response_bytes).await?;
 
-        if !status.is_success() {
+        // A partial response cannot stand in for the requested full document.
+        if !status.is_success()
+            || (status.as_u16() == 206 && !headers.is_some_and(|h| h.contains_key("range")))
+        {
             let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).to_string();
             return Err(SdkError::HttpStatus {
                 status: status.as_u16(),

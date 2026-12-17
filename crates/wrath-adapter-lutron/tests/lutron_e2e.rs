@@ -26,7 +26,7 @@ use wrath_adapter_lutron::{
 use wrath_adapter_sdk::schemas::{self, AdapterErrorPayload};
 use wrath_adapter_sdk::tcp_json::DuplexConnector;
 use wrath_adapter_sdk::TestHarness;
-use wrath_core::{EventKind, Path, PrincipalKind, SubscriberClass};
+use wrath_core::{Adapter, EventKind, Path, PrincipalKind, SubscriberClass};
 
 /// In-memory Mock LEAP SmartBridge serving newline-delimited LEAP JSON over `DuplexConnector`.
 #[derive(Clone)]
@@ -400,9 +400,20 @@ async fn transient_discovery_failure_retries_on_the_same_connection() {
     let (bridge, connector) = MockLeapBridge::spawn();
     bridge.state.refuse_area_once.store(true, Ordering::SeqCst);
     let app = build_lutron_adapter(LutronConfig::default(), connector).unwrap();
+    let paths = harness.bus().paths();
+    let owner = app.manifest().principal.clone();
+    let stale = Path::new("/lutron/zone/99").unwrap();
+    let id = paths
+        .register_owned(stale.clone(), vec![], vec![], owner.clone())
+        .unwrap();
+    paths.clear_claims_for_owner(&owner);
     let started = tokio::time::Instant::now();
     harness.mount_app(app).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(bridge.read_urls_for(1), ["/area"]);
+    assert_eq!(paths.resolve(&stale), Some(id));
     bridge.wait_synced(1).await;
+    assert!(paths.resolve(&stale).is_none());
 
     assert!(started.elapsed() >= Duration::from_secs(2));
     assert_eq!(bridge.state.connections.load(Ordering::SeqCst), 1);

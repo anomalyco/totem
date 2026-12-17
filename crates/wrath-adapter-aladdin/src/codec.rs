@@ -849,6 +849,7 @@ enum CommandGate {
 pub struct AladdinPollState {
     /// Relative thing keys seen in the last complete list, plus any seen since.
     seen: BTreeSet<String>,
+    full_inventory: bool,
     /// Only exceptions to normal startup grace need storage. A successful poll resets them.
     gates: BTreeMap<String, CommandGate>,
 }
@@ -859,6 +860,7 @@ impl AladdinPollState {
     pub const fn new() -> Self {
         Self {
             seen: BTreeSet::new(),
+            full_inventory: false,
             gates: BTreeMap::new(),
         }
     }
@@ -893,25 +895,23 @@ impl AladdinPollState {
     /// what it saw, because none of them is evidence that a door left the account.
     fn next(
         &self,
-        present: BTreeSet<String>,
+        mut present: BTreeSet<String>,
         complete: bool,
         deltas: &mut Vec<ThingDelta>,
     ) -> Result<Self, AlgebraError> {
-        if complete && !present.is_empty() {
+        let authoritative = complete && !present.is_empty();
+        if authoritative {
             for gone in self.seen.difference(&present) {
                 deltas.push(ThingDelta::Remove {
                     key: ThingKey::new(gone.as_str())?,
                 });
             }
-            return Ok(Self {
-                seen: present,
-                ..Self::new()
-            });
+        } else {
+            present.extend(self.seen.iter().cloned());
         }
-        let mut seen = self.seen.clone();
-        seen.extend(present);
         Ok(Self {
-            seen,
+            seen: present,
+            full_inventory: self.full_inventory || authoritative,
             ..Self::new()
         })
     }
@@ -1405,8 +1405,13 @@ impl PollAdapter for AladdinCodec {
             }
         }
 
+        complete &= status == 200 && present.len() == deltas.len();
         let next = state.next(present, complete, &mut deltas)?;
         Ok((next, deltas))
+    }
+
+    fn has_full_inventory(&self, state: &Self::State) -> bool {
+        state.full_inventory
     }
 
     fn encode_command(

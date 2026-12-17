@@ -23,7 +23,6 @@ pub const SCHEMA_KELVIN_MAX: u32 = Kelvin::MAX as u32;
 pub struct ClipResponse<T> {
     #[serde(default)]
     pub errors: Vec<ClipError>,
-    #[serde(default = "Vec::new")]
     pub data: Vec<T>,
 }
 

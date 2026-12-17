@@ -27,7 +27,7 @@ use wrath_adapter_hue::transport::BridgeTransport;
 use wrath_adapter_hue::{HueAdapter, HueAdapterConfig, HUE_APP_KEY_HEADER};
 use wrath_adapter_sdk::schemas::{self, AdapterErrorPayload};
 use wrath_adapter_sdk::{SdkError, TestHarness};
-use wrath_core::{EventKind, Origin, Path};
+use wrath_core::{Adapter, EventKind, Origin, Path};
 
 const KEY: &str = "test-hue-app-key-color";
 const WAIT: Duration = Duration::from_secs(2);
@@ -332,9 +332,18 @@ async fn color_ct_sensors_buttons_and_scenes_end_to_end() {
     )
     .unwrap();
     assert_eq!(hue.transport(), BridgeTransport::LoopbackCleartext);
+    let hue_owner = hue.app().manifest().principal.clone();
+    let paths = harness.bus().paths();
+    let stale = Path::new("/hue/sensors/previous").unwrap();
+    let id = paths
+        .register_owned(stale.clone(), vec![], vec![], hue_owner.clone())
+        .unwrap();
+    paths.clear_claims_for_owner(&hue_owner);
     harness.mount_app(hue.app()).await.unwrap();
     hue.wait_discovered().await.unwrap();
     bridge.wait_sse_connected().await;
+    // The missing contact collection makes this snapshot partial.
+    assert_eq!(paths.resolve(&stale), Some(id));
 
     // Discovery: one Thing per light, room, sensor device and scene.
     for path in [LAMP, ROOM, HALL, DIMMER, SCENE] {

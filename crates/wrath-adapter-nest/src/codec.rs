@@ -446,6 +446,8 @@ pub struct NestState {
     pub failed_mounts: BTreeSet<u32>,
     /// Whether at least one device list has been accepted.
     pub polled: bool,
+    /// The host has successfully mounted a complete listing this run.
+    pub inventory_claimed: bool,
     /// Recent camera event deduplication keys.
     pub seen_events: VecDeque<String>,
 }
@@ -788,12 +790,12 @@ impl NestCodec {
         effects: &mut Vec<NestEffect>,
         body: &[u8],
         is_current: impl Fn(&str) -> bool,
-    ) {
+    ) -> bool {
         let list = match sdm::parse_device_list(body, &self.project_id) {
             Ok(list) => list,
             Err(err) => {
                 effects.push(diagnostic("devices_invalid", &err.to_string()));
-                return;
+                return false;
             }
         };
         if list.skipped > 0 {
@@ -807,8 +809,10 @@ impl NestCodec {
         // An empty response can be temporary. Wait for a nonempty inventory
         // before retiring missing devices.
         if list.devices.is_empty() {
-            return;
+            return false;
         }
+        let expected = list.devices.len();
+        let mut complete = list.skipped == 0 && !list.has_more;
 
         let current = |slot: &DeviceSlot| {
             let key = slot_key(slot.kind, slot.slot).expect("a bounded slot is a valid key");
@@ -823,6 +827,7 @@ impl NestCodec {
                 .find(|slot| slot.resource == device.resource.resource)
             {
                 if !current(slot) {
+                    complete = false;
                     continue;
                 }
                 slot
@@ -833,6 +838,7 @@ impl NestCodec {
                     state.next_slot += 1;
                     state.next_slot - 1
                 } else {
+                    complete = false;
                     effects.push(diagnostic(
                         "device_limit",
                         "device limit reached; a new device was ignored",
@@ -865,6 +871,9 @@ impl NestCodec {
             emit_changed_facts(slot, effects);
         }
 
+        if !complete || present.len() != expected {
+            return false;
+        }
         state.slots.retain(|slot| {
             if present.contains(&slot.resource) || !current(slot) {
                 return true;
@@ -874,6 +883,7 @@ impl NestCodec {
             });
             false
         });
+        state.slots.len() == expected
     }
 
     fn apply_pull(&self, state: &mut NestState, effects: &mut Vec<NestEffect>, body: &[u8]) {

@@ -499,17 +499,10 @@ async fn sync_bridge(
     topology: &watch::Sender<Arc<LutronReducer>>,
     words: &LastWord,
 ) -> SdkResult<()> {
-    let areas_msg = leap_read(client, AREA_URL).await?;
-    let devices_msg = leap_read(client, DEVICE_URL).await?;
-    let zones_msg = leap_read(client, ZONE_URL).await?;
-    let occupancy_msg = leap_read(client, OCCUPANCY_GROUP_URL).await?;
-    // A 2xx reply with no Body is a failed sync, not an empty bridge: parsing it would yield
-    // empty collections, and a topology input is a full snapshot, so the whole model would be
-    // wiped until the next reconnect. Keep the previous model and let the sync loop retry.
-    require_body(&areas_msg, AREA_URL)?;
-    require_body(&devices_msg, DEVICE_URL)?;
-    require_body(&zones_msg, ZONE_URL)?;
-    require_body(&occupancy_msg, OCCUPANCY_GROUP_URL)?;
+    let areas_msg = leap_read(client, AREA_URL, "Areas").await?;
+    let devices_msg = leap_read(client, DEVICE_URL, "Devices").await?;
+    let zones_msg = leap_read(client, ZONE_URL, "Zones").await?;
+    let occupancy_msg = leap_read(client, OCCUPANCY_GROUP_URL, "OccupancyGroups").await?;
 
     let areas: AreasBody = areas_msg.parse_body()?;
     let devices: DevicesBody = devices_msg.parse_body()?;
@@ -526,6 +519,7 @@ async fn sync_bridge(
 
     // Only discovery mutates the topology. Publish it after failed mounts have
     // been forgotten, before projecting any initial statuses or push frames.
+    let expected = zones.zones.len() + occupancy_groups.occupancy_groups.len();
     let mut reducer = topology.borrow().as_ref().clone();
     let effects = reducer.reduce(LutronInput::Topology {
         areas,
@@ -534,6 +528,10 @@ async fn sync_bridge(
         occupancy_groups,
     });
     perform_mounts(rt, &mut reducer, effects);
+    let state = reducer.state();
+    if expected > 0 && state.mounted_zone_count() + state.mounted_occupancy_count() == expected {
+        rt.inventory_complete();
+    }
     let snapshot = Arc::new(reducer);
     topology.send_replace(Arc::clone(&snapshot));
 
@@ -548,24 +546,22 @@ async fn sync_bridge(
     Ok(())
 }
 
-async fn leap_read(client: &TcpJsonClient, url: &str) -> SdkResult<LeapMessage> {
+// Missing collections deserialize as empty. Reject them before replacing the topology.
+async fn leap_read(client: &TcpJsonClient, url: &str, collection: &str) -> SdkResult<LeapMessage> {
     let raw = client
         .request(LeapMessage::read_request(url).to_value()?)
         .await?;
     let msg = crate::pure_codec::decode_leap_frame(&raw)?;
     msg.check_status()?;
-    Ok(msg)
-}
-
-/// Rejects a discovery reply that carries no body at all, so an empty snapshot can never be
-/// mistaken for a bridge with no zones.
-fn require_body(msg: &LeapMessage, url: &str) -> SdkResult<()> {
-    if msg.body.is_none() {
-        return Err(SdkError::Protocol(format!(
-            "LEAP discovery reply for '{url}' carried no body"
-        )));
+    if msg.communique_type != crate::leap::CommuniqueType::ReadResponse
+        || msg.header.url != url
+        || msg.header.status_code.as_deref().and_then(|s| s.split_whitespace().next()) != Some("200")
+        || !raw["Header"]["Paging"].is_null()
+        || !raw["Body"][collection].is_array()
+    {
+        return Err(SdkError::Protocol(format!("Incomplete LEAP reply for '{url}'")));
     }
-    Ok(())
+    Ok(msg)
 }
 
 async fn leap_subscribe(client: &TcpJsonClient, url: &str) -> SdkResult<LeapMessage> {

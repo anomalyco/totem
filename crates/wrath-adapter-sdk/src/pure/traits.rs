@@ -124,6 +124,12 @@ pub trait PollAdapter: Send + Sync + 'static {
         body: &[u8],
     ) -> Result<(Self::State, Vec<ThingDelta>), AlgebraError>;
 
+    /// Whether this run has seen a full authoritative listing. Partial polls must
+    /// leave this unchanged so only the first complete poll retires old mounts.
+    fn has_full_inventory(&self, _state: &Self::State) -> bool {
+        false
+    }
+
     /// Turn a command into the request that performs it.
     ///
     /// # Errors

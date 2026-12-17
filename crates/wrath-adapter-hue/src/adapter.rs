@@ -181,7 +181,7 @@ impl HueAdapterConfig {
     }
 }
 
-type Inbox = mpsc::Sender<(HueInput, oneshot::Sender<Vec<HueEffect>>)>;
+type Inbox = mpsc::Sender<(HueInput, Option<usize>, oneshot::Sender<Vec<HueEffect>>)>;
 
 #[derive(Clone)]
 enum RunnerState {
@@ -632,10 +632,14 @@ fn disconnected() -> SdkError {
     SdkError::Disconnected("Hue session stopped".to_string())
 }
 
-async fn submit(inbox: &Inbox, input: HueInput) -> SdkResult<Vec<HueEffect>> {
+async fn submit(
+    inbox: &Inbox,
+    input: HueInput,
+    expected_inventory: Option<usize>,
+) -> SdkResult<Vec<HueEffect>> {
     let (reply, result) = oneshot::channel();
     inbox
-        .send((input, reply))
+        .send((input, expected_inventory, reply))
         .await
         .map_err(|_| disconnected())?;
     result.await.map_err(|_| disconnected())
@@ -721,7 +725,7 @@ async fn handle_request(
 ) -> SdkResult<HandlerResponse> {
     let inbox = shell.session.borrow().runner.inbox().cloned().ok_or_else(disconnected)?;
     let intent = input.update_intent();
-    for effect in submit(&inbox, input).await? {
+    for effect in submit(&inbox, input, None).await? {
         let result = match effect {
             HueEffect::PutClip {
                 resource_type,
@@ -817,7 +821,7 @@ async fn run_hue_session(
                 gate.wait_for(|done| *done).await.map_err(|_| disconnected())?;
                 match pure_codec::decode_sse_frame(&ev.data) {
                     Ok(containers) => {
-                        submit(inbox, HueInput::SseFrame { containers }).await?;
+                        submit(inbox, HueInput::SseFrame { containers }, None).await?;
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "ignoring unparseable Hue CLIP v2 SSE frame")
@@ -841,7 +845,7 @@ async fn run_hue_session(
     tokio::pin!(bridge);
     let mut shutdown = rt.shutdown();
     loop {
-        let (input, reply) = tokio::select! {
+        let (input, expected_inventory, reply) = tokio::select! {
             biased;
             _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
             result = &mut bridge => return result,
@@ -855,6 +859,9 @@ async fn run_hue_session(
         let mut publish = session.persistence.update(changed, path_store.as_ref());
         if !rt.is_shutdown() {
             apply_projection(&rt, &mut reducer, &mut effects);
+            if expected_inventory.is_some_and(|n| reducer.state().inventory_len() == n) {
+                rt.inventory_complete();
+            }
             if let Some(runner) = next_runner {
                 session.runner = runner;
                 publish = true;
@@ -883,6 +890,8 @@ async fn discover_initial_resources(shell: &HueShell, inbox: &Inbox) -> SdkResul
     let devices = devices_resp.into_data()?;
     let rooms = rooms_resp.into_data()?;
     let lights = lights_resp.into_data()?;
+    let mut expected = devices.len() + rooms.len() + lights.len();
+    let mut complete = true;
 
     submit(
         inbox,
@@ -891,6 +900,7 @@ async fn discover_initial_resources(shell: &HueShell, inbox: &Inbox) -> SdkResul
             rooms,
             lights,
         },
+        None,
     )
     .await?;
 
@@ -905,15 +915,26 @@ async fn discover_initial_resources(shell: &HueShell, inbox: &Inbox) -> SdkResul
             .await
             .and_then(ClipResponse::into_data)
         {
-            Ok(items) => resources.extend(items),
-            Err(err) => tracing::warn!(
-                collection = %collection,
-                error = %err,
-                "Could not read this kind of Hue resource; skipping it"
-            ),
+            Ok(items) => {
+                complete &= pure_codec::complete_collection(collection, &items);
+                // Grouped lights supply readings for groups, without their own mount.
+                if collection != HueResourceType::GroupedLight.as_path_segment() {
+                    expected += items.len();
+                }
+                resources.extend(items);
+            }
+            Err(err) => {
+                complete = false;
+                tracing::warn!(
+                    collection = %collection,
+                    error = %err,
+                    "Could not read this kind of Hue resource; skipping it"
+                );
+            }
         }
     }
-    submit(inbox, HueInput::DiscoveredServices { resources }).await?;
+    let services = HueInput::DiscoveredServices { resources };
+    submit(inbox, services, complete.then_some(expected)).await?;
     Ok(())
 }
 

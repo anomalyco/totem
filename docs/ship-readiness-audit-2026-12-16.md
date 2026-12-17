@@ -5,6 +5,14 @@
 - **Finding totals:** **0 P0**, **13 P1** (7 functional/safety/UX, 6 structural/CI-guard), **25 P2**
 - **Basis:** Static code audit synthesized from four scout reports (JS integrations, CLI/MCP/HomeKit/Aladdin, UI/PWA, and code organization/packaging).
 
+## Status Update (2026-12-17)
+
+**Closed:** All seven behavioral, safety and UX findings (P1-01 through P1-07), the concrete JS, CLI/client, MCP, HomeKit, UI/PWA and Aladdin P2s, and the local size check (P1-13a). PRs #104 through #111 cover boot and scene reliability.
+
+**Remaining:** Tier 2 file splits, the CI size gate (P1-13b), Debian 12 tarball glibc alignment (PR #30, awaiting a digest pin), and real-device smoke tests. The original audit follows.
+
+---
+
 Zero P0 defects were found, and packaging/release automation is clean. However, `anomalyco/wrath` is **not ship-ready** today: seven behavioral/UX P1s break Somfy TaHoma local TLS auth, silently leave Aladdin doors stale without `[clock]`, drop physical wall-switch safety overrides on every adapter except Insteon, advertise 13 deleted crates in discovery, and break phone usability on the Connect and Activity screens. Separately, six structural P1s reflect unchecked file bloat (up to 8,870 non-test lines; 30+ files over the 1,500-line cap) with no ratcheting CI guard.
 
 ---

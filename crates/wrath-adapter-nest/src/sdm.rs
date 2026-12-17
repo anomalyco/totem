@@ -583,6 +583,8 @@ pub struct DeviceList {
     pub devices: Vec<DeviceResource>,
     /// Entries that were malformed or of an unsupported type.
     pub skipped: usize,
+    /// The server has more devices than this page contains.
+    pub has_more: bool,
 }
 
 /// One `resourceUpdate` from a Pub/Sub SDM event.
@@ -676,7 +678,10 @@ pub fn parse_device_list(body: &[u8], project_id: &str) -> Result<DeviceList, Sd
         .as_array()
         .ok_or(SdmError::MalformedField("devices"))?;
 
-    let mut list = DeviceList::default();
+    let mut list = DeviceList {
+        has_more: document.get("nextPageToken").is_some_and(|v| v != ""),
+        ..DeviceList::default()
+    };
     for entry in devices {
         match parse_device_value(entry, project_id) {
             Ok(Some(device)) => list.devices.push(device),

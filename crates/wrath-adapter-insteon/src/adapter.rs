@@ -719,6 +719,15 @@ impl DiscoveryRun<'_> {
         if let Some(path) = &self.config.catalog_path {
             catalog::save_if_changed(path, modem.address, cache, &devices).await;
         }
+        // Warm-start claims stay mounted (down if absent) until restart.
+        // Retire only unclaimed restores, and only if no link was skipped.
+        let expected = links
+            .keys()
+            .filter(|addr| !self.config.ignored.contains(*addr))
+            .count();
+        if devices.len() == expected {
+            self.rt.inventory_complete();
+        }
         Ok(DiscoverySummary { modem, devices })
     }
 

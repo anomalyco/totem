@@ -442,6 +442,9 @@ impl<A: PollAdapter> PollInterpreter<A> {
             );
         }
         if report.errors.is_empty() {
+            if !self.adapter.has_full_inventory(state) && self.adapter.has_full_inventory(&next) {
+                ctx.inventory_complete();
+            }
             *state = next;
         }
 
