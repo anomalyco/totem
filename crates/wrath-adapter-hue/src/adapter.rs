@@ -183,20 +183,122 @@ impl HueAdapterConfig {
 
 type Inbox = mpsc::Sender<(HueInput, oneshot::Sender<Vec<HueEffect>>)>;
 
+#[derive(Clone)]
+enum RunnerState {
+    Stopped,
+    Starting { inbox: Inbox },
+    Running { inbox: Inbox, discovered: bool },
+}
+
+impl RunnerState {
+    fn inbox(&self) -> Option<&Inbox> {
+        match self {
+            Self::Stopped => None,
+            Self::Starting { inbox } | Self::Running { inbox, .. } => Some(inbox),
+        }
+    }
+
+    fn owns(&self, inbox: &Inbox) -> bool {
+        self.inbox().is_some_and(|owner| owner.same_channel(inbox))
+    }
+
+    fn ready(&self) -> bool {
+        matches!(self, Self::Running { inbox, discovered: true } if !inbox.is_closed())
+    }
+
+    // The initial projection mounts lights first, then the optional services.
+    fn after_projection(&self, input: &HueInput) -> Option<Self> {
+        match (self, input) {
+            (Self::Starting { inbox }, HueInput::Discovered { .. }) => Some(Self::Running {
+                inbox: inbox.clone(),
+                discovered: false,
+            }),
+            (Self::Running { inbox, .. }, HueInput::DiscoveredServices { .. }) => {
+                Some(Self::Running {
+                    inbox: inbox.clone(),
+                    discovered: true,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// On cancellation, retire only this runner, preserving its last published allocations.
+struct RunnerLease<'a> {
+    tx: &'a watch::Sender<Arc<Session>>,
+    inbox: &'a Inbox,
+}
+
+impl Drop for RunnerLease<'_> {
+    fn drop(&mut self) {
+        self.tx.send_if_modified(|current| {
+            if !current.runner.owns(self.inbox) {
+                return false;
+            }
+            Arc::make_mut(current).runner = RunnerState::Stopped;
+            true
+        });
+    }
+}
+
+#[derive(Clone)]
+enum PersistenceState {
+    Clean { allocations: Arc<PathAllocations> },
+    Dirty { allocations: Arc<PathAllocations> },
+}
+
+impl PersistenceState {
+    fn allocations(&self) -> &PathAllocations {
+        match self {
+            Self::Clean { allocations } | Self::Dirty { allocations } => allocations,
+        }
+    }
+
+    /// Retry failed writes even on inputs that leave the allocation table unchanged.
+    /// Return whether readers need a new snapshot.
+    fn update(&mut self, changed: Option<PathAllocations>, store: Option<&PathStore>) -> bool {
+        let replaced = changed.is_some();
+        let allocations = match (changed, &*self) {
+            (Some(paths), _) => Arc::new(paths),
+            (None, Self::Dirty { allocations }) => Arc::clone(allocations),
+            (None, Self::Clean { .. }) => return false,
+        };
+        if let Some(store) = store {
+            if let Err(err) = store.save(&allocations) {
+                tracing::warn!(error = %err, "Could not persist Hue path allocations to disk");
+                *self = Self::Dirty { allocations };
+                return replaced;
+            }
+        } else if !replaced {
+            return false;
+        }
+        *self = Self::Clean { allocations };
+        true
+    }
+}
+
 /// A restart keeps path reservations, not active devices or pending requests.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Session {
-    inbox: Option<Inbox>,
-    discovered: bool,
-    allocations: Arc<PathAllocations>,
-    dirty: bool,
+    runner: RunnerState,
+    persistence: PersistenceState,
 }
 
 impl Session {
+    fn new(allocations: PathAllocations) -> Self {
+        Self {
+            runner: RunnerState::Stopped,
+            persistence: PersistenceState::Clean {
+                allocations: Arc::new(allocations),
+            },
+        }
+    }
+
     // The receiver lives in the runner, including throughout each synchronous
     // save and its publication. The SDK aborts runners without joining them.
     async fn handoff(snapshot: watch::Receiver<Arc<Self>>) -> SdkResult<()> {
-        let previous = snapshot.borrow().inbox.clone();
+        let previous = snapshot.borrow().runner.inbox().cloned();
         if let Some(previous) = previous {
             previous.closed().await;
         }
@@ -205,7 +307,7 @@ impl Session {
 
     fn publish(&self, tx: &watch::Sender<Arc<Self>>, inbox: &Inbox) {
         tx.send_if_modified(|current| {
-            if !current.inbox.as_ref().is_some_and(|owner| owner.same_channel(inbox)) {
+            if !current.runner.owns(inbox) {
                 return false;
             }
             *current = Arc::new(self.clone());
@@ -266,10 +368,7 @@ impl HueAdapter {
                 tracing::warn!(error = %err, "Could not load persisted Hue path allocations; starting fresh");
             }).ok()
         }).unwrap_or_default();
-        let (session_tx, session) = watch::channel(Arc::new(Session {
-            allocations: Arc::new(allocations),
-            ..Session::default()
-        }));
+        let (session_tx, session) = watch::channel(Arc::new(Session::new(allocations)));
         let shell = Arc::new(HueShell {
             session: session.clone(),
             http,
@@ -432,13 +531,18 @@ impl HueAdapter {
         let mut rx = self.session.clone();
         loop {
             let current = rx.borrow_and_update().clone();
-            if current.discovered && current.inbox.as_ref().is_some_and(|tx| !tx.is_closed()) {
+            if current.runner.ready() {
                 return Ok(());
             }
-            if let Some(inbox) = &current.inbox {
+            if let Some(inbox) = current.runner.inbox() {
                 tokio::select! {
                     _ = inbox.closed() => return Err(disconnected()),
-                    changed = rx.changed() => changed.map_err(|_| disconnected())?,
+                    changed = rx.changed() => {
+                        changed.map_err(|_| disconnected())?;
+                        if matches!(rx.borrow().runner, RunnerState::Stopped) {
+                            return Err(disconnected());
+                        }
+                    }
                 }
             } else {
                 rx.changed().await.map_err(|_| disconnected())?;
@@ -615,7 +719,7 @@ async fn handle_request(
     req: RequestContext,
     input: HueInput,
 ) -> SdkResult<HandlerResponse> {
-    let inbox = shell.session.borrow().inbox.clone().ok_or_else(disconnected)?;
+    let inbox = shell.session.borrow().runner.inbox().cloned().ok_or_else(disconnected)?;
     let intent = input.update_intent();
     for effect in submit(&inbox, input).await? {
         let result = match effect {
@@ -673,21 +777,21 @@ async fn run_hue_session(
     let (inbox, mut inputs) = mpsc::channel(32);
     // A delayed first poll of a cancelled runner must never displace its successor.
     if !session_tx.send_if_modified(|current| {
-        if rt.is_shutdown() || current.inbox.as_ref().is_some_and(|tx| !tx.is_closed()) {
+        if rt.is_shutdown() || current.runner.inbox().is_some_and(|tx| !tx.is_closed()) {
             return false;
         }
-        let next = Arc::make_mut(current);
-        next.inbox = Some(inbox.clone());
-        next.discovered = false;
+        Arc::make_mut(current).runner = RunnerState::Starting { inbox: inbox.clone() };
         true
     }) {
         return Err(disconnected());
     }
+    let _lease = RunnerLease { tx: &session_tx, inbox: &inbox };
     let mut session = session_tx.borrow().as_ref().clone();
-    let mut reducer = if session.allocations.paths.is_empty() {
+    let allocations = session.persistence.allocations();
+    let mut reducer = if allocations.paths.is_empty() {
         HueReducer::new(prefix)
     } else {
-        HueReducer::with_allocations(prefix, (*session.allocations).clone())
+        HueReducer::with_allocations(prefix, allocations.clone())
     };
 
     // Poll bridge I/O alongside the inbox. Each frame awaits its turn before
@@ -743,27 +847,20 @@ async fn run_hue_session(
             result = &mut bridge => return result,
             Some(msg) = inputs.recv() => msg,
         };
-        let discovered = matches!(input, HueInput::DiscoveredServices { .. });
         let revision = reducer.allocations_revision();
+        let next_runner = session.runner.after_projection(&input);
         let mut effects = reducer.reduce(input);
-        let changed = reducer.allocations_revision() != revision;
-        if changed {
-            session.allocations = Arc::new(reducer.export_allocations());
-        }
-        let retry = session.dirty;
-        if let Some(store) = path_store.as_ref().filter(|_| changed || retry) {
-            session.dirty = store
-                .save(&session.allocations)
-                .inspect_err(|err| {
-                    tracing::warn!(error = %err, "Could not persist Hue path allocations to disk");
-                })
-                .is_err();
-        }
+        let changed = (reducer.allocations_revision() != revision)
+            .then(|| reducer.export_allocations());
+        let mut publish = session.persistence.update(changed, path_store.as_ref());
         if !rt.is_shutdown() {
             apply_projection(&rt, &mut reducer, &mut effects);
+            if let Some(runner) = next_runner {
+                session.runner = runner;
+                publish = true;
+            }
         }
-        if discovered || changed || retry != session.dirty {
-            session.discovered |= discovered;
+        if publish {
             session.publish(&session_tx, &inbox);
         }
         let _ = reply.send(effects);
@@ -825,18 +922,66 @@ mod tests {
     use super::*;
     use wrath_adapter_sdk::wrath_core::{Adapter, EgressRule, SandboxCapability, SecretMode};
 
+    #[test]
+    fn discovery_requires_both_projections_and_a_live_runner() {
+        let (inbox, inputs) = mpsc::channel(1);
+        let devices = HueInput::Discovered {
+            devices: Vec::new(),
+            rooms: Vec::new(),
+            lights: Vec::new(),
+        };
+        let services = HueInput::DiscoveredServices { resources: Vec::new() };
+        let starting = RunnerState::Starting { inbox: inbox.clone() };
+        assert!(starting.after_projection(&services).is_none());
+        let running = starting.after_projection(&devices).unwrap();
+        assert!(!running.ready());
+        let ready = running.after_projection(&services).unwrap();
+        assert!(ready.ready());
+        let mut session = Session::new(PathAllocations::default());
+        session.runner = ready;
+        let (tx, rx) = watch::channel(Arc::new(session));
+        let lease = RunnerLease { tx: &tx, inbox: &inbox };
+        drop(inputs);
+        assert!(!rx.borrow().runner.ready());
+        drop(lease);
+        assert!(matches!(rx.borrow().runner, RunnerState::Stopped));
+    }
+
+    #[test]
+    fn failed_save_retries_the_same_allocations_until_success() {
+        let dir = std::env::temp_dir().join(format!("wrath-hue-retry-{}", std::process::id()));
+        std::fs::write(&dir, b"blocks directory creation").unwrap();
+        let store = PathStore::new(&dir, "retry");
+        let mut persistence = Session::new(PathAllocations::default()).persistence;
+        let mut paths = PathAllocations::default();
+        paths.paths.insert("light/a".into(), "/hue/lights/a".into());
+        assert!(persistence.update(Some(paths.clone()), Some(&store)));
+        assert!(!persistence.update(None, Some(&store)));
+        assert!(matches!(persistence, PersistenceState::Dirty { .. }));
+        assert_eq!(persistence.allocations(), &paths);
+        std::fs::remove_file(&dir).unwrap();
+        assert!(persistence.update(None, Some(&store)));
+        assert!(matches!(persistence, PersistenceState::Clean { .. }));
+        assert_eq!(store.load().unwrap(), paths);
+        assert!(!persistence.update(None, Some(&store)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn restart_waits_for_the_old_save_and_rejects_late_publication() {
         let dir = std::env::temp_dir().join(format!("wrath-hue-handoff-{}", std::process::id()));
         let store = PathStore::new(&dir, "handoff");
         let (old, inputs) = mpsc::channel(1);
-        let mut session = Session { inbox: Some(old.clone()), ..Session::default() };
+        let mut session = Session::new(PathAllocations::default());
+        session.runner = RunnerState::Starting { inbox: old.clone() };
         let (tx, rx) = watch::channel(Arc::new(session.clone()));
-        Arc::make_mut(&mut session.allocations).paths.insert("light/a".into(), "/hue/lights/a".into());
+        let mut paths = PathAllocations::default();
+        paths.paths.insert("light/a".into(), "/hue/lights/a".into());
+        session.persistence.update(Some(paths), None);
         let (release, gate) = oneshot::channel();
         let save = async {
             gate.await.unwrap();
-            store.save(&session.allocations).unwrap();
+            store.save(session.persistence.allocations()).unwrap();
             session.publish(&tx, &old);
             drop(inputs);
         };
@@ -846,11 +991,13 @@ mod tests {
             assert!(futures_util::poll!(&mut handoff).is_pending());
             release.send(()).unwrap();
             handoff.await.unwrap();
-            assert_eq!(rx.borrow().allocations.as_ref(), &store.load().unwrap());
+            assert_eq!(rx.borrow().persistence.allocations(), &store.load().unwrap());
             let (new, _inputs) = mpsc::channel(1);
-            tx.send_modify(|s| Arc::make_mut(s).inbox = Some(new.clone()));
+            tx.send_modify(|s| {
+                Arc::make_mut(s).runner = RunnerState::Starting { inbox: new.clone() };
+            });
             session.publish(&tx, &old);
-            assert!(rx.borrow().inbox.as_ref().unwrap().same_channel(&new));
+            assert!(rx.borrow().runner.owns(&new));
         };
         tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(save, restart); }).await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
