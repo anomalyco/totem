@@ -23,9 +23,9 @@
 //!
 //! **Every answer** carries `X-Frame-Options: DENY`, a `Content-Security-Policy` with
 //! `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy:
-//! no-referrer` and same-origin opener and resource policies. API answers also carry
-//! `Cache-Control: no-store` and a policy that allows nothing; the web app's files bring their
-//! own policy (see [`crate::ui`]).
+//! no-referrer` and a same-origin resource policy. HTTPS and loopback answers also carry a
+//! same-origin opener policy. API answers also carry `Cache-Control: no-store` and a policy
+//! that allows nothing; the web app's files bring their own policy (see [`crate::ui`]).
 //!
 //! **Size.** Requests whose headers, target or declared body are too large are answered with
 //! the error envelope before any route runs.
@@ -168,9 +168,7 @@ impl HostPolicy {
         let effective = port.unwrap_or(default_port);
         let (request_name, request_port) = request_host;
         let same_origin = host == request_name && request_port.unwrap_or(default_port) == effective;
-        let loopback_on_hub_port = (is_loopback_name(&host)
-            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
-            && hub_port == Some(effective);
+        let loopback_on_hub_port = is_loopback(&host) && hub_port == Some(effective);
         same_origin || loopback_on_hub_port || self.listed(&host, Some(effective))
     }
 }
@@ -178,6 +176,10 @@ impl HostPolicy {
 /// `localhost` and every name under `.localhost`, which browsers keep on this computer.
 fn is_loopback_name(host: &str) -> bool {
     host == "localhost" || host.ends_with(".localhost")
+}
+
+fn is_loopback(host: &str) -> bool {
+    is_loopback_name(host) || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Splits `host[:port]` (IPv6 in brackets) into a normalised host (lowercase, no brackets, no
@@ -270,20 +272,24 @@ fn bad_host(api: bool) -> Response {
     )
 }
 
-/// Checks one request's `Host`, size and `Origin`; `Some` is the refusal to send instead.
-fn screen(policy: &HostPolicy, request: &Request) -> Option<Response> {
-    let api = is_api(request.uri().path());
-    let headers = request.headers();
-
-    // Host: exactly one, and one the hub is known by.
+/// Require exactly one Host, even for an absolute request target.
+fn request_host(headers: &HeaderMap) -> Option<(String, Option<u16>)> {
     let mut hosts = headers.get_all(header::HOST).iter();
     let (Some(raw_host), None) = (hosts.next(), hosts.next()) else {
-        return Some(bad_host(api));
+        return None;
     };
-    let Some(host_text) = raw_host.to_str().ok() else {
-        return Some(bad_host(api));
-    };
-    let Some((host, port)) = split_authority(host_text) else {
+    split_authority(raw_host.to_str().ok()?)
+}
+
+/// Checks one request's `Host`, size and `Origin`; `Some` is the refusal to send instead.
+fn screen(
+    policy: &HostPolicy,
+    request: &Request,
+    authority: Option<(String, Option<u16>)>,
+) -> Option<Response> {
+    let api = is_api(request.uri().path());
+    let headers = request.headers();
+    let Some((host, port)) = authority else {
         return Some(bad_host(api));
     };
     if !policy.allows_host(&host, port) {
@@ -379,7 +385,9 @@ fn oversized(request: &Request, api: bool) -> Option<Response> {
     None
 }
 
-/// Adds the headers every answer carries and removes any that would let another origin in.
+const OPENER_POLICY: HeaderName = HeaderName::from_static("cross-origin-opener-policy");
+
+/// Sets the default response headers and removes any that would let another origin in.
 pub fn harden(headers: &mut HeaderMap, api: bool) {
     let cors: Vec<HeaderName> = headers
         .keys()
@@ -398,10 +406,7 @@ pub fn harden(headers: &mut HeaderMap, api: bool) {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(
-        HeaderName::from_static("cross-origin-opener-policy"),
-        HeaderValue::from_static("same-origin"),
-    );
+    headers.insert(OPENER_POLICY, HeaderValue::from_static("same-origin"));
     headers.insert(
         HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static("same-origin"),
@@ -431,7 +436,16 @@ pub fn harden(headers: &mut HeaderMap, api: bool) {
 
 async fn front_door(State(policy): State<HostPolicy>, request: Request, next: Next) -> Response {
     let api = is_api(request.uri().path());
-    let mut response = match screen(&policy, &request) {
+    let authority = request_host(request.headers());
+    // Browsers ignore the opener policy and warn on plain HTTP away from loopback.
+    // The proxy hint only affects this response header, never access checks.
+    let send_opener_policy = request.uri().scheme_str() == Some("https")
+        || request
+            .headers()
+            .get("x-forwarded-proto")
+            .is_some_and(|proto| proto.as_bytes().eq_ignore_ascii_case(b"https"))
+        || authority.as_ref().is_some_and(|(host, _)| is_loopback(host));
+    let mut response = match screen(&policy, &request, authority) {
         Some(refused) => {
             let mut refused = refused;
             refused
@@ -442,6 +456,9 @@ async fn front_door(State(policy): State<HostPolicy>, request: Request, next: Ne
         None => next.run(request).await,
     };
     harden(response.headers_mut(), api);
+    if !send_opener_policy {
+        response.headers_mut().remove(OPENER_POLICY);
+    }
     response
 }
 
@@ -529,6 +546,44 @@ mod tests {
             "http://192.168.1.20:8787",
         ] {
             assert!(!policy.allows_origin(origin, local, Some(8787)), "{origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn opener_policy_is_limited_to_loopback_and_https() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let policy = HostPolicy::with_allowed_hosts(&["hub.home.arpa"]).unwrap();
+        let router = protect(Router::new().route("/", axum::routing::get(|| async {})), policy);
+        for (uri, host, forwarded, expected) in [
+            ("/", "localhost:8787", None, true),
+            ("/", "App.Localhost.", None, true),
+            ("/", "127.0.0.1:8787", None, true),
+            ("/", "[::1]:8787", None, true),
+            ("/", "192.168.1.20:8787", None, false),
+            ("/", "hub.home.arpa", Some("http"), false),
+            ("https://hub.home.arpa/", "hub.home.arpa", None, true),
+            ("/", "hub.home.arpa", Some("https"), true),
+        ] {
+            let mut request = axum::http::Request::builder().uri(uri).header(header::HOST, host);
+            if let Some(proto) = forwarded {
+                request = request.header("x-forwarded-proto", proto);
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let headers = response.headers();
+            assert_eq!(
+                headers.get("cross-origin-opener-policy").map(|v| v.to_str().unwrap()),
+                expected.then_some("same-origin"),
+                "{uri} {host} {forwarded:?}"
+            );
+            assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+            assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
         }
     }
 
