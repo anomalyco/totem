@@ -119,7 +119,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -849,73 +849,79 @@ struct SessionHandle {
 /// The watcher must be able to read it while the session task is blocked in `send_frame`, so it
 /// cannot live inside the session's own future.
 struct SessionAuth {
-    state: Mutex<AuthState>,
-    /// Set once a request's credential has verified at least once.
-    credential_seen: AtomicBool,
+    // LOCK-JUSTIFICATION: the synchronous credential gate and independent watcher share one snapshot.
+    inner: Mutex<AuthPhase>,
 }
 
-/// The mutable half of [`SessionAuth`].
-#[derive(Default)]
-struct AuthState {
-    /// The credential this session last presented. Never logged, never put in an error.
-    bearer: Option<String>,
-    /// The device key the Noise handshake proved, once it has.
-    device: Option<DevicePublicKey>,
-    /// Absolute deadline for the first verified credential. Set when Noise XK completes and
-    /// **never** reset afterwards.
-    first_request_deadline: Option<tokio::time::Instant>,
+#[derive(Clone)]
+enum AuthPhase {
+    AwaitingDevice,
+    DeviceProven {
+        device: DevicePublicKey,
+        deadline: tokio::time::Instant,
+        credential: CredentialPhase,
+    },
+}
+
+#[derive(Clone)]
+enum CredentialPhase {
+    NoneSeen,
+    Absent,
+    Bearer(String),
 }
 
 impl SessionAuth {
-    /// Builds empty state for a session that has not handshaked yet.
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(AuthState::default()),
-            credential_seen: AtomicBool::new(false),
+            inner: Mutex::new(AuthPhase::AwaitingDevice),
         })
     }
 
-    /// Records the device key Noise message 3 proved, and starts the first-request clock.
-    ///
-    /// The clock starts **here**, at the moment Noise XK completes, so a slow handshake cannot
-    /// eat into the window a client has to present a credential.
+    fn phase(&self) -> MutexGuard<'_, AuthPhase> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Only the first proof starts the clock and binds the device.
     fn record_device(&self, device: DevicePublicKey, first_request_timeout: Duration) {
-        let mut state = lock_auth(&self.state);
-        state.device = Some(device);
-        state.first_request_deadline = Some(tokio::time::Instant::now() + first_request_timeout);
+        let mut phase = self.phase();
+        if matches!(*phase, AuthPhase::AwaitingDevice) {
+            *phase = AuthPhase::DeviceProven {
+                device,
+                deadline: tokio::time::Instant::now() + first_request_timeout,
+                credential: CredentialPhase::NoneSeen,
+            };
+        }
     }
 
-    /// Records a credential that has just verified.
+    /// Remember even a headerless request so the watcher can recheck its gate.
     fn record(&self, bearer: Option<String>) {
-        lock_auth(&self.state).bearer = bearer;
-        self.credential_seen.store(true, Ordering::SeqCst);
+        if let AuthPhase::DeviceProven { credential, .. } = &mut *self.phase() {
+            *credential = match bearer {
+                Some(value) => CredentialPhase::Bearer(value),
+                None => CredentialPhase::Absent,
+            };
+        }
     }
 
-    /// The device key the handshake proved, if it has completed.
-    fn device(&self) -> Option<DevicePublicKey> {
-        lock_auth(&self.state).device
-    }
-
-    /// The credential last presented, if any.
-    fn bearer(&self) -> Option<String> {
-        lock_auth(&self.state).bearer.clone()
-    }
-
-    /// The first-request deadline, once the handshake has completed.
     fn first_request_deadline(&self) -> Option<tokio::time::Instant> {
-        lock_auth(&self.state).first_request_deadline
+        match &*self.phase() {
+            AuthPhase::DeviceProven {
+                deadline,
+                credential: CredentialPhase::NoneSeen | CredentialPhase::Absent,
+                ..
+            } => Some(*deadline),
+            _ => None,
+        }
     }
 
-    /// Whether the first-request deadline has already passed.
-    fn first_request_overdue(&self) -> bool {
-        self.first_request_deadline()
-            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    async fn wait_for_expiry(&self) {
+        match self.first_request_deadline() {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
     }
-}
-
-/// Locks the shared auth state without ever panicking.
-fn lock_auth(state: &Mutex<AuthState>) -> MutexGuard<'_, AuthState> {
-    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// One open tunnel stream inside a session.
@@ -1342,17 +1348,23 @@ impl DeviceAuthStatus {
     }
 
     fn session(auth: &dyn DeviceAuthenticator, session: &SessionAuth) -> Self {
-        let Some(device) = session.device() else {
+        // Release the lock before calling the authenticator.
+        let AuthPhase::DeviceProven {
+            device, credential, ..
+        } = session.phase().clone()
+        else {
             return Self::Pending;
         };
-        let seen = session.credential_seen.load(Ordering::SeqCst);
-        let bearer = session.bearer();
-        let credential = if seen {
-            Credential::Presented(bearer.as_deref())
-        } else {
-            Credential::AwaitingRequest
+        let presented = match &credential {
+            CredentialPhase::NoneSeen => Credential::AwaitingRequest,
+            CredentialPhase::Absent => Credential::Presented(None),
+            CredentialPhase::Bearer(value) => Credential::Presented(Some(value)),
         };
-        Self::authorize(auth, &device, credential)
+        match Self::authorize(auth, &device, presented) {
+            // A permissive gate may allow this request, but it supplied no credential.
+            Self::Live if matches!(credential, CredentialPhase::Absent) => Self::NoCredential,
+            verdict => verdict,
+        }
     }
 }
 
@@ -1393,7 +1405,9 @@ async fn run_gate_watcher(
         let verdict = DeviceAuthStatus::session(core.authenticator.as_ref(), &auth);
         let kill = match verdict {
             DeviceAuthStatus::Pending | DeviceAuthStatus::Live => false,
-            DeviceAuthStatus::NoCredential => auth.first_request_overdue(),
+            DeviceAuthStatus::NoCredential => auth
+                .first_request_deadline()
+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline),
             DeviceAuthStatus::Dead => true,
         };
         if !kill {
@@ -2064,10 +2078,6 @@ impl ClientSession {
         let mut shutdown = self.core.shutdown.clone();
         let mut overflow_open = true;
         let mut gate_open = true;
-        let first_request_deadline = self
-            .auth
-            .first_request_deadline()
-            .unwrap_or_else(|| tokio::time::Instant::now() + self.core.config.first_request_timeout);
 
         loop {
             if self.overflow.try_recv().is_ok() {
@@ -2083,9 +2093,7 @@ impl ClientSession {
                 // The first-request deadline is absolute and is never reset by anything: not by
                 // a ping, not by a pong, not by a relay-level keepalive. A session that has
                 // proven a device key and then presented no credential is evicted here.
-                _ = tokio::time::sleep_until(first_request_deadline),
-                    if !self.auth.credential_seen.load(Ordering::SeqCst) =>
-                {
+                _ = self.auth.wait_for_expiry() => {
                     warn!("session presented no credential in time; evicting");
                     abort_streams(streams);
                     let _ = self.send_message(transport, &goodbye(REASON_NO_CREDENTIAL)).await;
@@ -2368,8 +2376,7 @@ impl ClientSession {
                     self.end_on_revocation(transport, streams).await;
                     return Flow::End;
                 }
-                // Published for the gate watcher as well, and this is the only thing that
-                // satisfies the first-request deadline.
+                // Only a verified bearer satisfies the first-request deadline.
                 self.auth.record(bearer.clone());
 
                 let body = match head.body() {
@@ -2827,6 +2834,45 @@ mod tests {
     }
 
     // -- device authentication -----------------------------------------------------------
+
+    #[test]
+    fn a_headerless_request_keeps_the_deadline_and_is_rechecked_by_the_watcher() {
+        let auth = EnrolledDeviceAuthenticator::new(Arc::new(PermissiveSessionGate));
+        let device = DeviceKeypair::generate().expect("csprng").public_key();
+        auth.enroll(device);
+        let session = SessionAuth::new();
+        session.record(Some("premature".into()));
+        assert_eq!(
+            DeviceAuthStatus::session(&auth, &session),
+            DeviceAuthStatus::Pending
+        );
+
+        session.record_device(device, Duration::ZERO);
+        let deadline = session.first_request_deadline().unwrap();
+        session.record(None);
+        session.record_device(device, Duration::from_secs(30));
+        assert_eq!(session.first_request_deadline(), Some(deadline));
+        assert!(deadline <= tokio::time::Instant::now());
+        assert_eq!(
+            DeviceAuthStatus::session(&auth, &session),
+            DeviceAuthStatus::NoCredential
+        );
+
+        let strict = EnrolledDeviceAuthenticator::new(Arc::new(GrantTableSessionGate::new(
+            Arc::new(GrantTable::new()),
+        )));
+        strict.enroll(device);
+        assert_eq!(
+            DeviceAuthStatus::session(&strict, &session),
+            DeviceAuthStatus::Dead
+        );
+        session.record(Some("Bearer verified".into()));
+        assert_eq!(session.first_request_deadline(), None);
+        assert_eq!(
+            DeviceAuthStatus::session(&auth, &session),
+            DeviceAuthStatus::Live
+        );
+    }
 
     #[test]
     fn an_unenrolled_device_is_refused_and_a_revoked_one_stops_being_enrolled() {
