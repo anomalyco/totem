@@ -342,7 +342,12 @@ impl HuePairingConfig {
 
     /// Validates the configuration without touching the network.
     pub fn validate(&self) -> SdkResult<()> {
-        let _ = self.parse_base_url()?;
+        let url = self.parse_base_url()?;
+        if url.scheme() == "http" && (self.tls_spki_pin.is_some() || self.pinned_ca_pem.is_some()) {
+            return Err(SdkError::Tls(
+                "a pinned bridge certificate needs an https:// base_url".to_string(),
+            ));
+        }
         validate_local_cidrs(&self.allowed_cidrs)?;
         validate_devicetype(&self.devicetype)?;
         if let Some(ref bridge_id) = self.bridge_id {
@@ -516,6 +521,13 @@ fn validate_devicetype(devicetype: &str) -> SdkResult<()> {
     Ok(())
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum CredentialTrust {
+    Unpinned,
+    Spki { pin: String },
+    Captured { pin: String, cert_pem: Vec<u8> },
+}
+
 /// Application key plus optional entertainment `clientkey` and captured TLS pin issued by a Hue bridge.
 ///
 /// Both keys are credentials. The hand-written [`fmt::Debug`] implementation redacts them so
@@ -524,8 +536,7 @@ fn validate_devicetype(devicetype: &str) -> SdkResult<()> {
 pub struct HueCredentials {
     application_key: String,
     client_key: Option<String>,
-    tls_spki_pin: Option<String>,
-    captured_cert_pem: Option<Vec<u8>>,
+    trust: CredentialTrust,
 }
 
 impl HueCredentials {
@@ -534,20 +545,40 @@ impl HueCredentials {
         Self {
             application_key: application_key.into(),
             client_key,
-            tls_spki_pin: None,
-            captured_cert_pem: None,
+            trust: CredentialTrust::Unpinned,
         }
     }
 
-    /// Attaches a captured or verified `sha256/<base64>` leaf SPKI pin to these credentials.
+    /// Replacing the pin discards a leaf captured for a different key. As with
+    /// adapter configuration, an invalid explicit pin fails at adapter build time.
     pub fn with_tls_spki_pin(mut self, pin: impl Into<String>) -> Self {
-        self.tls_spki_pin = Some(pin.into());
+        let pin = pin.into();
+        let pin = pin.trim();
+        if self.tls_spki_pin() != Some(pin) {
+            self.trust = CredentialTrust::Spki { pin: pin.to_owned() };
+        }
         self
     }
 
-    /// Attaches the PEM-encoded bridge leaf certificate captured during HTTPS pairing.
+    /// Derives trust from a single captured leaf. Malformed leaves and leaves
+    /// that disagree with an existing pin leave the original trust unchanged.
     pub fn with_captured_cert_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
-        self.captured_cert_pem = Some(pem.into());
+        let cert_pem = pem.into();
+        let Ok(certs) = wrath_adapter_sdk::validate_ca_pem_bundle(&cert_pem) else {
+            return self;
+        };
+        if certs.len() != 1 {
+            return self;
+        }
+        let Some(Ok(der)) = rustls_pemfile::certs(&mut Cursor::new(&cert_pem)).next() else {
+            return self;
+        };
+        let Ok(pin) = spki_pin_from_cert_der(&der) else {
+            return self;
+        };
+        if self.tls_spki_pin().is_none_or(|expected| expected == pin) {
+            self.trust = CredentialTrust::Captured { pin, cert_pem };
+        }
         self
     }
 
@@ -564,12 +595,18 @@ impl HueCredentials {
     /// Returns the captured `sha256/<base64>` SPKI pin of the bridge's leaf TLS certificate,
     /// when pairing ran over HTTPS.
     pub fn tls_spki_pin(&self) -> Option<&str> {
-        self.tls_spki_pin.as_deref()
+        match &self.trust {
+            CredentialTrust::Unpinned => None,
+            CredentialTrust::Spki { pin } | CredentialTrust::Captured { pin, .. } => Some(pin),
+        }
     }
 
     /// Returns the PEM-encoded leaf certificate captured during HTTPS pairing, when present.
     pub fn captured_cert_pem(&self) -> Option<&[u8]> {
-        self.captured_cert_pem.as_deref()
+        match &self.trust {
+            CredentialTrust::Captured { cert_pem, .. } => Some(cert_pem),
+            CredentialTrust::Unpinned | CredentialTrust::Spki { .. } => None,
+        }
     }
 
     /// Builds a [`HueAdapterConfig`] for the bridge these credentials were issued by.
@@ -579,11 +616,11 @@ impl HueCredentials {
     #[allow(clippy::wrong_self_convention)]
     pub fn into_adapter_config(&self, base_url: impl Into<String>) -> HueAdapterConfig {
         let mut config = HueAdapterConfig::new(base_url, self.application_key.clone());
-        if let Some(pin) = &self.tls_spki_pin {
-            config = config.with_tls_spki_pin(pin.clone());
+        if let Some(pin) = self.tls_spki_pin() {
+            config = config.with_tls_spki_pin(pin);
         }
-        if let Some(pem) = &self.captured_cert_pem {
-            config = config.with_pinned_ca_pem(pem.clone());
+        if let Some(pem) = self.captured_cert_pem() {
+            config = config.with_pinned_ca_pem(pem);
         }
         config
     }
@@ -595,8 +632,8 @@ impl fmt::Debug for HueCredentials {
             .field("application_key", &"[REDACTED]")
             .field("client_key", &"[REDACTED]")
             .field("client_key_present", &self.client_key.is_some())
-            .field("tls_spki_pin", &self.tls_spki_pin)
-            .field("captured_cert_pem_set", &self.captured_cert_pem.is_some())
+            .field("tls_spki_pin", &self.tls_spki_pin())
+            .field("captured_cert_pem_set", &self.captured_cert_pem().is_some())
             .finish()
     }
 }
@@ -1436,9 +1473,10 @@ pub async fn pair_hue_bridge_with_shutdown(
                     .map(str::to_string);
                 let mut creds = HueCredentials::new(application_key, client_key);
                 if let Some(captured) = http.captured_cert() {
-                    creds = creds
-                        .with_tls_spki_pin(captured.spki_pin)
-                        .with_captured_cert_pem(cert_der_to_pem(&captured.cert_der));
+                    creds.trust = CredentialTrust::Captured {
+                        pin: captured.spki_pin,
+                        cert_pem: cert_der_to_pem(&captured.cert_der),
+                    };
                 }
                 return Ok(creds);
             }
@@ -1662,6 +1700,27 @@ mod tests {
             .is_err());
         assert!(base
             .with_tls_spki_pin("md5/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn captured_trust_derives_the_pin_and_never_mixes_different_keys() {
+        let (der, _) = self_signed_bridge_cert("001788fffe123456");
+        let pem = cert_der_to_pem(&der);
+        let pin = spki_pin_from_cert_der(&der).unwrap();
+        let creds = HueCredentials::new("key", None);
+        assert_eq!(creds.clone().with_captured_cert_pem(b"bad".to_vec()), creds);
+        let captured = creds.with_captured_cert_pem(pem.clone());
+        assert_eq!(captured.tls_spki_pin(), Some(pin.as_str()));
+        assert_eq!(captured.captured_cert_pem(), Some(pem.as_slice()));
+        assert_eq!(captured.clone().with_tls_spki_pin(&pin), captured);
+        let other = spki_pin_from_spki_der(b"other");
+        let replaced = captured.with_tls_spki_pin(&other).with_captured_cert_pem(pem);
+        assert_eq!(replaced.tls_spki_pin(), Some(other.as_str()));
+        assert_eq!(replaced.captured_cert_pem(), None);
+        assert!(HuePairingConfig::new("http://127.0.0.1")
+            .with_tls_spki_pin(pin)
             .validate()
             .is_err());
     }
