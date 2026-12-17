@@ -65,8 +65,10 @@
 //!    stall the shared subscriber table or mapper.
 
 mod discovery;
+mod put;
 
 use discovery::Discovery;
+use put::handle_put_characteristics;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -92,9 +94,7 @@ use uuid::Uuid;
 use crate::http::{
     encode_hap_event, try_parse_request, HapHttpRequest, HapHttpResponse, HttpError,
 };
-use crate::mapper::{
-    hap_uuid, BridgeMapper, BridgeMetadata, HapStatus, ProjectionRegistry, WriteResolution,
-};
+use crate::mapper::{hap_uuid, BridgeMapper, BridgeMetadata, HapStatus, ProjectionRegistry};
 use crate::mdns::{Advertiser, BridgeMode, HapServiceAdvertisement};
 use crate::pairing::{
     handle_pairings, PairSetupState, PairVerifyState, SessionKeys, VerifiedController,
@@ -592,6 +592,8 @@ pub(crate) struct BridgeState {
     pub(crate) advertiser: Arc<dyn Advertiser>,
     commands: mpsc::Sender<(Command, oneshot::Sender<Result<(), HapStatus>>)>,
     snapshot: watch::Receiver<Arc<Snapshot>>,
+    put_concurrency: Arc<Semaphore>,
+    protected_put_gate: Arc<Semaphore>,
     bridge_thing_id: Option<ThingId>,
     pub(crate) setup_attempts: crate::pairing::SetupAttempts,
     pair_setup_lease: Mutex<Option<PairSetupLeaseEntry>>,
@@ -675,6 +677,8 @@ impl BridgeOwner {
             advertiser,
             commands: tx,
             snapshot,
+            put_concurrency: Arc::new(Semaphore::new(put::MAX_CONCURRENT_ACCESSORIES)),
+            protected_put_gate: Arc::new(Semaphore::new(1)),
             bridge_thing_id,
             setup_attempts: crate::pairing::SetupAttempts::new(),
             pair_setup_lease: Mutex::new(None),
@@ -2630,301 +2634,6 @@ fn write_reply(result: Result<Event, CoreError>) -> Result<Event, HapStatus> {
     }
 }
 
-async fn finish_garage_write(
-    state: Arc<BridgeState>,
-    door: ThingId,
-    conn_id: Uuid,
-    pending: JoinHandle<Result<Event, CoreError>>,
-) {
-    let result = pending.await
-        .map_err(|_| HapStatus::ServiceCommunicationFailure)
-        .and_then(write_reply);
-    let command = match result {
-        Ok(reply) => Command::Event(reply, Some(conn_id)),
-        Err(status) => {
-            warn!(?door, ?status, "Garage door did not confirm an acknowledged Apple Home write");
-            Command::ReconcileDoor(door)
-        }
-    };
-    let _ = state.submit(command).await;
-}
-
-/// Handles one `PUT /characteristics` request.
-///
-/// Three bounds keep a single request from outliving the controller's authorisation:
-///
-/// * the pairing is re-checked (and `conn_cancel` polled) **before every item**, so a controller
-///   removed mid-request stops dispatching Wrath Requests immediately and the remaining items are
-///   answered with [`HapStatus::InsufficientPrivileges`];
-/// * every `AdapterContext::request` is bounded by the request's own overall deadline
-///   ([`HomeKitBridgeConfig::put_total_timeout`]), and the remaining items are answered with
-///   [`HapStatus::OperationTimedOut`] once it passes;
-/// * a write to a protected device carries
-///   [`HomeKitBridgeConfig::critical_request_deadline_ms`] and runs on its own task, so the
-///   bridge giving up on its answer never withdraws an approval the owner is being asked for,
-///   nor cuts short the confirmation of a door that is already moving. A single direct
-///   garage target can be acknowledged while confirmation continues. Writes needing
-///   approval still time out with `-70408` and refusals return `-70401`;
-/// * the caller additionally races this whole handler against `conn_cancel`.
-async fn handle_put_characteristics(
-    req: &HapHttpRequest,
-    conn_id: Uuid,
-    controller: &VerifiedController,
-    state: &Arc<BridgeState>,
-    conn_cancel: &CancellationToken,
-) -> HapHttpResponse {
-    // Bound the body before parsing: a controller cannot force an unbounded JSON parse or
-    // an unbounded number of per-item Wrath Requests from one message.
-    if req.body.len() > MAX_CHARACTERISTICS_BODY_BYTES {
-        return invalid_write_response();
-    }
-
-    let Ok(body) = serde_json::from_slice::<PutCharacteristicsBody>(&req.body) else {
-        return invalid_write_response();
-    };
-
-    if body.characteristics.is_empty() || body.characteristics.len() > MAX_PUT_CHARACTERISTICS_ITEMS
-    {
-        return invalid_write_response();
-    }
-
-    let mut statuses = vec![Value::Null; body.characteristics.len()];
-    let mut any_error = false;
-    let mut any_write_response = false;
-    let deadline = tokio::time::Instant::now() + state.config.put_total_timeout;
-
-    let single_write = body.characteristics.len() == 1;
-    let mut items = write_order(&state.snapshot.borrow().mapper, &body.characteristics).into_iter();
-    while let Some(index) = items.next() {
-        let item = &body.characteristics[index];
-        // Revocation check before EVERY item: a removed controller must not keep issuing Wrath
-        // Requests (locks, garage doors) for the rest of a large body.
-        let abort_status =
-            if conn_cancel.is_cancelled() || state.store.get_pairing(&controller.id).is_none() {
-                Some(HapStatus::InsufficientPrivileges)
-            } else if tokio::time::Instant::now() >= deadline {
-                Some(HapStatus::OperationTimedOut)
-            } else {
-                None
-            };
-        if let Some(status) = abort_status {
-            any_error = true;
-            for index in std::iter::once(index).chain(items) {
-                let skipped = &body.characteristics[index];
-                warn!(
-                    aid = skipped.aid, iid = skipped.iid, ?status, code = status.as_i32(),
-                    "Apple Home write to {}.{} stopped before dispatch: {status:?} ({})",
-                    skipped.aid, skipped.iid, status.as_i32()
-                );
-                statuses[index] = write_status(skipped, status, None);
-            }
-            break;
-        }
-
-        let mut item_status = HapStatus::Success;
-        let mut response_val: Option<Value> = None;
-        let snapshot = state.snapshot.borrow().clone();
-        let mut protected = false;
-        let mut mapped = None;
-        let mut rejected = false;
-
-        // 1. Handle EVENT/1.0 notification subscription toggle (`ev`).
-        // Allow subscribing while hydrating so controllers get the update once live.
-        if let Some(ev_enabled) = item.ev {
-            match snapshot.mapper.supports_events(item.aid, item.iid) {
-                Ok(true) => {
-                    state.set_subscription(conn_id, item.aid, item.iid, ev_enabled);
-                }
-                Ok(false) => {
-                    item_status = HapStatus::NotificationNotSupported;
-                }
-                Err(status) => {
-                    item_status = status;
-                }
-            }
-        }
-
-        // 2. HAP Timed Write gate, before anything is dispatched.
-        if item_status == HapStatus::Success && item.value.is_some() && snapshot.mapper.is_hydrating(item.aid) {
-            item_status = HapStatus::ServiceCommunicationFailure;
-        }
-        if item_status == HapStatus::Success && item.value.is_some() {
-            match snapshot.mapper.requires_timed_write(item.aid, item.iid) {
-                Ok(required) => {
-                    protected = required;
-                    // An explicit pid is always a claim of presence, even on ordinary writes.
-                    if (required || item.pid.is_some()) && !state.timed_write_allows(conn_id, item.pid) {
-                        item_status = HapStatus::InvalidValueInRequest;
-                    }
-                }
-                Err(status) => item_status = status,
-            }
-        }
-
-        // 3. Handle characteristic value write -> correlated Wrath Request event!
-        if item_status == HapStatus::Success {
-            if let Some(val) = &item.value {
-                let resolution = snapshot.mapper.resolve_write(item.aid, item.iid, val);
-                match resolution {
-                    WriteResolution::TransitionRead => {}
-                    WriteResolution::Identify { aid, thing_id } => {
-                        state.emit_identify_event(aid, thing_id);
-                    }
-                    WriteResolution::Error(status) => {
-                        item_status = status;
-                    }
-                    // A silent unmount can race the last discovery snapshot.
-                    WriteResolution::WrathRequest(target)
-                        if state
-                            .scoped_session()
-                            .and_then(|session| session.resolve_path(&target.path))
-                            != Some(target.thing_id) =>
-                    {
-                        item_status = HapStatus::ServiceCommunicationFailure;
-                    }
-                    WriteResolution::WrathRequest(target) => {
-                        let direct_door = protected && single_write && state.config.allow_critical_control
-                            && snapshot.mapper.find_characteristic(target.thing_id, hap_uuid::TARGET_DOOR_STATE)
-                                == Some((item.aid, item.iid));
-                        drop(snapshot);
-                        tracing::info!(
-                            path = %target.path, schema = %target.request_schema, protected,
-                            aid = item.aid, iid = item.iid,
-                            "Apple Home write to {} ({}, protected={protected})",
-                            target.path, target.request_schema
-                        );
-                        mapped = Some((target.path.clone(), target.request_schema.clone()));
-                        // Never stamp arbitrary LAN controller writes as Origin::Human;
-                        // Wrath's bus stamps Origin from this adapter's PrincipalKind::Adapter.
-                        let deadline_ms = if protected {
-                            state
-                                .config
-                                .request_deadline_ms
-                                .max(state.config.critical_request_deadline_ms)
-                        } else {
-                            state.config.request_deadline_ms
-                        };
-                        let req_event = Event::request(
-                            target.thing_id,
-                            target.path,
-                            target.request_schema,
-                            target.payload,
-                            deadline_ms,
-                            state.ctx.principal().clone(),
-                            Origin::Adapter,
-                        );
-                        let corr_id = req_event.correlation_id();
-                        if let Some(cid) = corr_id {
-                            state.record_originator(cid, conn_id);
-                        }
-                        // The whole request, not just each item, is bounded by `deadline`.
-                        let req_res = if protected {
-                            // A protected device's request lives its own deadline: Apple Home
-                            // giving up on the answer must not withdraw the owner's approval
-                            // request, nor stop a moving door from being confirmed.
-                            let ctx = state.ctx.clone();
-                            let wait_until = if direct_door && !ctx.would_ask(req_event.clone(), false) {
-                                tokio::time::Instant::now()
-                                    .checked_add(state.config.garage_target_ack_wait)
-                                    .unwrap_or(deadline)
-                                    .min(deadline)
-                            } else {
-                                deadline
-                            };
-                            let mut pending = tokio::spawn(async move { ctx.request(req_event).await });
-                            match tokio::time::timeout_at(wait_until, &mut pending).await {
-                                Ok(joined) => Some(joined.unwrap_or_else(|err| {
-                                    Err(CoreError::Adapter(format!("the request task stopped: {err}")))
-                                })),
-                                Err(_) if wait_until < deadline => {
-                                    // Only the target is accepted. The bus still owns the
-                                    // full confirmation deadline; only facts move the door.
-                                    tokio::spawn(finish_garage_write(
-                                        state.clone(), target.thing_id, conn_id, pending,
-                                    ));
-                                    return HapHttpResponse::no_content();
-                                }
-                                Err(_) => None,
-                            }
-                        } else {
-                            tokio::time::timeout_at(deadline, state.ctx.request(req_event))
-                                .await
-                                .ok()
-                        };
-                        rejected = matches!(
-                            &req_res,
-                            Some(Ok(Event { kind: EventKind::Rejection { .. }, .. }))
-                        );
-                        match req_res.map(write_reply) {
-                            None => item_status = HapStatus::OperationTimedOut,
-                            Some(Err(status)) => item_status = status,
-                            Some(Ok(reply)) => {
-                                let apply = state.submit(Command::Event(reply, Some(conn_id)));
-                                match tokio::time::timeout_at(deadline, apply).await {
-                                    Err(_) => item_status = HapStatus::OperationTimedOut,
-                                    Ok(Err(status)) => item_status = status,
-                                    Ok(Ok(())) if item.r.unwrap_or(false) => {
-                                        any_write_response = true;
-                                        response_val = state.snapshot.borrow().mapper
-                                            .read_characteristic(item.aid, item.iid).ok();
-                                    }
-                                    Ok(Ok(())) => {}
-                                }
-                            }
-                        }
-                        // The suppression entry is deliberately NOT removed here: the observer
-                        // subscription may still deliver this Response after `request` resolves,
-                        // and removing it early would echo the write back to this controller.
-                    }
-                }
-            }
-        }
-
-        if item_status != HapStatus::Success {
-            let message = match item_status {
-                HapStatus::OperationTimedOut if protected && !state.config.allow_critical_control => {
-                    "Protected Apple Home write timed out and may be waiting in Wrath Approvals"
-                }
-                HapStatus::OperationTimedOut if protected => "Protected Apple Home write timed out",
-                _ if rejected => "Wrath rejected an Apple Home write",
-                _ => "Apple Home write failed",
-            };
-            let (path, schema) = mapped.as_ref()
-                .map(|(path, schema)| (path.as_str(), schema.as_str()))
-                .unzip();
-            warn!(
-                path, schema, protected, rejected, aid = item.aid, iid = item.iid,
-                status = ?item_status, code = item_status.as_i32(),
-                "{message} on {} ({}.{}): {item_status:?} ({})",
-                path.unwrap_or("characteristic"), item.aid, item.iid, item_status.as_i32()
-            );
-            any_error = true;
-        }
-        statuses[index] = write_status(item, item_status, response_val);
-    }
-
-    if any_error {
-        HapHttpResponse::multi_status_json(&json!({ "characteristics": statuses }))
-    } else if any_write_response {
-        HapHttpResponse::ok_json(&json!({ "characteristics": statuses }))
-    } else {
-        HapHttpResponse::no_content()
-    }
-}
-
-/// One HAP per-item status entry (HAP R2 Section 6.7.2).
-fn write_status(item: &PutCharacteristicItem, status: HapStatus, value: Option<Value>) -> Value {
-    let mut entry = json!({
-        "aid": item.aid,
-        "iid": item.iid,
-        "status": status.as_i32(),
-    });
-    if let Some(rv) = value {
-        entry["value"] = rv;
-    }
-    entry
-}
-
 /// Schema family of the correlated error `Response` Wrath request handlers emit
 /// (`adapter.error@1` in `wrath-adapter-sdk`).
 const ADAPTER_ERROR_SCHEMA_PREFIX: &str = "adapter.error@";
@@ -4203,6 +3912,255 @@ mod tests {
         body["characteristics"][0]["status"]
             .as_i64()
             .expect("per-item status") as i32
+    }
+
+    struct Lamp {
+        aid: u64,
+        on: u64,
+        brightness: u64,
+        power: Subscription,
+        level: Subscription,
+    }
+
+    async fn lamp_scene(h: &Harness) -> (Arc<BridgeState>, AdapterContext, Lamp, Lamp) {
+        let (slot, mut rx) = mpsc::channel(1);
+        let mut manifest = scripted_owner_manifest();
+        manifest.schemas_emitted.push(schema("brightness@1"));
+        manifest
+            .schemas_accepted
+            .push(schema("brightness.request@1"));
+        h.supervisor
+            .start_root_adapter(Arc::new(CtxCaptureAdapter { manifest, slot }))
+            .unwrap();
+        let owner = rx.recv().await.unwrap();
+        h.store
+            .put_pairing(admin_controller(b"controller", 1))
+            .unwrap();
+        let [a, b] = ["lamp-a", "lamp-b"].map(|name| {
+            h.bus
+                .paths()
+                .register(
+                    Path::new(format!("/rooms/test/{name}")).unwrap(),
+                    vec![schema("switch@1"), schema("brightness@1")],
+                    vec![schema("switch.request@1"), schema("brightness.request@1")],
+                )
+                .unwrap()
+        });
+        let state = h.start(HomeKitBridgeConfig {
+            put_total_timeout: Duration::from_secs(1),
+            ..HomeKitBridgeConfig::default()
+        });
+        state.submit(Command::Refresh).await.unwrap();
+        let [a, b] = [a, b].map(|id| {
+            let requests = |name| {
+                owner.subscribe(
+                    RouteFilter::new(GrantTarget::Thing(id), SchemaPattern::Exact(schema(name))),
+                    DeliveryClass::default(),
+                )
+            };
+            let snapshot = state.snapshot.borrow();
+            let (aid, on) = snapshot
+                .mapper
+                .find_characteristic(id, hap_uuid::ON)
+                .unwrap();
+            let (_, brightness) = snapshot
+                .mapper
+                .find_characteristic(id, hap_uuid::BRIGHTNESS)
+                .unwrap();
+            Lamp {
+                aid,
+                on,
+                brightness,
+                power: requests("switch.request@1"),
+                level: requests("brightness.request@1"),
+            }
+        });
+        (state, owner, a, b)
+    }
+
+    fn confirm(owner: &AdapterContext, request: &Event, name: &str) {
+        owner
+            .emit(Event::response_to(
+                request,
+                schema(name),
+                request.payload.clone(),
+                owner.principal().clone(),
+                Origin::Adapter,
+            ))
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn put_dispatches_distinct_accessories_before_either_replies() {
+        let h = harness().await;
+        let (state, owner, a, b) = lamp_scene(&h).await;
+        let conn = Uuid::now_v7();
+        let prepare = prepare_request(&json!({"ttl": 5000, "pid": 42}));
+        assert_eq!(handle_prepare(&prepare, conn, &state).await.status, 200);
+        let put = put_request(
+            serde_json::to_vec(&json!({"characteristics": [
+                {"aid": b.aid, "iid": b.on, "value": false, "r": true, "pid": 42},
+                {"aid": a.aid, "iid": a.on, "value": true, "r": true, "pid": 42}
+            ]}))
+            .unwrap(),
+        );
+        let barrier = tokio::sync::Barrier::new(2);
+        let handle = async |lamp: &Lamp| {
+            let request = lamp.power.recv().await.unwrap().event;
+            barrier.wait().await;
+            confirm(&owner, &request, "switch@1");
+        };
+        let controller = verified_admin(b"controller");
+        let cancel = CancellationToken::new();
+        let write = handle_put_characteristics(&put, conn, &controller, &state, &cancel);
+        let (response, (), ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(write, handle(&a), handle(&b))
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.body).unwrap(),
+            json!({"characteristics": [
+                {"aid": b.aid, "iid": b.on, "status": 0, "value": false},
+                {"aid": a.aid, "iid": a.on, "status": 0, "value": true}
+            ]})
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn simultaneous_puts_share_the_last_bridge_slot() {
+        let h = harness().await;
+        let (state, owner, a, b) = lamp_scene(&h).await;
+        let _reserved = state.put_concurrency.try_acquire_many(15).unwrap();
+        let controller = verified_admin(b"controller");
+        let first = CancellationToken::new();
+        let second = CancellationToken::new();
+        let write = async |lamp: &Lamp, cancel: &CancellationToken| {
+            let put = put_request(
+                serde_json::to_vec(&json!({"characteristics": [
+                    {"aid": lamp.aid, "iid": lamp.on, "value": true}
+                ]}))
+                .unwrap(),
+            );
+            handle_put_characteristics(&put, Uuid::now_v7(), &controller, &state, cancel).await
+        };
+        let handle = async {
+            let request = a.power.recv().await.unwrap().event;
+            assert_eq!(state.put_concurrency.available_permits(), 0);
+            assert!(b.power.try_recv().is_none());
+            assert_eq!(h.bus.pending_request_count(), 1);
+            second.cancel();
+            confirm(&owner, &request, "switch@1");
+        };
+        let (a_reply, b_reply, ()) = tokio::time::timeout(Duration::from_millis(100), async {
+            tokio::join!(biased; write(&a, &first), write(&b, &second), handle)
+        })
+        .await
+        .unwrap();
+        assert_eq!(a_reply.status, 204);
+        assert_eq!(b_reply.status, 207);
+        assert_eq!(
+            item_status(&serde_json::from_slice(&b_reply.body).unwrap()),
+            HapStatus::InsufficientPrivileges.as_i32()
+        );
+        assert!(b.power.try_recv().is_none());
+        assert_eq!(state.put_concurrency.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn put_waits_for_power_before_dispatching_brightness_on_the_same_accessory() {
+        let h = harness().await;
+        let (state, owner, a, _) = lamp_scene(&h).await;
+        let put = put_request(
+            serde_json::to_vec(&json!({"characteristics": [
+                {"aid": a.aid, "iid": a.brightness, "value": 50, "r": true},
+                {"aid": a.aid, "iid": a.on, "value": true, "r": true}
+            ]}))
+            .unwrap(),
+        );
+        let handle = async {
+            let power = a.power.recv().await.unwrap().event;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), a.level.recv())
+                    .await
+                    .is_err()
+            );
+            confirm(&owner, &power, "switch@1");
+            let level = a.level.recv().await.unwrap().event;
+            confirm(&owner, &level, "brightness@1");
+        };
+        let controller = verified_admin(b"controller");
+        let cancel = CancellationToken::new();
+        let write = handle_put_characteristics(&put, Uuid::now_v7(), &controller, &state, &cancel);
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(write, handle)
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.body).unwrap(),
+            json!({"characteristics": [
+                {"aid": a.aid, "iid": a.brightness, "status": 0, "value": 50},
+                {"aid": a.aid, "iid": a.on, "status": 0, "value": true}
+            ]})
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn put_stops_in_flight_and_queued_writes_across_accessories() {
+        let h = harness().await;
+        let (state, _owner, a, b) = lamp_scene(&h).await;
+        let put = put_request(
+            serde_json::to_vec(&json!({"characteristics": [
+                {"aid": a.aid, "iid": a.brightness, "value": 50},
+                {"aid": b.aid, "iid": b.on, "value": true},
+                {"aid": a.aid, "iid": a.on, "value": true}
+            ]}))
+            .unwrap(),
+        );
+        let controller = verified_admin(b"controller");
+        for expected in [
+            HapStatus::InsufficientPrivileges,
+            HapStatus::OperationTimedOut,
+        ] {
+            let cancel = CancellationToken::new();
+            let handle = async {
+                let (first, second) = tokio::join!(a.power.recv(), b.power.recv());
+                assert!(first.is_some() && second.is_some());
+                assert_eq!(h.bus.pending_request_count(), 2);
+                if expected == HapStatus::InsufficientPrivileges {
+                    cancel.cancel();
+                }
+            };
+            let start = tokio::time::Instant::now();
+            let write =
+                handle_put_characteristics(&put, Uuid::now_v7(), &controller, &state, &cancel);
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(write, handle)
+            })
+            .await
+            .unwrap();
+            let elapsed = if cancel.is_cancelled() {
+                Duration::ZERO
+            } else {
+                state.config.put_total_timeout
+            };
+            assert_eq!(start.elapsed(), elapsed);
+            assert_eq!(response.status, 207);
+            let code = expected.as_i32();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&response.body).unwrap(),
+                json!({"characteristics": [
+                    {"aid": a.aid, "iid": a.brightness, "status": code},
+                    {"aid": b.aid, "iid": b.on, "status": code},
+                    {"aid": a.aid, "iid": a.on, "status": code}
+                ]})
+            );
+            assert!(a.level.try_recv().is_none());
+            assert_eq!(h.bus.pending_request_count(), 0);
+        }
     }
 
     #[tokio::test]
@@ -5585,26 +5543,8 @@ mod tests {
         iid: u64,
     }
 
-    async fn garage_scene(config: HomeKitBridgeConfig) -> GarageScene {
-        let h = harness().await;
-        let _ = h.bus.schemas().register(
-            Schema::new(schema("cover@1"), json!({ "type": "object" }))
-                .with_safety(wrath_adapter_sdk::wrath_core::SafetyClass::Critical),
-        );
-        let deadlines = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let (release, reply) = watch::channel(None);
-        let adapter = Arc::new(HeldGarageAdapter {
-            manifest: garage_owner_manifest(),
-            deadlines: Arc::clone(&deadlines),
-            release: reply,
-            ready: tokio::sync::Notify::new(),
-        });
-        h.supervisor
-            .start_root_adapter(adapter.clone())
-            .expect("start the garage door's integration");
-        adapter.ready.notified().await;
-
-        let door = Path::new("/rooms/garage/door").expect("static path valid");
+    fn register_garage_door(h: &Harness, path: &str) -> ThingId {
+        let door = Path::new(path).expect("static path valid");
         let tid = h
             .bus
             .paths()
@@ -5630,7 +5570,29 @@ mod tests {
                 ))
                 .expect("pin the bridge to the door");
         }
+        tid
+    }
 
+    async fn garage_scene(config: HomeKitBridgeConfig) -> GarageScene {
+        let h = harness().await;
+        let _ = h.bus.schemas().register(
+            Schema::new(schema("cover@1"), json!({ "type": "object" }))
+                .with_safety(wrath_adapter_sdk::wrath_core::SafetyClass::Critical),
+        );
+        let deadlines = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (release, reply) = watch::channel(None);
+        let adapter = Arc::new(HeldGarageAdapter {
+            manifest: garage_owner_manifest(),
+            deadlines: Arc::clone(&deadlines),
+            release: reply,
+            ready: tokio::sync::Notify::new(),
+        });
+        h.supervisor
+            .start_root_adapter(adapter.clone())
+            .expect("start the garage door's integration");
+        adapter.ready.notified().await;
+
+        let tid = register_garage_door(&h, "/rooms/garage/door");
         let state = h.start(config);
         state.submit(Command::Refresh).await.unwrap();
         let (aid, iid) = state
@@ -5771,6 +5733,76 @@ mod tests {
             scene.state.snapshot.borrow().mapper.read_characteristic(scene.aid, scene.iid),
             Ok(json!(0))
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn protected_batch_leaves_only_one_approval_after_timeout() {
+        let scene = garage_scene(HomeKitBridgeConfig {
+            put_total_timeout: Duration::from_millis(200),
+            ..HomeKitBridgeConfig::default()
+        })
+        .await;
+        let other = register_garage_door(&scene.h, "/rooms/garage/second");
+        let bus = &scene.h.bus;
+        bus.grants().set_policy_active(true);
+        for door in [scene.door, other] {
+            bus.protect_load(door, true).unwrap();
+        }
+        scene.state.submit(Command::Refresh).await.unwrap();
+        let (aid, iid) = scene
+            .state
+            .snapshot
+            .borrow()
+            .mapper
+            .find_characteristic(other, hap_uuid::TARGET_DOOR_STATE)
+            .unwrap();
+        assert_ne!(aid, scene.aid);
+        let put = put_request(
+            serde_json::to_vec(&json!({"characteristics": [
+                {"aid": scene.aid, "iid": scene.iid, "value": 1},
+                {"aid": aid, "iid": iid, "value": 1}
+            ]}))
+            .unwrap(),
+        );
+        let start = tokio::time::Instant::now();
+        let reply = handle_put_characteristics(
+            &put,
+            Uuid::now_v7(),
+            &verified_admin(b"ios-iphone"),
+            &scene.state,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(start.elapsed(), scene.state.config.put_total_timeout);
+        assert_eq!(reply.status, 207);
+        let timeout = HapStatus::OperationTimedOut.as_i32();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.body).unwrap(),
+            json!({"characteristics": [
+                {"aid": scene.aid, "iid": scene.iid, "status": timeout},
+                {"aid": aid, "iid": iid, "status": timeout}
+            ]})
+        );
+        assert_eq!(bus.pending_ask_count(), 1);
+        assert_eq!(scene.state.put_concurrency.available_permits(), 15);
+
+        // A new connection must wait for the outstanding approval too.
+        let next = write_door(&scene, 0).await;
+        assert_eq!(
+            item_status(&serde_json::from_slice(&next.body).unwrap()),
+            timeout
+        );
+        assert_eq!(bus.pending_ask_count(), 1);
+        assert!(scene.deadlines.lock().is_empty());
+        let _gate = tokio::time::timeout(
+            Duration::from_millis(DEFAULT_CRITICAL_REQUEST_DEADLINE_MS),
+            scene.state.protected_put_gate.acquire(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(bus.pending_ask_count(), 0);
+        assert_eq!(scene.state.put_concurrency.available_permits(), 16);
     }
 
     #[tokio::test(start_paused = true)]

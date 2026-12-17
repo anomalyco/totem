@@ -29,7 +29,7 @@ baseline() {
 1759 crates/wrath-adapter-helpers/src/proxy.rs
 4219 crates/wrath-adapter-homekit-controller/src/projection.rs
 3744 crates/wrath-adapter-homekit/src/mapper.rs
-3044 crates/wrath-adapter-homekit/src/server.rs
+2727 crates/wrath-adapter-homekit/src/server.rs
 1559 crates/wrath-adapter-hue/src/pairing.rs
 2917 crates/wrath-adapter-hue/src/pure_codec.rs
 2121 crates/wrath-adapter-matter/src/adapter.rs
