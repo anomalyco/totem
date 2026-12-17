@@ -88,7 +88,7 @@ const MAX_HOST_LEN: usize = 255;
 
 /// Longest accepted chunk-size line, excluding its terminating CRLF.
 ///
-/// Bounds the `NeedSize` state: without it a peer that never sends a CRLF would grow the
+/// Bounds the `Size` state: without it a peer that never sends a CRLF would grow the
 /// response buffer without limit.
 const MAX_CHUNK_SIZE_LINE_LEN: usize = 64;
 
@@ -1208,16 +1208,16 @@ enum BodyFraming {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChunkState {
     /// Waiting for a chunk-size line.
-    NeedSize,
+    Size,
     /// `remaining` bytes of the current chunk are still unread.
-    NeedData {
+    Data {
         /// Bytes of the current chunk still to return.
         remaining: usize,
     },
     /// Waiting for the CRLF that terminates chunk data.
-    NeedDataCrlf,
+    DataCrlf,
     /// Consuming the trailer section after the terminating zero-size chunk.
-    NeedTrailers {
+    Trailers {
         /// Trailer bytes consumed so far.
         consumed: usize,
     },
@@ -1507,7 +1507,7 @@ impl ResponseReader {
     async fn read_chunked(&mut self, max_chunk: usize) -> Result<Option<Vec<u8>>, RelayError> {
         while let ResponsePhase::Body(BodyFraming::Chunked { state }) = self.phase {
             match state {
-                ChunkState::NeedSize => {
+                ChunkState::Size => {
                     if let Some(pos) = find_crlf(&self.buf) {
                         if pos > MAX_CHUNK_SIZE_LINE_LEN {
                             return Err(RelayError::Http("chunk size line too long".to_string()));
@@ -1522,9 +1522,9 @@ impl ResponseReader {
                         let consume = pos.saturating_add(2).min(self.buf.len());
                         self.buf.drain(..consume);
                         self.set_chunk_state(if size == 0 {
-                            ChunkState::NeedTrailers { consumed: 0 }
+                            ChunkState::Trailers { consumed: 0 }
                         } else {
-                            ChunkState::NeedData { remaining: size }
+                            ChunkState::Data { remaining: size }
                         });
                     } else {
                         if self.buf.len() > MAX_CHUNK_SIZE_LINE_LEN {
@@ -1537,9 +1537,9 @@ impl ResponseReader {
                         }
                     }
                 }
-                ChunkState::NeedData { remaining } => {
+                ChunkState::Data { remaining } => {
                     if remaining == 0 {
-                        self.set_chunk_state(ChunkState::NeedDataCrlf);
+                        self.set_chunk_state(ChunkState::DataCrlf);
                         continue;
                     }
                     if self.buf.is_empty() {
@@ -1554,20 +1554,20 @@ impl ResponseReader {
                     let data = self.take(take);
                     let left = remaining.saturating_sub(take);
                     self.set_chunk_state(if left == 0 {
-                        ChunkState::NeedDataCrlf
+                        ChunkState::DataCrlf
                     } else {
-                        ChunkState::NeedData { remaining: left }
+                        ChunkState::Data { remaining: left }
                     });
                     return Ok(Some(data));
                 }
-                ChunkState::NeedDataCrlf => {
+                ChunkState::DataCrlf => {
                     let terminator_ok = match self.buf.get(..2) {
                         Some(bytes) => bytes == b"\r\n",
                         None => false,
                     };
                     if terminator_ok {
                         self.buf.drain(..2);
-                        self.set_chunk_state(ChunkState::NeedSize);
+                        self.set_chunk_state(ChunkState::Size);
                         continue;
                     }
                     // A single buffered byte that is not a CR can never become a valid
@@ -1583,7 +1583,7 @@ impl ResponseReader {
                         ));
                     }
                 }
-                ChunkState::NeedTrailers { consumed } => {
+                ChunkState::Trailers { consumed } => {
                     if let Some(pos) = find_crlf(&self.buf) {
                         let next = consumed.saturating_add(pos).saturating_add(2);
                         if next > MAX_TRAILER_BYTES {
@@ -1598,7 +1598,7 @@ impl ResponseReader {
                             self.phase = ResponsePhase::Body(BodyFraming::Empty);
                             break;
                         }
-                        self.set_chunk_state(ChunkState::NeedTrailers { consumed: next });
+                        self.set_chunk_state(ChunkState::Trailers { consumed: next });
                     } else {
                         if consumed.saturating_add(self.buf.len()) > MAX_TRAILER_BYTES {
                             return Err(RelayError::Http(
@@ -1712,7 +1712,7 @@ fn choose_framing(status: u16, headers: &[(String, String)]) -> Result<BodyFrami
     }
     if chunked {
         return Ok(BodyFraming::Chunked {
-            state: ChunkState::NeedSize,
+            state: ChunkState::Size,
         });
     }
     if let Some(length) = content_length {
