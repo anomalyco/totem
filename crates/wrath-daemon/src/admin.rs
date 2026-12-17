@@ -469,21 +469,37 @@ fn flow_error(spec: &Spec, raw: &str) -> AdminError {
     }
 }
 
-/// One pairing in progress.
+/// Only live sessions own a guided setup flow.
+enum PairingPhase {
+    Waiting { flow_id: String, error: Option<PairingProblem> },
+    Pairing { flow_id: String },
+    Done { status: wrath_protocol::IntegrationStatus },
+    Failed { error: PairingProblem },
+    Cancelled,
+}
+
 struct PairingSession {
     integration: &'static str,
-    status: PairingState,
-    /// The guided-setup flow, waiting on the button step.
-    flow_id: Option<String>,
     values: Validated,
     expires_ms: i64,
-    error: Option<PairingProblem>,
-    done: Option<wrath_protocol::IntegrationStatus>,
+    phase: PairingPhase,
 }
 
 impl PairingSession {
     fn response(&self, pairing_id: &str) -> PairingResponse {
-        let step = (self.status == PairingState::Waiting)
+        let id = || PairingIntegration::Id(self.integration.to_string());
+        let (status, integration, error) = match &self.phase {
+            PairingPhase::Waiting { error, .. } => (PairingState::Waiting, id(), error.clone()),
+            PairingPhase::Pairing { .. } => (PairingState::Pairing, id(), None),
+            PairingPhase::Done { status } => (
+                PairingState::Done,
+                PairingIntegration::Status(status.clone()),
+                None,
+            ),
+            PairingPhase::Failed { error } => (PairingState::Failed, id(), Some(error.clone())),
+            PairingPhase::Cancelled => (PairingState::Cancelled, id(), None),
+        };
+        let step = (status == PairingState::Waiting)
             .then(|| catalog::spec(self.integration))
             .flatten()
             .and_then(|spec| spec.steps.first().copied())
@@ -496,21 +512,24 @@ impl PairingSession {
             });
         PairingResponse {
             pairing_id: pairing_id.to_string(),
-            integration: match &self.done {
-                Some(status) if self.status == PairingState::Done => {
-                    PairingIntegration::Status(status.clone())
-                }
-                _ => PairingIntegration::Id(self.integration.to_string()),
-            },
-            status: self.status,
+            integration,
+            status,
             expires_ms: self.expires_ms,
             step,
-            error: self.error.clone(),
+            error,
         }
     }
 
     fn active(&self) -> bool {
-        matches!(self.status, PairingState::Waiting | PairingState::Pairing)
+        matches!(self.phase, PairingPhase::Waiting { .. } | PairingPhase::Pairing { .. })
+    }
+
+    fn expired(&self, now: i64) -> bool {
+        self.expires_ms <= now && !matches!(self.phase, PairingPhase::Pairing { .. })
+    }
+
+    fn pairing_flow(&self, flow: &str) -> bool {
+        matches!(&self.phase, PairingPhase::Pairing { flow_id } if flow_id == flow)
     }
 }
 
@@ -807,8 +826,7 @@ impl AdminActor {
                 AdminCmd::Continue(id, request, tx) => _ = tx.send(self.continue_pairing(&id, request)),
                 AdminCmd::Cancel(id, tx) => _ = tx.send(self.cancel_pairing(&id)),
                 AdminCmd::Completed(id, flow, outcome) => {
-                    let step = self.registry.complete_pairing(&flow, *outcome);
-                    self.finish_pairing(&id, step).await;
+                    self.finish_pairing(&id, &flow, *outcome).await;
                 }
                 AdminCmd::Found(payload) => {
                     if let Some(candidate) = self.registry.record_candidate(&payload) {
@@ -1543,8 +1561,9 @@ impl AdminActor {
     }
 
     fn pairing_active(&self, id: &str) -> bool {
+        let now = crate::supervise::now_ms();
         self.pairings.values().any(|session| {
-            session.integration == id && session.active() && session.expires_ms > crate::supervise::now_ms()
+            session.integration == id && session.active() && !session.expired(now)
         })
     }
 
@@ -1577,7 +1596,8 @@ impl AdminActor {
 
     async fn start_pairing(&mut self, id: &str, request: AddIntegrationRequest) -> AdminResult<PairingResponse> {
         let (spec, id) = spec_or_404(id)?;
-        let (flow_id, values, done) = if spec.paired() {
+        self.expire_pairings(crate::supervise::now_ms());
+        let (phase, values) = if spec.paired() {
             let config = self.runtime.config();
             Self::check_addable(&self.books, &config, &spec)?;
             if self.pairing_active(id) {
@@ -1596,49 +1616,50 @@ impl AdminActor {
                 &catalog::FormContext { local_cidrs: &local_cidrs(&config), serial_ports: &[] },
             )
             .map_err(field_error)?;
-            (Some(self.link_flow(&spec, &validated)?), validated, None)
+            let flow_id = self.link_flow(&spec, &validated)?;
+            (PairingPhase::Waiting { flow_id, error: None }, validated)
         } else {
             refuse_config_file(&spec)?;
             let added = self.form_add(id, request).await?;
-            (None, Validated::default(), Some(added.integration))
+            (PairingPhase::Done { status: added.integration }, Validated::default())
         };
         let now = crate::supervise::now_ms();
-        self.pairings.retain(|_, session| session.expires_ms > now || session.status == PairingState::Pairing);
         let pairing_id = new_pairing_id();
         let session = PairingSession {
             integration: id,
-            status: if done.is_some() { PairingState::Done } else { PairingState::Waiting },
-            flow_id,
+            phase,
             values,
             expires_ms: now + PAIRING_TTL_MS,
-            error: None,
-            done,
         };
         let response = session.response(&pairing_id);
         self.pairings.insert(pairing_id, session);
         Ok(response)
     }
 
-    fn pairing(&mut self, pairing_id: &str) -> AdminResult<PairingResponse> {
-        let pairings = &mut self.pairings;
-        let now = crate::supervise::now_ms();
-        let expired = pairings
-            .get(pairing_id)
-            .is_some_and(|session| session.expires_ms <= now && session.status != PairingState::Pairing);
-        if expired {
-            if let Some(flow_id) = pairings.remove(pairing_id).and_then(|session| session.flow_id) {
+    fn expire_pairings(&mut self, now: i64) {
+        let expired: Vec<_> = self.pairings.iter()
+            .filter(|(_, session)| session.expired(now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(PairingSession { phase: PairingPhase::Waiting { flow_id, .. }, .. }) =
+                self.pairings.remove(&id)
+            {
                 self.cancel_flow(flow_id);
             }
-            return Err(pairing_not_found());
         }
-        pairings
-            .get(pairing_id)
+    }
+
+    fn pairing(&mut self, pairing_id: &str) -> AdminResult<PairingResponse> {
+        self.expire_pairings(crate::supervise::now_ms());
+        self.pairings.get(pairing_id)
             .map(|session| session.response(pairing_id))
             .ok_or_else(pairing_not_found)
     }
 
     fn continue_pairing(&mut self, pairing_id: &str, request: ContinuePairingRequest) -> AdminResult<PairingResponse> {
-        let current = self.pairing(pairing_id)?;
+        self.expire_pairings(crate::supervise::now_ms());
+        let session = self.pairings.get_mut(pairing_id).ok_or_else(pairing_not_found)?;
         if let Some(key) = request.values.keys().next() {
             return Err(err(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1647,14 +1668,12 @@ impl AdminActor {
             )
             .with_field(key.clone()));
         }
-        match current.status {
-            PairingState::Waiting => {}
-            PairingState::Pairing => return Err(pairing_in_progress_any()),
-            _ => return Ok(current),
-        }
-        let session = self.pairings.get_mut(pairing_id).ok_or_else(pairing_not_found)?;
+        let flow_id = match &session.phase {
+            PairingPhase::Waiting { flow_id, .. } => flow_id.clone(),
+            PairingPhase::Pairing { .. } => return Err(pairing_in_progress_any()),
+            _ => return Ok(session.response(pairing_id)),
+        };
         let spec = catalog::spec(session.integration).ok_or_else(unknown_integration)?;
-        let flow_id = session.flow_id.clone().ok_or_else(|| internal("pairing has no flow"))?;
         let mut inputs = BTreeMap::new();
         // Continue is the physical confirmation: the person pressed the button.
         let confirm = match spec.engine {
@@ -1669,22 +1688,24 @@ impl AdminActor {
         );
         let Some(invocation) = step.pairing.take() else {
             let problem = step_snapshot(&spec, step).err();
-            session.status = PairingState::Failed;
-            session.error = Some(PairingProblem {
-                code: "pairing_failed".into(),
-                message: problem.map_or_else(
-                    || pairing_words(spec.engine).1.to_string(),
-                    |problem| problem.message,
-                ),
-            });
-            return Ok(session.response(pairing_id));
+            session.phase = PairingPhase::Failed {
+                error: PairingProblem {
+                    code: "pairing_failed".into(),
+                    message: problem.map_or_else(
+                        || pairing_words(spec.engine).1.to_string(),
+                        |problem| problem.message,
+                    ),
+                },
+            };
+            let response = session.response(pairing_id);
+            self.cancel_flow(flow_id);
+            return Ok(response);
         };
         if !self.runtime.plugins().claim_builtin(session.integration) {
             self.registry.abort_pairing(&flow_id);
             return Err(plugin_conflict());
         }
-        session.status = PairingState::Pairing;
-        session.error = None;
+        session.phase = PairingPhase::Pairing { flow_id: flow_id.clone() };
         let response = session.response(pairing_id);
 
         let pairing_id = pairing_id.to_string();
@@ -1698,11 +1719,12 @@ impl AdminActor {
         Ok(response)
     }
 
-    async fn finish_pairing(&mut self, pairing_id: &str, completed: StepResponse) {
-        let snapshot = completed.snapshot;
-        let Some(session) = self.pairings.get(pairing_id).filter(|s| s.status == PairingState::Pairing) else {
+    async fn finish_pairing(&mut self, pairing_id: &str, flow: &str, outcome: PairingOutcome) {
+        // Drop late results before the registry can save any credentials.
+        let Some(session) = self.pairings.get(pairing_id).filter(|s| s.pairing_flow(flow)) else {
             return;
         };
+        let snapshot = self.registry.complete_pairing(flow, outcome).snapshot;
         let (integration, values) = (session.integration, session.values.clone());
         let Some(spec) = catalog::spec(integration) else {
             return;
@@ -1741,12 +1763,13 @@ impl AdminActor {
                         Ok(flow_id) => {
                             self.runtime.plugins().release_builtin(integration);
                             if let Some(session) = self.pairings.get_mut(pairing_id) {
-                                session.status = PairingState::Waiting;
-                                session.flow_id = Some(flow_id);
-                                session.error = Some(PairingProblem {
-                                    code: "button_not_pressed".into(),
-                                    message: pairing_words(spec.engine).0.into(),
-                                });
+                                session.phase = PairingPhase::Waiting {
+                                    flow_id,
+                                    error: Some(PairingProblem {
+                                        code: "button_not_pressed".into(),
+                                        message: pairing_words(spec.engine).0.into(),
+                                    }),
+                                };
                             }
                             return;
                         }
@@ -1761,39 +1784,29 @@ impl AdminActor {
             }
         };
         if let Some(session) = self.pairings.get_mut(pairing_id) {
-            session.flow_id = None;
-            match outcome {
-                Ok(status) => {
-                    session.status = PairingState::Done;
-                    session.done = Some(status);
-                    session.error = None;
-                }
-                Err(problem) => {
+            session.phase = match outcome {
+                Ok(status) => PairingPhase::Done { status },
+                Err(error) => {
                     self.runtime.plugins().release_builtin(integration);
-                    session.status = PairingState::Failed;
-                    session.error = Some(problem);
+                    PairingPhase::Failed { error }
                 }
-            }
+            };
         }
     }
 
     fn cancel_pairing(&mut self, pairing_id: &str) -> AdminResult<PairingResponse> {
         let session = self.pairings.get_mut(pairing_id).ok_or_else(pairing_not_found)?;
-        let flow = if session.active() {
-            if session.status == PairingState::Pairing {
+        let flow = match &session.phase {
+            PairingPhase::Waiting { flow_id, .. } => flow_id.clone(),
+            PairingPhase::Pairing { flow_id } => {
                 self.runtime.plugins().release_builtin(session.integration);
+                flow_id.clone()
             }
-            session.status = PairingState::Cancelled;
-            session.error = None;
-            session.flow_id.take()
-        } else {
-            None
+            _ => return Ok(session.response(pairing_id)),
         };
+        session.phase = PairingPhase::Cancelled;
         let response = session.response(pairing_id);
-
-        if let Some(flow_id) = flow {
-            self.cancel_flow(flow_id);
-        }
+        self.cancel_flow(flow);
         Ok(response)
     }
 }
@@ -2463,6 +2476,52 @@ mod tests {
                 assert!(!error.message.contains(word), "{}", error.message);
             }
         }
+    }
+
+    #[test]
+    fn pairing_responses_only_include_details_of_the_current_phase() {
+        let problem = PairingProblem {
+            code: "button_not_pressed".into(),
+            message: "Press the button again.".into(),
+        };
+        let mut session = PairingSession {
+            integration: "hue",
+            values: Validated::default(),
+            expires_ms: 100,
+            phase: PairingPhase::Waiting { flow_id: "second".into(), error: Some(problem.clone()) },
+        };
+        let waiting = session.response("test");
+        assert_eq!(waiting.status, PairingState::Waiting);
+        assert!(waiting.step.is_some());
+        assert_eq!(waiting.error, Some(problem.clone()));
+        assert!(session.expired(100));
+
+        session.phase = PairingPhase::Pairing { flow_id: "second".into() };
+        assert!(!session.expired(100));
+        assert!(session.pairing_flow("second"));
+        assert!(!session.pairing_flow("first"));
+        let pairing = session.response("test");
+        assert!(pairing.error.is_none() && pairing.step.is_none());
+
+        session.phase = PairingPhase::Failed { error: problem.clone() };
+        let failed = session.response("test");
+        assert!(!session.active());
+        assert_eq!(failed.status, PairingState::Failed);
+        assert_eq!(failed.error, Some(problem));
+        assert!(failed.step.is_none());
+
+        let status: wrath_protocol::IntegrationStatus = IntegrationStatus::starting("hue", 20).into();
+        session.phase = PairingPhase::Done { status: status.clone() };
+        let done = session.response("test");
+        assert_eq!(done.status, PairingState::Done);
+        assert_eq!(done.integration, PairingIntegration::Status(status));
+        assert!(done.error.is_none() && done.step.is_none());
+
+        session.phase = PairingPhase::Cancelled;
+        assert!(!session.pairing_flow("second"));
+        let cancelled = session.response("test");
+        assert_eq!(cancelled.integration, PairingIntegration::Id("hue".into()));
+        assert!(cancelled.error.is_none() && cancelled.step.is_none());
     }
 
     #[test]
