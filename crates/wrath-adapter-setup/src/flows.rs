@@ -1443,98 +1443,148 @@ pub async fn execute_pairing(call: PairingCall, shutdown: watch::Receiver<bool>)
     }
 }
 
+/// A pinned bridge starts pairing when the caller supplies its CA, one step before
+/// the physical button press. Only a running ceremony is busy and exempt from expiry.
+enum PairingStage {
+    AwaitingButton { error: Option<String> },
+    Running,
+}
+
+enum FlowPhase {
+    AwaitingInput {
+        step_index: usize,
+        error: Option<String>,
+    },
+    Pairing {
+        step_index: usize,
+        cancel_tx: watch::Sender<bool>,
+        lap_ca_pem: Option<Zeroizing<String>>,
+        stage: PairingStage,
+    },
+    Completed {
+        vault_handles: Vec<String>,
+    },
+    Cancelled,
+    Failed {
+        message: String,
+    },
+}
+
+impl FlowPhase {
+    fn status(&self) -> SetupFlowStatus {
+        match self {
+            Self::AwaitingInput { .. }
+            | Self::Pairing {
+                stage: PairingStage::AwaitingButton { .. },
+                ..
+            } => SetupFlowStatus::AwaitingInput,
+            Self::Pairing { .. } => SetupFlowStatus::Pairing,
+            Self::Completed { .. } => SetupFlowStatus::Completed,
+            Self::Cancelled => SetupFlowStatus::Cancelled,
+            Self::Failed { .. } => SetupFlowStatus::Failed,
+        }
+    }
+
+    fn step_index(&self) -> Option<usize> {
+        match self {
+            Self::AwaitingInput { step_index, .. } | Self::Pairing { step_index, .. } => {
+                Some(*step_index)
+            }
+            _ => None,
+        }
+    }
+}
+
 struct ActiveFlow {
     flow_id: String,
     kind: SetupFlowKind,
-    status: SetupFlowStatus,
+    phase: FlowPhase,
     /// Principal that started the flow and is allowed to drive or cancel it.
     owner: PrincipalId,
-    step_index: usize,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     config: BTreeMap<String, Value>,
-    vault_handles: Vec<String>,
     defaults: BTreeMap<String, Value>,
-    error: Option<String>,
-    /// Bridge CA captured from the Lutron step, held only until the ceremony seals it.
-    ///
-    /// Deliberately a private, non-serialized field: it never reaches `config_summary`, a
-    /// snapshot or an event, and it is dropped as soon as the flow reaches a terminal state.
-    lap_ca_pem: Option<Zeroizing<String>>,
-    /// Fires `true` when the flow is cancelled while a pairing ceremony is in flight.
-    ///
-    /// Deliberately private and non-serialized: it is never rendered into a snapshot, an event
-    /// or `config_summary`, and it is dropped when the flow finishes. The pairing task forwards
-    /// it into the pairer's shutdown watch, so a cancel interrupts the ceremony immediately
-    /// (instead of leaving the flow parked inside the bounded pairing pool).
-    cancel_tx: Option<watch::Sender<bool>>,
 }
 
 impl ActiveFlow {
-    fn total_steps(&self) -> usize {
-        flow_steps(self.kind).len()
-    }
-
     fn snapshot(&self) -> SetupFlowSnapshot {
         let steps = flow_steps(self.kind);
         let total_steps = steps.len();
+        let status = self.phase.status();
+        let vault_handles = match &self.phase {
+            FlowPhase::Completed { vault_handles } => vault_handles.clone(),
+            _ => Vec::new(),
+        };
+        let error = match &self.phase {
+            FlowPhase::AwaitingInput { error, .. }
+            | FlowPhase::Pairing {
+                stage: PairingStage::AwaitingButton { error },
+                ..
+            } => error.clone(),
+            FlowPhase::Failed { message } => Some(message.clone()),
+            _ => None,
+        };
         let mut fields = Vec::new();
-        let (step_id, title, prompt, step_index) =
-            if self.status.is_active() && self.step_index >= 1 && self.step_index <= total_steps {
-                let spec = &steps[self.step_index - 1];
-                fields = self.render_fields(spec);
-                (
-                    spec.id.to_string(),
-                    spec.title.to_string(),
-                    spec.prompt.to_string(),
-                    self.step_index,
-                )
-            } else {
-                let (id, title, prompt) = match self.status {
-                    SetupFlowStatus::Completed if self.vault_handles.is_empty() => (
-                        "completed",
-                        "Setup complete",
-                        "Setup flow completed with no credentials required; use the \
+        let (step_id, title, prompt, step_index) = if let Some(index) = self
+            .phase
+            .step_index()
+            .filter(|i| (1..=total_steps).contains(i))
+        {
+            let spec = &steps[index - 1];
+            fields = self.render_fields(spec);
+            (
+                spec.id.to_string(),
+                spec.title.to_string(),
+                spec.prompt.to_string(),
+                index,
+            )
+        } else {
+            let (id, title, prompt) = match status {
+                SetupFlowStatus::Completed if vault_handles.is_empty() => (
+                    "completed",
+                    "Setup complete",
+                    "Setup flow completed with no credentials required; use the \
                          configuration summary to configure the adapter.",
-                    ),
-                    SetupFlowStatus::Completed => (
-                        "completed",
-                        "Setup complete",
-                        "Credentials are sealed in the encrypted Vault under the listed handles; \
+                ),
+                SetupFlowStatus::Completed => (
+                    "completed",
+                    "Setup complete",
+                    "Credentials are sealed in the encrypted Vault under the listed handles; \
                          configure the corresponding adapter to use them.",
-                    ),
-                    SetupFlowStatus::Cancelled => (
-                        "cancelled",
-                        "Setup cancelled",
-                        "No credentials were sealed for this flow.",
-                    ),
-                    _ => (
-                        "failed",
-                        "Setup failed",
-                        "Review the error below and start the flow again if needed.",
-                    ),
-                };
-                (
-                    id.to_string(),
-                    title.to_string(),
-                    prompt.to_string(),
-                    total_steps,
-                )
+                ),
+                SetupFlowStatus::Cancelled => (
+                    "cancelled",
+                    "Setup cancelled",
+                    "No credentials were sealed for this flow.",
+                ),
+                _ => (
+                    "failed",
+                    "Setup failed",
+                    "Review the error below and start the flow again if needed.",
+                ),
             };
+            (
+                id.to_string(),
+                title.to_string(),
+                prompt.to_string(),
+                total_steps,
+            )
+        };
 
         SetupFlowSnapshot {
             flow_id: self.flow_id.clone(),
             flow_kind: self.kind,
-            status: self.status,
+            status,
             step_id,
             step_index,
             total_steps,
             title,
             prompt,
             fields,
-            vault_handles: self.vault_handles.clone(),
+            vault_handles,
             config_summary: self.config.clone(),
-            error: self.error.clone(),
+            error,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -1579,24 +1629,13 @@ impl ActiveFlow {
             .get(key)
             .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
     }
-
-    /// Drops every credential-bearing field a non-terminal flow may still hold.
-    fn clear_secrets(&mut self) {
-        self.lap_ca_pem = None;
-        self.cancel_tx = None;
-    }
-
-    /// Records the terminal status and releases any buffered secret material.
-    fn finish(&mut self, status: SetupFlowStatus) {
-        self.status = status;
-        self.clear_secrets();
-    }
 }
 
 /// One step's decision, produced while the flow is held outside the map.
 enum StepAdvance {
-    /// Inputs accepted and the flow advanced (possibly to `Completed`).
-    Continue,
+    Next,
+    AwaitButton(Zeroizing<String>),
+    Complete(Vec<String>),
     /// Inputs rejected; the same step stays active with `error` set so the client can retry.
     Retry(String),
     /// Hard failure; the flow becomes `Failed`.
@@ -1643,7 +1682,10 @@ impl FlowRegistry {
 
     /// Number of flows still accepting input.
     pub fn active_flow_count(&self) -> usize {
-        self.flows.values().filter(|f| f.status.is_active()).count()
+        self.flows
+            .values()
+            .filter(|f| f.phase.status().is_active())
+            .count()
     }
 
     /// Number of discovered candidates currently retained.
@@ -1717,7 +1759,7 @@ impl FlowRegistry {
             .values()
             .filter(|flow| caller == &root || &flow.owner == caller)
             .filter(|flow| request.flow_kind.is_none_or(|kind| flow.kind == kind))
-            .filter(|flow| request.include_completed || flow.status.is_active())
+            .filter(|flow| request.include_completed || flow.phase.status().is_active())
             .map(ActiveFlow::snapshot)
             .collect();
         active_flows.sort_by(|a, b| {
@@ -1737,7 +1779,7 @@ impl FlowRegistry {
     pub fn active_flow_count_for(&self, principal: &PrincipalId) -> usize {
         self.flows
             .values()
-            .filter(|flow| flow.status.is_active() && &flow.owner == principal)
+            .filter(|flow| flow.phase.status().is_active() && &flow.owner == principal)
             .count()
     }
 
@@ -1816,17 +1858,15 @@ impl FlowRegistry {
         let flow = ActiveFlow {
             flow_id: Uuid::now_v7().to_string(),
             kind,
-            status: SetupFlowStatus::AwaitingInput,
+            phase: FlowPhase::AwaitingInput {
+                step_index: 1,
+                error: None,
+            },
             owner: caller.clone(),
-            step_index: 1,
             created_at: now,
             updated_at: now,
             config,
-            vault_handles: Vec::new(),
             defaults,
-            error: None,
-            lap_ca_pem: None,
-            cancel_tx: None,
         };
 
         let snapshot = flow.snapshot();
@@ -1861,8 +1901,8 @@ impl FlowRegistry {
             return StepResponse::from_error(Some(flow_id), Some(kind), FLOW_FORBIDDEN);
         }
 
-        if !flow.status.is_active() {
-            let status = flow.status;
+        let Some(step_index) = flow.phase.step_index() else {
+            let status = flow.phase.status();
             let flow_id = flow.flow_id.clone();
             self.insert_flow(flow);
             return StepResponse::from_error(
@@ -1870,23 +1910,20 @@ impl FlowRegistry {
                 Some(kind),
                 format!("{FLOW_ALREADY_TERMINAL} (flow is {status})"),
             );
-        }
+        };
 
         if request.action == StepAction::Cancel {
-            // Signal any in-flight ceremony first: the watch send must happen while the
-            // sender is still installed, before `finish` drops it.
-            if let Some(cancel_tx) = flow.cancel_tx.as_ref() {
+            if let FlowPhase::Pairing { cancel_tx, .. } = &flow.phase {
                 let _ = cancel_tx.send(true);
             }
-            flow.finish(SetupFlowStatus::Cancelled);
-            flow.error = None;
+            flow.phase = FlowPhase::Cancelled;
             flow.updated_at = now;
             let snapshot = flow.snapshot();
             self.insert_flow(flow);
             return StepResponse::from_snapshot(snapshot);
         }
 
-        if flow.status == SetupFlowStatus::Pairing {
+        if flow.phase.status() == SetupFlowStatus::Pairing {
             let snapshot = flow.snapshot();
             self.insert_flow(flow);
             return StepResponse::from_error(
@@ -1896,46 +1933,60 @@ impl FlowRegistry {
             );
         }
 
-        let advance = self.advance(&mut flow, &request.inputs);
-
-        match advance {
-            StepAdvance::Continue => {
-                flow.error = None;
-                flow.updated_at = now;
-                if flow.status == SetupFlowStatus::Completed {
-                    flow.clear_secrets();
-                }
-                let snapshot = flow.snapshot();
-                self.insert_flow(flow);
-                StepResponse::from_snapshot(snapshot)
+        flow.updated_at = now;
+        match self.advance(&mut flow, step_index, &request.inputs) {
+            StepAdvance::Next => {
+                flow.phase = FlowPhase::AwaitingInput {
+                    step_index: step_index + 1,
+                    error: None,
+                };
+            }
+            StepAdvance::AwaitButton(ca) => {
+                flow.phase = FlowPhase::Pairing {
+                    step_index: step_index + 1,
+                    cancel_tx: watch::channel(false).0,
+                    lap_ca_pem: Some(ca),
+                    stage: PairingStage::AwaitingButton { error: None },
+                };
+            }
+            StepAdvance::Complete(vault_handles) => {
+                flow.phase = FlowPhase::Completed { vault_handles };
             }
             StepAdvance::Retry(message) => {
-                flow.error = Some(sanitize_message(&message));
-                flow.updated_at = now;
-                let snapshot = flow.snapshot();
-                self.insert_flow(flow);
-                StepResponse::from_snapshot(snapshot)
+                let error = Some(sanitize_message(&message));
+                if let FlowPhase::Pairing { stage, .. } = &mut flow.phase {
+                    *stage = PairingStage::AwaitingButton { error };
+                } else {
+                    flow.phase = FlowPhase::AwaitingInput { step_index, error };
+                }
             }
             StepAdvance::Fail(message) => {
-                // `finish` (not a bare status assignment) so every buffered secret — the
-                // Lutron CA and the pairing cancel sender included — is always released.
-                flow.finish(SetupFlowStatus::Failed);
-                flow.error = Some(sanitize_message(&message));
-                flow.updated_at = now;
-                let snapshot = flow.snapshot();
-                self.insert_flow(flow);
-                StepResponse::from_snapshot(snapshot)
+                flow.phase = FlowPhase::Failed {
+                    message: sanitize_message(&message),
+                };
             }
             StepAdvance::Pair(call) => {
-                // A per-flow stop signal lets a cancel interrupt this ceremony without
-                // touching the adapter-wide shutdown watch.
-                let (cancel_tx, cancel_rx) = watch::channel(false);
-                flow.status = SetupFlowStatus::Pairing;
-                flow.cancel_tx = Some(cancel_tx);
-                flow.updated_at = now;
+                let cancel_rx = match &mut flow.phase {
+                    FlowPhase::Pairing {
+                        cancel_tx, stage, ..
+                    } => {
+                        *stage = PairingStage::Running;
+                        cancel_tx.subscribe()
+                    }
+                    _ => {
+                        let (cancel_tx, cancel_rx) = watch::channel(false);
+                        flow.phase = FlowPhase::Pairing {
+                            step_index,
+                            cancel_tx,
+                            lap_ca_pem: None,
+                            stage: PairingStage::Running,
+                        };
+                        cancel_rx
+                    }
+                };
                 let flow_id = flow.flow_id.clone();
                 self.insert_flow(flow);
-                StepResponse {
+                return StepResponse {
                     snapshot: None,
                     flow_id: Some(flow_id.clone()),
                     flow_kind: Some(kind),
@@ -1946,9 +1997,12 @@ impl FlowRegistry {
                         call,
                         cancel_rx,
                     }),
-                }
+                };
             }
         }
+        let snapshot = flow.snapshot();
+        self.insert_flow(flow);
+        StepResponse::from_snapshot(snapshot)
     }
 
     /// Applies the result of a pairing ceremony, sealing credentials and completing the flow.
@@ -1965,10 +2019,9 @@ impl FlowRegistry {
             );
         };
 
-        if flow.status != SetupFlowStatus::Pairing {
+        if flow.phase.status() != SetupFlowStatus::Pairing {
             // Drop `outcome` (and with it any issued credentials) without a single vault write.
             drop(outcome);
-            flow.cancel_tx = None;
             let snapshot = flow.snapshot();
             self.insert_flow(flow);
             // A non-`Completed` snapshot yields no `setup.flow.completed@1` fact.
@@ -1987,18 +2040,12 @@ impl FlowRegistry {
         };
 
         flow.updated_at = Utc::now();
-        match result {
-            Ok(()) => {
-                flow.finish(SetupFlowStatus::Completed);
-                flow.error = None;
-                let total_steps = flow.total_steps();
-                flow.step_index = total_steps;
-            }
-            Err(message) => {
-                flow.finish(SetupFlowStatus::Failed);
-                flow.error = Some(sanitize_message(&message));
-            }
-        }
+        flow.phase = match result {
+            Ok(vault_handles) => FlowPhase::Completed { vault_handles },
+            Err(message) => FlowPhase::Failed {
+                message: sanitize_message(&message),
+            },
+        };
 
         let snapshot = flow.snapshot();
         self.insert_flow(flow);
@@ -2007,8 +2054,8 @@ impl FlowRegistry {
 
     /// Reverts a flow whose pairing ceremony could not be started back to `AwaitingInput`.
     ///
-    /// Used when the bounded pairing pool is saturated: the step that requested the ceremony
-    /// must stay retryable instead of leaving the flow stuck in `Pairing` forever.
+    /// If the pool is saturated, a pinned bridge must resubmit its CA before retrying.
+    /// Never silently fall back to trusting the bridge's presented certificate.
     pub fn abort_pairing(&mut self, flow_id: &str) -> StepResponse {
         let Some(mut flow) = self.flows.remove(flow_id) else {
             return StepResponse::from_error(
@@ -2018,7 +2065,13 @@ impl FlowRegistry {
             );
         };
         let kind = flow.kind;
-        if flow.status != SetupFlowStatus::Pairing {
+        let FlowPhase::Pairing {
+            step_index,
+            lap_ca_pem,
+            stage: PairingStage::Running,
+            ..
+        } = &flow.phase
+        else {
             let snapshot = flow.snapshot();
             self.insert_flow(flow);
             return StepResponse::from_error(
@@ -2026,10 +2079,11 @@ impl FlowRegistry {
                 Some(kind),
                 "flow_not_pairing: the flow is not running a pairing ceremony",
             );
-        }
-        flow.status = SetupFlowStatus::AwaitingInput;
-        // No ceremony will run for this flow: drop the unused stop signal.
-        flow.cancel_tx = None;
+        };
+        flow.phase = FlowPhase::AwaitingInput {
+            step_index: if lap_ca_pem.is_some() { 1 } else { *step_index },
+            error: None,
+        };
         flow.updated_at = Utc::now();
         let snapshot = flow.snapshot();
         self.insert_flow(flow);
@@ -2050,9 +2104,9 @@ impl FlowRegistry {
         // actively pairing is exempt: its own ceremony timeout (at most 120 s) bounds it, and
         // evicting it mid-ceremony would orphan the pairing task and lose its result.
         self.flows.retain(|_, flow| {
-            if flow.status == SetupFlowStatus::Pairing {
+            if flow.phase.status() == SetupFlowStatus::Pairing {
                 true
-            } else if flow.status.is_active() {
+            } else if flow.phase.status().is_active() {
                 now.signed_duration_since(flow.created_at) < ttl
             } else {
                 true
@@ -2063,7 +2117,7 @@ impl FlowRegistry {
         let mut terminal: Vec<(String, DateTime<Utc>)> = self
             .flows
             .values()
-            .filter(|flow| !flow.status.is_active())
+            .filter(|flow| !flow.phase.status().is_active())
             .map(|flow| (flow.flow_id.clone(), flow.updated_at))
             .collect();
         if terminal.len() > max_terminal {
@@ -2174,8 +2228,13 @@ impl FlowRegistry {
         slug
     }
 
-    fn advance(&self, flow: &mut ActiveFlow, inputs: &BTreeMap<String, Value>) -> StepAdvance {
-        match (flow.kind, flow.step_index) {
+    fn advance(
+        &self,
+        flow: &mut ActiveFlow,
+        step_index: usize,
+        inputs: &BTreeMap<String, Value>,
+    ) -> StepAdvance {
+        match (flow.kind, step_index) {
             (SetupFlowKind::HomeAssistantMirror, 1) => self.ha_configure(flow, inputs),
             (SetupFlowKind::HomeAssistantMirror, 2) => self.ha_seal_token(flow, inputs),
             (SetupFlowKind::PhilipsHue, 1) => self.hue_configure(flow, inputs),
@@ -2185,16 +2244,16 @@ impl FlowRegistry {
             (SetupFlowKind::HomeKitController, 1) => self.homekit_configure(flow, inputs),
             (SetupFlowKind::HomeKitController, 2) => self.homekit_setup_code(flow, inputs),
             (SetupFlowKind::InsteonPlm, 1) => self.insteon_configure(flow, inputs),
-            (SetupFlowKind::InsteonPlm, 2) => self.insteon_confirm(flow, inputs),
+            (SetupFlowKind::InsteonPlm, 2) => self.insteon_confirm(inputs),
             (SetupFlowKind::EsphomeNode, 1) => self.esphome_configure(flow, inputs),
             (SetupFlowKind::EsphomeNode, 2) => self.esphome_encryption(flow, inputs),
             (SetupFlowKind::MatterSidecar, 1) => self.matter_configure(flow, inputs),
-            (SetupFlowKind::MatterSidecar, 2) => self.matter_confirm(flow, inputs),
+            (SetupFlowKind::MatterSidecar, 2) => self.matter_confirm(inputs),
             (SetupFlowKind::MqttBroker, 1) => self.mqtt_configure(flow, inputs),
             (SetupFlowKind::MqttBroker, 2) => self.mqtt_credentials(flow, inputs),
             _ => StepAdvance::Fail(format!(
                 "invalid_flow_step: {} has no step {}",
-                flow.kind, flow.step_index
+                flow.kind, step_index
             )),
         }
     }
@@ -2235,8 +2294,7 @@ impl FlowRegistry {
             .insert("owned_prefix".to_string(), json!(owned_prefix));
         flow.config
             .insert("read_only".to_string(), json!(read_only));
-        flow.step_index = 2;
-        StepAdvance::Continue
+        StepAdvance::Next
     }
 
     fn ha_seal_token(
@@ -2292,11 +2350,7 @@ impl FlowRegistry {
             token,
             replace_existing,
         ) {
-            Ok(handle) => {
-                flow.vault_handles.push(handle);
-                flow.status = SetupFlowStatus::Completed;
-                StepAdvance::Continue
-            }
+            Ok(handle) => StepAdvance::Complete(vec![handle]),
             Err(message) => StepAdvance::Fail(message),
         }
     }
@@ -2328,11 +2382,7 @@ impl FlowRegistry {
         }
         let instance = self.resolve_instance(flow);
         match verify_vault_handle(&self.vault, handle, flow.kind, &instance) {
-            Ok(handle) => {
-                flow.vault_handles.push(handle);
-                flow.status = SetupFlowStatus::Completed;
-                StepAdvance::Continue
-            }
+            Ok(handle) => StepAdvance::Complete(vec![handle]),
             // Recoverable: a mistyped or out-of-scope handle must never fail the whole flow.
             Err(_) => StepAdvance::Retry(INVALID_SECRET_HANDLE.to_string()),
         }
@@ -2387,8 +2437,7 @@ impl FlowRegistry {
         flow.config
             .entry("owned_prefix".to_string())
             .or_insert_with(|| json!("/hue"));
-        flow.step_index = 2;
-        StepAdvance::Continue
+        StepAdvance::Next
     }
 
     fn hue_press_button(
@@ -2470,7 +2519,7 @@ impl FlowRegistry {
         &self,
         flow: &mut ActiveFlow,
         credentials: &HueCredentials,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         let base_url = flow.config_str("base_url").unwrap_or_default().to_string();
         let host = Url::parse(&base_url)
             .ok()
@@ -2517,11 +2566,10 @@ impl FlowRegistry {
         }
 
         let handles = self.seal_bundle(HUE_ADAPTER_ID, pending, replace_existing)?;
-        flow.vault_handles.extend(handles);
         flow.config
             .entry("owned_prefix".to_string())
             .or_insert_with(|| json!("/hue"));
-        Ok(())
+        Ok(handles)
     }
 
     // -- Lutron Caseta ----------------------------------------------------------------------
@@ -2549,11 +2597,11 @@ impl FlowRegistry {
         // Without a certificate the hub learns the one the bridge presents when pairing
         // starts (right after the person pressed its button) and pins exactly that one.
         let lap_ca_pem = match optional_string(inputs, "lap_ca_pem") {
-            Ok(value) => value.unwrap_or_default(),
+            Ok(value) => value.filter(|pem| !pem.is_empty()).map(Zeroizing::new),
             Err(message) => return StepAdvance::Retry(message),
         };
-        if !lap_ca_pem.is_empty() {
-            if let Err(message) = validate_pem("lap_ca_pem", &lap_ca_pem) {
+        if let Some(pem) = &lap_ca_pem {
+            if let Err(message) = validate_pem("lap_ca_pem", pem) {
                 return StepAdvance::Retry(message);
             }
         }
@@ -2565,15 +2613,12 @@ impl FlowRegistry {
         flow.config.insert("host".to_string(), json!(host));
         flow.config
             .insert("server_name".to_string(), json!(server_name));
-        // The CA is a credential-shaped document: keep it off `config_summary` entirely.
-        flow.lap_ca_pem = Some(Zeroizing::new(lap_ca_pem));
         flow.config
             .insert("timeout_secs".to_string(), json!(timeout_secs));
         flow.config
             .entry("owned_prefix".to_string())
             .or_insert_with(|| json!("/lutron"));
-        flow.step_index = 2;
-        StepAdvance::Continue
+        lap_ca_pem.map_or(StepAdvance::Next, StepAdvance::AwaitButton)
     }
 
     fn lutron_press_button(
@@ -2609,12 +2654,6 @@ impl FlowRegistry {
             .config_str("server_name")
             .unwrap_or("lutron")
             .to_string();
-        let lap_ca_pem = match flow.lap_ca_pem.as_ref() {
-            Some(value) => value.as_bytes().to_vec(),
-            None => {
-                return StepAdvance::Fail("invalid_flow_state: lap_ca_pem is missing".to_string())
-            }
-        };
         let timeout_secs = flow.config_u64("timeout_secs").unwrap_or(60).clamp(1, 120);
 
         // Pre-flight overwrite check: the LAP ceremony makes a human press a physical button,
@@ -2641,6 +2680,13 @@ impl FlowRegistry {
             }
         }
 
+        let lap_ca_pem = match &flow.phase {
+            FlowPhase::Pairing {
+                lap_ca_pem: Some(ca),
+                ..
+            } => ca.as_bytes().to_vec(),
+            _ => Vec::new(),
+        };
         StepAdvance::Pair(PairingCall::Lutron {
             host,
             server_name,
@@ -2657,7 +2703,7 @@ impl FlowRegistry {
         &self,
         flow: &mut ActiveFlow,
         bundle: &LutronPairingBundle,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         let host = flow.config_str("host").unwrap_or("localhost").to_string();
         let kind = SecretKind::RadioKey {
             protocol: "lutron_leap".to_string(),
@@ -2697,13 +2743,10 @@ impl FlowRegistry {
         ];
 
         let handles = self.seal_bundle(LUTRON_ADAPTER_ID, pending, replace_existing)?;
-        flow.vault_handles.extend(handles);
-        // The CA now lives in the vault; the held copy is dropped with the flow.
-        flow.lap_ca_pem = None;
         flow.config
             .entry("owned_prefix".to_string())
             .or_insert_with(|| json!("/lutron"));
-        Ok(())
+        Ok(handles)
     }
 
     // -- HomeKit Controller -----------------------------------------------------------------
@@ -2746,8 +2789,7 @@ impl FlowRegistry {
             .insert("accessory_label".to_string(), json!(label));
         flow.config
             .insert("owned_prefix".to_string(), json!(owned_prefix));
-        flow.step_index = 2;
-        StepAdvance::Continue
+        StepAdvance::Next
     }
 
     fn homekit_setup_code(
@@ -2808,11 +2850,7 @@ impl FlowRegistry {
             code,
             replace_existing,
         ) {
-            Ok(handle) => {
-                flow.vault_handles.push(handle);
-                flow.status = SetupFlowStatus::Completed;
-                StepAdvance::Continue
-            }
+            Ok(handle) => StepAdvance::Complete(vec![handle]),
             Err(message) => StepAdvance::Fail(message),
         }
     }
@@ -2840,20 +2878,12 @@ impl FlowRegistry {
             .insert("serial_port".to_string(), json!(serial_port));
         flow.config
             .insert("owned_prefix".to_string(), json!(owned_prefix));
-        flow.step_index = 2;
-        StepAdvance::Continue
+        StepAdvance::Next
     }
 
-    fn insteon_confirm(
-        &self,
-        flow: &mut ActiveFlow,
-        inputs: &BTreeMap<String, Value>,
-    ) -> StepAdvance {
+    fn insteon_confirm(&self, inputs: &BTreeMap<String, Value>) -> StepAdvance {
         match optional_bool(inputs, "confirm_connected", false) {
-            Ok(true) => {
-                flow.status = SetupFlowStatus::Completed;
-                StepAdvance::Continue
-            }
+            Ok(true) => StepAdvance::Complete(Vec::new()),
             Ok(false) => StepAdvance::Retry(
                 "confirm_connected: confirm the PLM modem is connected".to_string(),
             ),
@@ -2891,8 +2921,7 @@ impl FlowRegistry {
         flow.config.insert("port".to_string(), json!(port));
         flow.config
             .insert("owned_prefix".to_string(), json!(owned_prefix));
-        flow.step_index = 2;
-        StepAdvance::Continue
+        StepAdvance::Next
     }
 
     fn esphome_encryption(
@@ -2921,7 +2950,7 @@ impl FlowRegistry {
             Err(message) => return StepAdvance::Retry(message),
         };
 
-        match key {
+        let handles = match key {
             Some(key) => {
                 if let Err(message) = decode_base64_32(&key) {
                     return StepAdvance::Retry(message);
@@ -2947,9 +2976,9 @@ impl FlowRegistry {
                     replace_existing,
                 ) {
                     Ok(handle) => {
-                        flow.vault_handles.push(handle);
                         flow.config
                             .insert("encryption".to_string(), json!("noise_psk"));
+                        vec![handle]
                     }
                     Err(message) => return StepAdvance::Fail(message),
                 }
@@ -2961,11 +2990,10 @@ impl FlowRegistry {
                 flow.config
                     .insert("plaintext_mode".to_string(), json!(true));
                 flow.config.insert("encryption".to_string(), json!("none"));
+                Vec::new()
             }
-        }
-
-        flow.status = SetupFlowStatus::Completed;
-        StepAdvance::Continue
+        };
+        StepAdvance::Complete(handles)
     }
 
     // -- Matter sidecar ---------------------------------------------------------------------
@@ -3002,20 +3030,12 @@ impl FlowRegistry {
         }
         flow.config
             .insert("owned_prefix".to_string(), json!(owned_prefix));
-        flow.step_index = 2;
-        StepAdvance::Continue
+        StepAdvance::Next
     }
 
-    fn matter_confirm(
-        &self,
-        flow: &mut ActiveFlow,
-        inputs: &BTreeMap<String, Value>,
-    ) -> StepAdvance {
+    fn matter_confirm(&self, inputs: &BTreeMap<String, Value>) -> StepAdvance {
         match optional_bool(inputs, "confirm_connected", false) {
-            Ok(true) => {
-                flow.status = SetupFlowStatus::Completed;
-                StepAdvance::Continue
-            }
+            Ok(true) => StepAdvance::Complete(Vec::new()),
             Ok(false) => StepAdvance::Retry(
                 "confirm_connected: confirm the Matter sidecar is reachable".to_string(),
             ),
@@ -3063,8 +3083,7 @@ impl FlowRegistry {
             .insert("client_id".to_string(), json!(client_id));
         flow.config
             .insert("owned_prefix".to_string(), json!(owned_prefix));
-        flow.step_index = 2;
-        StepAdvance::Continue
+        StepAdvance::Next
     }
 
     fn mqtt_credentials(
@@ -3122,8 +3141,7 @@ impl FlowRegistry {
                 flow.config.insert("username".to_string(), json!(username));
             }
             self.resolve_instance(flow);
-            flow.status = SetupFlowStatus::Completed;
-            return StepAdvance::Continue;
+            return StepAdvance::Complete(Vec::new());
         };
 
         let Some(username) = username.filter(|value| !value.trim().is_empty()) else {
@@ -3153,10 +3171,8 @@ impl FlowRegistry {
             replace_existing,
         ) {
             Ok(handle) => {
-                flow.vault_handles.push(handle);
                 flow.config.insert("username".to_string(), json!(username));
-                flow.status = SetupFlowStatus::Completed;
-                StepAdvance::Continue
+                StepAdvance::Complete(vec![handle])
             }
             Err(message) => StepAdvance::Fail(message),
         }
@@ -4617,15 +4633,14 @@ mod tests {
             response.snapshot.expect("snapshot").status,
             SetupFlowStatus::AwaitingInput
         );
-        assert!(
-            registry
-                .flows
-                .get(&flow_id)
-                .expect("flow")
-                .lap_ca_pem
-                .is_some(),
-            "the CA is buffered between the two Lutron steps"
-        );
+        assert!(matches!(
+            registry.flows[&flow_id].phase,
+            FlowPhase::Pairing {
+                lap_ca_pem: Some(_),
+                stage: PairingStage::AwaitingButton { .. },
+                ..
+            }
+        ));
 
         // No vault is configured and Lutron step 2 seals three secrets: it fails closed.
         let response = registry.begin_step(
@@ -4639,12 +4654,86 @@ mod tests {
         assert_eq!(snapshot.status, SetupFlowStatus::Failed);
         assert_eq!(snapshot.error.as_deref(), Some(VAULT_UNAVAILABLE));
 
-        let flow = registry.flows.get(&flow_id).expect("flow");
-        assert!(
-            flow.lap_ca_pem.is_none(),
-            "a failed flow must always drop the held bridge CA"
-        );
-        assert!(flow.cancel_tx.is_none());
+        assert!(snapshot.fields.is_empty());
+        assert!(matches!(
+            registry.flows[&flow_id].phase,
+            FlowPhase::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn leaving_pairing_drops_the_pin_and_closes_the_stop_channel() {
+        for status in [
+            SetupFlowStatus::Completed,
+            SetupFlowStatus::Failed,
+            SetupFlowStatus::Cancelled,
+            SetupFlowStatus::AwaitingInput,
+        ] {
+            let mut registry = registry_with_vault(Arc::new(VaultStore::in_memory()));
+            let caller = PrincipalId::root();
+            let id = start_of(&mut registry, SetupFlowKind::LutronCaseta);
+            registry.begin_step(
+                &caller,
+                &step(
+                    &id,
+                    BTreeMap::from([
+                        ("host".to_string(), json!("192.168.1.40")),
+                        ("lap_ca_pem".to_string(), json!(MOCK_CA_PEM)),
+                    ]),
+                ),
+            );
+            let invocation = registry
+                .begin_step(
+                    &caller,
+                    &step(
+                        &id,
+                        BTreeMap::from([("confirm_button_press".to_string(), json!(true))]),
+                    ),
+                )
+                .pairing
+                .expect("pairing");
+            assert!(matches!(
+                registry.flows[&id].phase,
+                FlowPhase::Pairing {
+                    lap_ca_pem: Some(_),
+                    stage: PairingStage::Running,
+                    ..
+                }
+            ));
+            let response = match status {
+                SetupFlowStatus::Completed => registry.complete_pairing(
+                    &id,
+                    PairingOutcome::Lutron(Ok(LutronPairingBundle {
+                        bridge_ca_pem: MOCK_CA_PEM.as_bytes().to_vec(),
+                        client_cert_pem: MOCK_CA_PEM.as_bytes().to_vec(),
+                        client_key_pem: MOCK_CA_PEM.as_bytes().to_vec(),
+                    })),
+                ),
+                SetupFlowStatus::Failed => registry.complete_pairing(
+                    &id,
+                    PairingOutcome::Lutron(Err("pairing failed".to_string())),
+                ),
+                SetupFlowStatus::Cancelled => registry.begin_step(&caller, &cancel_step(&id)),
+                SetupFlowStatus::AwaitingInput => registry.abort_pairing(&id),
+                _ => unreachable!(),
+            };
+            let snapshot = response.snapshot.expect("snapshot");
+            assert_eq!(snapshot.status, status);
+            assert!(!matches!(
+                registry.flows[&id].phase,
+                FlowPhase::Pairing { .. }
+            ));
+            assert!(invocation.cancel_rx.has_changed().is_err());
+            assert_eq!(
+                *invocation.cancel_rx.borrow(),
+                status == SetupFlowStatus::Cancelled
+            );
+            if status == SetupFlowStatus::AwaitingInput {
+                assert_eq!(snapshot.step_id, "configure_bridge");
+            } else {
+                assert!(snapshot.fields.is_empty());
+            }
+        }
     }
 
     /// S1-20: a handle scoped to another adapter is a retryable, non-probing error.
@@ -4933,15 +5022,14 @@ mod tests {
         let snapshot = response.snapshot.expect("snapshot");
         assert_eq!(snapshot.status, SetupFlowStatus::AwaitingInput);
         assert_eq!(snapshot.error.as_deref(), Some(SECRET_ALREADY_EXISTS));
-        assert!(
-            registry
-                .flows
-                .get(&flow_id)
-                .expect("flow")
-                .lap_ca_pem
-                .is_some(),
-            "the CA stays buffered so the step can be retried with replace_existing"
-        );
+        assert!(matches!(
+            registry.flows[&flow_id].phase,
+            FlowPhase::Pairing {
+                lap_ca_pem: Some(_),
+                stage: PairingStage::AwaitingButton { .. },
+                ..
+            }
+        ));
     }
 
     /// S1-23: a multi-secret ceremony never leaves half of its bundle behind.
@@ -4973,7 +5061,7 @@ mod tests {
             )
             .expect_err("the second seal must fail");
         assert_eq!(error, SECRET_ALREADY_EXISTS);
-        assert!(flow.vault_handles.is_empty());
+        assert!(flow.snapshot().vault_handles.is_empty());
 
         let hue = PrincipalId::new(HUE_ADAPTER_ID).expect("principal");
         assert!(
@@ -5018,7 +5106,7 @@ mod tests {
             .complete_lutron(&mut flow, &bundle)
             .expect_err("the third seal must fail");
         assert_eq!(error, SECRET_ALREADY_EXISTS);
-        assert!(flow.vault_handles.is_empty());
+        assert!(flow.snapshot().vault_handles.is_empty());
 
         let lutron = PrincipalId::new(LUTRON_ADAPTER_ID).expect("principal");
         for suffix in [LUTRON_CA_SECRET_NAME, LUTRON_CLIENT_CERT_SECRET_NAME] {
@@ -5050,7 +5138,12 @@ mod tests {
         let old_active = start_of(&mut registry, SetupFlowKind::InsteonPlm);
         {
             let flow = registry.flows.get_mut(&old_pairing).expect("flow");
-            flow.status = SetupFlowStatus::Pairing;
+            flow.phase = FlowPhase::Pairing {
+                step_index: 2,
+                cancel_tx: watch::channel(false).0,
+                lap_ca_pem: None,
+                stage: PairingStage::Running,
+            };
             flow.created_at = Utc::now() - ChronoDuration::seconds(3600);
         }
         {
@@ -5102,17 +5195,14 @@ mod tests {
         let sealed = ActiveFlow {
             flow_id: "sealed".to_string(),
             kind: SetupFlowKind::PhilipsHue,
-            status: SetupFlowStatus::Completed,
+            phase: FlowPhase::Completed {
+                vault_handles: vec!["secret://adapters/hue/hue.x.application_key".to_string()],
+            },
             owner: PrincipalId::root(),
-            step_index: 2,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             config: BTreeMap::new(),
-            vault_handles: vec!["secret://adapters/hue/hue.x.application_key".to_string()],
             defaults: BTreeMap::new(),
-            error: None,
-            lap_ca_pem: None,
-            cancel_tx: None,
         };
         let prompt = sealed.snapshot().prompt;
         assert!(
