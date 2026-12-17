@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::watch;
 use wrath_core::{
     Adapter, AdapterContext, AdapterManifest, AdapterStatus, BusAction, CoreError, EgressRule,
@@ -25,8 +26,9 @@ use wrath_core::{
 };
 
 use crate::integrations::{
-    display_name, human_duration, integration_health_named, named_failure, Backoff, IntegrationPhase,
-    IntegrationStatus, BACKOFF_RESET_AFTER, INTEGRATION_STATUS_PREFIX, INTEGRATION_STATUS_SCHEMA,
+    display_name, first_answer_within, human_duration, integration_health_named, named_failure,
+    Backoff, IntegrationPhase, IntegrationStatus, BACKOFF_RESET_AFTER, INTEGRATION_STATUS_PREFIX,
+    INTEGRATION_STATUS_SCHEMA,
 };
 use wrath_adapter_sdk::HealthReport;
 use wrath_core::kernel::principal_is_or_descends_from;
@@ -41,8 +43,10 @@ fn belongs_to(emitter: &PrincipalId, principals: &[PrincipalId]) -> bool {
         .any(|principal| principal_is_or_descends_from(emitter, principal))
 }
 
-fn reports_for(inbox: &HealthInbox, principals: &[PrincipalId]) -> Vec<HealthReport> {
-    let reports = inbox.borrow().clone();
+fn reports_for(
+    reports: &BTreeMap<PrincipalId, HealthReport>,
+    principals: &[PrincipalId],
+) -> Vec<HealthReport> {
     reports
         .iter()
         .filter(|(emitter, _)| belongs_to(emitter, principals))
@@ -79,9 +83,6 @@ pub type StartedPrincipals = Arc<StdMutex<Vec<PrincipalId>>>;
 /// Starts one integration by id, recording each principal it starts in the collector.
 pub type StartFn = Arc<dyn Fn(&str, StartedPrincipals) -> StartFuture + Send + Sync>;
 
-/// How often a running integration's Adapters are checked.
-const WATCH_INTERVAL: Duration = Duration::from_millis(500);
-
 /// Upper bound for one start attempt, so a hung handshake becomes a retry.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -108,15 +109,21 @@ pub(crate) fn update_board(board: &watch::Sender<StatusBoard>, id: &str, phase: 
     })
 }
 
-/// Returns the first dead Adapter's failure text, if any principal stopped running.
-fn first_failure(supervisor: &Supervisor, principals: &[PrincipalId]) -> Option<String> {
-    principals
-        .iter()
-        .find_map(|principal| match supervisor.status(principal) {
-            Some(AdapterStatus::Failed { message }) => Some(message),
-            Some(AdapterStatus::Stopped) | None => Some("stopped unexpectedly".to_string()),
-            Some(AdapterStatus::Starting | AdapterStatus::Running) => None,
-        })
+/// Every Adapter exit revokes its grants, even if it never reported health.
+/// Subscribe before checking status. A revocation alone need not mean it exited.
+async fn adapter_failure(supervisor: &Supervisor, principal: &PrincipalId) -> String {
+    let mut epoch = supervisor.bus().grants().watch_epoch(principal);
+    loop {
+        match supervisor.status(principal) {
+            Some(AdapterStatus::Failed { message }) => return message,
+            Some(AdapterStatus::Stopped) | None => break,
+            Some(AdapterStatus::Starting | AdapterStatus::Running) => {}
+        }
+        if epoch.changed().await.is_err() {
+            break;
+        }
+    }
+    "stopped unexpectedly".to_string()
 }
 
 fn stop_all(supervisor: &Supervisor, health: &HealthInbox, principals: &[PrincipalId]) {
@@ -199,47 +206,55 @@ pub async fn supervise_integration(
                 // own connections decides what people see while its task runs.
                 let parts = attempt.principals.len();
                 let started = tokio::time::Instant::now();
-                let current_health = || {
+                let mut updates = health.subscribe();
+                let mut failures = FuturesUnordered::new();
+                for principal in &attempt.principals {
+                    failures.push(adapter_failure(&supervisor, principal));
+                }
+                let mut answer_by = first_answer_within(id).map(|within| started + within);
+                let mut initial = true;
+                let mut recovering = false;
+                let failure = loop {
+                    let reports = reports_for(&updates.borrow_and_update(), &attempt.principals);
                     // Keep a continuous retry due from the start of the outage.
-                    // Moving its deadline on every tick would republish the same fact.
+                    // Moving its deadline on every report would republish the same fact.
                     let retry_now_ms = board.borrow().get(id)
                         .filter(|status| status.retry_at_ms().is_some())
                         .map_or_else(now_ms, |status| status.since_ms);
-                    integration_health_named(
+                    let phase = integration_health_named(
                         id,
-                        &reports_for(&health, &attempt.principals),
+                        &reports,
                         parts,
                         started.elapsed(),
                         &attempt.names,
                         retry_now_ms,
-                    )
-                };
-                let phase = current_health();
-                update_board(&board, id, &phase);
-                // After a failure, it is working again only once it stays up as long as the
-                // backoff takes to reset: a restart that fails again at once is the same failure
-                // going on, and is not logged again.
-                let mut recovering =
-                    phase == IntegrationPhase::Running && last_logged.is_some();
-                if !recovering {
-                    log_health(name, &phase, &mut last_logged);
-                }
-                let mut tick = tokio::time::interval(WATCH_INTERVAL);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let failure = loop {
+                    );
+                    let changed = update_board(&board, id, &phase);
+                    // A restart that fails again at once is the same outage. Wait
+                    // for the backoff to reset before logging a stable recovery.
+                    if initial && phase == IntegrationPhase::Running && last_logged.is_some() {
+                        recovering = true;
+                    } else if initial
+                        || changed
+                        || (recovering && started.elapsed() >= BACKOFF_RESET_AFTER)
+                    {
+                        log_health(name, &phase, &mut last_logged);
+                        recovering = false;
+                    }
+                    initial = false;
                     tokio::select! {
-                        _ = tick.tick() => {
-                            if let Some(message) = first_failure(&supervisor, &attempt.principals) {
-                                break Some(message);
-                            }
-                            let phase = current_health();
-                            let changed = update_board(&board, id, &phase);
-                            if changed || (recovering && started.elapsed() >= BACKOFF_RESET_AFTER) {
-                                log_health(name, &phase, &mut last_logged);
-                                recovering = false;
+                        _ = shutdown.changed() => break None,
+                        Some(message) = failures.next() => break Some(message),
+                        changed = updates.changed() => {
+                            if changed.is_err() {
+                                break None;
                             }
                         }
-                        _ = shutdown.changed() => break None,
+                        _ = tokio::time::sleep_until(answer_by.unwrap_or(started)),
+                            if answer_by.is_some() => {
+                            answer_by = None;
+                        }
+                        _ = tokio::time::sleep_until(started + BACKOFF_RESET_AFTER), if recovering => {}
                     }
                 };
                 let Some(failure) = failure else {
@@ -596,8 +611,8 @@ impl Adapter for IntegrationStatusAdapter {
                         return Ok(());
                     }
                 }
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
                         return Ok(());
                     }
                 }
@@ -623,11 +638,11 @@ mod tests {
             (id("one-more"), HealthReport::running("other")),
         ])));
         let snapshot = inbox.borrow().clone();
-        assert_eq!(reports_for(&inbox, &[id("one")]).len(), 2);
+        assert_eq!(reports_for(&snapshot, &[id("one")]).len(), 2);
         forget_health(&inbox.clone(), &[id("one")]);
         assert_eq!(snapshot.len(), 3);
-        assert!(reports_for(&inbox, &[id("one")]).is_empty());
-        assert_eq!(reports_for(&inbox, &[id("one-more")]), [HealthReport::running("other")]);
+        assert!(reports_for(&inbox.borrow(), &[id("one")]).is_empty());
+        assert_eq!(reports_for(&inbox.borrow(), &[id("one-more")]), [HealthReport::running("other")]);
     }
 
     #[test]
@@ -647,7 +662,7 @@ mod tests {
                         Arc::make_mut(reports).insert(principals[i].clone(), report);
                     });
                     integration_health_named(
-                        "ev", &reports_for(&inbox, &principals), 2, Duration::ZERO, &names, 1,
+                        "ev", &reports_for(&inbox.borrow(), &principals), 2, Duration::ZERO, &names, 1,
                     )
                 };
                 let down = |i: usize| HealthReport::disconnected(ids[i], "Connection refused").with_retry_at_ms(42);
@@ -811,6 +826,40 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_health_report_reaches_the_board_without_a_poll_delay() {
+        let supervisor = Supervisor::new(EventBus::new("test"));
+        let adapter = RunsUntilStopped { manifest: DiesLater::new().manifest };
+        let principal = supervisor.start_root_adapter(Arc::new(adapter)).unwrap().principal;
+        let emitter = principal.clone();
+        let start: StartFn = Arc::new(move |_, _| {
+            Box::pin(std::future::ready(StartAttempt {
+                principals: vec![principal.clone()],
+                result: Ok(()),
+                names: Arc::default(),
+            }))
+        });
+        let health = HealthInbox::new(Arc::default());
+        let (board_tx, mut board) = watch::channel(StatusBoard::new());
+        let (stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(supervise_integration(
+            "hue", start, supervisor, board_tx, health.clone(), shutdown,
+        ));
+        board.changed().await.unwrap();
+        assert_eq!(board.borrow()["hue"].state(), IntegrationState::Starting);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        health.send_modify(|reports| {
+            Arc::make_mut(reports).insert(emitter, HealthReport::running("hue"));
+        });
+        tokio::time::timeout(Duration::from_millis(150), board.changed())
+            .await
+            .expect("health wakes the supervisor")
+            .unwrap();
+        assert_eq!(board.borrow()["hue"].state(), IntegrationState::Running);
+        stop.send(true).unwrap();
+        task.await.unwrap();
     }
 
     #[tokio::test]

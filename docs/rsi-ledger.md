@@ -108,3 +108,28 @@ with `500` mireds) and out-of-range Hue mirek reports (`0`, `49`, `1001`,
 `(2200 K, 454)`. Adaptive lighting, Hue (pure and host), HomeKit lib, Matter
 lib, LIFX e2e (`3500 K -> 286`), all 9 daemon invariant suites,
 `openapi_tests`, and `clippy -- -D warnings` all passed.
+
+## rsi-wrath-005: Restart writes and integration startup times
+
+**Status:** awaiting verification
+
+**Baseline:** Across multiple hub boots, 113 of 123 vault writes for
+`homekit-bridge-pairings` (91.9%) occurred within 15 seconds of restart,
+5 to 7 per boot. Insteon blocked for 3.5 to 3.6 seconds before mounting.
+The supervisor checked health every 500 ms, rounding reported startup
+times up to the next poll.
+
+**Prediction:** The supervisor updates `integration.status@1` within 150 ms
+of a health report. The companion HomeKit ledger change eliminates pairing
+writes on unchanged restarts. The companion Insteon instant-boot change
+lets devices mount before the initial status scan finishes.
+
+**Counter-metric:** Real pairing changes must persist. Track daily HomeKit
+write requests and `adapter.error@1` counts for lost commands. Run
+`scripts/rsi-log-audit.py --strict` after each restart. It flags any
+pairing write in the latest boot's first 15 seconds or any integration
+taking over 1,000 ms to leave `starting`.
+
+**Observed:** A synthetic recorder trace confirmed that the audit separates
+boot writes from later writes and checks only the latest boot in strict
+mode. Supervisor timing and follow-up hub measurements are pending.
