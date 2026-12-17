@@ -348,22 +348,24 @@ impl RunningDaemon {
     ///
     /// `None` means the bridge Adapter is not enabled.
     pub fn ha_bridge_read_only(&self) -> Option<bool> {
-        self.ha_bridge().map(|startup| startup.read_only)
+        self.ha_bridge().map(|startup| matches!(&*startup, HaBridgeStartup::ReadOnly { .. }))
     }
 
     /// Returns how many outbound Home Assistant commands the read-only wire
     /// firewall has blocked so far (`0` when the bridge is not read-only).
     pub fn ha_bridge_blocked_writes(&self) -> u64 {
-        self.ha_bridge()
-            .and_then(|startup| startup.blocked_writes.as_ref().map(|n| n.load(Ordering::Relaxed)))
-            .unwrap_or(0)
+        match self.ha_bridge().as_deref() {
+            Some(HaBridgeStartup::ReadOnly { blocked_writes, .. }) => blocked_writes.load(Ordering::Relaxed),
+            Some(HaBridgeStartup::ReadWrite) | None => 0,
+        }
     }
 
-    /// Returns the last observed Home Assistant bridge status, if it booted.
+    /// Returns the last observed status of the read-only Home Assistant bridge.
     pub fn ha_bridge_status(&self) -> Option<BridgeStatus> {
-        let startup = self.ha_bridge()?;
-        let status = startup.status.as_ref()?.borrow().clone();
-        Some(status)
+        match self.ha_bridge().as_deref()? {
+            HaBridgeStartup::ReadOnly { status, .. } => Some(status.borrow().clone()),
+            HaBridgeStartup::ReadWrite => None,
+        }
     }
 
     /// Starts a root Adapter dynamically and returns its principal.
@@ -2455,10 +2457,12 @@ async fn start_setup_adapter(
 }
 
 /// What the daemon keeps from a Home Assistant bridge start.
-struct HaBridgeStartup {
-    read_only: bool,
-    blocked_writes: Option<Arc<AtomicU64>>,
-    status: Option<watch::Receiver<BridgeStatus>>,
+enum HaBridgeStartup {
+    ReadOnly {
+        blocked_writes: Arc<AtomicU64>,
+        status: watch::Receiver<BridgeStatus>,
+    },
+    ReadWrite,
 }
 
 fn ha_bridge_config(
@@ -2489,23 +2493,17 @@ fn start_ha_bridge_adapter(
             ReadOnlyHaBridgeAdapter::try_new(config)
                 .map_err(|err| adapter_failed("ha-bridge", err))?,
         );
-        let blocked_writes = Some(adapter.blocked_outbound_counter());
-        let status = Some(adapter.status_watcher());
-        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
-        Ok(HaBridgeStartup {
-            read_only,
-            blocked_writes,
-            status,
-        })
+        let startup = HaBridgeStartup::ReadOnly {
+            blocked_writes: adapter.blocked_outbound_counter(),
+            status: adapter.status_watcher(),
+        };
+        start_guarded_root_adapter(supervisor, grants, adapter)?;
+        Ok(startup)
     } else {
         let adapter =
             HaBridgeAdapter::try_new(config).map_err(|err| adapter_failed("ha-bridge", err))?;
         start_guarded_root_adapter(supervisor, grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
-        Ok(HaBridgeStartup {
-            read_only,
-            blocked_writes: None,
-            status: None,
-        })
+        Ok(HaBridgeStartup::ReadWrite)
     }
 }
 
@@ -5677,6 +5675,35 @@ mod tests {
         let gone = vault_key_problem(&path, "the-key-that-sealed-it").expect("a problem");
         assert!(gone.contains("is missing"), "{gone}");
         std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[tokio::test]
+    async fn bridge_mirror_owns_both_observers_even_when_the_profile_forces_it() {
+        for (profile, read_only, mirror) in [
+            (SafetyProfile::Standard, false, false),
+            (SafetyProfile::Standard, true, true),
+            (SafetyProfile::SideBySideReadonly, false, true),
+        ] {
+            let bus = EventBus::new("bridge-start");
+            let supervisor = Supervisor::new(Arc::clone(&bus));
+            let bridge = crate::config::HaBridgeSection {
+                ws_url: "ws://127.0.0.1:8123/api/websocket".into(),
+                token: "test-token".into(),
+                read_only,
+                ..Default::default()
+            };
+            let startup = start_ha_bridge_adapter(&supervisor, bus.grants().as_ref(), &bridge, profile)
+                .expect("valid bridge");
+            match startup {
+                HaBridgeStartup::ReadOnly { blocked_writes, status } => {
+                    assert!(mirror);
+                    assert_eq!(blocked_writes.load(Ordering::Relaxed), 0);
+                    assert_eq!(*status.borrow(), BridgeStatus::Idle);
+                }
+                HaBridgeStartup::ReadWrite => assert!(!mirror),
+            }
+            supervisor.shutdown_all();
+        }
     }
 
     #[test]
