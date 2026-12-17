@@ -199,7 +199,8 @@ fn connect_reserves_scroll_space_only_for_the_covered_part_of_the_window() {
     rt.invalidate();
     for height in [844.0, 440.0] {
         rt.set_viewport((390.0, height), 2.0);
-        rt.frame(2.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
         let [_, top, _, _] = rt.presented("connect-scroll").unwrap().0;
         assert!(rt.presented("connect-form").unwrap().0[1] >= top);
         let inset = rt.presented("connect-bottom-inset").unwrap().0;
@@ -451,6 +452,7 @@ fn a_failed_camera_request_leaves_refresh_available() {
     let (x, y) = rt.find(&format!("camera-refresh-{path}")).expect("refresh");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
     assert!(rt.state.snapshots[&path].loading);
 }
 
