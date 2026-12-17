@@ -87,10 +87,11 @@ else
 fi
 
 # Batch paths into awk invocations, including new files before they are staged.
-find crates apps/wrath-ui/src -type d \( -name tests -o -name target \) -prune -o \
-  -type f -name '*.rs' -exec awk -v limits="$limits" '
+# macOS awk rejects literal newlines in -v assignments.
+FILE_SIZE_LIMITS="$limits" find crates apps/wrath-ui/src -type d \( -name tests -o -name target \) -prune -o \
+  -type f -name '*.rs' -exec awk '
   BEGIN {
-    n = split(limits, rows, "\n")
+    n = split(ENVIRON["FILE_SIZE_LIMITS"], rows, "\n")
     for (i = 1; i <= n; i++) {
       if (rows[i] ~ /^[[:space:]]*(#|$)/) continue
       split(rows[i], fields)
