@@ -97,15 +97,17 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
     }
 
     if s.connection.form_open() {
-        let screen = col()
-            .w_full()
-            .h_full()
-            .pt(safe_top)
-            .pr(safe_right)
-            .pb(safe_bottom.max(keyboard_inset))
-            .pl(safe_left)
-            .fill(bg)
-            .child(connect::view(s, k, dark, (window_h - keyboard_inset).max(0.0)));
+        let screen = surface::style_canvas(
+            col()
+                .w_full()
+                .h_full()
+                .pt(safe_top)
+                .pr(safe_right)
+                .pb(safe_bottom.max(keyboard_inset))
+                .pl(safe_left),
+            dark,
+        )
+        .child(connect::view(s, k, dark, (window_h - keyboard_inset).max(0.0)));
         return rune_kit::root(screen, Vec::new());
     }
 
@@ -128,16 +130,18 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         if k.room_picker_open && k.room_picker {
             build_room_picker_dialog(s, k, window_w, &mut overlays);
         }
-        let mut shell = col()
-            .key("wrath-shell")
-            .role("main")
-            .w_full()
-            .h_full()
-            .pt(safe_top)
-            .pr(safe_right)
-            .pl(safe_left)
-            .fill(bg)
-            .child(
+        let mut shell = surface::style_canvas(
+            col()
+                .key("wrath-shell")
+                .role("main")
+                .w_full()
+                .h_full()
+                .pt(safe_top)
+                .pr(safe_right)
+                .pl(safe_left),
+            dark,
+        )
+        .child(
                 row()
                     .key("compact-pane")
                     .w_full()
@@ -396,7 +400,12 @@ impl Kit {
 
     /// Extra bottom padding for scrollable panes so the last item clears the floating iOS tab bar.
     pub(super) fn bottom_scroll_pad(&self) -> f32 {
-        if cfg!(target_os = "ios") { 112.0 } else { 24.0 }
+        if cfg!(target_os = "ios") { 96.0 } else { 24.0 }
+    }
+
+    /// Soft bottom fade on scrollable panes so items dissolve gently behind the floating iOS bar.
+    pub(super) fn bottom_fade(&self) -> f32 {
+        if cfg!(target_os = "ios") { 48.0 } else { 16.0 }
     }
 
     fn target_size(&self, desktop: f32) -> f32 {
@@ -513,9 +522,32 @@ fn build_room_picker_dialog(s: &State, k: &Kit, window_w: f32, overlays: &mut Ve
                 .w_full()
                 .px(10.0)
                 .pb(14.0)
+                .gap(8.0)
                 .max_h(480.0)
                 .scroll(ScrollSpec::default())
-                .child(list),
+                .child(list)
+                .child(el().w_full().h(1.0).fill(surface::hairline(k.dark)).a11y_hidden())
+                .child(
+                    row()
+                        .key("room-picker-switch-home")
+                        .role("button")
+                        .label("Switch home")
+                        .focusable(true)
+                        .w_full()
+                        .h(44.0)
+                        .px(12.0)
+                        .center_y()
+                        .gap(10.0)
+                        .radius(12.0)
+                        .hover(k.c.hover)
+                        .press(k.c.pressed)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            s.room_picker_open = false;
+                            dispatch(s, Msg::OpenHomeSwitcher, tx);
+                        })
+                        .child(icon(&surface::ICON_HOME, 16.0).color(k.c.text_muted).a11y_hidden())
+                        .child(text("Switch home").font(k.ty.ui_medium).color(k.c.text_base).a11y_hidden()),
+                ),
         )
         .build(k, overlays);
 }
@@ -986,42 +1018,10 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
             .shrink()
     };
 
-    let home_btn = el()
-        .key("home-switcher-btn")
-        .role("button")
-        .label("Switch home")
-        .focusable(true)
-        .size(44.0, 44.0)
-        .center()
-        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::OpenHomeSwitcher, tx))
-        .child(
-            el().size(36.0, 36.0)
-                .radius(18.0)
-                .center()
-                .fill(surface::control(k.dark))
-                .child(icon(&surface::ICON_HOME, 17.0).color(k.c.text_base).a11y_hidden()),
-        );
-
-    let theme_btn = el()
-        .key("theme-toggle")
-        .role("button")
-        .label(if k.dark { "Switch to light theme" } else { "Switch to dark theme" })
-        .focusable(true)
-        .size(44.0, 44.0)
-        .center()
-        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleColorScheme, tx))
-        .child(
-            el().size(36.0, 36.0)
-                .radius(18.0)
-                .center()
-                .fill(surface::control(k.dark))
-                .child(icon(&icons::APPEARANCE, 16.0).color(k.c.text_base).a11y_hidden()),
-        );
-
     let app_bar = row()
         .key("compact-app-bar")
         .w_full()
-        .pt(TITLEBAR_INSET + 8.0)
+        .pt(TITLEBAR_INSET + 10.0)
         .pb(4.0)
         .px(NARROW_GUTTER)
         .center_y()
@@ -1037,13 +1037,6 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
                 .shrink()
                 .child(title_el)
                 .children(k.demo.then(|| demo_tag(k))),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(2.0)
-                .child(home_btn)
-                .child(theme_btn),
         );
 
     col()

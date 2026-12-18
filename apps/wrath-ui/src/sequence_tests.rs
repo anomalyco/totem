@@ -110,9 +110,17 @@ fn home_thermostat_only_offers_controls_for_reported_setpoints() {
 }
 
 #[test]
-fn a_phone_can_switch_homes_from_the_header() {
+fn a_phone_can_switch_homes_from_settings() {
     let mut rt = render_scene("narrow-home-dark");
-    let (x, y) = rt.find("home-switcher-btn").expect("switch home in the header");
+    let (sx, sy) = rt.find("bottom-nav-settings").expect("settings tab");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+    let (gx, gy) = rt.find("settings-tab-General").expect("general tab");
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(1.0 / 60.0);
+    let (x, y) = rt.find("home-switcher-btn").expect("switch home in Settings > General");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);

@@ -541,6 +541,7 @@ fn pill_action_button_sized(
                     .px(px.max(14.0))
                     .center()
                     .radius(radius)
+                    .continuous_corners()
                     .fill(bg)
                     .child(content),
             )
@@ -555,6 +556,7 @@ fn pill_action_button_sized(
             .px(px)
             .center()
             .radius(radius)
+            .continuous_corners()
             .fill(bg)
             .hover(if primary {
                 k.c.contrast_hover

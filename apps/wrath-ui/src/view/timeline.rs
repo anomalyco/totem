@@ -180,7 +180,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .clip_fade(0.0, 0.0, 0.0, 16.0)
+        .clip_fade(0.0, 0.0, 0.0, k.bottom_fade())
         .px(k.page_gutter())
         .pt(12.0)
         .pb(k.bottom_scroll_pad());
@@ -410,7 +410,15 @@ fn timeline_node_row(
             .w_full()
             .pb(6.0)
             .child(
-                col()
+                super::surface::tactile_press(
+                    if selected {
+                        col()
+                            .radius(18.0)
+                            .continuous_corners()
+                            .fill(super::surface::control_active(dark))
+                    } else {
+                        super::surface::style_card(col(), dark, 18.0)
+                    }
                     .key(format!("tl-row-{}", ev.id))
                     .role("button")
                     .label(format!("{subject}, {action}, {time_label}"))
@@ -419,9 +427,10 @@ fn timeline_node_row(
                     .w_full()
                     .px(16.0)
                     .py(12.0)
-                    .gap(3.0)
-                    .radius(16.0)
-                    .fill(if selected { super::surface::control_active(dark) } else { super::surface::card(dark) })
+                    .gap(3.0),
+                    0.985,
+                    dark,
+                )
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         dispatch(s, Msg::SelectEvent(Some(id.clone())), tx);
                         tx.focus_when_shown("why-close".to_owned(), false);

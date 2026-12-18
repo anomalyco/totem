@@ -41,7 +41,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
                     .center()
                     .radius(tab_size / 2.0)
                     .fill(if active {
-                        k.c.layer_03
+                        surface::control_active(k.dark)
                     } else {
                         Color::TRANSPARENT
                     })
@@ -84,6 +84,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
                 .scroll(ScrollSpec::default())
                 .px(k.page_gutter())
                 .pt(12.0)
+                .clip_fade(0.0, 0.0, 0.0, k.bottom_fade())
                 .pb(k.bottom_scroll_pad())
                 .child(content),
         )
@@ -94,12 +95,7 @@ pub(super) fn section_heading(k: &Kit, title: &str) -> El {
 }
 
 pub(super) fn card(k: &Kit, key: &str) -> El {
-    col()
-        .key(key)
-        .w_full()
-        .fill(surface::card(k.dark))
-        .radius(20.0)
-        .clip_rounded(20.0)
+    surface::style_card(col().key(key).w_full(), k.dark, 22.0)
 }
 
 /// Choices about how this app shows things. Saved on this device, not on the hub.
@@ -141,19 +137,99 @@ fn general_section(s: &State, k: &Kit) -> El {
             )
         },
     );
-    let mut main_card = card(k, "general-card").child(
+    let appearance_picker = [
+        ("Dark", "dark", rune::ColorScheme::Dark, k.dark),
+        ("Light", "light", rune::ColorScheme::Light, !k.dark),
+    ]
+    .into_iter()
+    .fold(
         row()
-            .key("general-temperature")
-            .w_full()
-            .min_h(56.0)
-            .px(18.0)
-            .py(10.0)
+            .key("appearance-picker")
+            .role("radiogroup")
+            .label("Appearance")
             .center_y()
-            .justify_between()
-            .gap(12.0)
-            .child(text("Temperature").font(k.ty.ui_medium).color(k.c.text_base))
-            .child(picker),
+            .gap(2.0)
+            .padding(2.0)
+            .radius(size / 2.0 + 2.0)
+            .fill(surface::control(k.dark)),
+        |r, (label, id, scheme, active)| {
+            r.child(
+                el().key(format!("theme-toggle-{id}"))
+                    .role("radio")
+                    .label(label)
+                    .checked(active)
+                    .focusable(true)
+                    .h(size)
+                    .px(11.0)
+                    .center()
+                    .radius(size / 2.0)
+                    .fill(if active { surface::control_active(k.dark) } else { Color::TRANSPARENT })
+                    .hover(if active { Color::TRANSPARENT } else { k.c.hover })
+                    .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SetColorScheme(scheme), tx))
+                    .child(
+                        text(label)
+                            .font(k.ty.text_xsmall_medium)
+                            .color(if active { k.c.text_base } else { k.c.text_muted })
+                            .nowrap()
+                            .a11y_hidden(),
+                    ),
+            )
+        },
     );
+    let mut main_card = card(k, "general-card")
+        .child(
+            row()
+                .key("general-appearance")
+                .w_full()
+                .min_h(56.0)
+                .px(18.0)
+                .py(10.0)
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(text("Appearance").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(appearance_picker),
+        )
+        .child(hairline(k, "general-temp-sep"))
+        .child(
+            row()
+                .key("general-temperature")
+                .w_full()
+                .min_h(56.0)
+                .px(18.0)
+                .py(10.0)
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(text("Temperature").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(picker),
+        );
+    if k.narrow {
+        let switch_btn = pill_action_button_compact(
+            k,
+            k.dark,
+            "home-switcher-btn".to_owned(),
+            "Switch",
+            None,
+            false,
+            false,
+            |s: &mut State, tx| dispatch(s, Msg::OpenHomeSwitcher, tx),
+        )
+        .label("Switch home");
+        main_card = main_card.child(hairline(k, "general-home-sep")).child(
+            row()
+                .key("general-home")
+                .w_full()
+                .min_h(56.0)
+                .px(18.0)
+                .py(10.0)
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(text("Home").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(switch_btn),
+        );
+    }
     if let Some((pair_row, pair_body)) = pair_device_rows(s, k) {
         main_card = main_card
             .child(hairline(k, "general-pair-sep"))

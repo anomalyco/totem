@@ -188,7 +188,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .clip_fade(0.0, 0.0, 0.0, 16.0)
+        .clip_fade(0.0, 0.0, 0.0, k.bottom_fade())
         .px(k.page_gutter())
         .pt(8.0)
         .pb(k.bottom_scroll_pad())
@@ -440,14 +440,16 @@ fn inline_request_banner(
     } else {
         row().center_y().justify_between().gap(18.0)
     };
-    banner
-        .key(format!("home-req-banner-{id}"))
-        .w_full()
-        .px(18.0)
-        .py(16.0)
-        .fill(surface::approval_card(dark))
-        .radius(22.0)
-        .child(
+    surface::style_approval_card(
+        banner
+            .key(format!("home-req-banner-{id}"))
+            .w_full()
+            .px(18.0)
+            .py(16.0),
+        dark,
+        22.0,
+    )
+    .child(
             col()
                 .grow(if narrow { 0.0 } else { 1.0 })
                 .w_full()
@@ -570,16 +572,43 @@ fn room_section(
     // `grouped_things` keys groups by human room name, so rooms merged across adapters
     // render one heading.
     let room_name = prefix.to_owned();
+    let fold_idle_occupancy =
+        k.narrow && s.thing_search.text.trim().is_empty() && !s.maintenance_only;
+    let mut room_occupied = false;
+    let mut hidden_occupancy = 0usize;
+    let mut visible_items: Vec<&ThingRecord> = Vec::with_capacity(items.len());
+    for thing in items {
+        let view = crate::devices::view_for(s, thing);
+        if is_occupancy_sensor(s, thing, &view) {
+            let (active, _) = device_is_active(s, thing, view.kind);
+            if active {
+                room_occupied = true;
+            }
+            if fold_idle_occupancy
+                && !active
+                && view.alert.is_none()
+                && view.operable()
+                && !s.devices.expanded.contains(thing.primary_path.as_str())
+            {
+                hidden_occupancy += 1;
+                continue;
+            }
+        }
+        visible_items.push(*thing);
+    }
+    if visible_items.is_empty() && hidden_occupancy > 0 {
+        visible_items.extend_from_slice(items);
+    }
     let content = if k.narrow {
         let mut grid = col()
             .key(format!("room-card-{prefix}"))
             .w_full()
-            .gap(10.0);
+            .gap(12.0);
         let mut pending_tiles: Vec<&ThingRecord> = Vec::new();
         let flush_tiles = |grid: El, tiles: &mut Vec<&ThingRecord>| -> El {
             let mut g = grid;
             for pair in tiles.chunks(2) {
-                let mut r = row().w_full().gap(10.0);
+                let mut r = row().w_full().gap(12.0);
                 for thing in pair {
                     r = r.child(device_tile(s, k, dark, thing));
                 }
@@ -591,7 +620,7 @@ fn room_section(
             tiles.clear();
             g
         };
-        for thing in items {
+        for thing in &visible_items {
             let view = crate::devices::view_for(s, thing);
             let path = thing.primary_path.as_str();
             let full_width = matches!(view.kind, DeviceKind::GarageDoor | DeviceKind::Lock | DeviceKind::Alarm)
@@ -600,25 +629,35 @@ fn room_section(
                 || s.cover_confirm.as_ref().is_some_and(|c| c.path.as_str() == path);
             if full_width {
                 grid = flush_tiles(grid, &mut pending_tiles);
-                grid = grid.child(
-                    col()
-                        .w_full()
-                        .radius(20.0)
-                        .fill(surface::card(dark))
-                        .child(device_row(s, k, dark, thing, control_slot_w)),
-                );
+                let (active, climate_mode) = device_is_active(s, thing, view.kind);
+                let row_card = if matches!(view.kind, DeviceKind::GarageDoor | DeviceKind::Lock | DeviceKind::Alarm)
+                    && active
+                {
+                    surface::style_device_surface(
+                        col().w_full(),
+                        view.kind,
+                        true,
+                        climate_mode.as_deref(),
+                        0.9,
+                        dark,
+                        22.0,
+                    )
+                } else {
+                    surface::style_card(col().w_full(), dark, 22.0)
+                };
+                grid = grid.child(row_card.child(device_row(s, k, dark, thing, control_slot_w)));
             } else {
-                pending_tiles.push(thing);
+                pending_tiles.push(*thing);
             }
         }
         grid = flush_tiles(grid, &mut pending_tiles);
         grid
     } else {
-        let mut card = col()
-            .key(format!("room-card-{prefix}"))
-            .w_full()
-            .fill(surface::card(dark))
-            .radius(20.0);
+        let mut card = surface::style_card(
+            col().key(format!("room-card-{prefix}")).w_full(),
+            dark,
+            22.0,
+        );
 
         for (idx, thing) in items.iter().enumerate() {
             card = card.child(device_row(s, k, dark, thing, control_slot_w));
@@ -645,9 +684,36 @@ fn room_section(
         .w_full()
         .gap(8.0)
         .children((!hide_heading).then(|| {
-            text(room_name)
-                .font(ty_section_title())
-                .color(k.c.text_muted)
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(room_name)
+                        .font(ty_section_title())
+                        .color(k.c.text_muted),
+                )
+                .children(room_occupied.then(|| {
+                    row()
+                        .h(20.0)
+                        .px(8.0)
+                        .center_y()
+                        .gap(5.0)
+                        .radius(10.0)
+                        .fill(surface::warn_tint(dark))
+                        .child(
+                            el().size(5.0, 5.0)
+                                .radius(2.5)
+                                .fill(signal_warn(k, dark))
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text("Occupied")
+                                .font(k.ty.text_xsmall)
+                                .color(signal_warn(k, dark))
+                                .nowrap(),
+                        )
+                }))
         }))
         .child(content)
 }
@@ -926,21 +992,176 @@ fn compact_tile_value(
     }
 }
 
-/// Tactile, borderless Apple-Home-style tile for narrow/phone screens.
+/// True when a sensor is a passive occupancy or motion detector (folded while idle on phones).
+fn is_occupancy_sensor(s: &State, thing: &ThingRecord, view: &crate::devices::model::DeviceView) -> bool {
+    if view.kind != DeviceKind::Sensor {
+        return false;
+    }
+    let path = thing.primary_path.as_str();
+    if s.latest_value(path, "occupancy@1").is_some() || s.latest_value(path, "motion@1").is_some() {
+        return true;
+    }
+    let lower = s.device_name(path).to_ascii_lowercase();
+    lower.contains("occupancy") || lower.contains("motion")
+}
+
+/// Normalized output intensity (`0.0..=1.0`) for active lights and fans, driving glow and spin speed.
+fn device_level(s: &State, thing: &ThingRecord, kind: DeviceKind, active: bool, raw: &str) -> Option<f32> {
+    if !active {
+        return None;
+    }
+    let path = thing.primary_path.as_str();
+    match kind {
+        DeviceKind::Light => {
+            let stored = s
+                .latest_value(path, "brightness@1")
+                .and_then(|v| v.get("level").or_else(|| v.get("value")).or_else(|| v.get("brightness")))
+                .and_then(Value::as_f64)
+                .map(|v| if v <= 1.0 { v as f32 } else { (v / 100.0) as f32 });
+            s.effective_dimmer_level(path).or(stored).map(|v| v.clamp(0.0, 1.0))
+        }
+        DeviceKind::Fan => {
+            let from_val = s
+                .latest_value(path, "fan@1")
+                .and_then(|v| v.get("speed").or_else(|| v.get("percentage")).or_else(|| v.get("level")))
+                .and_then(Value::as_f64)
+                .map(|v| if v <= 1.0 { v as f32 } else { (v / 100.0) as f32 });
+            from_val
+                .or_else(|| {
+                    raw.split(|c: char| c.is_whitespace() || c == ',')
+                        .find_map(|w| w.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()))
+                        .map(|p| p / 100.0)
+                })
+                .map(|v| v.clamp(0.0, 1.0))
+        }
+        _ => None,
+    }
+}
+
+/// Renders an architectural circular badge for a device: active fans spin proportionally to speed,
+/// and garage doors show raised/lowered slats reflecting live door state.
+#[allow(clippy::too_many_arguments)]
+fn device_badge(
+    s: &State,
+    path: &str,
+    shown: &str,
+    kind: DeviceKind,
+    active: bool,
+    level: Option<f32>,
+    badge_bg: Color,
+    icon_fg: Color,
+    size: f32,
+    dark: bool,
+) -> El {
+    let base = surface::style_badge(
+        el().size(size, size).radius(size / 2.0).center(),
+        active,
+        icon_fg,
+        badge_bg,
+        dark,
+    );
+    if kind == DeviceKind::GarageDoor {
+        let (state, position) = cover_state_and_position(s, path);
+        let st = state.map(str::to_ascii_lowercase);
+        let opening = matches!(st.as_deref(), Some("opening"));
+        let closing = matches!(st.as_deref(), Some("closing"));
+        let moving = opening || closing;
+        let open_frac = if matches!(st.as_deref(), Some("open")) {
+            1.0
+        } else if matches!(st.as_deref(), Some("closed")) {
+            0.0
+        } else if let Some(p) = position {
+            (p as f32).clamp(0.0, 1.0)
+        } else if moving {
+            0.45
+        } else {
+            0.0
+        };
+        let visible_slats = if open_frac >= 0.85 {
+            0usize
+        } else if open_frac >= 0.50 {
+            1
+        } else if open_frac >= 0.18 {
+            2
+        } else {
+            3
+        };
+        let mut slats = col().w(12.0).gap(2.0).pt(1.5).items_center();
+        for _ in 0..visible_slats {
+            slats = slats.child(
+                el().w(10.0)
+                    .h(2.0)
+                    .radius(1.0)
+                    .fill(icon_fg)
+                    .a11y_hidden(),
+            );
+        }
+        if moving {
+            let dy = if opening { -0.32 } else { 0.32 };
+            slats = slats
+                .key(format!("garage-slats-{path}"))
+                .looping(rune::LoopSpec::slide(1.1, [0.0, 0.0], [0.0, dy]));
+        }
+        let bay = col()
+            .w(18.0)
+            .h(16.0)
+            .items_center()
+            .gap(1.5)
+            .a11y_hidden()
+            .child(
+                // Minimal lintel / roof bar above the garage opening
+                el().w(18.0)
+                    .h(2.2)
+                    .radius(1.1)
+                    .fill(icon_fg)
+                    .a11y_hidden(),
+            )
+            .child(
+                el().w(15.0)
+                    .h(12.0)
+                    .corners([2.0, 2.0, 3.0, 3.0])
+                    .border_sides([1.5, 0.0, 1.5, 1.5], surface::with_alpha(icon_fg, if active { 0.9 } else { 0.72 }))
+                    .fill(if open_frac > 0.18 {
+                        surface::with_alpha(icon_fg, if dark { 0.16 } else { 0.12 })
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .justify_start()
+                    .items_center()
+                    .child(slats),
+            );
+        return base.child(bay);
+    }
+    let glyph = surface::device_icon(kind, shown);
+    let glyph_size = if kind == DeviceKind::Fan { size * 0.62 } else { size * 0.5 };
+    let mut glyph_el = icon(glyph, glyph_size).color(icon_fg).a11y_hidden();
+    if kind == DeviceKind::Fan && active {
+        let speed = level.unwrap_or(0.66).clamp(0.15, 1.0);
+        let period = (2.1 - speed * 1.45).clamp(0.55, 2.0) as f64;
+        glyph_el = glyph_el
+            .key(format!("fan-spin-{path}"))
+            .origin(0.5, 0.5)
+            .looping(rune::LoopSpec::rotation(period));
+    }
+    base.child(glyph_el)
+}
+
+/// Tactile, illuminated Apple-Home-style tile for narrow/phone screens.
 fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
     let path = &thing.primary_path;
     let shown = s.device_name(path);
     let view = crate::devices::view_for(s, thing);
     let (active, climate_mode) = device_is_active(s, thing, view.kind);
-    let (tile_bg, badge_bg, icon_fg) =
+    let (_, badge_bg, icon_fg) =
         surface::device_palette(view.kind, active, climate_mode.as_deref(), dark);
-    let glyph = surface::device_icon(view.kind, &shown);
     let raw_status = s
         .devices
         .pending_label(path)
         .or_else(|| view.readout.clone())
         .or_else(|| view.subtitle.clone())
         .unwrap_or_else(|| NO_DATA.to_owned());
+    let level = device_level(s, thing, view.kind, active, &raw_status);
+    let intensity = level.unwrap_or(if active { 0.9 } else { 0.0 });
     let (metric, short_label) = compact_tile_value(
         s,
         thing,
@@ -950,19 +1171,30 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
         &raw_status,
     );
     let quick_toggle = view.operable()
-        && matches!(view.kind, DeviceKind::Light | DeviceKind::Switch | DeviceKind::Outlet)
-        && accepts_schema(thing, "switch");
+        && matches!(
+            view.kind,
+            DeviceKind::Light | DeviceKind::Switch | DeviceKind::Outlet | DeviceKind::Fan
+        )
+        && (accepts_schema(thing, "switch")
+            || accepts_schema(thing, "outlet")
+            || accepts_schema(thing, "fan"));
     let open = s.devices.expanded.contains(path.as_str());
     let tap_path = path.clone();
     let more_path = path.clone();
     let next_on = !active;
 
-    let badge = el()
-        .size(38.0, 38.0)
-        .radius(19.0)
-        .center()
-        .fill(badge_bg)
-        .child(icon(glyph, 19.0).color(icon_fg).a11y_hidden());
+    let badge = device_badge(
+        s,
+        path,
+        &shown,
+        view.kind,
+        active,
+        level,
+        badge_bg,
+        icon_fg,
+        40.0,
+        dark,
+    );
 
     let mut more_btn = row()
         .key(format!("device-more-{path}"))
@@ -1001,6 +1233,32 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
         .child(badge)
         .child(more_btn);
 
+    let level_bar = level
+        .filter(|&v| v > 0.01 && matches!(view.kind, DeviceKind::Light | DeviceKind::Fan))
+        .map(|v| {
+            let filled = v.clamp(0.06, 1.0);
+            let track = if dark {
+                surface::srgba(255, 255, 255, 0.085)
+            } else {
+                surface::srgba(0, 0, 0, 0.075)
+            };
+            row()
+                .w_full()
+                .h(3.0)
+                .mt(5.0)
+                .radius(1.5)
+                .fill(track)
+                .a11y_hidden()
+                .child(
+                    el().h(3.0)
+                        .grow(filled)
+                        .min_w(4.0)
+                        .radius(1.5)
+                        .fill(surface::with_alpha(icon_fg, 0.88)),
+                )
+                .children((filled < 0.999).then(|| el().h(3.0).grow(1.0 - filled).min_w(0.0)))
+        });
+
     let labels = col()
         .w_full()
         .gap(2.0)
@@ -1018,26 +1276,39 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
                 .color(if active { icon_fg } else { k.c.text_muted })
                 .truncate()
                 .shrink(),
-        );
+        )
+        .children(level_bar);
 
-    col()
-        .key(format!("device-row-{path}"))
-        .grow(1.0)
-        .min_w(0.0)
-        .child(
+    let tile_body = surface::tactile_press(
+        surface::style_device_surface(
             col()
                 .key(format!("device-row-main-{path}"))
                 .role("button")
                 .label(format!("{shown}, {raw_status}"))
                 .focusable(true)
                 .w_full()
-                .min_h(108.0)
+                .min_h(112.0)
                 .padding(14.0)
                 .justify_between()
-                .gap(12.0)
-                .radius(22.0)
-                .fill(tile_bg)
-                .opacity(if view.operable() { 1.0 } else { 0.52 })
+                .gap(12.0),
+            view.kind,
+            active,
+            climate_mode.as_deref(),
+            intensity,
+            dark,
+            22.0,
+        ),
+        0.968,
+        dark,
+    )
+    .opacity(if view.operable() { 1.0 } else { 0.52 });
+
+    col()
+        .key(format!("device-row-{path}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .child(
+            tile_body
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     if quick_toggle {
                         dispatch(
@@ -1208,12 +1479,38 @@ fn device_row(
     let (row_active, row_climate) = device_is_active(s, thing, view.kind);
     let (_, row_badge_bg, row_icon_fg) =
         surface::device_palette(view.kind, row_active, row_climate.as_deref(), dark);
-    let row_badge = el()
-        .size(36.0, 36.0)
-        .radius(18.0)
-        .center()
-        .fill(row_badge_bg)
-        .child(icon(surface::device_icon(view.kind, &shown), 18.0).color(row_icon_fg).a11y_hidden());
+    let row_raw = subtitle.as_deref().unwrap_or("");
+    let row_level = device_level(s, thing, view.kind, row_active, row_raw);
+    let mut row_badge = device_badge(
+        s,
+        path,
+        &shown,
+        view.kind,
+        row_active,
+        row_level,
+        row_badge_bg,
+        row_icon_fg,
+        40.0,
+        dark,
+    );
+    if k.narrow && view.kind == DeviceKind::GarageDoor && !stale && view.operable() {
+        let arm_path = path.clone();
+        let target_pos = if row_active { 0.0 } else { 1.0 };
+        row_badge = surface::tactile_press(row_badge, 0.92, dark)
+            .role("button")
+            .label(if row_active { format!("Close {shown}") } else { format!("Open {shown}") })
+            .focusable(true)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    Msg::ArmCoverConfirm {
+                        path: arm_path.clone(),
+                        position: target_pos,
+                    },
+                    tx,
+                );
+            });
+    }
     let text_col = col().grow(1.0).min_w(0.0).gap(2.0).child(title).children(subtitle.map(|sub| {
         text(sub)
             .key(format!("device-subtitle-{path}"))

@@ -1031,6 +1031,7 @@ pub enum Msg {
     SetHomeLayout(HomeLayout),
     SelectSystemTab(SystemTab),
     ToggleColorScheme,
+    SetColorScheme(ColorScheme),
     SetEventFilter(EventFilter),
     SelectEvent(Option<String>),
     /// Unfreezes the Timeline list after inspecting an event so newly arrived events appear.
@@ -2157,6 +2158,10 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 ColorScheme::Light | ColorScheme::System => ColorScheme::Dark,
             };
             // Kept for the next launch, and for the web page's loading cover.
+            vec![Effect::SavePreferences(state.preferences())]
+        }
+        Msg::SetColorScheme(scheme) => {
+            state.color_scheme = scheme;
             vec![Effect::SavePreferences(state.preferences())]
         }
         Msg::SetTempUnit(unit) => {

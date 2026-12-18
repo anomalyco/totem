@@ -67,9 +67,12 @@ fn routines_body(s: &State, k: &Kit, body: El) -> El {
         .grow(1.0)
         .min_h(0.0)
         .px(k.page_gutter())
-        .py(20.0);
+        .pt(14.0)
+        .pb(k.bottom_scroll_pad());
     if !builder_open {
-        pane = pane.scroll(ScrollSpec::default());
+        pane = pane
+            .scroll(ScrollSpec::default())
+            .clip_fade(0.0, 0.0, 0.0, k.bottom_fade());
     }
     pane.child(body)
 }
@@ -265,11 +268,7 @@ fn routines_workspace(s: &State, k: &Kit, dark: bool) -> El {
 
 /// Routines list card: full width, growing beside the builder when it is open.
 fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
-    let mut card = col()
-        .key("routines-card")
-        .w_full()
-        .fill(super::surface::card(dark))
-        .radius(20.0);
+    let mut card = super::surface::style_card(col().key("routines-card").w_full(), dark, 22.0);
 
     if beside_builder {
         card = card.grow(1.0).min_w(0.0);
