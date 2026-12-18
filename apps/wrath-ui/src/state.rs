@@ -3894,7 +3894,12 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.error_logs = ErrorLogsState::Idle;
             let mut effects = vec![Effect::StartSse];
             for path in state.devices.expanded.clone() {
-                effects.extend(crate::devices::history::load(state, path, "1h"));
+                let bucket = state
+                    .things
+                    .iter()
+                    .find(|t| t.primary_path == path)
+                    .map_or("1h", crate::devices::history::default_bucket);
+                effects.extend(crate::devices::history::load(state, path, bucket));
             }
             let rooms = crate::rooms::on_connected(state);
             if let Some(selected) = state.selected_room.as_deref()

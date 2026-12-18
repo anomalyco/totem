@@ -656,6 +656,9 @@ pub(super) fn strips(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, view: 
         if has_details(view) {
             out.extend(details(s, k, dark, path, name, view));
         }
+        if let Some(daily_el) = energy_daily_strip(s, k, path) {
+            out.push(daily_el);
+        }
         if matches!(view.detail, Detail::Camera(_)) {
             out.push(camera_strip(s, k, dark, thing));
         } else if crate::devices::history::supports_history(view.kind, thing) {
@@ -667,6 +670,48 @@ pub(super) fn strips(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, view: 
         out.push(failure_line(k, dark, path, failure));
     }
     out
+}
+
+fn energy_daily_strip(s: &State, k: &Kit, path: &str) -> Option<El> {
+    let val = s.latest_value(path, "energy_daily@1")?;
+    let date = val.get("date").and_then(|v| v.as_str()).unwrap_or("");
+    let complete = val.get("complete").and_then(|v| v.as_bool()).unwrap_or(false);
+    let status = if complete { "Final" } else { "In progress" };
+    let header = if date.is_empty() {
+        format!("Daily energy ({status})")
+    } else {
+        format!("{date}, {status}")
+    };
+    let mut rows = Vec::new();
+    for (field, label) in [
+        ("solar_kwh", "Solar generated"),
+        ("consumption_kwh", "Home used"),
+        ("self_consumed_kwh", "Self-consumed"),
+        ("grid_import_kwh", "Grid import"),
+        ("grid_export_kwh", "Grid export"),
+        ("battery_charge_kwh", "Battery charged"),
+        ("battery_discharge_kwh", "Battery discharged"),
+    ] {
+        if let Some(n) = val.get(field).and_then(|v| v.as_f64()).filter(|n| n.is_finite()) {
+            rows.push(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(text(label).font(ty_label()).color(k.c.text_muted))
+                    .child(text(format!("{n:.2} kWh")).font(ty_value()).color(k.c.text_base)),
+            );
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some(
+        strip(format!("energy-daily-{path}"), "Daily energy")
+            .child(text(header).font(ty_label()).color(k.c.text_muted))
+            .children(rows),
+    )
 }
 
 fn chart_summary(chart: &crate::devices::history::Chart, unit: format::TempUnit) -> String {
@@ -689,7 +734,8 @@ fn chart_summary(chart: &crate::devices::history::Chart, unit: format::TempUnit)
 fn history_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
     let path = &thing.primary_path;
     let history = s.statistics.get(path).filter(|h| h.device_id == thing.thing_id.id);
-    let active = history.map_or("1h", |h| match &h.chart {
+    let fallback = crate::devices::history::default_bucket(thing);
+    let active = history.map_or(fallback, |h| match &h.chart {
         Some(chart) if h.failed => chart.bucket,
         _ => h.bucket,
     });
@@ -745,7 +791,12 @@ fn history_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
         if let Some(n) = value {
             let fraction = if span > 0.0 { ((n - floor) / span).clamp(0.0, 1.0) as f32 }
                 else if chart.total.is_some() { 0.0 } else { 0.5 };
-            slot = slot.child(el().w_full().h(2.0 + 46.0 * fraction).radius(2.0).fill(k.c.icon_base));
+            let bar_fill = if chart.metric == "solar_kwh" {
+                rune_theme_opencode::scale("amber", dark, 8)
+            } else {
+                k.c.icon_base
+            };
+            slot = slot.child(el().w_full().h(2.0 + 46.0 * fraction).radius(2.0).fill(bar_fill));
         }
         bars = bars.child(slot);
     }

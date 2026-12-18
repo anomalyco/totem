@@ -1608,6 +1608,20 @@ fn energy_parts(f: &DeviceFacts<'_>) -> Vec<String> {
             ));
         }
     }
+    if let Some(daily) = f.get("energy_daily@1") {
+        if let Some(s) = f64_at(Some(daily), "solar_kwh") {
+            parts.push(format!("Solar {s:.1} kWh"));
+        }
+        if let Some(c) = f64_at(Some(daily), "consumption_kwh") {
+            parts.push(format!("Used {c:.1} kWh"));
+        }
+        if let Some(i) = f64_at(Some(daily), "grid_import_kwh") {
+            parts.push(format!("In {i:.1} kWh"));
+        }
+        if let Some(e) = f64_at(Some(daily), "grid_export_kwh") {
+            parts.push(format!("Out {e:.1} kWh"));
+        }
+    }
     let energy = f.get("energy@1");
     if let Some(w) = f64_at(f.get("power@1"), "watts").or_else(|| f64_at(energy, "power_watts")) {
         parts.push(format::power(w));
@@ -1866,6 +1880,25 @@ mod tests {
             .view("Window");
         assert_eq!(healthy.subtitle.as_deref(), Some("Battery 82%"));
         assert_eq!(healthy.alert, None);
+    }
+
+    #[test]
+    fn energy_daily_shows_solar_and_flow_totals() {
+        let solar = Fixture::new(&["energy_daily@1"], &[])
+            .with("energy_daily@1", json!({
+                "date": "2026-12-18",
+                "solar_kwh": 27.2,
+                "consumption_kwh": 24.4,
+                "grid_import_kwh": 2.6,
+                "grid_export_kwh": 5.4,
+                "complete": false
+            }))
+            .view("Sunrun Solar");
+        assert_eq!(solar.kind, DeviceKind::Sensor);
+        assert_eq!(
+            solar.readout.as_deref(),
+            Some("Solar 27.2 kWh, used 24.4 kWh, in 2.6 kWh, out 5.4 kWh")
+        );
     }
 
     #[test]

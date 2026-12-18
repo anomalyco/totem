@@ -180,7 +180,12 @@ pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
                 }
             } else {
                 state.devices.expanded.insert(path.clone());
-                return super::history::load(state, path, "1h");
+                let bucket = state
+                    .things
+                    .iter()
+                    .find(|t| t.primary_path == path)
+                    .map_or("1h", super::history::default_bucket);
+                return super::history::load(state, path, bucket);
             }
             Vec::new()
         }

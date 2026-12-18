@@ -86,6 +86,16 @@ const READINGS: &[(&str, &str)] = &[
     ("battery@1", "level"),
 ];
 
+/// Returns `"1d"` for devices that only emit daily rollups (`energy_daily@1`), else `"1h"`.
+pub fn default_bucket(thing: &ThingRecord) -> &'static str {
+    let has_daily = thing.schemas_emitted.iter().any(|s| s == "energy_daily@1");
+    let has_live = thing
+        .schemas_emitted
+        .iter()
+        .any(|s| matches!(s.as_str(), "power@1" | "energy@1" | "energy.kwh@1"));
+    if has_daily && !has_live { "1d" } else { "1h" }
+}
+
 pub fn supports_history(kind: DeviceKind, thing: &ThingRecord) -> bool {
     matches!(kind, DeviceKind::Thermostat | DeviceKind::Sensor)
         || thing.schemas_emitted.iter().any(|s| {
