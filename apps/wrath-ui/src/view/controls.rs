@@ -20,11 +20,7 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
 
     let fill_color = rune_theme_opencode::scale("amber", dark, 8);
     let track_bg = if dark { k.c.layer_02 } else { k.c.layer_03 };
-    let track_border = if is_on {
-        rune_theme_opencode::scale("amber", dark, 7)
-    } else {
-        k.c.border_base
-    };
+
 
     let fill_w = if is_on {
         (clamped * width).max(26.0)
@@ -62,7 +58,6 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
         .h(height)
         .radius(height / 2.0)
         .fill(track_bg)
-        .border(1.0, track_border)
         .clip_rounded(height / 2.0)
         .motion(motion::SNAPPY)
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
@@ -199,7 +194,7 @@ pub fn cover_status_badge_keyed(
     label: &str,
     tone: CoverBadgeTone,
 ) -> El {
-    let (bg, border, fg) = match tone {
+    let (bg, _border, fg) = match tone {
         CoverBadgeTone::Resting => (k.c.layer_02, k.c.border_muted, k.c.text_muted),
         CoverBadgeTone::Motion => (k.c.layer_02, k.c.border_base, k.c.text_muted),
         CoverBadgeTone::Warning => (k.c.layer_02, k.c.warning.border, k.c.text_base),
@@ -215,7 +210,6 @@ pub fn cover_status_badge_keyed(
         .px(8.0)
         .radius(10.0)
         .fill(bg)
-        .border(1.0, border)
         .child(
             row()
                 .w_full()
@@ -247,11 +241,7 @@ pub fn cover_position_pill(
 
     let fill_color = rune_theme_opencode::scale("cobalt", dark, if dark { 7 } else { 6 });
     let track_bg = if dark { k.c.layer_02 } else { k.c.layer_03 };
-    let track_border = if is_open {
-        rune_theme_opencode::scale("cobalt", dark, 6)
-    } else {
-        k.c.border_base
-    };
+
 
     let fill_w = if is_open {
         (clamped * width).max(26.0)
@@ -291,7 +281,6 @@ pub fn cover_position_pill(
         .h(height)
         .radius(height / 2.0)
         .fill(track_bg)
-        .border(1.0, track_border)
         .clip_rounded(height / 2.0)
         .motion(motion::SNAPPY)
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
@@ -510,14 +499,12 @@ fn pill_action_button_sized(
 ) -> El {
     let height = k.target_size(height);
     let radius = height / 2.0;
-    let (bg, border, fg) = if disabled && primary {
-        (k.c.layer_03, k.c.border_muted, k.c.text_faint)
+    let (bg, _border, fg) = if disabled && primary {
+        (super::surface::control(dark), Color::TRANSPARENT, k.c.text_faint)
     } else if primary {
         (k.c.bg_inverse, Color::TRANSPARENT, k.c.text_inverse)
-    } else if dark {
-        (k.c.layer_02, k.c.border_base, k.c.text_base)
     } else {
-        (k.c.white, k.c.border_base, k.c.text_base)
+        (super::surface::control(dark), Color::TRANSPARENT, k.c.text_base)
     };
 
     let mut content = row().center_y().gap(6.0);
@@ -546,7 +533,6 @@ fn pill_action_button_sized(
         .center()
         .radius(radius)
         .fill(bg)
-        .border(1.0, border)
         .hover(if primary {
             k.c.contrast_hover
         } else {

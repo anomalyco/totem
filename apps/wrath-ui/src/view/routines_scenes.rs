@@ -76,7 +76,7 @@ pub(super) fn integration_scenes(s: &State, k: &Kit, dark: bool, room: Option<&s
     }
     scenes.sort_by_cached_key(|(label, name, _)| (label.as_deref().unwrap_or("").to_lowercase(), name.to_lowercase()));
     let mut card = col().key("integration-scenes-card").w_full()
-        .fill(k.c.layer_01).radius(14.0).border(1.0, k.c.border_muted);
+        .fill(super::surface::card(k.dark)).radius(20.0);
     for (label, name, path) in scenes {
         let pending = s.devices.pending_label(path);
         let active = s.latest_value(path, "scene@1").is_some_and(|v| v["active"] == true);
@@ -171,7 +171,7 @@ fn brightness(k: &Kit, path: &str, level: f64) -> El {
 
 fn scene_picker(s: &State, k: &Kit, dark: bool) -> El {
     let mut card = col().key("scene-picker").w_full().gap(12.0).padding(16.0)
-        .fill(k.c.layer_01).radius(14.0).border(1.0, k.c.border_base)
+        .fill(super::surface::card(k.dark)).radius(20.0)
         .child(scene_name_input(s, k))
         .child(text("Lights and switches").font(ty_section_title()).color(k.c.text_base));
     let mut choices = s.things.iter()
@@ -223,7 +223,6 @@ fn scenes_card(s: &State, k: &Kit, dark: bool) -> El {
         .w_full()
         .fill(k.c.layer_01)
         .radius(14.0)
-        .border(1.0, k.c.border_muted)
         .clip_rounded(14.0);
 
     if s.scenes.is_empty() {
@@ -392,7 +391,6 @@ fn scene_inspector_card(s: &State, k: &Kit, dark: bool, inspector: &SceneDraft) 
         .padding(18.0)
         .fill(k.c.layer_01)
         .radius(14.0)
-        .border(1.0, k.c.border_base)
         .child(inspector_header(k, &name, left_out, total, updating))
         .child(
             text(if updating {
@@ -479,7 +477,6 @@ fn inspector_entries(s: &State, k: &Kit, dark: bool, inspector: &SceneDraft, upd
         .w_full()
         .fill(if dark { k.c.bg_base } else { k.c.bg_deep })
         .radius(12.0)
-        .border(1.0, k.c.border_muted)
         .clip_rounded(12.0);
 
     if inspector.entries.is_empty() {
@@ -752,7 +749,7 @@ fn rename_block(s: &State, k: &Kit, name: &str) -> El {
         .child(
             Button::new("Rename")
                 .variant(if changed {
-                    ButtonVariant::Outline
+                    ButtonVariant::Neutral
                 } else {
                     ButtonVariant::GhostMuted
                 })

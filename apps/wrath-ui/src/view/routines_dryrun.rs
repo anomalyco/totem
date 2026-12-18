@@ -95,7 +95,6 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
                 .gap(8.0)
                 .radius(10.0)
                 .fill(k.c.layer_02)
-                .border(1.0, k.c.border_muted)
                 .child(
                     text("Replaying…")
                         .key("dryrun-running-text")
@@ -131,7 +130,6 @@ fn report_view(s: &State, k: &Kit, report: &DryRunReport) -> El {
                 .gap(4.0)
                 .radius(12.0)
                 .fill(k.c.layer_01)
-                .border(1.0, k.c.border_muted)
                 .child(
                     text(if report.events_considered == 0 {
                         "Nothing has happened at home recently to test against.".to_owned()
@@ -388,7 +386,6 @@ fn list_card(k: &Kit, key: &str, title: &str) -> El {
         .w_full()
         .fill(k.c.layer_01)
         .radius(14.0)
-        .border(1.0, k.c.border_muted)
         .clip_rounded(14.0)
         .child(
             row()
@@ -456,7 +453,6 @@ fn tag(k: &Kit, key: String, label: &str) -> El {
         .center()
         .radius(9.0)
         .fill(k.c.layer_02)
-        .border(1.0, k.c.border_muted)
         .child(text(label).font(k.ty.small).color(k.c.text_muted))
 }
 
@@ -471,7 +467,6 @@ fn quiet_note(k: &Kit, key: &str, message: &str) -> El {
         .gap(8.0)
         .radius(10.0)
         .fill(k.c.layer_02)
-        .border(1.0, k.c.border_muted)
         .child(icon(&icons::INFO, 13.0).color(k.c.icon_muted).a11y_hidden())
         .child(
             text(message)

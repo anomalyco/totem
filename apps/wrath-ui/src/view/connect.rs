@@ -1,8 +1,8 @@
 //! The Connect screen: the first thing a new install shows, and where an access token the hub
 //! stopped accepting is replaced. The demo home is an explicit second choice here.
 
-use rune::{El, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
+use rune::{El, ScrollSpec, Tx, col, el, row, text, text_input};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant};
 use rune_theme_opencode::icons;
 
 use crate::state::{Msg, State, dispatch};
@@ -27,26 +27,44 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
             .child(input)
     };
 
-    let address = TextInput::new(&form.address)
-        .label("Hub address")
-        .placeholder(crate::connection::DEFAULT_HUB_URL)
-        .width(None)
-        .on_edit(|s: &mut State| &mut s.connect.address)
-        .on_submit(|s: &mut State, tx| dispatch(s, Msg::SubmitConnect, tx))
-        .build(k)
-        .min_h(k.min_target())
-        .key("connect-address");
+    let address = row()
+        .w_full()
+        .h(46.0)
+        .px(14.0)
+        .center_y()
+        .radius(14.0)
+        .fill(super::surface::control(dark))
+        .child(
+            text_input(&form.address, k.ty.ui)
+                .key("connect-address")
+                .label("Hub address")
+                .color(k.c.text_base)
+                .placeholder(crate::connection::DEFAULT_HUB_URL, k.c.text_muted)
+                .on_edit(|s: &mut State| &mut s.connect.address)
+                .on_submit(|s: &mut State, tx| dispatch(s, Msg::SubmitConnect, tx))
+                .grow(1.0)
+                .min_w(0.0),
+        );
 
-    let token = TextInput::new(&form.token)
-        .label("Access token")
-        .placeholder("Paste the access token")
-        .secure()
-        .width(None)
-        .on_edit(|s: &mut State| &mut s.connect.token)
-        .on_submit(|s: &mut State, tx| dispatch(s, Msg::SubmitConnect, tx))
-        .build(k)
-        .min_h(k.min_target())
-        .key("connect-token");
+    let token = row()
+        .w_full()
+        .h(46.0)
+        .px(14.0)
+        .center_y()
+        .radius(14.0)
+        .fill(super::surface::control(dark))
+        .child(
+            text_input(&form.token, k.ty.ui)
+                .key("connect-token")
+                .label("Access token")
+                .secure()
+                .color(k.c.text_base)
+                .placeholder("Paste the access token", k.c.text_muted)
+                .on_edit(|s: &mut State| &mut s.connect.token)
+                .on_submit(|s: &mut State, tx| dispatch(s, Msg::SubmitConnect, tx))
+                .grow(1.0)
+                .min_w(0.0),
+        );
 
     let mut card = col()
         .key("connect-form")
@@ -97,8 +115,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                         .center_y()
                         .justify_between()
                         .radius(k.radius.lg)
-                        .fill(k.c.layer_01)
-                        .border(1.0, k.c.border_muted)
+                        .fill(super::surface::control(dark))
                         .child(
                             text(TOKEN_COMMAND)
                                 .key("connect-command-text")
@@ -156,15 +173,17 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
             ),
         )
         .children((cfg!(target_os = "ios") && !form.fixed_address).then(|| {
-            Button::new(if form.scanning { "Opening camera…" } else { "Scan QR code" })
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .disabled(form.scanning || s.connection.submitting())
-                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::StartQrScan, tx))
-                .build(k)
-                .w_full()
-                .min_h(k.min_target())
-                .key("connect-scan-qr")
+            pill_action_button(
+                k,
+                dark,
+                "connect-scan-qr".to_owned(),
+                if form.scanning { "Opening camera…" } else { "Scan QR code" },
+                None,
+                false,
+                form.scanning || s.connection.submitting(),
+                |s: &mut State, tx| dispatch(s, Msg::StartQrScan, tx),
+            )
+            .w_full()
         }))
         .child(
             el().w_full()
@@ -188,13 +207,16 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                         .wrap(),
                 )
                 .child(
-                    Button::new("Explore a demo home")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ExploreDemo, tx))
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key("connect-demo"),
+                    pill_action_button(
+                        k,
+                        dark,
+                        "connect-demo".to_owned(),
+                        "Explore a demo home",
+                        None,
+                        false,
+                        false,
+                        |s: &mut State, tx| dispatch(s, Msg::ExploreDemo, tx),
+                    ),
                 ),
         );
 

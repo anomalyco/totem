@@ -47,8 +47,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
             .gap(2.0)
             .padding(2.0)
             .radius(filter_size / 2.0 + 2.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted),
+            .fill(k.c.layer_01),
         |r, f| {
             let active = s.event_filter == f;
             // A phone-width header has room for the short name only.
@@ -114,7 +113,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .scroll(ScrollSpec::default())
         .clip_fade(0.0, 0.0, 0.0, 16.0)
         .px(k.page_gutter())
-        .py(20.0);
+        .pt(12.0)
+        .pb(k.bottom_scroll_pad());
 
     if let Some(note) = &s.timeline_lag_note {
         rail_list = rail_list.child(
@@ -557,7 +557,6 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .gap(10.0)
         .fill(k.c.layer_01)
         .radius(12.0)
-        .border(1.0, k.c.border_muted)
         .child(
             col()
                 .w_full()
@@ -595,8 +594,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .w_full()
         .padding(10.0)
         .fill(k.c.layer_01)
-        .radius(12.0)
-        .border(1.0, k.c.border_muted);
+        .radius(12.0);
 
     let chain_len = chain.len();
     for (idx, hop) in chain.iter().enumerate() {
@@ -800,7 +798,6 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
             .gap(10.0)
             .fill(k.c.layer_01)
             .radius(12.0)
-            .border(1.0, k.c.border_muted)
             .clip_rounded(12.0)
             .child(tech_kv(k, "Device path", &ev.path))
             .child(tech_kv_wrap(k, "Message type", &schema_value))

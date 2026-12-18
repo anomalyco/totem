@@ -16,6 +16,7 @@ mod rooms;
 mod routines;
 mod routines_dryrun;
 mod routines_scenes;
+mod surface;
 mod system;
 mod timeline;
 
@@ -81,6 +82,19 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
     };
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
     let keyboard_inset = cx.keyboard_inset();
+    let bg = surface::canvas(dark);
+
+    #[cfg(target_os = "ios")]
+    {
+        let visible = !s.connection.form_open();
+        let selected = match s.section {
+            Section::Home | Section::Requests => 0,
+            Section::Timeline => 1,
+            Section::Routines => 2,
+            Section::System => 3,
+        };
+        wrath_ios_qr::sync_tab_bar(visible, selected, s.approvals.len(), dark);
+    }
 
     if s.connection.form_open() {
         let screen = col()
@@ -90,7 +104,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
             .pr(safe_right)
             .pb(safe_bottom.max(keyboard_inset))
             .pl(safe_left)
-            .fill(k.c.bg_base)
+            .fill(bg)
             .child(connect::view(s, k, dark, (window_h - keyboard_inset).max(0.0)));
         return rune_kit::root(screen, Vec::new());
     }
@@ -114,7 +128,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         if k.room_picker_open && k.room_picker {
             build_room_picker_dialog(s, k, window_w, &mut overlays);
         }
-        let shell = col()
+        let mut shell = col()
             .key("wrath-shell")
             .role("main")
             .w_full()
@@ -122,7 +136,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
             .pt(safe_top)
             .pr(safe_right)
             .pl(safe_left)
-            .fill(k.c.bg_base)
+            .fill(bg)
             .child(
                 row()
                     .key("compact-pane")
@@ -130,8 +144,12 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
                     .grow(1.0)
                     .min_h(0.0)
                     .child(main_pane),
-            )
-            .child(bottom_nav(s, k, dark, safe_bottom));
+            );
+        // On iOS, a native SwiftUI/UIKit UITabBar provides the floating Liquid Glass tab bar
+        // above this canvas so content scrolls directly underneath it.
+        if !cfg!(target_os = "ios") {
+            shell = shell.child(bottom_nav(s, k, dark, safe_bottom));
+        }
         return rune_kit::root(shell, overlays);
     }
 
@@ -151,7 +169,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         .pr(safe_right)
         .pb(safe_bottom)
         .pl(safe_left)
-        .fill(k.c.bg_base)
+        .fill(bg)
         .child(left_rail(s, k, dark))
         .child(el().key("rail-sep").w(1.0).h_full().fill(k.c.border_muted).a11y_hidden())
         .child(main_pane);
@@ -334,14 +352,12 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
         .label("Primary navigation")
         .w(RAIL_WIDTH)
         .h_full()
-        .fill(k.c.bg_deep)
+        .fill(surface::chrome(k.dark))
         .child(header)
-        // Same total height as every workspace header, so this rule continues across the window.
-        .child(el().key("rail-hdr-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(el().key("rail-hdr-sep").w_full().h(1.0).fill(surface::hairline(k.dark)).a11y_hidden())
         .child(nav)
-        .child(el().key("rail-nav-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(el().key("rail-nav-sep").w_full().px(14.0).child(el().w_full().h(1.0).fill(surface::hairline(k.dark))).a11y_hidden())
         .child(rooms)
-        .child(el().key("rail-ftr-sep").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
         .child(footer)
 }
 
@@ -378,6 +394,11 @@ impl Kit {
         if self.narrow { 44.0 } else { 0.0 }
     }
 
+    /// Extra bottom padding for scrollable panes so the last item clears the floating iOS tab bar.
+    pub(super) fn bottom_scroll_pad(&self) -> f32 {
+        if cfg!(target_os = "ios") { 112.0 } else { 24.0 }
+    }
+
     fn target_size(&self, desktop: f32) -> f32 {
         desktop.max(self.min_target())
     }
@@ -399,9 +420,9 @@ fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
         let selected = s.section == section
             || (section == Section::Home && s.section == Section::Requests);
         let glyph = match section {
-            Section::Home => &icons::CUBE,
-            Section::Timeline => &icons::WAVEFORM,
-            Section::Routines => &icons::BRANCH,
+            Section::Home => &surface::ICON_HOME,
+            Section::Timeline => &surface::ICON_CLOCK,
+            Section::Routines => &surface::ICON_BOLT,
             Section::System | Section::Requests => &icons::SETTINGS_GEAR,
         };
         let waiting = (section == Section::Home && !s.approvals.is_empty())
@@ -453,7 +474,8 @@ fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
     col()
         .key("bottom-nav-wrap")
         .w_full()
-        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .fill(surface::chrome(dark))
+        .child(el().w_full().h(1.0).fill(surface::hairline(dark)).a11y_hidden())
         .child(bar)
 }
 
@@ -503,11 +525,11 @@ fn demo_tag(k: &Kit) -> El {
     el().key("demo-tag")
         .role("status")
         .label("Demo home: sample devices only")
-        .h(20.0)
-        .px(7.0)
+        .h(22.0)
+        .px(9.0)
         .center()
-        .radius(10.0)
-        .border(1.0, k.c.border_base)
+        .radius(11.0)
+        .fill(surface::control(k.dark))
         .child(
             text("Demo")
                 .font(k.ty.text_xsmall_medium)
@@ -522,7 +544,6 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
         .w_full()
         .fill(if dark { k.c.bg_base } else { k.c.bg_deep })
         .radius(12.0)
-        .border(1.0, k.c.border_muted)
         .clip_rounded(12.0);
 
     for (idx, home) in s.homes.iter().enumerate() {
@@ -612,8 +633,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                 .padding(14.0)
                 .gap(10.0)
                 .radius(12.0)
-                .fill(if dark { k.c.bg_base } else { k.c.bg_deep })
-                .border(1.0, k.c.border_muted)
+                .fill(surface::control(dark))
                 .child(
                     col()
                         .w_full()
@@ -759,7 +779,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
         .build(k, overlays);
 }
 
-fn wrath_mark(k: &Kit) -> El {
+fn wrath_mark(_k: &Kit) -> El {
     static MARK_PIXELS: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
     let pixels = MARK_PIXELS.get_or_init(|| {
         let p = rune::Pixels::new();
@@ -769,7 +789,6 @@ fn wrath_mark(k: &Kit) -> El {
     el().key("wrath-mark")
         .size(24.0, 24.0)
         .radius(6.0)
-        .border(1.0, k.c.border_muted)
         .clip_rounded(6.0)
         .pixels(pixels)
         .a11y_hidden()
@@ -926,61 +945,12 @@ fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
                 .child(left)
                 .child(trailing),
         )
-        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(el().w_full().h(1.0).fill(surface::hairline(k.dark)).a11y_hidden())
 }
 
-/// The header of a narrow window: the app bar (brand, Demo tag, home, theme), then the page title,
-/// which opens the room list wherever lists follow the selected room.
+/// Single-row, airy header for narrow/phone windows: bold page title (plus optional room picker
+/// and Demo tag) on the left, compact borderless circular icon actions on the right.
 fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
-    let app_bar = row()
-        .key("compact-app-bar")
-        .w_full()
-        .h(44.0 + TITLEBAR_INSET)
-        .pt(TITLEBAR_INSET)
-        .px(NARROW_GUTTER)
-        .center_y()
-        .justify_between()
-        .window_drag()
-        .child(
-            row()
-                .key("brand")
-                .center_y()
-                .gap(9.0)
-                .child(wrath_mark(k))
-                .child(
-                    text("Wrath")
-                        .key("brand-name")
-                        .font(ty_page_title())
-                        .color(k.c.text_base),
-                )
-                .children(k.demo.then(|| demo_tag(k))),
-        )
-        .child(el().grow(1.0))
-        .child(
-            Button::new("Switch home")
-                .icon(&icons::CHEVRON_DOWN)
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::OpenHomeSwitcher, tx))
-                .build(k)
-                .h(44.0)
-                .key("home-switcher-btn"),
-        )
-        .child(
-            IconButton::new(&icons::APPEARANCE)
-                .label(if k.dark {
-                    "Switch to light theme"
-                } else {
-                    "Switch to dark theme"
-                })
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleColorScheme, tx))
-                .build(k)
-                .size(44.0, 44.0)
-                .key("theme-toggle"),
-        );
-
     let title_el = if k.room_picker {
         row()
             .key("room-picker-btn")
@@ -989,34 +959,92 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
             .expanded(k.room_picker_open)
             .focusable(true)
             .h(44.0)
-            .px(8.0)
-            .ml(-8.0)
             .min_w(0.0)
             .shrink()
             .center_y()
             .gap(6.0)
-            .radius(k.radius.lg)
+            .radius(12.0)
             .hover(k.c.hover)
             .press(k.c.pressed)
             .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleRoomPicker, tx))
             .child(
                 text(title)
                     .key("hdr-title")
-                    .font(ty_page_title())
+                    .font(ty_large_title())
                     .color(k.c.text_base)
                     .truncate()
                     .shrink()
                     .a11y_hidden(),
             )
-            .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted).a11y_hidden())
+            .child(icon(&icons::CHEVRON_DOWN, 14.0).color(k.c.icon_muted).a11y_hidden())
     } else {
         text(title)
             .key("hdr-title")
-            .font(ty_page_title())
+            .font(ty_large_title())
             .color(k.c.text_base)
             .truncate()
             .shrink()
     };
+
+    let home_btn = el()
+        .key("home-switcher-btn")
+        .role("button")
+        .label("Switch home")
+        .focusable(true)
+        .size(44.0, 44.0)
+        .center()
+        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::OpenHomeSwitcher, tx))
+        .child(
+            el().size(36.0, 36.0)
+                .radius(18.0)
+                .center()
+                .fill(surface::control(k.dark))
+                .child(icon(&surface::ICON_HOME, 17.0).color(k.c.text_base).a11y_hidden()),
+        );
+
+    let theme_btn = el()
+        .key("theme-toggle")
+        .role("button")
+        .label(if k.dark { "Switch to light theme" } else { "Switch to dark theme" })
+        .focusable(true)
+        .size(44.0, 44.0)
+        .center()
+        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleColorScheme, tx))
+        .child(
+            el().size(36.0, 36.0)
+                .radius(18.0)
+                .center()
+                .fill(surface::control(k.dark))
+                .child(icon(&icons::APPEARANCE, 16.0).color(k.c.text_base).a11y_hidden()),
+        );
+
+    let app_bar = row()
+        .key("compact-app-bar")
+        .w_full()
+        .pt(TITLEBAR_INSET + 8.0)
+        .pb(4.0)
+        .px(NARROW_GUTTER)
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .window_drag()
+        .child(
+            row()
+                .key("brand")
+                .center_y()
+                .gap(8.0)
+                .min_w(0.0)
+                .shrink()
+                .child(title_el)
+                .children(k.demo.then(|| demo_tag(k))),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(2.0)
+                .child(home_btn)
+                .child(theme_btn),
+        );
 
     col()
         .key("workspace-header")
@@ -1024,26 +1052,15 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
         .child(app_bar)
         .child(
             row()
-                .key("compact-title-row")
-                .w_full()
-                .h(44.0)
-                .px(NARROW_GUTTER)
-                .center_y()
-                .child(title_el),
-        )
-        // The page's own controls get a full row: beside the title they would squeeze it away.
-        .child(
-            row()
                 .key("compact-controls-row")
                 .w_full()
                 .px(NARROW_GUTTER)
-                .pb(10.0)
+                .pb(6.0)
                 .center_y()
                 .flex_wrap()
                 .gap(8.0)
                 .child(trailing),
         )
-        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
 }
 
 /// Banners under the header: the hub connection when it is down, then the last error.
@@ -1180,16 +1197,20 @@ pub(super) fn signal_danger(k: &Kit) -> Color {
     k.c.danger.fg
 }
 
+pub(super) const fn ty_large_title() -> TextStyle {
+    TextStyle::new(28.0, 700.0).lh(34.0).tracking(-0.55)
+}
+
 pub(super) const fn ty_page_title() -> TextStyle {
-    TextStyle::new(15.0, 580.0).lh(20.0).tracking(-0.15)
+    TextStyle::new(18.0, 650.0).lh(24.0).tracking(-0.25)
 }
 
 pub(super) const fn ty_section_title() -> TextStyle {
-    TextStyle::new(13.5, 560.0).lh(18.0).tracking(-0.08)
+    TextStyle::new(15.0, 620.0).lh(20.0).tracking(-0.18)
 }
 
 pub(super) const fn ty_device_title() -> TextStyle {
-    TextStyle::new(14.0, 520.0).lh(19.0).tracking(-0.05)
+    TextStyle::new(14.5, 580.0).lh(19.0).tracking(-0.08)
 }
 
 pub(super) const fn ty_overline() -> TextStyle {

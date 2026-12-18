@@ -9,7 +9,7 @@ use rune_theme_opencode::icons;
 use crate::devices::format::TempUnit;
 use crate::state::{AdapterSummary, SessionState, DevPanel, Msg, State, SystemTab, dispatch};
 use crate::view::{
-    Kit, error_banner, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
+    Kit, error_banner, surface, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
     ty_section_title, workspace_header,
 };
 
@@ -26,8 +26,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
             .gap(2.0)
             .padding(2.0)
             .radius(tab_size / 2.0 + 2.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted),
+            .fill(k.c.layer_01),
         |r, tab| {
             let active = s.system_tab == tab;
             r.child(
@@ -83,7 +82,8 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .px(k.page_gutter())
-                .py(20.0)
+                .pt(12.0)
+                .pb(k.bottom_scroll_pad())
                 .child(content),
         )
 }
@@ -96,10 +96,9 @@ pub(super) fn card(k: &Kit, key: &str) -> El {
     col()
         .key(key)
         .w_full()
-        .fill(k.c.layer_01)
-        .radius(14.0)
-        .border(1.0, k.c.border_muted)
-        .clip_rounded(14.0)
+        .fill(surface::card(k.dark))
+        .radius(20.0)
+        .clip_rounded(20.0)
 }
 
 /// Choices about how this app shows things. Saved on this device, not on the hub.
@@ -115,8 +114,7 @@ fn general_section(s: &State, k: &Kit) -> El {
             .gap(2.0)
             .padding(2.0)
             .radius(size / 2.0 + 2.0)
-            .fill(k.c.layer_02)
-            .border(1.0, k.c.border_muted),
+            .fill(surface::control(k.dark)),
         |r, unit| {
             let active = unit == current;
             r.child(
@@ -189,7 +187,7 @@ fn pair_device_section(s: &State, k: &Kit) -> Option<El> {
     }
     let token = s.config.token.as_deref().filter(|t| !t.trim().is_empty())?;
     let toggle = Button::new(if s.pair_qr_open { "Hide QR code" } else { "Show QR code" })
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Small)
         .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::TogglePairQr, tx))
         .build(k)
@@ -227,7 +225,6 @@ fn pair_device_section(s: &State, k: &Kit) -> Option<El> {
                 .label("QR code to sign in to this hub")
                 .size(196.0, 196.0)
                 .radius(10.0)
-                .border(1.0, k.c.border_muted)
                 .clip_rounded(10.0)
                 .pixels(&pixels)
                 .image_filter(ImageFilter::Nearest)
@@ -309,7 +306,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                 )
                 .child(
                     Button::new("Retry")
-                        .variant(ButtonVariant::Outline)
+                        .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::LoadErrorLogs, tx))
                         .build(k)
@@ -355,7 +352,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                 .gap(8.0)
                 .child(
                     Button::new("Copy logs")
-                        .variant(ButtonVariant::Outline)
+                        .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .disabled(!can_copy)
                         .on_press(|s: &mut State, tx: &mut Tx| {
@@ -544,7 +541,7 @@ fn about_section(s: &State, k: &Kit) -> El {
         )
         .child(
             Button::new(action_label)
-                .variant(ButtonVariant::Outline)
+                .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx))
                 .build(k)
@@ -867,8 +864,8 @@ fn adapter_paths_panel(s: &State, k: &Kit, principal: &str) -> El {
 pub(super) fn hairline(k: &Kit, key: &str) -> El {
     el().key(key)
         .w_full()
-        .h(1.0)
-        .fill(k.c.border_muted)
+        .px(16.0)
+        .child(el().w_full().h(1.0).fill(surface::hairline(k.dark)))
         .a11y_hidden()
 }
 

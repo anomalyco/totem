@@ -89,7 +89,7 @@ fn ghost(k: &Kit, key: &str, label: &str, disabled: bool, msg: ManageMsg) -> El 
 
 fn outline(k: &Kit, key: &str, label: &str, disabled: bool, msg: ManageMsg) -> El {
     Button::new(label)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Regular)
         .disabled(disabled)
         .on_press(send(msg))
@@ -185,7 +185,7 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                 .child(
                     Button::new("Look again")
                         .icon(&icons::REFRESH)
-                        .variant(ButtonVariant::Outline)
+                        .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(send(ManageMsg::ReloadOptions(target)))
                         .build(k)
@@ -203,7 +203,7 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                 row().child(
                     Button::new("Look again")
                         .icon(&icons::REFRESH)
-                        .variant(ButtonVariant::Outline)
+                        .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(send(ManageMsg::ReloadOptions(target)))
                         .build(k)
@@ -317,14 +317,14 @@ fn saved_secret_row(k: &Kit, field: &FormField, target: FormTarget, path: &str) 
     if forgotten {
         line = line.child(button(
             "Keep it",
-            ButtonVariant::Outline,
+            ButtonVariant::Neutral,
             ManageMsg::KeepSecret { target, key: key.clone() },
             "keep",
         ));
     } else {
         line = line.child(button(
             "Replace",
-            ButtonVariant::Outline,
+            ButtonVariant::Neutral,
             ManageMsg::ReplaceSecret { target, key: key.clone() },
             "replace",
         ));
@@ -383,7 +383,6 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
             .py(12.0)
             .radius(k.radius.lg)
             .fill(k.c.layer_02)
-            .border(1.0, k.c.border_muted)
             .child(
                 row()
                     .w_full()
@@ -419,7 +418,7 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
             row().child(
                 Button::new(label)
                     .icon(&icons::PLUS)
-                    .variant(ButtonVariant::Outline)
+                    .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
                     .on_press(send(ManageMsg::AddItem { target, key: path.to_owned() }))
                     .build(k)
@@ -1017,7 +1016,6 @@ fn remove_confirm(k: &Kit, name: &str, details: &Details) -> El {
         .on_escape(send(ManageMsg::CancelRemove))
         .w_full()
         .radius(14.0)
-        .border(1.0, k.c.danger.border)
         .fill(k.c.layer_01)
         .child(strip)
 }
@@ -1086,13 +1084,12 @@ pub(super) fn apple_home_page(s: &State, k: &Kit, back: AppleBack) -> El {
 }
 
 /// The QR code as dark modules on a white tile (scanners need the light quiet zone).
-fn qr_tile(k: &Kit, pixels: &rune::Pixels) -> El {
+fn qr_tile(_k: &Kit, pixels: &rune::Pixels) -> El {
     el().key("apple-home-qr")
         .role("img")
         .label("QR code for pairing with Apple Home")
         .size(168.0, 168.0)
         .radius(10.0)
-        .border(1.0, k.c.border_muted)
         .clip_rounded(10.0)
         .pixels(pixels)
         .image_filter(ImageFilter::Nearest)

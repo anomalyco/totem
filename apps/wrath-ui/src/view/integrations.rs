@@ -397,7 +397,7 @@ fn picker_page(s: &State, k: &Kit) -> El {
             Some(
                 Button::new("Try again")
                     .icon(&icons::REFRESH)
-                    .variant(ButtonVariant::Outline)
+                    .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
                     .on_press(send(ManageMsg::ReloadCatalog))
                     .build(k)
@@ -542,7 +542,7 @@ fn no_match(k: &Kit, query: &str) -> El {
         .child(
             col().pt(10.0).child(
                 Button::new("Clear search")
-                    .variant(ButtonVariant::Outline)
+                    .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
                     .on_press(send(ManageMsg::ClearSearch))
                     .build(k)

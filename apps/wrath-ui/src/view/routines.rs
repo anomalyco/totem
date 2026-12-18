@@ -121,8 +121,7 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
         .gap(2.0)
         .padding(2.0)
         .radius(tab_size / 2.0 + 2.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted);
+        .fill(k.c.layer_01);
 
     for tab in RoutinesTab::ALL {
         let active = s.routines_tab == tab;
@@ -261,7 +260,6 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
         .w_full()
         .fill(k.c.layer_01)
         .radius(14.0)
-        .border(1.0, k.c.border_muted)
         .clip_rounded(14.0);
 
     if beside_builder {
@@ -523,7 +521,6 @@ fn builder_card(s: &State, k: &Kit, dark: bool) -> El {
         .min_h(0.0)
         .fill(k.c.layer_01)
         .radius(14.0)
-        .border(1.0, k.c.border_base)
         .clip_rounded(14.0)
         .child(
             col()
@@ -651,7 +648,6 @@ fn proposal_card(s: &State, k: &Kit, dark: bool, proposal: &RoutineProposal, dra
         .padding(14.0)
         .radius(12.0)
         .fill(if dark { k.c.bg_base } else { k.c.bg_deep })
-        .border(1.0, k.c.border_strong)
         .child(
             text(if understood_nothing {
                 "Not understood"
@@ -1226,7 +1222,6 @@ fn condition_row(s: &State, k: &Kit, dark: bool, index: usize, condition: &Routi
         .padding(10.0)
         .radius(10.0)
         .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
         .child(
             row()
                 .key(format!("routine-condition-head-{index}"))
@@ -1527,7 +1522,6 @@ fn action_row(
         .padding(12.0)
         .radius(10.0)
         .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
         .child(action_head(s, k, index, action, removable))
         .child(action_kind_segments(s, k, dark, index, action))
         .child(action_controls(s, k, dark, index, action))
@@ -1553,7 +1547,6 @@ fn action_head(s: &State, k: &Kit, index: usize, action: &RoutineAction, removab
                         .center()
                         .radius(10.0)
                         .fill(k.c.layer_03)
-                        .border(1.0, k.c.border_muted)
                         .child(
                             text((index + 1).to_string())
                                 .font(ty_mono_sm())
@@ -1970,7 +1963,6 @@ fn option_list(
         .label(title)
         .w_full()
         .radius(10.0)
-        .border(1.0, k.c.border_muted)
         .clip_rounded(10.0);
 
     for (index, option) in visible.into_iter().enumerate() {
@@ -2108,7 +2100,6 @@ fn step_card(k: &Kit, key: &str, eyebrow: &str, dark: bool) -> El {
         .padding(14.0)
         .radius(12.0)
         .fill(if dark { k.c.bg_base } else { k.c.bg_deep })
-        .border(1.0, k.c.border_muted)
         .child(text(eyebrow).font(ty_overline()).color(k.c.text_muted))
 }
 
@@ -2197,7 +2188,6 @@ pub(super) fn stepper(
         .gap(2.0)
         .radius(height / 2.0)
         .fill(k.c.layer_02)
-        .border(1.0, k.c.border_muted)
         .child(step_cap(
             k,
             key,
@@ -2240,7 +2230,6 @@ fn step_cap(
         .center()
         .radius(size / 2.0)
         .fill(k.c.layer_03)
-        .border(1.0, k.c.border_muted)
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx))
@@ -2264,7 +2253,6 @@ fn flow_connector(k: &Kit, suffix: &str) -> El {
                 .center()
                 .radius(11.0)
                 .fill(k.c.layer_02)
-                .border(1.0, k.c.border_base)
                 .a11y_hidden()
                 .child(
                     icon(&icons::CHEVRON_DOWN, 12.0)
@@ -2295,7 +2283,6 @@ fn preview_strip(k: &Kit, s: &State, spec: &RoutineSpec) -> El {
         .py(11.0)
         .radius(10.0)
         .fill(k.c.layer_02)
-        .border(1.0, k.c.border_muted)
         .child(
             text(spec_with_live_notify(s, spec).preview_sentence_in(s.devices.unit))
                 .font(k.ty.text_xsmall)
