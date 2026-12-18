@@ -1,14 +1,31 @@
-//! Shared tactile skeuomorphic surface palette and clean home/device iconography.
+//! Unified 4-tier materiality palette and home/device iconography.
 //!
-//! Dark mode uses a warm architectural charcoal ground (never stark black) and flat grouped inset
-//! grouped inset cards without heavy dark drop shadows. Active lights illuminate organically with
-//! luminance and warmth proportional to their brightness level.
+//! Global overhead key light at 12:00 (top highlights, bottom shadows) across all tiers:
+//! - Tier 0: Canvas ground (`style_canvas`).
+//! - Tier 1: Quiet elevated container cards (`style_card`) for Settings, Activity, Routines,
+//!   and room groups: soft dual-layer shadow and subtle top rim, never a chunky keycap bevel.
+//! - Tier 2: Tactile physical controls: reserved strictly for device tiles, machined sliders,
+//!   switches, the colour wheel thumb, and high-gravity approval cards.
+//! - Tier 3: Native floating translucent iOS tab bar (`WrathTabBar.swift`).
+//!
+//! Non-instrument chrome (filter chips, segmented controls, row actions, icon buttons, and
+//! primary CTAs) stays flat and crisp using 3 visual heights (S=28, M=34, L=44) and capsules.
 
 use rune::{Color, El, Icon, Shadow, Spring};
 
 use crate::devices::model::DeviceKind;
 
-/// Converts 8-bit sRGB channels with linear alpha into Rune's linear sRGB `Color`.
+/// Squircle corner radius for top-level container cards and device tiles.
+pub(super) const R_PAGE: f32 = 20.0;
+/// Squircle corner radius for nested cards, clock groups, and confirm strips.
+pub(super) const R_INNER: f32 = 14.0;
+
+/// Strict button and control visual heights (wrapped in 44 pt hit targets on touch).
+pub(super) const H_SM: f32 = 28.0;
+pub(super) const H_MD: f32 = 34.0;
+pub(super) const H_LG: f32 = 44.0;
+
+/// Converts 8-bit sRGB channels with alpha into Rune's linear sRGB `Color`.
 pub(super) fn srgba(r: u8, g: u8, b: u8, a: f32) -> Color {
     fn to_lin(v: u8) -> f32 {
         let c = f32::from(v) / 255.0;
@@ -33,64 +50,20 @@ fn lerp_srgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> Color {
     srgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
+/// Linearly blends two `Color`s in linear space.
+pub(super) fn mix_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
 /// Returns `c` with its alpha replaced.
 pub(super) const fn with_alpha(c: Color, a: f32) -> Color {
     Color { r: c.r, g: c.g, b: c.b, a }
-}
-
-/// Primary window canvas: warm architectural charcoal in dark mode, calm mist in light mode.
-pub(super) fn canvas(dark: bool) -> Color {
-    if dark { srgb(20, 20, 22) } else { srgb(242, 242, 247) }
-}
-
-/// Subtle warm vertical tone on the root canvas (no harsh black void or icy glow spot).
-pub(super) fn style_canvas(node: El, dark: bool) -> El {
-    if dark {
-        node.fill(srgb(19, 19, 21))
-            .gradient(srgb(24, 24, 26), srgb(16, 16, 18))
-    } else {
-        node.fill(srgb(242, 242, 247))
-            .gradient(srgb(244, 244, 249), srgb(236, 236, 242))
-    }
-}
-
-/// Clean grouped inset grouped inset card: soft continuous corners, subtle top bevel catchlight,
-/// and zero muddy dark drop shadows.
-pub(super) fn style_card(node: El, dark: bool, radius: f32) -> El {
-    if dark {
-        node.radius(radius)
-            .continuous_corners()
-            .fill(srgb(33, 33, 37))
-            .gradient(srgb(36, 36, 40), srgb(30, 30, 34))
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 1.0,
-                blur: 0.0,
-                spread: 0.0,
-                color: srgba(255, 255, 255, 0.032),
-                inset: true,
-            })
-    } else {
-        node.radius(radius)
-            .continuous_corners()
-            .fill(srgb(255, 255, 255))
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 1.0,
-                blur: 3.0,
-                spread: 0.0,
-                color: srgba(0, 0, 0, 0.038),
-                inset: false,
-            })
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 4.0,
-                blur: 12.0,
-                spread: -2.0,
-                color: srgba(0, 0, 0, 0.028),
-                inset: false,
-            })
-    }
 }
 
 /// Converts HSV (`hue_deg` in 0..360, `sat` in 0..1, full value) into Rune's linear sRGB `Color`.
@@ -112,7 +85,95 @@ pub(super) fn hsv_to_color(hue_deg: f64, sat: f64) -> Color {
     srgb(to_u8(r1), to_u8(g1), to_u8(b1))
 }
 
-/// Applies popped-out physical 3D keycap bevels (top catchlight, bottom lip, crisp tight lift shadow).
+/// Tier 0: primary window canvas background.
+pub(super) fn canvas(dark: bool) -> Color {
+    if dark { srgb(18, 18, 20) } else { srgb(242, 242, 245) }
+}
+
+/// Tier 0: subtle overhead vertical tone on the root canvas.
+pub(super) fn style_canvas(node: El, dark: bool) -> El {
+    if dark {
+        node.fill(srgb(17, 17, 19))
+            .gradient(srgb(19, 19, 21), srgb(16, 16, 18))
+    } else {
+        node.fill(srgb(242, 242, 245))
+            .gradient(srgb(242, 242, 245), srgb(234, 234, 239))
+    }
+}
+
+/// Tier 1: quiet elevated container card (Settings, Activity, Routines, expanded/room cards).
+///
+/// Never attach `clip_rounded()` directly to an element styled with outer shadows.
+pub(super) fn style_card(node: El, dark: bool, radius: f32) -> El {
+    if dark {
+        node.radius(radius)
+            .continuous_corners()
+            .fill(srgb(30, 30, 34))
+            .gradient(srgb(32, 32, 36), srgb(28, 28, 32))
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: srgba(255, 255, 255, 0.055),
+                inset: true,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 0.0,
+                blur: 0.0,
+                spread: 1.0,
+                color: srgba(255, 255, 255, 0.025),
+                inset: true,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 6.0,
+                spread: -1.0,
+                color: srgba(0, 0, 0, 0.38),
+                inset: false,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 8.0,
+                blur: 20.0,
+                spread: -4.0,
+                color: srgba(0, 0, 0, 0.28),
+                inset: false,
+            })
+    } else {
+        node.radius(radius)
+            .continuous_corners()
+            .fill(srgb(255, 255, 255))
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 0.0,
+                blur: 0.0,
+                spread: 1.0,
+                color: srgba(0, 0, 0, 0.045),
+                inset: false,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 3.0,
+                spread: 0.0,
+                color: srgba(0, 0, 0, 0.05),
+                inset: false,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 6.0,
+                blur: 16.0,
+                spread: -4.0,
+                color: srgba(0, 0, 0, 0.06),
+                inset: false,
+            })
+    }
+}
+
+/// Applies Tier 2 physical 3D keycap bevels strictly for tactile hardware instruments.
 fn apply_3d_lift(node: El, bevel_top: Color, dark: bool) -> El {
     node.box_shadow(Shadow {
         x: 0.0,
@@ -124,71 +185,69 @@ fn apply_3d_lift(node: El, bevel_top: Color, dark: bool) -> El {
     })
     .box_shadow(Shadow {
         x: 0.0,
-        y: -1.5,
+        y: -1.0,
         blur: 0.5,
         spread: 0.0,
-        color: srgba(0, 0, 0, if dark { 0.34 } else { 0.065 }),
+        color: srgba(0, 0, 0, if dark { 0.42 } else { 0.12 }),
         inset: true,
     })
     .box_shadow(Shadow {
         x: 0.0,
         y: 1.0,
-        blur: 0.0,
+        blur: 1.0,
         spread: 0.0,
-        color: srgba(0, 0, 0, if dark { 0.28 } else { 0.04 }),
+        color: srgba(0, 0, 0, if dark { 0.32 } else { 0.08 }),
         inset: false,
     })
     .box_shadow(Shadow {
         x: 0.0,
-        y: 3.0,
-        blur: 6.0,
-        spread: -1.0,
-        color: srgba(0, 0, 0, if dark { 0.38 } else { 0.08 }),
+        y: 4.0,
+        blur: 10.0,
+        spread: -2.0,
+        color: srgba(0, 0, 0, if dark { 0.40 } else { 0.08 }),
         inset: false,
     })
 }
 
-/// Tactile popped-out 3D styling for pill buttons and interactive chips.
-pub(super) fn style_pill_3d(node: El, fill: Color, primary: bool, dark: bool) -> El {
-    let bevel = if primary && dark {
-        srgba(255, 255, 255, 0.38)
-    } else if primary {
-        srgba(255, 255, 255, 0.22)
-    } else if dark {
-        srgba(255, 255, 255, 0.075)
-    } else {
-        srgba(255, 255, 255, 0.94)
-    };
-    apply_3d_lift(node.fill(fill).continuous_corners(), bevel, dark)
+/// Flat primary CTA contact shadow (never a chunky 3D bevel).
+pub(super) fn style_primary_cta(node: El, fill: Color, dark: bool) -> El {
+    node.fill(fill).continuous_corners().box_shadow(Shadow {
+        x: 0.0,
+        y: 1.0,
+        blur: 2.0,
+        spread: 0.0,
+        color: srgba(0, 0, 0, if dark { 0.24 } else { 0.14 }),
+        inset: false,
+    })
 }
 
-/// Resting popped-out physical device tile on Home.
+/// Tier 2 resting physical device tile on Home.
 pub(super) fn style_tile_rest(node: El, dark: bool, radius: f32) -> El {
     if dark {
         apply_3d_lift(
             node.radius(radius)
                 .continuous_corners()
-                .fill(srgb(36, 36, 40))
-                .gradient(srgb(42, 42, 47), srgb(32, 32, 36)),
-            srgba(255, 255, 255, 0.075),
+                .fill(srgb(34, 34, 39))
+                .gradient(srgb(38, 38, 43), srgb(30, 30, 34)),
+            srgba(255, 255, 255, 0.08),
             true,
         )
     } else {
         apply_3d_lift(
             node.radius(radius)
                 .continuous_corners()
-                .fill(srgb(255, 255, 255))
-                .gradient(srgb(255, 255, 255), srgb(248, 248, 252)),
-            srgba(255, 255, 255, 0.98),
+                .fill(srgb(252, 252, 254))
+                .gradient(srgb(255, 255, 255), srgb(244, 244, 247)),
+            srgba(255, 255, 255, 0.96),
             false,
         )
     }
 }
 
-/// Restrained, tactile popped-out 3D surface for active device tiles.
+/// Tier 2 active/resting physical device tile surface.
 ///
-/// Surfaces stay calm smoked stone/graphite rather than loud saturated blocks, while light tiles
-/// brighten subtly with the lamp's brightness and reserve crisp hue for the inset icon and slider.
+/// Active tiles stay calm smoked stone/graphite whose brightness scales smoothly with lamp level,
+/// reserving crisp hue for the inset icon well and machined slider fill.
 pub(super) fn style_device_surface(
     node: El,
     kind: DeviceKind,
@@ -205,42 +264,42 @@ pub(super) fn style_device_surface(
     let (top, bottom, wash, wash_alpha, bevel) = match kind {
         DeviceKind::Light => if dark {
             (
-                lerp_srgb((45, 43, 40), (70, 62, 49), t),
-                lerp_srgb((35, 34, 32), (54, 48, 38), t),
+                lerp_srgb((44, 42, 39), (68, 60, 47), t),
+                lerp_srgb((34, 33, 31), (52, 46, 36), t),
                 srgb(255, 228, 172),
                 0.015 + 0.045 * t,
-                srgba(255, 244, 220, 0.075 + 0.055 * t),
+                srgba(255, 244, 220, 0.08 + 0.05 * t),
             )
         } else {
             (
-                lerp_srgb((255, 254, 250), (255, 248, 230), t),
-                lerp_srgb((251, 249, 244), (252, 241, 212), t),
+                lerp_srgb((255, 254, 250), (255, 248, 232), t),
+                lerp_srgb((248, 246, 240), (250, 239, 212), t),
                 srgb(255, 212, 118),
-                0.02 + 0.05 * t,
-                srgba(255, 255, 255, 0.98),
+                0.02 + 0.045 * t,
+                srgba(255, 255, 255, 0.96),
             )
         },
         DeviceKind::Fan => if dark {
             (
-                lerp_srgb((40, 46, 49), (48, 59, 65), t),
-                lerp_srgb((32, 37, 40), (38, 47, 52), t),
+                lerp_srgb((38, 44, 47), (46, 57, 63), t),
+                lerp_srgb((30, 35, 38), (36, 45, 50), t),
                 srgb(172, 224, 248),
                 0.015 + 0.03 * t,
-                srgba(216, 242, 255, 0.08 + 0.03 * t),
+                srgba(216, 242, 255, 0.085 + 0.03 * t),
             )
         } else {
             (
                 lerp_srgb((248, 252, 255), (238, 248, 254), t),
-                lerp_srgb((241, 247, 252), (228, 243, 252), t),
+                lerp_srgb((239, 246, 251), (226, 242, 251), t),
                 srgb(120, 204, 246),
                 0.02 + 0.035 * t,
-                srgba(255, 255, 255, 0.98),
+                srgba(255, 255, 255, 0.96),
             )
         },
         DeviceKind::Switch | DeviceKind::Outlet => if dark {
             (
-                srgb(41, 51, 45),
-                srgb(33, 41, 36),
+                srgb(39, 49, 43),
+                srgb(31, 39, 34),
                 srgb(160, 228, 182),
                 0.025,
                 srgba(212, 246, 224, 0.085),
@@ -248,69 +307,69 @@ pub(super) fn style_device_surface(
         } else {
             (
                 srgb(245, 252, 247),
-                srgb(236, 248, 240),
+                srgb(234, 247, 238),
                 srgb(120, 210, 150),
                 0.03,
-                srgba(255, 255, 255, 0.98),
+                srgba(255, 255, 255, 0.96),
             )
         },
         DeviceKind::Lock | DeviceKind::GarageDoor | DeviceKind::Cover | DeviceKind::Blind => if dark {
             (
-                srgb(58, 48, 38),
-                srgb(46, 38, 30),
+                srgb(56, 46, 36),
+                srgb(44, 36, 28),
                 srgb(248, 206, 148),
                 0.03,
-                srgba(255, 232, 196, 0.09),
+                srgba(255, 232, 196, 0.095),
             )
         } else {
             (
                 srgb(255, 249, 240),
-                srgb(252, 242, 226),
+                srgb(250, 240, 224),
                 srgb(244, 186, 108),
                 0.035,
-                srgba(255, 255, 255, 0.98),
+                srgba(255, 255, 255, 0.96),
             )
         },
         DeviceKind::Thermostat => match climate_mode {
             Some("heat") => if dark {
                 (
-                    srgb(58, 43, 39),
-                    srgb(46, 34, 31),
+                    srgb(56, 41, 37),
+                    srgb(44, 32, 29),
                     srgb(248, 174, 148),
                     0.03,
-                    srgba(255, 218, 204, 0.09),
+                    srgba(255, 218, 204, 0.095),
                 )
             } else {
                 (
                     srgb(255, 247, 244),
-                    srgb(252, 238, 232),
+                    srgb(250, 236, 230),
                     srgb(248, 154, 126),
                     0.035,
-                    srgba(255, 255, 255, 0.98),
+                    srgba(255, 255, 255, 0.96),
                 )
             },
             _ => if dark {
                 (
-                    srgb(40, 49, 58),
-                    srgb(32, 39, 47),
+                    srgb(38, 47, 56),
+                    srgb(30, 37, 45),
                     srgb(164, 208, 248),
                     0.03,
-                    srgba(214, 234, 255, 0.09),
+                    srgba(214, 234, 255, 0.095),
                 )
             } else {
                 (
                     srgb(245, 250, 255),
-                    srgb(235, 244, 253),
+                    srgb(234, 243, 252),
                     srgb(126, 188, 248),
                     0.035,
-                    srgba(255, 255, 255, 0.98),
+                    srgba(255, 255, 255, 0.96),
                 )
             },
         },
         _ => if dark {
             (
-                srgb(41, 49, 57),
-                srgb(33, 40, 46),
+                srgb(39, 47, 55),
+                srgb(31, 38, 44),
                 srgb(168, 208, 248),
                 0.025,
                 srgba(216, 234, 255, 0.085),
@@ -318,10 +377,10 @@ pub(super) fn style_device_surface(
         } else {
             (
                 srgb(246, 250, 255),
-                srgb(237, 245, 253),
+                srgb(236, 244, 252),
                 srgb(132, 190, 248),
                 0.03,
-                srgba(255, 255, 255, 0.98),
+                srgba(255, 255, 255, 0.96),
             )
         },
     };
@@ -342,16 +401,15 @@ pub(super) fn style_device_surface(
     apply_3d_lift(styled, bevel, dark)
 }
 
-/// Tactile physical press-down motion for popped-out tiles and buttons.
+/// Tactile physical press-down motion for interactive tiles.
 pub(super) fn tactile_press(node: El, scale: f32, dark: bool) -> El {
     node.press_scale(scale)
-        .press_offset(0.0, 1.5)
-        .press_brightness(if dark { 1.04 } else { 0.98 })
+        .press_offset(0.0, 1.0)
+        .press_brightness(if dark { 1.04 } else { 0.985 })
         .press_motion(Spring::new(0.12, 0.0), Spring::new(0.28, 0.12))
 }
 
-/// Carved inset circular icon well: always recessed into the popped-out tile face, backlit gently
-/// from inside when the device is active.
+/// Carved inset circular icon well: recessed into the Tier 2 tile face and softly backlit when on.
 pub(super) fn style_badge(
     node: El,
     active: bool,
@@ -362,34 +420,34 @@ pub(super) fn style_badge(
 ) -> El {
     let t = intensity.clamp(0.12, 1.0);
     let fill = if !active {
-        if dark { srgb(24, 24, 27) } else { srgb(228, 228, 234) }
+        if dark { srgb(20, 20, 23) } else { srgb(226, 226, 232) }
     } else {
         match kind {
             DeviceKind::Light => if dark {
-                lerp_srgb((38, 33, 24), (58, 46, 26), t)
+                lerp_srgb((36, 31, 22), (56, 44, 24), t)
             } else {
-                lerp_srgb((244, 238, 222), (244, 226, 178), t)
+                lerp_srgb((242, 236, 220), (242, 224, 176), t)
             },
             DeviceKind::Fan => if dark {
-                lerp_srgb((26, 36, 40), (31, 48, 56), t)
+                lerp_srgb((24, 34, 38), (29, 46, 54), t)
             } else {
-                srgb(214, 236, 248)
+                srgb(212, 234, 246)
             },
             DeviceKind::Switch | DeviceKind::Outlet => if dark {
-                srgb(26, 40, 31)
+                srgb(24, 38, 29)
             } else {
-                srgb(216, 240, 224)
+                srgb(214, 238, 222)
             },
             DeviceKind::Lock | DeviceKind::GarageDoor | DeviceKind::Cover | DeviceKind::Blind => if dark {
-                srgb(46, 36, 24)
+                srgb(44, 34, 22)
             } else {
-                srgb(246, 228, 200)
+                srgb(244, 226, 198)
             },
             DeviceKind::Thermostat => match climate_mode {
-                Some("heat") => if dark { srgb(46, 31, 26) } else { srgb(248, 224, 214) },
-                _ => if dark { srgb(26, 36, 46) } else { srgb(216, 232, 248) },
+                Some("heat") => if dark { srgb(44, 29, 24) } else { srgb(246, 222, 212) },
+                _ => if dark { srgb(24, 34, 44) } else { srgb(214, 230, 246) },
             },
-            _ => if dark { srgb(27, 36, 45) } else { srgb(218, 233, 248) },
+            _ => if dark { srgb(25, 34, 43) } else { srgb(216, 231, 246) },
         }
     };
     node.continuous_corners()
@@ -399,7 +457,7 @@ pub(super) fn style_badge(
             y: 1.5,
             blur: 3.5,
             spread: 0.0,
-            color: srgba(0, 0, 0, if dark { 0.54 } else { 0.14 }),
+            color: srgba(0, 0, 0, if dark { 0.62 } else { 0.16 }),
             inset: true,
         })
         .box_shadow(Shadow {
@@ -408,7 +466,7 @@ pub(super) fn style_badge(
             blur: 0.5,
             spread: 0.0,
             color: if dark {
-                srgba(255, 255, 255, if active { 0.08 + 0.04 * t } else { 0.055 })
+                srgba(255, 255, 255, if active { 0.08 + 0.04 * t } else { 0.06 })
             } else {
                 srgba(255, 255, 255, 0.92)
             },
@@ -416,7 +474,224 @@ pub(super) fn style_badge(
         })
 }
 
-/// Elevated warm card styling for pending approval prompts.
+/// Tier 2 concave 5-stop machined slider groove (12:00 overhead light: dark top overhang, bright
+/// bottom inner bounce, and crisp bottom outer lip on the card plane).
+pub(super) fn style_slider_track(node: El, radius: f32, dark: bool) -> El {
+    let pi = std::f32::consts::PI;
+    if dark {
+        node.radius(radius)
+            .fill(srgb(16, 16, 19))
+            .linear_gradient(
+                pi,
+                [
+                    (0.00, srgb(11, 11, 13)),
+                    (0.35, srgb(16, 16, 19)),
+                    (0.50, srgb(20, 20, 24)),
+                    (0.65, srgb(25, 25, 30)),
+                    (1.00, srgb(32, 32, 38)),
+                ],
+            )
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.5,
+                blur: 2.5,
+                spread: 0.0,
+                color: srgba(0, 0, 0, 0.82),
+                inset: true,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: -1.0,
+                blur: 1.5,
+                spread: 0.0,
+                color: srgba(255, 255, 255, 0.08),
+                inset: true,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: srgba(255, 255, 255, 0.055),
+                inset: false,
+            })
+    } else {
+        node.radius(radius)
+            .fill(srgb(222, 222, 228))
+            .linear_gradient(
+                pi,
+                [
+                    (0.00, srgb(200, 200, 206)),
+                    (0.35, srgb(213, 213, 218)),
+                    (0.50, srgb(223, 223, 228)),
+                    (0.65, srgb(232, 232, 236)),
+                    (1.00, srgb(242, 242, 245)),
+                ],
+            )
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.5,
+                blur: 2.0,
+                spread: 0.0,
+                color: srgba(0, 0, 0, 0.30),
+                inset: true,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: -1.0,
+                blur: 1.5,
+                spread: 0.0,
+                color: srgba(255, 255, 255, 0.90),
+                inset: true,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: srgba(255, 255, 255, 0.85),
+                inset: false,
+            })
+    }
+}
+
+/// Tier 2 convex raised active fill bar sitting inside a machined slider groove.
+pub(super) fn style_slider_fill(node: El, accent: Color, radius: f32, dark: bool) -> El {
+    let pi = std::f32::consts::PI;
+    let white = srgb(255, 255, 255);
+    let black = srgb(0, 0, 0);
+    let top = mix_color(accent, white, 0.18);
+    let bottom = mix_color(accent, black, 0.22);
+    node.radius(radius)
+        .fill(accent)
+        .linear_gradient(pi, [(0.0, top), (0.45, accent), (1.0, bottom)])
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: srgba(255, 255, 255, if dark { 0.34 } else { 0.50 }),
+            inset: true,
+        })
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: -1.0,
+            blur: 1.0,
+            spread: 0.0,
+            color: srgba(0, 0, 0, 0.34),
+            inset: true,
+        })
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 1.5,
+            spread: 0.0,
+            color: srgba(0, 0, 0, 0.38),
+            inset: false,
+        })
+}
+
+/// Tier 2 machined convex fader thumb cap with optional recessed grip ridges and engage lift.
+pub(super) fn style_slider_thumb(node: El, radius: f32, engaged: bool, dark: bool) -> El {
+    let pi = std::f32::consts::PI;
+    let (drop_y, drop_blur, drop_a) = if engaged {
+        (5.0, 12.0, if dark { 0.58 } else { 0.28 })
+    } else {
+        (2.5, 6.0, if dark { 0.50 } else { 0.22 })
+    };
+    let styled = if dark {
+        node.radius(radius)
+            .fill(srgb(54, 54, 61))
+            .linear_gradient(
+                pi,
+                [
+                    (0.0, srgb(76, 76, 86)),
+                    (0.35, srgb(58, 58, 66)),
+                    (0.75, srgb(44, 44, 50)),
+                    (1.0, srgb(32, 32, 38)),
+                ],
+            )
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: srgba(255, 255, 255, 0.22),
+                inset: true,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: -1.0,
+                blur: 1.0,
+                spread: 0.0,
+                color: srgba(0, 0, 0, 0.65),
+                inset: true,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 1.0,
+                spread: 0.0,
+                color: srgba(0, 0, 0, 0.60),
+                inset: false,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: drop_y,
+                blur: drop_blur,
+                spread: -1.0,
+                color: srgba(0, 0, 0, drop_a),
+                inset: false,
+            })
+    } else {
+        node.radius(radius)
+            .fill(srgb(240, 240, 244))
+            .linear_gradient(
+                pi,
+                [
+                    (0.0, srgb(252, 252, 254)),
+                    (0.40, srgb(240, 240, 244)),
+                    (0.80, srgb(228, 228, 234)),
+                    (1.0, srgb(210, 210, 218)),
+                ],
+            )
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: srgba(255, 255, 255, 0.96),
+                inset: true,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: -1.0,
+                blur: 1.0,
+                spread: 0.0,
+                color: srgba(0, 0, 0, 0.20),
+                inset: true,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 1.0,
+                spread: 0.0,
+                color: srgba(0, 0, 0, 0.26),
+                inset: false,
+            })
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: drop_y,
+                blur: drop_blur,
+                spread: -1.0,
+                color: srgba(0, 0, 0, drop_a),
+                inset: false,
+            })
+    };
+    if engaged { styled.scale(1.08) } else { styled }
+}
+
+/// High-gravity warm Tier 2 card styling for pending approval prompts.
 pub(super) fn style_approval_card(node: El, dark: bool, radius: f32) -> El {
     if dark {
         apply_3d_lift(
@@ -433,7 +708,7 @@ pub(super) fn style_approval_card(node: El, dark: bool, radius: f32) -> El {
                 .continuous_corners()
                 .fill(srgb(255, 249, 240))
                 .gradient(srgb(255, 251, 245), srgb(252, 241, 224)),
-            srgba(255, 255, 255, 0.98),
+            srgba(255, 255, 255, 0.96),
             false,
         )
     }

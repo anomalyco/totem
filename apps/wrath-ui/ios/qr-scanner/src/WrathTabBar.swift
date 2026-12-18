@@ -212,7 +212,7 @@ private final class WrathTabBarHost: NSObject, UITabBarDelegate {
     private func mount(_ bar: UITabBar, in container: UIView) {
         container.addSubview(bar)
         // Pin directly to the root container edges (not safeAreaLayoutGuide) so UIKit's UITabBar
-        // applies the bottom home-indicator inset once and floats its Liquid Glass pill at the
+        // applies the bottom home-indicator inset once and floats its native translucent pill at the
         // exact native iOS resting height.
         NSLayoutConstraint.activate([
             bar.leadingAnchor.constraint(equalTo: container.leadingAnchor),

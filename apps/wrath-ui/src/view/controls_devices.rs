@@ -1062,7 +1062,8 @@ fn color_wheel_control(
         .filter(|(_, s)| *s >= 0.02)
         .unwrap_or((36.0, 0.0));
     let angle = (cur_hue as f32).to_radians();
-    let dist = (cur_sat.clamp(0.0, 1.0) as f32) * (radius - thumb * 0.5 - 2.0);
+    let track_r = (radius - thumb * 0.5 - 2.0).max(1.0);
+    let dist = (cur_sat.clamp(0.0, 1.0) as f32) * track_r;
     let tx_pos = radius + dist * angle.sin() - thumb * 0.5;
     let ty_pos = radius - dist * angle.cos() - thumb * 0.5;
     let thumb_fill = if cur_sat >= 0.02 {
@@ -1071,6 +1072,12 @@ fn color_wheel_control(
         super::surface::srgba(255, 252, 245, 1.0)
     };
     let path_drag = path.to_owned();
+    let path_key = path.to_owned();
+    let desc = if cur_sat >= 0.02 {
+        format!("{}, {}% saturation", crate::devices::model::color_name(cur_hue, cur_sat), (cur_sat * 100.0).round() as u32)
+    } else {
+        "White".to_owned()
+    };
     let wheel_stops = [
         (0.0 / 12.0, super::surface::hsv_to_color(0.0, 1.0)),
         (1.0 / 12.0, super::surface::hsv_to_color(30.0, 1.0)),
@@ -1090,6 +1097,7 @@ fn color_wheel_control(
         .key(format!("light-color-wheel-{path}"))
         .role("slider")
         .label(format!("{name} colour"))
+        .description(desc)
         .focusable(!busy)
         .size(diameter, diameter)
         .radius(radius)
@@ -1143,33 +1151,72 @@ fn color_wheel_control(
                 .a11y_hidden(),
         );
     if !busy {
-        disc = disc.on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
-            let cx = d.w.max(1.0) * 0.5;
-            let cy = d.h.max(1.0) * 0.5;
-            let dx = d.x - cx;
-            let dy = d.y - cy;
-            let hue = f64::from(dx.atan2(-dy).to_degrees()).rem_euclid(360.0);
-            let sat = f64::from((dx * dx + dy * dy).sqrt() / cx.min(cy).max(1.0)).clamp(0.0, 1.0);
-            match d.phase {
-                rune::Phase::Down | rune::Phase::Move => {
-                    tx.instant();
-                    let key = (path_drag.clone(), "color@1".to_owned());
-                    s.values.insert(key, serde_json::json!({ "hue": hue, "saturation": sat }));
-                }
-                rune::Phase::Up => {
-                    if !d.cancelled() {
-                        dispatch(
-                            s,
-                            Msg::Device(DeviceMsg::Run {
-                                path: path_drag.clone(),
-                                action: DeviceAction::SetColor { hue, saturation: sat },
-                            }),
-                            tx,
-                        );
+        disc = disc
+            .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
+                let cx = d.w.max(1.0) * 0.5;
+                let cy = d.h.max(1.0) * 0.5;
+                let dx = d.x - cx;
+                let dy = d.y - cy;
+                let max_r = (cx.min(cy) - thumb * 0.5 - 2.0).max(1.0);
+                let hue = f64::from(dx.atan2(-dy).to_degrees()).rem_euclid(360.0);
+                let sat = f64::from((dx * dx + dy * dy).sqrt() / max_r).clamp(0.0, 1.0);
+                let key = (path_drag.clone(), "color@1".to_owned());
+                match d.phase {
+                    rune::Phase::Down => {
+                        tx.instant();
+                        s.drag_origin
+                            .entry(key.clone())
+                            .or_insert_with(|| s.values.get(&key).cloned());
+                        s.values.insert(key, serde_json::json!({ "hue": hue, "saturation": sat }));
+                    }
+                    rune::Phase::Move => {
+                        tx.instant();
+                        s.values.insert(key, serde_json::json!({ "hue": hue, "saturation": sat }));
+                    }
+                    rune::Phase::Up => {
+                        let prior = s.drag_origin.remove(&key);
+                        if d.cancelled() {
+                            if let Some(prev) = prior {
+                                match prev {
+                                    Some(val) => { s.values.insert(key, val); }
+                                    None => { s.values.remove(&key); }
+                                }
+                            }
+                        } else {
+                            dispatch(
+                                s,
+                                Msg::Device(DeviceMsg::Run {
+                                    path: path_drag.clone(),
+                                    action: DeviceAction::SetColor { hue, saturation: sat },
+                                }),
+                                tx,
+                            );
+                        }
                     }
                 }
-            }
-        });
+            })
+            .on_key(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+                let next = match ev.key {
+                    rune::Key::Right => Some(((cur_hue + 15.0).rem_euclid(360.0), cur_sat.max(0.25))),
+                    rune::Key::Left => Some(((cur_hue - 15.0).rem_euclid(360.0), cur_sat.max(0.25))),
+                    rune::Key::Up => Some((cur_hue, (cur_sat + 0.1).min(1.0))),
+                    rune::Key::Down => Some((cur_hue, (cur_sat - 0.1).max(0.0))),
+                    _ => None,
+                };
+                if let Some((hue, saturation)) = next {
+                    dispatch(
+                        s,
+                        Msg::Device(DeviceMsg::Run {
+                            path: path_key.clone(),
+                            action: DeviceAction::SetColor { hue, saturation },
+                        }),
+                        tx,
+                    );
+                    true
+                } else {
+                    false
+                }
+            });
     }
     row()
         .key(format!("light-colors-{path}"))

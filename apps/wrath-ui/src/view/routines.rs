@@ -268,7 +268,7 @@ fn routines_workspace(s: &State, k: &Kit, dark: bool) -> El {
 
 /// Routines list card: full width, growing beside the builder when it is open.
 fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
-    let mut card = super::surface::style_card(col().key("routines-card").w_full(), dark, 22.0);
+    let mut card = super::surface::style_card(col().key("routines-card").w_full(), dark, super::surface::R_PAGE);
 
     if beside_builder {
         card = card.grow(1.0).min_w(0.0);
@@ -352,8 +352,6 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
     card
 }
 
-/// One tappable routine row: name and summary, Run now, and its on/off switch. After Run now the
-/// row says what was sent.
 /// Individual scannable routine card for phone screens with trigger badge, readable title and
 /// full summary, toggle switch, and compact Run button.
 fn routine_card_narrow(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El {
@@ -419,26 +417,38 @@ fn routine_card_narrow(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El
         .center()
         .fill(badge_bg)
         .child(icon(glyph, 16.0).color(badge_fg).a11y_hidden());
+    let title_color = if flow.active { k.c.text_base } else { k.c.text_muted };
+    let mut title_btn = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(44.0)
+        .center_y()
+        .gap(10.0)
+        .child(badge)
+        .child(
+            text(&flow.name)
+                .font(super::ty_device_title())
+                .color(title_color)
+                .truncate()
+                .shrink(),
+        );
+    if manage {
+        let described = if flow.active { summary.clone() } else { format!("Off. {summary}") };
+        title_btn = title_btn
+            .role("button")
+            .label(format!("Edit {}", flow.name))
+            .description(described)
+            .focusable(true)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                dispatch(s, Msg::EditRoutine(edit_id.clone()), tx);
+            });
+    }
     let mut header = row()
         .w_full()
         .center_y()
         .justify_between()
         .gap(10.0)
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .center_y()
-                .gap(10.0)
-                .child(badge)
-                .child(
-                    text(&flow.name)
-                        .font(super::ty_device_title())
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink(),
-                ),
-        );
+        .child(title_btn);
     if manage {
         header = header.child(
             Switch::new(flow.active)
@@ -497,7 +507,7 @@ fn routine_card_narrow(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El
             .label(format!("Run {} now", flow.name)),
         );
     }
-    let mut card = super::surface::style_card(
+    super::surface::style_card(
         col()
             .key(format!("routine-row-{}", flow.id))
             .w_full()
@@ -505,20 +515,14 @@ fn routine_card_narrow(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El
             .py(12.0)
             .gap(4.0),
         dark,
-        18.0,
+        super::surface::R_PAGE,
     )
-    .opacity(if flow.active { 1.0 } else { 0.62 })
     .child(header)
-    .child(footer);
-    if manage {
-        card = super::surface::tactile_press(card, 0.985, dark)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                dispatch(s, Msg::EditRoutine(edit_id.clone()), tx);
-            });
-    }
-    card
+    .child(footer)
 }
 
+/// One tappable routine row: name and summary, Run now, and its on/off switch. After Run now the
+/// row says what was sent.
 fn routine_row(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El {
     let selected = s.routine_builder.editing_id.as_deref() == Some(flow.id.as_str());
     let edit_id = flow.id.clone();

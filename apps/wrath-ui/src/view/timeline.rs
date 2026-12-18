@@ -160,13 +160,12 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                             }
                         })
                         .child(
-                            super::surface::style_pill_3d(
-                                el().size(36.0, 36.0).radius(18.0).center(),
-                                super::surface::control(dark),
-                                false,
-                                dark,
-                            )
-                            .child(icon(&super::surface::ICON_SEARCH, 16.0).color(k.c.text_base).a11y_hidden()),
+                            el().size(super::surface::H_MD, super::surface::H_MD)
+                                .radius(super::surface::H_MD / 2.0)
+                                .continuous_corners()
+                                .center()
+                                .fill(super::surface::control(dark))
+                                .child(icon(&super::surface::ICON_SEARCH, 16.0).color(k.c.text_base).a11y_hidden()),
                         ),
                 )
         }
@@ -239,7 +238,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 {
                     end += 1;
                 }
-                let mut group_card = super::surface::style_card(col().w_full(), dark, 16.0);
+                let mut group_card = super::surface::style_card(col().w_full(), dark, super::surface::R_INNER);
                 for (g_i, ev) in filtered[idx..end].iter().enumerate() {
                     let is_selected = s.selected_event_id.as_deref() == Some(ev.id.as_str());
                     group_card = group_card.child(compact_timeline_row(s, k, dark, ev, is_selected));

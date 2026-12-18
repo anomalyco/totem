@@ -1022,6 +1022,7 @@ pub enum Effect {
 pub enum Msg {
     ToggleMaintenance,
     ToggleLightsOnly,
+    ToggleClimateOnly,
     SelectHistory { path: String, bucket: &'static str },
     StatisticsLoaded { generation: u64, result: crate::devices::history::Statistics },
     StatisticsFailed { path: String, generation: u64 },
@@ -1301,6 +1302,7 @@ pub enum Msg {
 pub struct State {
     pub maintenance_only: bool,
     pub lights_only: bool,
+    pub climate_only: bool,
     pub detail_generation: u64,
     pub statistics: BTreeMap<String, crate::devices::history::History>,
     pub snapshots: BTreeMap<String, crate::devices::history::Snapshot>,
@@ -1476,6 +1478,7 @@ impl State {
         let mut state = Self {
             maintenance_only: false,
             lights_only: false,
+            climate_only: false,
             detail_generation: 0,
             statistics: BTreeMap::new(),
             snapshots: BTreeMap::new(),
@@ -1648,7 +1651,7 @@ impl State {
         self.rooms.layout.room_index.as_ref().is_some_and(|i| i.home_rows.contains(&thing.primary_path))
     }
 
-    /// True when `thing` is a light currently switched on (including optimistic brightness > 0).
+    /// True when `thing` is a light currently switched on (or holding an optimistic level > 0).
     pub fn is_active_light(&self, thing: &ThingRecord) -> bool {
         if crate::devices::view_for(self, thing).kind != crate::devices::model::DeviceKind::Light {
             return false;
@@ -1659,6 +1662,22 @@ impl State {
             .and_then(|v| v.get("on"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
+            || self.effective_dimmer_level(path).is_some_and(|lvl| lvl > 0.0)
+    }
+
+    /// True when `thing` is a thermostat or a temperature/humidity sensor.
+    pub fn is_climate_device(&self, thing: &ThingRecord) -> bool {
+        let kind = crate::devices::view_for(self, thing).kind;
+        if kind == crate::devices::model::DeviceKind::Thermostat {
+            return true;
+        }
+        if kind != crate::devices::model::DeviceKind::Sensor {
+            return false;
+        }
+        let path = thing.primary_path.as_str();
+        self.latest_value(path, "temperature@1").is_some()
+            || self.latest_value(path, "humidity@1").is_some()
+            || thing.schemas_emitted.iter().any(|s| s == "temperature@1" || s == "humidity@1")
     }
 
     /// Home rows filtered by the selected room and the search, grouped by room in the order
@@ -1675,6 +1694,9 @@ impl State {
                 continue;
             }
             if self.lights_only && !self.is_active_light(thing) {
+                continue;
+            }
+            if self.climate_only && !self.is_climate_device(thing) {
                 continue;
             }
             let room = self.room_id_for(thing);
@@ -2095,6 +2117,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.maintenance_only = !state.maintenance_only;
             if state.maintenance_only {
                 state.lights_only = false;
+                state.climate_only = false;
             }
             state.selected_room = None;
             state.thing_search = TextEdit::new("");
@@ -2104,6 +2127,17 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.lights_only = !state.lights_only;
             if state.lights_only {
                 state.maintenance_only = false;
+                state.climate_only = false;
+            }
+            state.selected_room = None;
+            state.thing_search = TextEdit::new("");
+            Vec::new()
+        }
+        Msg::ToggleClimateOnly => {
+            state.climate_only = !state.climate_only;
+            if state.climate_only {
+                state.maintenance_only = false;
+                state.lights_only = false;
             }
             state.selected_room = None;
             state.thing_search = TextEdit::new("");
@@ -2138,10 +2172,10 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             if sec != Section::Timeline {
                 state.selected_event_id = None;
             }
-            if sec == Section::System {
+            if sec == Section::System || crate::manage::is_shown(state) {
                 let mut fx = Vec::new();
                 fx.extend(crate::manage::on_shown(state));
-                if state.system_tab == SystemTab::General {
+                if sec == Section::System && state.system_tab == SystemTab::General {
                     fx.extend(maybe_load_error_logs(state));
                 }
                 return fx;

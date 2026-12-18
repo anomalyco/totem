@@ -149,9 +149,9 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
             row()
                 .key("home-hdr-controls")
                 .w_full()
-                .center_y()
+                .items_start()
                 .justify_between()
-                .gap(8.0)
+                .gap(6.0)
                 .child(home_summary_strip(s, k, dark))
                 .child(
                     el().key("home-search-open")
@@ -168,13 +168,12 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
                             }
                         })
                         .child(
-                            surface::style_pill_3d(
-                                el().size(36.0, 36.0).radius(18.0).center(),
-                                surface::control(dark),
-                                false,
-                                dark,
-                            )
-                            .child(icon(&surface::ICON_SEARCH, 16.0).color(k.c.text_base).a11y_hidden()),
+                            el().size(surface::H_MD, surface::H_MD)
+                                .radius(surface::H_MD / 2.0)
+                                .continuous_corners()
+                                .center()
+                                .fill(surface::control(dark))
+                                .child(icon(&surface::ICON_SEARCH, 16.0).color(k.c.text_base).a11y_hidden()),
                         ),
                 )
         }
@@ -461,7 +460,7 @@ fn inline_request_banner(
             .px(18.0)
             .py(16.0),
         dark,
-        22.0,
+        surface::R_PAGE,
     )
     .child(
             col()
@@ -586,8 +585,11 @@ fn room_section(
     // `grouped_things` keys groups by human room name, so rooms merged across adapters
     // render one heading.
     let room_name = prefix.to_owned();
-    let fold_idle_occupancy =
-        k.narrow && s.thing_search.text.trim().is_empty() && !s.maintenance_only;
+    let fold_idle_occupancy = k.narrow
+        && s.thing_search.text.trim().is_empty()
+        && !s.maintenance_only
+        && !s.lights_only
+        && !s.climate_only;
     let mut room_occupied = false;
     let mut hidden_occupancy = 0usize;
     let mut visible_items: Vec<&ThingRecord> = Vec::with_capacity(items.len());
@@ -655,7 +657,7 @@ fn room_section(
                         climate_mode.as_deref(),
                         0.9,
                         dark,
-                        22.0,
+                        surface::R_PAGE,
                     )
                 } else {
                     surface::style_card(col().w_full(), dark, 22.0)
@@ -677,7 +679,7 @@ fn room_section(
         let mut card = surface::style_card(
             col().key(format!("room-card-{prefix}")).w_full(),
             dark,
-            22.0,
+            surface::R_PAGE,
         );
 
         for (idx, thing) in items.iter().enumerate() {
@@ -814,12 +816,12 @@ fn display_name_in_room(
         let prefix_len = trimmed.len() - rest.len();
         let tail = trimmed.get(prefix_len..)?;
         let after = tail
-            .strip_prefix(' ')
-            .or_else(|| tail.strip_prefix(" - "))
+            .strip_prefix(" - ")
             .or_else(|| tail.strip_prefix(": "))
             .or_else(|| tail.strip_prefix("- "))
             .or_else(|| tail.strip_prefix("'s "))
-            .or_else(|| tail.strip_prefix("\u{2019}s "))?
+            .or_else(|| tail.strip_prefix("\u{2019}s "))
+            .or_else(|| tail.strip_prefix(' '))?
             .trim();
         (!after.is_empty()).then(|| after.to_owned())
     };
@@ -838,7 +840,7 @@ fn display_name_in_room(
     if collides { full } else { short }
 }
 
-/// Compact 3D tactile summary chip with a 44 pt touch target and restrained neutral fill.
+/// Flat S (28 pt) filter/summary capsule inside a 44 pt touch target.
 #[allow(clippy::too_many_arguments)]
 fn summary_chip(
     k: &Kit,
@@ -851,54 +853,51 @@ fn summary_chip(
     active: bool,
     on_press: Option<impl Fn(&mut State, &mut Tx) + 'static>,
 ) -> El {
-    let pill_fill = if active {
-        if dark { surface::control_active(dark) } else { surface::srgba(255, 255, 255, 1.0) }
-    } else {
-        surface::control(dark)
-    };
-    let visual = surface::style_pill_3d(
-        row()
-            .h(34.0)
-            .px(12.0)
-            .center_y()
-            .gap(6.0)
-            .radius(17.0),
-        pill_fill,
-        false,
-        dark,
-    )
-    .child(icon(glyph, 14.0).color(icon_color).a11y_hidden())
-    .child(
-        text(text_label)
-            .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
-            .color(if active { k.c.text_base } else { k.c.text_muted })
-            .nowrap()
-            .a11y_hidden(),
-    );
+    let pill_fill = if active { k.c.bg_inverse } else { surface::control(dark) };
+    let fg_text = if active { k.c.text_inverse } else { k.c.text_muted };
+    let fg_icon = if active { k.c.text_inverse } else { icon_color };
+    let visual = row()
+        .h(surface::H_SM)
+        .px(10.0)
+        .center_y()
+        .gap(4.0)
+        .radius(surface::H_SM / 2.0)
+        .continuous_corners()
+        .fill(pill_fill)
+        .child(icon(glyph, 13.0).color(fg_icon).a11y_hidden())
+        .child(
+            text(text_label)
+                .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
+                .color(fg_text)
+                .nowrap()
+                .a11y_hidden(),
+        );
     let mut wrap = el()
         .key(key)
-        .h(k.min_target().max(44.0))
+        .h(k.min_target().max(surface::H_LG))
         .center()
         .child(visual);
     if let Some(handler) = on_press {
-        wrap = surface::tactile_press(
-            wrap.role("button")
-                .label(a11y_label)
-                .checked(active)
-                .focusable(true)
-                .on_press(handler),
-            0.96,
-            dark,
-        );
+        wrap = wrap
+            .role("button")
+            .label(a11y_label)
+            .checked(active)
+            .focusable(true)
+            .press_scale(0.96)
+            .press_brightness(if dark { 1.06 } else { 0.96 })
+            .on_press(handler);
     }
     wrap
 }
 
 /// Compact horizontal summary pills for the top of narrow Home (lights on, temp, issues).
 fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
-    let mut strip = row().grow(1.0).min_w(0.0).center_y().gap(6.0).flex_wrap();
+    let mut strip = row().grow(1.0).min_w(0.0).center_y().gap(5.0).flex_wrap();
     let mut lights_on = 0usize;
-    let mut first_temp: Option<f64> = None;
+    let mut thermo_temp: Option<f64> = None;
+    let mut sensor_temp_sum = 0.0f64;
+    let mut sensor_temp_count = 0usize;
+    let mut climate_count = 0usize;
     for t in &s.things {
         if !s.is_home_row(t) {
             continue;
@@ -908,23 +907,42 @@ fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
         if v.kind == DeviceKind::Light && on {
             lights_on += 1;
         }
-        if first_temp.is_none() && v.kind == DeviceKind::Thermostat {
-            let p = t.primary_path.as_str();
-            first_temp = s
+        let p = t.primary_path.as_str();
+        if v.kind == DeviceKind::Thermostat {
+            climate_count += 1;
+            if thermo_temp.is_none() {
+                thermo_temp = s
+                    .latest_value(p, "thermostat@1")
+                    .and_then(|val| {
+                        val.get("current_celsius")
+                            .or_else(|| val.get("current_temp"))
+                            .or_else(|| val.get("current_temperature_c"))
+                    })
+                    .and_then(Value::as_f64)
+                    .or_else(|| {
+                        s.latest_value(p, "temperature@1")
+                            .and_then(|val| val.get("celsius").or_else(|| val.get("value")))
+                            .and_then(Value::as_f64)
+                    });
+            }
+        } else if v.kind == DeviceKind::Sensor {
+            let temp = s
                 .latest_value(p, "temperature@1")
                 .and_then(|val| val.get("celsius").or_else(|| val.get("value")))
                 .and_then(Value::as_f64)
                 .or_else(|| {
-                    s.latest_value(p, "thermostat@1")
-                        .and_then(|val| {
-                            val.get("current_temperature_c")
-                                .or_else(|| val.get("current_c"))
-                                .or_else(|| val.get("ambient_c"))
-                        })
+                    s.latest_value(p, "weather@1")
+                        .and_then(|val| val.get("temperature_c"))
                         .and_then(Value::as_f64)
                 });
+            if let Some(c) = temp {
+                climate_count += 1;
+                sensor_temp_sum += c;
+                sensor_temp_count += 1;
+            }
         }
     }
+    let display_temp = thermo_temp.or_else(|| (sensor_temp_count > 0).then(|| sensor_temp_sum / sensor_temp_count as f64));
     if lights_on > 0 || s.lights_only {
         let (_, _, fg) = surface::device_palette(DeviceKind::Light, true, None, dark);
         let label = if s.lights_only { "Lights on".to_owned() } else { format!("{lights_on} on") };
@@ -937,24 +955,39 @@ fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
             &surface::ICON_BULB,
             fg,
             s.lights_only,
-            Some(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleLightsOnly, tx)),
+            Some(|s: &mut State, tx: &mut Tx| {
+                tx.haptic(rune::Haptic::Selection);
+                dispatch(s, Msg::ToggleLightsOnly, tx);
+            }),
         ));
     }
-    if let Some(c) = first_temp {
-        let display = match s.devices.unit {
-            crate::devices::format::TempUnit::Fahrenheit => format!("{}°", (c * 9.0 / 5.0 + 32.0).round() as i64),
-            crate::devices::format::TempUnit::Celsius => format!("{}°", c.round() as i64),
+    if display_temp.is_some() || s.climate_only {
+        let label = match display_temp {
+            Some(c) => match s.devices.unit {
+                crate::devices::format::TempUnit::Fahrenheit => format!("{}°", (c * 9.0 / 5.0 + 32.0).round() as i64),
+                crate::devices::format::TempUnit::Celsius => format!("{}°", c.round() as i64),
+            },
+            None => "Climate".to_owned(),
         };
+        let a11y = if s.climate_only {
+            "Show all devices".to_owned()
+        } else {
+            format!("Indoor temperature {label}. Show {climate_count} climate devices")
+        };
+        let (_, _, cool_fg) = surface::device_palette(DeviceKind::Thermostat, true, Some("cool"), dark);
         strip = strip.child(summary_chip(
             k,
             dark,
             "home-summary-climate",
-            format!("Indoor temperature {display}"),
-            display,
+            a11y,
+            label,
             &surface::ICON_THERMOSTAT,
-            k.c.text_muted,
-            false,
-            None::<fn(&mut State, &mut Tx)>,
+            cool_fg,
+            s.climate_only,
+            Some(|s: &mut State, tx: &mut Tx| {
+                tx.haptic(rune::Haptic::Selection);
+                dispatch(s, Msg::ToggleClimateOnly, tx);
+            }),
         ));
     }
     let summary = crate::devices::maintenance(s);
@@ -977,7 +1010,10 @@ fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
             &icons::WARNING,
             warn,
             s.maintenance_only,
-            Some(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleMaintenance, tx)),
+            Some(|s: &mut State, tx: &mut Tx| {
+                tx.haptic(rune::Haptic::Selection);
+                dispatch(s, Msg::ToggleMaintenance, tx);
+            }),
         ));
     }
     let statuses = crate::integrations::collect(&s.values);
@@ -1108,7 +1144,7 @@ fn device_level(s: &State, thing: &ThingRecord, kind: DeviceKind, active: bool, 
                 .latest_value(path, "brightness@1")
                 .and_then(|v| v.get("level").or_else(|| v.get("value")).or_else(|| v.get("brightness")))
                 .and_then(Value::as_f64)
-                .map(|v| if v <= 1.0 { v as f32 } else { (v / 100.0) as f32 });
+                .map(|v| crate::state::normalize_brightness_unit(v) as f32);
             s.effective_dimmer_level(path).or(stored).map(|v| v.clamp(0.0, 1.0))
         }
         DeviceKind::Fan => {
@@ -1175,85 +1211,85 @@ fn device_badge(
     base.child(glyph_el)
 }
 
-/// Collapsible in-place inset slider rendered inside dimmable light and fan tiles.
+/// Scroll-safe machined inline slider inside dimmable light and fan tiles.
 ///
-/// Rests as a sleek 5 pt hairline groove (grayed out when off, colored when on) and expands in
-/// place to a 16 pt draggable pill with a thumb notch when tapped or dragged, with zero grid jump.
+/// Vertical scrolls starting on the track always pass through cleanly. A quick tap toggles the
+/// device on/off; holding for 200 ms engages the slider (with haptic feedback and in-place
+/// expansion from 10 pt to 16 pt plus a machined fader cap) for relative left/right scrubbing.
 #[allow(clippy::too_many_arguments)]
 fn tile_inline_slider(
     path: &str,
     name: &str,
     kind: DeviceKind,
     active: bool,
-    expanded: bool,
+    engaged: bool,
     level: f32,
     accent: Color,
     dark: bool,
 ) -> El {
     let clamped = if active { level.clamp(0.0, 1.0) } else { 0.0 };
-    let filled = if active { clamped.max(0.06) } else { 0.0 };
-    let bar_h: f32 = if expanded { 16.0 } else { 5.0 };
+    let filled = if active { clamped.max(0.08) } else { 0.0 };
+    let bar_h: f32 = if engaged { 16.0 } else { 9.0 };
     let bar_r = bar_h / 2.0;
-    let track_bg = if dark {
-        surface::srgba(0, 0, 0, if active { 0.34 } else { 0.28 })
+    let fill_color = if kind == DeviceKind::Light && dark {
+        surface::srgba(244, 194, 92, 1.0)
     } else {
-        surface::srgba(0, 0, 0, if active { 0.10 } else { 0.075 })
-    };
-    let fill_color = if active {
-        if kind == DeviceKind::Light && dark {
-            surface::srgba(246, 200, 102, 0.94)
-        } else {
-            surface::with_alpha(accent, 0.94)
-        }
-    } else {
-        Color::TRANSPARENT
+        accent
     };
     let path_drag = path.to_owned();
+    let path_tap = path.to_owned();
     let is_fan = kind == DeviceKind::Fan;
 
-    let mut groove = row()
-        .w_full()
-        .h(bar_h)
-        .radius(bar_r)
-        .fill(track_bg)
-        .box_shadow(rune::Shadow {
-            x: 0.0,
-            y: 1.0,
-            blur: 2.0,
-            spread: 0.0,
-            color: surface::srgba(0, 0, 0, if dark { 0.44 } else { 0.10 }),
-            inset: true,
-        })
-        .box_shadow(rune::Shadow {
-            x: 0.0,
-            y: -0.5,
-            blur: 0.5,
-            spread: 0.0,
-            color: if dark { surface::srgba(255, 255, 255, 0.045) } else { surface::srgba(255, 255, 255, 0.85) },
-            inset: true,
-        })
-        .a11y_hidden();
+    // Concave 5-stop machined groove (dark top overhang, bright bottom bounce, outer card lip)
+    let mut groove = surface::style_slider_track(
+        row().w_full().h(bar_h).center_y().padding(1.0).a11y_hidden(),
+        bar_r,
+        dark,
+    );
     if filled > 0.0 {
-        let mut bar = row()
-            .h(bar_h)
-            .grow(filled)
-            .min_w(if expanded { 16.0 } else { 6.0 })
-            .radius(bar_r)
-            .fill(fill_color)
-            .center_y()
-            .justify_end()
-            .pr(if expanded { 4.5 } else { 0.0 });
-        if expanded {
+        let inner_h = (bar_h - 2.0).max(4.0);
+        let mut bar = surface::style_slider_fill(
+            row()
+                .h(inner_h)
+                .grow(filled)
+                .min_w(if engaged { 18.0 } else { 8.0 })
+                .center_y()
+                .justify_end()
+                .pr(if engaged { 1.0 } else { 0.0 }),
+            fill_color,
+            inner_h / 2.0,
+            dark,
+        );
+        if engaged {
+            let cap_w: f32 = 12.0;
+            let cap_h: f32 = inner_h + 2.0;
+            let ridge = surface::srgba(0, 0, 0, if dark { 0.38 } else { 0.18 });
+            let cap = surface::style_slider_thumb(
+                row()
+                    .w(cap_w)
+                    .h(cap_h)
+                    .center()
+                    .gap(1.5)
+                    .child(el().w(1.0).h(6.0).radius(0.5).fill(ridge))
+                    .child(el().w(1.0).h(6.0).radius(0.5).fill(ridge)),
+                cap_h / 2.0,
+                true,
+                dark,
+            );
+            bar = bar.child(cap);
+        } else {
+            // Subtle flush machined tip bead at resting height so it reads as a tactile fader
             bar = bar.child(
-                el().w(2.0)
-                    .h(8.0)
-                    .radius(1.0)
-                    .fill(if dark { surface::srgba(0, 0, 0, 0.40) } else { surface::srgba(255, 255, 255, 0.86) }),
+                el().w(3.0)
+                    .h(inner_h - 2.0)
+                    .mr(2.0)
+                    .radius(1.5)
+                    .fill(if dark { surface::srgba(255, 255, 255, 0.42) } else { surface::srgba(255, 255, 255, 0.85) }),
             );
         }
         groove = groove.child(bar);
         if filled < 0.999 {
-            groove = groove.child(el().h(bar_h).grow(1.0 - filled).min_w(0.0));
+            groove = groove.child(el().h(inner_h).grow(1.0 - filled).min_w(0.0));
         }
     }
 
@@ -1263,28 +1299,65 @@ fn tile_inline_slider(
         .description(if active { format!("{}%", (clamped * 100.0).round() as u32) } else { "Off".to_owned() })
         .focusable(true)
         .w_full()
-        .h(28.0)
+        .h(30.0)
         .center_y()
-        .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
-            let w = d.w.max(1.0);
-            let frac = (d.x / w).clamp(0.0, 1.0);
-            let snapped = if frac < 0.05 { 0.0 } else { frac };
-            if matches!(d.phase, rune::Phase::Down) {
-                s.devices.active_slider = Some(path_drag.clone());
-            } else if matches!(d.phase, rune::Phase::Up) && (d.cancelled() || snapped <= 0.0) {
-                s.devices.active_slider = None;
+        .press_brightness(1.06)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if s.showing_stale_state() {
+                return;
             }
-            if is_fan {
-                match d.phase {
-                    rune::Phase::Down => {
-                        d.data = clamped;
+            tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+            dispatch(s, Msg::ToggleSwitch { path: path_tap.clone(), on: !active }, tx);
+        })
+        .long_press_delay(std::time::Duration::from_millis(200))
+        .on_long_press_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
+            if s.showing_stale_state() {
+                s.devices.active_slider = None;
+                return;
+            }
+            let w = d.w.max(1.0);
+            match d.phase {
+                rune::Phase::Down => {
+                    // Fires at 200 ms hold with dx == 0; lock start value and engage with haptic.
+                    d.data = clamped;
+                    d.data_xy[0] = (clamped * 10.0).round();
+                    s.devices.active_slider = Some(path_drag.clone());
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                }
+                rune::Phase::Move => {
+                    let next = (d.data + d.dx / w).clamp(0.0, 1.0);
+                    let snapped = if next < 0.04 { 0.0 } else { next };
+                    let decile = (snapped * 10.0).round();
+                    if (decile - d.data_xy[0]).abs() >= 1.0 {
+                        d.data_xy[0] = decile;
+                        tx.haptic(rune::Haptic::Selection);
                     }
-                    rune::Phase::Move => {
-                        tx.instant();
+                    tx.instant();
+                    if !is_fan {
+                        dispatch(
+                            s,
+                            Msg::SetDimmer { path: path_drag.clone(), level: snapped, commit: false },
+                            tx,
+                        );
                     }
-                    rune::Phase::Up => {
-                        let target = if d.cancelled() { d.data } else { snapped };
-                        let pct = (target * 100.0).round() as u8;
+                }
+                rune::Phase::Up => {
+                    s.devices.active_slider = None;
+                    if d.cancelled() {
+                        if !is_fan {
+                            dispatch(
+                                s,
+                                Msg::SetDimmer { path: path_drag.clone(), level: d.data, commit: false },
+                                tx,
+                            );
+                        }
+                        return;
+                    }
+                    let next = (d.data + d.dx / w).clamp(0.0, 1.0);
+                    let snapped = if next < 0.04 { 0.0 } else { next };
+                    tx.haptic(rune::Haptic::Selection);
+                    if is_fan {
+                        let pct = (snapped * 100.0).round() as u8;
                         if pct == 0 {
                             dispatch(s, Msg::ToggleSwitch { path: path_drag.clone(), on: false }, tx);
                         } else {
@@ -1297,43 +1370,10 @@ fn tile_inline_slider(
                                 tx,
                             );
                         }
-                    }
-                }
-            } else {
-                match d.phase {
-                    rune::Phase::Down => {
-                        d.data = clamped;
+                    } else {
                         dispatch(
                             s,
-                            Msg::SetDimmer {
-                                path: path_drag.clone(),
-                                level: snapped,
-                                commit: false,
-                            },
-                            tx,
-                        );
-                    }
-                    rune::Phase::Move => {
-                        tx.instant();
-                        dispatch(
-                            s,
-                            Msg::SetDimmer {
-                                path: path_drag.clone(),
-                                level: snapped,
-                                commit: false,
-                            },
-                            tx,
-                        );
-                    }
-                    rune::Phase::Up => {
-                        let final_level = if d.cancelled() { d.data } else { snapped };
-                        dispatch(
-                            s,
-                            Msg::SetDimmer {
-                                path: path_drag.clone(),
-                                level: final_level,
-                                commit: true,
-                            },
+                            Msg::SetDimmer { path: path_drag.clone(), level: snapped, commit: true },
                             tx,
                         );
                     }
@@ -1367,6 +1407,7 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str)
         &raw_status,
     );
     let has_slider = view.operable()
+        && !s.showing_stale_state()
         && ((view.kind == DeviceKind::Light && accepts_schema(thing, "brightness"))
             || (view.kind == DeviceKind::Fan && accepts_schema(thing, "fan")));
     let quick_toggle = view.operable()
@@ -1475,7 +1516,11 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str)
         .justify_between()
         .on_press(move |s: &mut State, tx: &mut Tx| {
             s.devices.active_slider = None;
+            if s.showing_stale_state() {
+                return;
+            }
             if quick_toggle {
+                tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
                 dispatch(
                     s,
                     Msg::ToggleSwitch {
@@ -1525,7 +1570,7 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str)
             climate_mode.as_deref(),
             intensity,
             dark,
-            22.0,
+            surface::R_PAGE,
         ),
         0.972,
         dark,
@@ -1720,6 +1765,7 @@ fn device_row(
             .label(if row_active { format!("Close {shown}") } else { format!("Open {shown}") })
             .focusable(true)
             .on_press(move |s: &mut State, tx: &mut Tx| {
+                tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Medium));
                 dispatch(
                     s,
                     Msg::ArmCoverConfirm {

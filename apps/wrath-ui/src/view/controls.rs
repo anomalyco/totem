@@ -5,7 +5,8 @@
 //! - Clean 34 pt full-pill action buttons (`Unlock` / `Lock`, `Dismiss` / `Allow`)
 
 use rune::tok::motion;
-use rune::{Color, Drag, El, Icon, Key, KeyEvent, Phase, TextStyle, Tx, el, icon, row, text};
+use std::time::Duration;
+use rune::{Color, Drag, El, Haptic, Icon, ImpactStrength, Key, KeyEvent, Phase, TextStyle, Tx, el, icon, row, text};
 
 use crate::view::Kit;
 use crate::state::{Msg, State, dispatch};
@@ -19,19 +20,18 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
     let is_on = pct > 0;
 
     let fill_color = rune_theme_opencode::scale("amber", dark, 8);
-    let track_bg = if dark { k.c.layer_02 } else { k.c.layer_03 };
-
-
+    let vis_h: f32 = if k.narrow { 34.0 } else { PILL_HEIGHT };
+    let hit_h = k.target_size(PILL_HEIGHT);
     let fill_w = if is_on {
-        (clamped * width).max(26.0)
+        (clamped * (width - 4.0)).max(28.0)
     } else {
         0.0
     };
-    let handle_x = (fill_w - 11.0).clamp(8.0, (width - 52.0).max(8.0));
-    let handle_color = if dark {
-        k.c.white.alpha(0.92)
+    let thumb_size: f32 = 26.0;
+    let thumb_x = if is_on {
+        (2.0 + fill_w - thumb_size - 2.0).clamp(4.0, (width - thumb_size - 4.0).max(4.0))
     } else {
-        k.c.black.alpha(0.55)
+        4.0
     };
 
     let readout = if is_on {
@@ -41,13 +41,9 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
     };
 
     let path_drag = path.to_owned();
+    let path_tap = path.to_owned();
     let path_key = path.to_owned();
 
-    // `d.data` is the level this pill rendered when the press landed: the escape hatch that puts
-    // the thumb back if the gesture is cancelled. Rune keeps it in the pointer's drag state for
-    // the whole gesture and hands it back on every later phase, so a re-render mid-drag cannot
-    // reset it: only `Phase::Down` writes it, and only from the level drawn right now.
-    let height = k.target_size(PILL_HEIGHT);
     let mut track = el()
         .key(format!("dimmer-{path}"))
         .role("slider")
@@ -55,56 +51,128 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
         .description(readout.clone())
         .focusable(true)
         .w(width)
-        .h(height)
-        .radius(height / 2.0)
-        .fill(track_bg)
-        .clip_rounded(height / 2.0)
-        .motion(motion::SNAPPY)
-        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+        .h(hit_h)
+        .press_brightness(1.05);
+    if k.narrow {
+        track = track
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let next = if clamped > 0.0 { 0.0 } else { 0.75 };
+                tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                dispatch(
+                    s,
+                    Msg::SetDimmer { path: path_tap.clone(), level: next, commit: true },
+                    tx,
+                );
+            })
+            .long_press_delay(Duration::from_millis(180))
+            .on_long_press_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+                let w = d.w.max(1.0);
+                match d.phase {
+                    Phase::Down => {
+                        d.data = clamped;
+                        d.data_xy[0] = (clamped * 10.0).round();
+                        s.devices.active_slider = Some(path_drag.clone());
+                        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                    }
+                    Phase::Move => {
+                        let next = (d.data + d.dx / w).clamp(0.0, 1.0);
+                        let snapped = if next < 0.04 { 0.0 } else { next };
+                        let decile = (snapped * 10.0).round();
+                        if (decile - d.data_xy[0]).abs() >= 1.0 {
+                            d.data_xy[0] = decile;
+                            tx.haptic(Haptic::Selection);
+                        }
+                        tx.instant();
+                        dispatch(
+                            s,
+                            Msg::SetDimmer { path: path_drag.clone(), level: snapped, commit: false },
+                            tx,
+                        );
+                    }
+                    Phase::Up => {
+                        s.devices.active_slider = None;
+                        if d.cancelled() {
+                            dispatch(
+                                s,
+                                Msg::SetDimmer { path: path_drag.clone(), level: d.data, commit: false },
+                                tx,
+                            );
+                        } else {
+                            let next = (d.data + d.dx / w).clamp(0.0, 1.0);
+                            let snapped = if next < 0.04 { 0.0 } else { next };
+                            tx.haptic(Haptic::Selection);
+                            dispatch(
+                                s,
+                                Msg::SetDimmer { path: path_drag.clone(), level: snapped, commit: true },
+                                tx,
+                            );
+                        }
+                    }
+                }
+            });
+    } else {
+        track = track.on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             let w = d.w.max(1.0);
             let frac = (d.x / w).clamp(0.0, 1.0);
             let snapped = if frac < 0.04 { 0.0 } else { frac };
             match d.phase {
                 Phase::Down => {
                     d.data = level;
-                    dispatch(
-                        s,
-                        Msg::SetDimmer {
-                            path: path_drag.clone(),
-                            level: snapped,
-                            commit: false,
-                        },
-                        tx,
-                    );
+                    dispatch(s, Msg::SetDimmer { path: path_drag.clone(), level: snapped, commit: false }, tx);
                 }
                 Phase::Move => {
                     tx.instant();
-                    dispatch(
-                        s,
-                        Msg::SetDimmer {
-                            path: path_drag.clone(),
-                            level: snapped,
-                            commit: false,
-                        },
-                        tx,
-                    );
+                    dispatch(s, Msg::SetDimmer { path: path_drag.clone(), level: snapped, commit: false }, tx);
                 }
                 Phase::Up => {
-                    // Escape, or anything else that took the gesture away, puts the light back
-                    // where it was instead of committing where the pointer happened to be.
                     let final_level = if d.cancelled() { d.data } else { snapped };
-                    dispatch(
-                        s,
-                        Msg::SetDimmer {
-                            path: path_drag.clone(),
-                            level: final_level,
-                            commit: true,
-                        },
-                        tx,
-                    );
+                    dispatch(s, Msg::SetDimmer { path: path_drag.clone(), level: final_level, commit: true }, tx);
                 }
             }
-        })
+        });
+    }
+    let _ = motion::SNAPPY;
+    let groove_y = (hit_h - vis_h) * 0.5;
+    let mut groove = super::surface::style_slider_track(
+        el().absolute(0.0, groove_y).w(width).h(vis_h).a11y_hidden(),
+        vis_h / 2.0,
+        dark,
+    );
+    if is_on {
+        let fill_el = super::surface::style_slider_fill(
+            el().key(format!("dimmer-fill-{path}"))
+                .absolute(2.0, 2.0)
+                .w(fill_w)
+                .h(vis_h - 4.0)
+                .a11y_hidden(),
+            fill_color,
+            (vis_h - 4.0) / 2.0,
+            dark,
+        );
+        groove = groove.child(fill_el);
+    }
+    // Machined circular thumb cap with 3 recessed grip ridges
+    let ridge_dark = super::surface::srgba(0, 0, 0, if dark { 0.34 } else { 0.16 });
+    let grip = row()
+        .center()
+        .gap(2.0)
+        .a11y_hidden()
+        .child(el().w(1.0).h(9.0).radius(0.5).fill(ridge_dark))
+        .child(el().w(1.0).h(9.0).radius(0.5).fill(ridge_dark))
+        .child(el().w(1.0).h(9.0).radius(0.5).fill(ridge_dark));
+    let thumb = super::surface::style_slider_thumb(
+        el().key(format!("dimmer-handle-{path}"))
+            .absolute(thumb_x, (vis_h - thumb_size) * 0.5)
+            .size(thumb_size, thumb_size)
+            .center()
+            .a11y_hidden()
+            .child(grip),
+        thumb_size / 2.0,
+        false,
+        dark,
+    );
+    groove = groove.child(thumb);
+    track = track.child(groove)
         .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
             let next = match ev.key {
                 Key::Right | Key::Up => Some((clamped + 0.05).min(1.0)),
@@ -128,41 +196,20 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
             }
         });
 
-    if is_on {
-        track = track
-            .child(
-                el().key(format!("dimmer-fill-{path}"))
-                    .absolute(0.0, 0.0)
-                    .w(fill_w)
-                    .h(height)
-                    .radius(height / 2.0)
-                    .fill(fill_color)
-                    .a11y_hidden(),
-            )
-            .child(
-                el().key(format!("dimmer-handle-{path}"))
-                    .absolute(handle_x, (height - 16.0) / 2.0)
-                    .w(3.0)
-                    .h(16.0)
-                    .radius(1.5)
-                    .fill(handle_color)
-                    .a11y_hidden(),
-            );
-    }
 
+
+    let label_row = if clamped > 0.72 {
+        row().w_full().h_full().px(14.0).center_y().justify_start()
+    } else {
+        row().w_full().h_full().px(14.0).center_y().justify_end()
+    };
     track.child(
-        row()
-            .w_full()
-            .h_full()
-            .px(12.0)
-            .center_y()
-            .justify_end()
-            .child(
-                text(readout)
-                    .font(TextStyle::new(11.5, 550.0).mono().lh(15.0))
-                    .color(k.c.text_base)
-                    .a11y_hidden(),
-            ),
+        label_row.child(
+            text(readout)
+                .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
+                .color(if clamped > 0.72 && !dark { k.c.black } else { k.c.text_base })
+                .a11y_hidden(),
+        ),
     )
 }
 
@@ -283,6 +330,7 @@ pub fn cover_position_pill(
         .fill(track_bg)
         .clip_rounded(height / 2.0)
         .motion(motion::SNAPPY)
+        .touch_drag_axis(true)
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             let w = d.w.max(1.0);
             let frac = (d.x / w).clamp(0.0, 1.0);
@@ -427,19 +475,18 @@ pub fn cover_position_pill(
         );
     }
 
+    let label_row = if clamped > 0.72 {
+        row().w_full().h_full().px(14.0).center_y().justify_start()
+    } else {
+        row().w_full().h_full().px(14.0).center_y().justify_end()
+    };
     track.child(
-        row()
-            .w_full()
-            .h_full()
-            .px(12.0)
-            .center_y()
-            .justify_end()
-            .child(
-                text(readout)
-                    .font(TextStyle::new(11.5, 550.0).mono().lh(15.0))
-                    .color(k.c.text_base)
-                    .a11y_hidden(),
-            ),
+        label_row.child(
+            text(readout)
+                .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
+                .color(if clamped > 0.72 && !dark { k.c.black } else { k.c.text_base })
+                .a11y_hidden(),
+        ),
     )
 }
 
@@ -525,49 +572,44 @@ fn pill_action_button_sized(
             .a11y_hidden(),
     );
 
+    let pad_x = if primary { px.max(18.0) } else { px.max(14.0) };
+    let make_surface = |n: El| {
+        if primary && !disabled {
+            super::surface::style_primary_cta(n, bg, dark)
+        } else {
+            n.fill(bg)
+                .continuous_corners()
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+        }
+    };
     let mut btn = if compact_touch {
-        let visual_pill = super::surface::style_pill_3d(
-            el().h(vis_h).px(px.max(14.0)).center().radius(radius),
-            bg,
-            primary,
-            dark,
-        )
-        .child(content);
-        super::surface::tactile_press(
+        let visual_pill = make_surface(el().h(vis_h).px(pad_x).center().radius(radius)).child(content);
+        el().key(key)
+            .role("button")
+            .label(label)
+            .disabled(disabled)
+            .focusable(!disabled)
+            .min_w(hit_h)
+            .h(hit_h)
+            .center()
+            .press_scale(0.96)
+            .press_brightness(if dark { 1.06 } else { 0.96 })
+            .child(visual_pill)
+    } else {
+        make_surface(
             el().key(key)
                 .role("button")
                 .label(label)
                 .disabled(disabled)
                 .focusable(!disabled)
-                .min_w(hit_h)
-                .h(hit_h)
+                .h(vis_h)
+                .px(pad_x)
                 .center()
-                .child(visual_pill),
-            0.96,
-            dark,
+                .radius(radius),
         )
-    } else {
-        super::surface::tactile_press(
-            super::surface::style_pill_3d(
-                el().key(key)
-                    .role("button")
-                    .label(label)
-                    .disabled(disabled)
-                    .focusable(!disabled)
-                    .h(vis_h)
-                    .px(px)
-                    .center()
-                    .radius(radius),
-                bg,
-                primary,
-                dark,
-            )
-            .hover(if primary { k.c.contrast_hover } else { k.c.hover })
-            .press(if primary { k.c.contrast_pressed } else { k.c.pressed })
-            .child(content),
-            0.97,
-            dark,
-        )
+        .press_scale(0.97)
+        .child(content)
     };
 
     if !disabled {

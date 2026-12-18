@@ -143,7 +143,7 @@ pub(super) fn section_heading(k: &Kit, title: &str) -> El {
 }
 
 pub(super) fn card(k: &Kit, key: &str) -> El {
-    surface::style_card(col().key(key).w_full(), k.dark, 22.0)
+    surface::style_card(col().key(key).w_full(), k.dark, surface::R_PAGE)
 }
 
 /// Choices about how this app shows things. Saved on this device, not on the hub.
@@ -174,7 +174,7 @@ fn general_section(s: &State, k: &Kit) -> El {
                     .radius(size / 2.0)
                     .fill(if active { surface::control_active(k.dark) } else { Color::TRANSPARENT })
                     .hover(if active { Color::TRANSPARENT } else { k.c.hover })
-                    .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SetTempUnit(unit), tx))
+                    .on_press(move |s: &mut State, tx: &mut Tx| { tx.haptic(rune::Haptic::Selection); dispatch(s, Msg::SetTempUnit(unit), tx); })
                     .child(
                         text(if k.narrow { unit.suffix().to_owned() } else { format!("{} {}", unit.label(), unit.suffix()) })
                             .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
@@ -213,7 +213,7 @@ fn general_section(s: &State, k: &Kit) -> El {
                     .radius(size / 2.0)
                     .fill(if active { surface::control_active(k.dark) } else { Color::TRANSPARENT })
                     .hover(if active { Color::TRANSPARENT } else { k.c.hover })
-                    .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SetColorScheme(scheme), tx))
+                    .on_press(move |s: &mut State, tx: &mut Tx| { tx.haptic(rune::Haptic::Selection); dispatch(s, Msg::SetColorScheme(scheme), tx); })
                     .child(
                         text(label)
                             .font(k.ty.text_xsmall_medium)
