@@ -372,7 +372,6 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
         .w_full()
         .fill(k.c.layer_01)
         .radius(14.0)
-        .border(1.0, k.c.border_base)
         .clip_rounded(14.0)
         .child(top);
 
@@ -412,8 +411,7 @@ fn resolved_section(k: &Kit, resolved: &[ResolvedApproval]) -> El {
     let mut list = col()
         .w_full()
         .fill(k.c.layer_01)
-        .radius(14.0)
-        .border(1.0, k.c.border_muted);
+        .radius(14.0);
 
     for (idx, item) in resolved.iter().enumerate() {
         let dot = if item.approved {

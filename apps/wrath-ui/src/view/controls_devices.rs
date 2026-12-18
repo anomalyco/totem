@@ -113,8 +113,7 @@ fn icon_button(
         .size(size, size)
         .radius(size / 2.0)
         .center()
-        .fill(if dark { k.c.layer_02 } else { k.c.white })
-        .border(1.0, k.c.border_base)
+        .fill(super::surface::control(dark))
         .hover(k.c.hover)
         .press(k.c.pressed)
         .child(
@@ -141,7 +140,6 @@ fn stepper(
     on_dec: impl Fn(&mut State, &mut Tx) + 'static,
     on_inc: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let track_bg = if dark { k.c.layer_02 } else { k.c.layer_03 };
     let cap_bg = if dark { k.c.layer_03 } else { k.c.white };
     let size = k.target_size(STEP_CAP);
     let height = size + 4.0;
@@ -156,7 +154,6 @@ fn stepper(
             .radius(size / 2.0)
             .center()
             .fill(cap_bg)
-            .border(1.0, k.c.border_muted)
             .hover(k.c.hover)
             .press(k.c.pressed)
             .child(
@@ -185,8 +182,7 @@ fn stepper(
         .center_y()
         .justify_between()
         .radius(height / 2.0)
-        .fill(track_bg)
-        .border(1.0, k.c.border_base)
+        .fill(super::surface::control(dark))
         .child(dec)
         .child(
             text(value)
@@ -214,8 +210,7 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>) -> El {
             .px(if k.narrow { 1.0 } else { 2.0 })
             .py(2.0)
             .radius(size / 2.0 + 2.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted),
+            .fill(super::surface::control(k.dark)),
         |r, seg| {
             let mut item = el()
                 .key(format!("{key}-{}", seg.label.to_ascii_lowercase().replace(' ', "-")))
@@ -229,7 +224,7 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>) -> El {
                 .px(if k.narrow { 6.0 } else { 8.0 })
                 .center()
                 .radius(size / 2.0)
-                .fill(if seg.active { k.c.layer_03 } else { Color::TRANSPARENT })
+                .fill(if seg.active { super::surface::control_active(k.dark) } else { Color::TRANSPARENT })
                 .hover(if seg.active { Color::TRANSPARENT } else { k.c.hover })
                 .child(
                     text(seg.label.clone())
@@ -854,7 +849,6 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
             .radius(10.0)
             .center()
             .fill(if dark { k.c.layer_02 } else { k.c.white })
-            .border(1.0, k.c.border_base)
             .hover(k.c.hover)
             .press(k.c.pressed)
             .on_press(device_msg(msg))

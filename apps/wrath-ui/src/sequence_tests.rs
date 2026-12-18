@@ -136,6 +136,10 @@ fn phone_controls_have_room_for_a_finger() {
         ("scenes-update-confirm-dark", &["scene-entry-toggle-0"]),
     ] {
         let mut rt = render_scene(scene);
+        if scene == "devices-narrow-bedroom-dark" {
+            rt.state.devices.expanded.insert("/home/bedroom/ceiling-fan".to_owned());
+            rt.invalidate();
+        }
         rt.set_viewport((390.0, 844.0), 2.0);
         rt.frame(2.0 / 60.0);
         rt.frame(3.0 / 60.0);

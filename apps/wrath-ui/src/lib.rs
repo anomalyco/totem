@@ -547,6 +547,21 @@ pub fn build_app() -> App<State> {
             browser::watch_sign_in_links(ready_handle.clone());
             browser::watch_visual_viewport(ready_handle.clone());
         }
+        #[cfg(target_os = "ios")]
+        {
+            let tab_handle = ready_handle.clone();
+            wrath_ios_qr::set_tab_handler(move |idx| {
+                let section = match idx {
+                    0 => state::Section::Home,
+                    1 => state::Section::Timeline,
+                    2 => state::Section::Routines,
+                    _ => state::Section::System,
+                };
+                tab_handle.update(move |s, tx| {
+                    state::dispatch(s, state::Msg::SelectSection(section), tx);
+                });
+            });
+        }
         // `WRATH_FIRST_FRAME`: proof that an installed app draws (see first_frame.rs).
         #[cfg(not(target_arch = "wasm32"))]
         crate::first_frame::after_first_frame(_window, || launch_state(None, &first_frame_prefs));

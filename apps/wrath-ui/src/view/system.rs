@@ -8,8 +8,9 @@ use rune_theme_opencode::icons;
 
 use crate::devices::format::TempUnit;
 use crate::state::{AdapterSummary, SessionState, DevPanel, Msg, State, SystemTab, dispatch};
+use crate::view::controls::pill_action_button_compact;
 use crate::view::{
-    Kit, error_banner, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
+    Kit, error_banner, surface, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
     ty_section_title, workspace_header,
 };
 
@@ -17,7 +18,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
     // Five tabs fit a phone-width window only with tighter padding.
     let tab_px = if k.narrow { 6.0 } else { 12.0 };
     let tab_size = k.target_size(24.0);
-    let tab_row = if k.narrow { row().w_full().flex_wrap() } else { row() };
+    let tab_row = if k.narrow { row().w_full().justify_between() } else { row() };
     let tabs = SystemTab::ALL.into_iter().fold(
         tab_row
             .key("settings-tabs")
@@ -26,8 +27,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
             .gap(2.0)
             .padding(2.0)
             .radius(tab_size / 2.0 + 2.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted),
+            .fill(surface::control(k.dark)),
         |r, tab| {
             let active = s.system_tab == tab;
             r.child(
@@ -83,23 +83,23 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .px(k.page_gutter())
-                .py(20.0)
+                .pt(12.0)
+                .pb(k.bottom_scroll_pad())
                 .child(content),
         )
 }
 
 pub(super) fn section_heading(k: &Kit, title: &str) -> El {
-    text(title).font(ty_section_title()).color(k.c.text_base)
+    text(title).font(ty_section_title()).color(k.c.text_muted)
 }
 
 pub(super) fn card(k: &Kit, key: &str) -> El {
     col()
         .key(key)
         .w_full()
-        .fill(k.c.layer_01)
-        .radius(14.0)
-        .border(1.0, k.c.border_muted)
-        .clip_rounded(14.0)
+        .fill(surface::card(k.dark))
+        .radius(20.0)
+        .clip_rounded(20.0)
 }
 
 /// Choices about how this app shows things. Saved on this device, not on the hub.
@@ -115,8 +115,7 @@ fn general_section(s: &State, k: &Kit) -> El {
             .gap(2.0)
             .padding(2.0)
             .radius(size / 2.0 + 2.0)
-            .fill(k.c.layer_02)
-            .border(1.0, k.c.border_muted),
+            .fill(surface::control(k.dark)),
         |r, unit| {
             let active = unit == current;
             r.child(
@@ -129,12 +128,12 @@ fn general_section(s: &State, k: &Kit) -> El {
                     .px(10.0)
                     .center()
                     .radius(size / 2.0)
-                    .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
+                    .fill(if active { surface::control_active(k.dark) } else { Color::TRANSPARENT })
                     .hover(if active { Color::TRANSPARENT } else { k.c.hover })
                     .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SetTempUnit(unit), tx))
                     .child(
-                        text(format!("{} {}", unit.label(), unit.suffix()))
-                            .font(k.ty.text_xsmall.features("'tnum' 1"))
+                        text(if k.narrow { unit.suffix().to_owned() } else { format!("{} {}", unit.label(), unit.suffix()) })
+                            .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
                             .color(if active { k.c.text_base } else { k.c.text_muted })
                             .nowrap()
                             .a11y_hidden(),
@@ -142,83 +141,62 @@ fn general_section(s: &State, k: &Kit) -> El {
             )
         },
     );
-    let layout = if k.narrow { col().items_start() } else { row().center_y().justify_between() };
-    let units = card(k, "general-card").child(
-        layout
+    let mut main_card = card(k, "general-card").child(
+        row()
             .key("general-temperature")
             .w_full()
-            .min_h(52.0)
+            .min_h(56.0)
             .px(18.0)
             .py(10.0)
-            .gap(if k.narrow { 10.0 } else { 16.0 })
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(text("Temperature").font(k.ty.ui_medium).color(k.c.text_base))
-                    .child(
-                        text("Thermostats and sensors on Home use this unit.")
-                            .font(k.ty.text_xsmall)
-                            .color(k.c.text_muted)
-                            .w_full()
-                            .wrap(),
-                    ),
-            )
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .child(text("Temperature").font(k.ty.ui_medium).color(k.c.text_base))
             .child(picker),
     );
+    if let Some((pair_row, pair_body)) = pair_device_rows(s, k) {
+        main_card = main_card
+            .child(hairline(k, "general-pair-sep"))
+            .child(pair_row)
+            .children(pair_body);
+    }
     col()
         .key("general-section")
         .w_full()
-        .gap(12.0)
-        .child(section_heading(k, "General"))
-        .child(units)
-        .child(
-            text("Saved on this device.")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted),
-        )
-        .children(pair_device_section(s, k))
+        .gap(14.0)
+        .children((!k.narrow).then(|| section_heading(k, "General")))
+        .child(main_card)
         .children(local_error_logs_section(s, k))
 }
 
-/// Settings > General: reveals a scannable sign-in QR code for connecting another device.
-fn pair_device_section(s: &State, k: &Kit) -> Option<El> {
+/// Settings > General: row and expandable QR body for pairing another device.
+fn pair_device_rows(s: &State, k: &Kit) -> Option<(El, Option<El>)> {
     if !s.connection.is_connected() || s.connection.is_demo() {
         return None;
     }
     let token = s.config.token.as_deref().filter(|t| !t.trim().is_empty())?;
-    let toggle = Button::new(if s.pair_qr_open { "Hide QR code" } else { "Show QR code" })
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::TogglePairQr, tx))
-        .build(k)
-        .min_h(k.min_target())
-        .key("pair-qr-toggle");
-    let header_layout = if k.narrow { col().items_start() } else { row().center_y().justify_between() };
-    let header = header_layout
+    let toggle = pill_action_button_compact(
+        k,
+        k.dark,
+        "pair-qr-toggle".to_owned(),
+        if s.pair_qr_open { "Hide QR" } else { "Show QR" },
+        None,
+        false,
+        false,
+        |s: &mut State, tx| dispatch(s, Msg::TogglePairQr, tx),
+    );
+    let header = row()
+        .key("general-pair-qr-card")
         .w_full()
-        .min_h(52.0)
+        .min_h(56.0)
         .px(18.0)
         .py(10.0)
-        .gap(if k.narrow { 10.0 } else { 16.0 })
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text("Connect another device").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(
-                    text("Scan with the Wrath iOS app to sign in without typing your token.")
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .w_full()
-                        .wrap(),
-                ),
-        )
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(text("Pair a device").font(k.ty.ui_medium).color(k.c.text_base))
         .child(toggle);
-    let mut c = card(k, "general-pair-qr-card").child(header);
-    if s.pair_qr_open {
+    let body = s.pair_qr_open.then(|| {
         let link = crate::connection::connect_link(&s.config.base_url, token);
         let qr_el = crate::manage::qr::QrCode::encode(link.as_bytes()).map(|code| {
             let pixels = code.pixels();
@@ -226,43 +204,35 @@ fn pair_device_section(s: &State, k: &Kit) -> Option<El> {
                 .role("img")
                 .label("QR code to sign in to this hub")
                 .size(196.0, 196.0)
-                .radius(10.0)
-                .border(1.0, k.c.border_muted)
-                .clip_rounded(10.0)
+                .radius(12.0)
+                .clip_rounded(12.0)
                 .pixels(&pixels)
                 .image_filter(ImageFilter::Nearest)
         });
-        let mut body = col().w_full().px(18.0).py(16.0).gap(10.0);
+        let mut inner = col().w_full().px(18.0).pb(18.0).pt(4.0).gap(10.0).items_center();
         if let Some(img) = qr_el {
-            body = body.child(img);
+            inner = inner.child(img);
         } else {
-            body = body.child(
-                text("This sign-in link is too long for a QR code. Use wrathd token instead.")
+            inner = inner.child(
+                text("Link too long for a QR code. Use wrathd token.")
                     .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted)
-                    .w_full()
-                    .wrap(),
+                    .color(k.c.text_muted),
             );
         }
         if crate::connection::is_loopback(&s.config.base_url) {
-            body = body.child(
-                text("Connected over localhost. Open Wrath at your home network address so your phone can reach it.")
+            inner = inner.child(
+                text("Open at your LAN address so your phone can reach it.")
                     .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted)
-                    .w_full()
-                    .wrap(),
+                    .color(k.c.text_muted),
             );
         }
-        body = body.child(
-            text("Anyone who scans this gets the same access token as this device.")
+        inner.child(
+            text("Grants this device's access token.")
                 .font(k.ty.text_xsmall)
-                .color(k.c.text_muted)
-                .w_full()
-                .wrap(),
-        );
-        c = c.child(hairline(k, "pair-qr-sep")).child(body);
-    }
-    Some(col().w_full().pt(12.0).child(c))
+                .color(k.c.text_faint),
+        )
+    });
+    Some((header, body))
 }
 
 /// Strictly local-only hub error log controls shown to the hub owner or an admin.
@@ -309,7 +279,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                 )
                 .child(
                     Button::new("Retry")
-                        .variant(ButtonVariant::Outline)
+                        .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::LoadErrorLogs, tx))
                         .build(k)
@@ -355,7 +325,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                 .gap(8.0)
                 .child(
                     Button::new("Copy logs")
-                        .variant(ButtonVariant::Outline)
+                        .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .disabled(!can_copy)
                         .on_press(|s: &mut State, tx: &mut Tx| {
@@ -544,7 +514,7 @@ fn about_section(s: &State, k: &Kit) -> El {
         )
         .child(
             Button::new(action_label)
-                .variant(ButtonVariant::Outline)
+                .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx))
                 .build(k)
@@ -867,8 +837,8 @@ fn adapter_paths_panel(s: &State, k: &Kit, principal: &str) -> El {
 pub(super) fn hairline(k: &Kit, key: &str) -> El {
     el().key(key)
         .w_full()
-        .h(1.0)
-        .fill(k.c.border_muted)
+        .px(16.0)
+        .child(el().w_full().h(1.0).fill(surface::hairline(k.dark)))
         .a11y_hidden()
 }
 

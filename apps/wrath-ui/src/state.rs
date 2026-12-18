@@ -1285,6 +1285,10 @@ pub enum Msg {
     OpenUrl(String),
     /// Settings > General: toggles the sign-in QR code for connecting another device.
     TogglePairQr,
+    /// Home (narrow): toggles the inline search bar.
+    ToggleHomeSearch,
+    /// Activity (narrow): toggles the inline search bar.
+    ToggleEventSearch,
     /// Routine editing beyond the builder basics (see [`crate::routine_edit::RoutineMsg`]).
     Routine(crate::routine_edit::RoutineMsg),
     /// Rooms: moving and naming devices, and Settings > Rooms (see [`crate::rooms::RoomsMsg`]).
@@ -1412,6 +1416,10 @@ pub struct State {
     pub error_logs: ErrorLogsState,
     /// Settings > General: whether the sign-in QR code is currently revealed.
     pub pair_qr_open: bool,
+    /// Home (narrow): whether the search pill is expanded.
+    pub home_search_open: bool,
+    /// Activity (narrow): whether the search pill is expanded.
+    pub event_search_open: bool,
 }
 
 impl Default for State {
@@ -1538,6 +1546,8 @@ impl State {
             rooms: crate::rooms::Rooms::default(),
             error_logs: ErrorLogsState::Idle,
             pair_qr_open: false,
+            home_search_open: false,
+            event_search_open: false,
         };
         state.refresh_room_index();
         state
@@ -3702,6 +3712,20 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 state.pair_qr_open = !state.pair_qr_open;
             } else {
                 state.pair_qr_open = false;
+            }
+            Vec::new()
+        }
+        Msg::ToggleHomeSearch => {
+            state.home_search_open = !state.home_search_open;
+            if !state.home_search_open {
+                state.thing_search.clear();
+            }
+            Vec::new()
+        }
+        Msg::ToggleEventSearch => {
+            state.event_search_open = !state.event_search_open;
+            if !state.event_search_open {
+                state.event_search.clear();
             }
             Vec::new()
         }
