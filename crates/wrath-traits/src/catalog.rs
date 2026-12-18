@@ -171,6 +171,31 @@ impl TraitSpec {
                 }
                 p["currency"]["pattern"] = json!("^[A-Z]{3}$");
             }
+            TraitId::EnergyDaily => {
+                p["date"]["pattern"] = json!("^[0-9]{4}-[0-9]{2}-[0-9]{2}$");
+                for key in ["starts_at", "ends_at", "updated_at"] {
+                    p[key]["format"] = json!("date-time");
+                }
+                p["cadence"]["enum"] = json!(["5m", "15m", "1h", "daily"]);
+                for key in [
+                    "solar_kwh",
+                    "consumption_kwh",
+                    "grid_import_kwh",
+                    "grid_export_kwh",
+                    "self_consumed_kwh",
+                    "battery_charge_kwh",
+                    "battery_discharge_kwh",
+                ] {
+                    p[key]["minimum"] = json!(0.0);
+                }
+            }
+            TraitId::EnergyInterval => {
+                for key in ["start", "end", "updated_at"] {
+                    p[key]["format"] = json!("date-time");
+                }
+                p["cadence"]["enum"] = json!(["5m", "15m", "1h"]);
+                p["kwh"]["minimum"] = json!(0.0);
+            }
             TraitId::Lock => p["state"] = json!({"type":["string","integer"]}),
             TraitId::Select => p["options"] = string_array(),
             TraitId::SecuritySystem => {
@@ -641,6 +666,43 @@ define_traits! {
                 FieldSpec::new("currency", Text, "Currency").required(),
                 FieldSpec::new("import_price_per_kwh", RATE, "Import price per kwh").required(),
                 FieldSpec::new("export_price_per_kwh", RATE, "Export price per kwh").required(),
+            ]
+        },
+        EnergyDaily => ENERGY_DAILY {
+            "energy_daily", Retained, READ, Energy, Readout,
+            "Provider-reported energy totals for one home-local calendar day (replaces, never adds)",
+            &["date", "solar_kwh", "consumption_kwh", "grid_import_kwh", "grid_export_kwh"],
+            &[
+                FieldSpec::new("date", Text, "Date").required(),
+                FieldSpec::new("timezone", Text, "Timezone").required(),
+                FieldSpec::new("starts_at", Text, "Starts at").required(),
+                FieldSpec::new("ends_at", Text, "Ends at").required(),
+                FieldSpec::new("source", Text, "Source").required(),
+                FieldSpec::new("cadence", Text, "Cadence").required(),
+                FieldSpec::new("complete", Bool, "Complete").required(),
+                FieldSpec::new("updated_at", Text, "Updated at").required(),
+                FieldSpec::new("solar_kwh", number(Unit::KilowattHours), "Solar"),
+                FieldSpec::new("consumption_kwh", number(Unit::KilowattHours), "Consumption"),
+                FieldSpec::new("grid_import_kwh", number(Unit::KilowattHours), "Grid import"),
+                FieldSpec::new("grid_export_kwh", number(Unit::KilowattHours), "Grid export"),
+                FieldSpec::new("self_consumed_kwh", number(Unit::KilowattHours), "Self consumed"),
+                FieldSpec::new("battery_charge_kwh", number(Unit::KilowattHours), "Battery charge"),
+                FieldSpec::new("battery_discharge_kwh", number(Unit::KilowattHours), "Battery discharge"),
+            ]
+        },
+        EnergyInterval => ENERGY_INTERVAL {
+            "energy_interval", Retained, READ, Energy, Readout,
+            "Unsigned energy total over one fixed provider reporting interval",
+            &["role", "kwh", "start", "end"],
+            &[
+                FieldSpec::new("role", ROLE, "Role").required(),
+                FieldSpec::new("kwh", number(Unit::KilowattHours), "Energy").required(),
+                FieldSpec::new("start", Text, "Start").required(),
+                FieldSpec::new("end", Text, "End").required(),
+                FieldSpec::new("cadence", Text, "Cadence").required(),
+                FieldSpec::new("source", Text, "Source").required(),
+                FieldSpec::new("complete", Bool, "Complete").required(),
+                FieldSpec::new("updated_at", Text, "Updated at"),
             ]
         },
         Battery => BATTERY {

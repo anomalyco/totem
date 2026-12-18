@@ -46,6 +46,7 @@ const BUNDLES: &[Bundle] = &[
     bundle!("somfy-tahoma"),
     bundle!("sonoff"),
     bundle!("sonos"),
+    bundle!("sunrun"),
     bundle!("tesla"),
     bundle!("tuya"),
     bundle!("tv"),

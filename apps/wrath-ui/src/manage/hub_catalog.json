@@ -3019,6 +3019,43 @@
    "steps": []
   },
   {
+   "id": "sunrun",
+   "name": "Sunrun",
+   "category": "energy",
+   "summary": "Read daily solar production, energy flow and Brightbox battery state from Sunrun.",
+   "connection": "cloud",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "access_token",
+     "label": "Access token",
+     "kind": "secret",
+     "required": true,
+     "help": "Initial mySunrun access token (run `wrath sunrun login` to sign in by SMS or email and seal both tokens automatically).",
+     "default": null
+    },
+    {
+     "key": "refresh_token",
+     "label": "Refresh token",
+     "kind": "secret",
+     "required": true,
+     "help": "mySunrun refresh token. The hub rotates the 24-hour access token automatically inside the encrypted vault.",
+     "default": null
+    },
+    {
+     "key": "prospect_id",
+     "label": "Site ID",
+     "kind": "text",
+     "required": false,
+     "help": "Optional Sunrun prospect ID for accounts with more than one home. Leave blank to pick the first site.",
+     "default": null
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "tesla",
    "name": "Tesla",
    "category": "energy",

@@ -676,7 +676,7 @@ fn chart_summary(chart: &crate::devices::history::Chart, unit: format::TempUnit)
         "watts" | "power_watts" => format::power(n),
         "lux" => format::lux(n),
         "ppm" => format::ppm(n),
-        "kwh" | "energy_kwh" | "grid_import_kwh" => format!("{n:.2} kWh"),
+        "kwh" | "energy_kwh" | "solar_kwh" | "consumption_kwh" | "grid_import_kwh" | "grid_export_kwh" | "self_consumed_kwh" | "battery_charge_kwh" | "battery_discharge_kwh" => format!("{n:.2} kWh"),
         _ => format!("{n:.2}"),
     };
     let mut summary = format!("Min {}   Max {}", number(chart.low), number(chart.high));
@@ -705,7 +705,13 @@ fn history_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
     let label = match chart.map(|c| c.metric.as_str()) {
         Some("current_temp" | "current_celsius" | "celsius") => "Temperature".to_owned(),
         Some("kwh" | "energy_kwh") => "Energy".to_owned(),
+        Some("solar_kwh") => "Solar".to_owned(),
+        Some("consumption_kwh") => "Consumption".to_owned(),
         Some("grid_import_kwh") => "Grid import".to_owned(),
+        Some("grid_export_kwh") => "Grid export".to_owned(),
+        Some("self_consumed_kwh") => "Self consumed".to_owned(),
+        Some("battery_charge_kwh") => "Battery charge".to_owned(),
+        Some("battery_discharge_kwh") => "Battery discharge".to_owned(),
         Some("power_watts" | "watts") => "Power".to_owned(),
         Some(metric) => crate::devices::model::humanize_word(metric),
         None => "History".to_owned(),

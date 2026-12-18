@@ -65,6 +65,7 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `wrath integrations apple-home` | The code that adds the hub to the Apple Home app. |
 | `wrath matter parse <code>` | Inspect a Matter QR code (`MT:...`) or 11/21-digit manual pairing code offline. |
 | `wrath matter add <code> --host <ip> [--port <port>]`, `list`, `share <node>`, `remove <node> --yes` | Commission, list, share (multi-admin) and remove native Matter devices. Owner only. |
+| `wrath sunrun login [--phone <number> \| --email <address>] [--code <code>] [--prospect-id <id>]` | Sign in to mySunrun with a one-time SMS or email code and seal tokens in the hub vault. |
 | `wrath watch [--room <room>] [--limit <N>]` | What happens in your home, as it happens. Ctrl-C stops it, or `--limit` after that many lines. |
 | `wrath completions <shell>` | Tab completion for bash, zsh, fish, elvish or PowerShell. |
 

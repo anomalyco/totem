@@ -47,6 +47,9 @@ pub enum TokenAuthMethod {
     #[default]
     Body,
     Basic,
+    /// GET the token endpoint with raw `Authorization` and `RefreshToken` headers (no Bearer prefix).
+    #[serde(rename = "raw_get")]
+    RawGet,
 }
 
 /// Account credentials for a provider that issues authorization codes directly over HTTPS.
@@ -394,6 +397,9 @@ impl HttpOAuthRefresher {
                     form.push(("client_secret", secret));
                 }
             }
+            TokenAuthMethod::RawGet => {
+                return Err(refresh_failed("raw_get uses GET refresh, not POST"));
+            }
             TokenAuthMethod::Basic => {
                 // RFC 6749 section 2.3.1: encode each component before joining with ':'.
                 let encode = |s: &str| {
@@ -503,6 +509,9 @@ impl OAuthRefresher for HttpOAuthRefresher {
         if offer.auth == TokenAuthMethod::Basic && cred.client_id.trim().is_empty() {
             return Err(refresh_failed("Basic authentication needs a client id"));
         }
+        if offer.auth == TokenAuthMethod::RawGet {
+            return self.refresh_raw_get(cred, &offer).await;
+        }
         let mut keep_refresh = None;
         let response = match offer.grant {
             OAuthGrant::AccessTokenOnly => return Err(refresh_failed("no refresh token is sealed")),
@@ -578,6 +587,127 @@ impl OAuthRefresher for HttpOAuthRefresher {
         })
     }
 }
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+struct RawGetTokenResponse {
+    #[serde(default)]
+    data: Option<RawGetTokenData>,
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+struct RawGetTokenData {
+    #[serde(rename = "accessToken", default)]
+    access_token: Option<String>,
+    #[serde(rename = "refreshToken", default)]
+    refresh_token: Option<String>,
+    #[serde(rename = "accessTokenExp", default)]
+    access_token_exp: Option<i64>,
+}
+
+impl HttpOAuthRefresher {
+    async fn refresh_raw_get(
+        &self,
+        cred: &OAuthCredential,
+        offer: &OAuthOffer<'_>,
+    ) -> Result<RefreshedToken, VaultError> {
+        if !cred.allowed_hosts.is_empty() {
+            let parsed = reqwest::Url::parse(offer.token_url)
+                .map_err(|_| refresh_failed("invalid token_url"))?;
+            let host = parsed
+                .host_str()
+                .ok_or_else(|| refresh_failed("token_url has no host"))?;
+            if !cred
+                .allowed_hosts
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(host))
+            {
+                return Err(refresh_failed("raw_get token_url host is not in allowed_hosts"));
+            }
+        }
+        let refresh_token = match offer.grant {
+            OAuthGrant::RefreshToken { refresh_token, .. } => refresh_token,
+            _ => return Err(refresh_failed("no refresh token is sealed")),
+        };
+        let mut req = self
+            .client
+            .get(offer.token_url)
+            .header("RefreshToken", refresh_token.as_str()?);
+        if !cred.access_token.is_empty() {
+            req = req.header("Authorization", cred.access_token.as_str()?);
+        }
+        let response = send(req).await?;
+        if !response.status().is_success() {
+            return Err(refresh_failed(&format!(
+                "token endpoint answered HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        let payload: RawGetTokenResponse = response
+            .json()
+            .await
+            .map_err(|_| refresh_failed("invalid token response"))?;
+        let now = Utc::now();
+        let data = &payload.data;
+        let new_access = data
+            .as_ref()
+            .and_then(|d| d.access_token.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let new_refresh = data
+            .as_ref()
+            .and_then(|d| d.refresh_token.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SecretValue::from_utf8);
+        let exp_hint = data.as_ref().and_then(|d| d.access_token_exp);
+        if let Some(access) = new_access {
+            let expires_at = exp_hint
+                .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                .or_else(|| decode_jwt_expiry(&access))
+                .filter(|dt| *dt > now)
+                .map(|dt| {
+                    let max = now + Duration::seconds(MAX_ACCESS_TOKEN_TTL_SECS as i64);
+                    dt.min(max)
+                })
+                .or_else(|| now.checked_add_signed(Duration::seconds(DEFAULT_ACCESS_TOKEN_TTL_SECS as i64)));
+            Ok(RefreshedToken {
+                access_token: SecretValue::from_utf8(&access),
+                refresh_token: new_refresh.or_else(|| Some(refresh_token.clone())),
+                expires_at,
+            })
+        } else if !cred.access_token.is_empty() {
+            // Only keep the existing token when its JWT exp is demonstrably still in the future;
+            // never fabricate a validity window for an expired or opaque token.
+            let Some(exp) = cred
+                .access_token
+                .as_str()
+                .ok()
+                .and_then(decode_jwt_expiry)
+                .filter(|dt| *dt > now + Duration::seconds(60))
+            else {
+                return Err(refresh_failed("token response did not include a refreshed accessToken"));
+            };
+            let max = now + Duration::seconds(MAX_ACCESS_TOKEN_TTL_SECS as i64);
+            Ok(RefreshedToken {
+                access_token: cred.access_token.clone(),
+                refresh_token: new_refresh.or_else(|| Some(refresh_token.clone())),
+                expires_at: Some(exp.min(max)),
+            })
+        } else {
+            Err(refresh_failed("token response did not include an accessToken"))
+        }
+    }
+}
+
+/// Extracts the numeric `exp` claim from an unverified JWT payload for proactive refresh timing.
+pub fn decode_jwt_expiry(token: &str) -> Option<DateTime<Utc>> {
+    let payload_b64 = token.trim().split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let exp = val.get("exp")?.as_i64()?;
+    DateTime::<Utc>::from_timestamp(exp, 0)
+}
+
 /// Token endpoint success payload; unrelated fields are ignored.
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct TokenEndpointResponse {

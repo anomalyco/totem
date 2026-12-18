@@ -44,6 +44,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use rusqlite::types::Value as SqlValue;
+use rusqlite::OptionalExtension;
 use rusqlite::{params_from_iter, Connection, Row};
 use serde::{Deserialize, Serialize};
 use wrath_adapter_sdk::wrath_core::{
@@ -775,6 +776,35 @@ impl RecorderStore {
                 .map_err(|e| CoreError::Adapter(format!("failed to migrate '{table}': {e}")))?;
             }
         }
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS energy_daily (
+                thing_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                source TEXT NOT NULL,
+                date TEXT NOT NULL,
+                timezone TEXT NOT NULL,
+                starts_at_ns INTEGER NOT NULL,
+                ends_at_ns INTEGER NOT NULL,
+                cadence TEXT NOT NULL,
+                complete INTEGER NOT NULL DEFAULT 0,
+                updated_at_ns INTEGER NOT NULL,
+                solar_kwh REAL,
+                consumption_kwh REAL,
+                grid_import_kwh REAL,
+                grid_export_kwh REAL,
+                self_consumed_kwh REAL,
+                battery_charge_kwh REAL,
+                battery_discharge_kwh REAL,
+                tainted_by_external INTEGER NOT NULL DEFAULT 0,
+                llm_derived INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (thing_id, date)
+            );
+            CREATE INDEX IF NOT EXISTS idx_energy_daily_path_date
+                ON energy_daily (path, date);
+            "#,
+        )
+        .map_err(|e| CoreError::Adapter(format!("failed to create energy_daily table: {e}")))?;
         Ok(())
     }
 
@@ -849,6 +879,12 @@ impl RecorderStore {
         policy: &RetentionPolicy,
         now: DateTime<Utc>,
     ) -> Result<(), CoreError> {
+        if event.schema.as_str() == "energy_daily@1" {
+            return upsert_energy_daily(conn, event, recorded_at_ns, now);
+        }
+        if event.schema.as_str() == "energy_interval@1" {
+            return Ok(());
+        }
         if !policy.rollup_accepts(ts_ns, now) {
             return Ok(());
         }
@@ -1534,6 +1570,188 @@ impl StoredStatRow {
             mean: self.mean,
         })
     }
+}
+
+/// Idempotently upserts an `energy_daily@1` fact keyed by `(thing_id, date)` and mirrors
+/// accepted rows into `statistics_daily` at `starts_at_ns` (`cumulative = 0`) so existing
+/// 7-day history queries work without double-counting or counter-delta distortion.
+fn upsert_energy_daily(
+    tx: &Connection,
+    event: &Event,
+    recorded_at_ns: i64,
+    now: DateTime<Utc>,
+) -> Result<(), CoreError> {
+    let Some(obj) = event.payload.as_object() else {
+        return Ok(());
+    };
+    let str_field = |k: &str| obj.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let (Some(date), Some(timezone), Some(starts_raw), Some(ends_raw), Some(cadence), Some(updated_raw)) = (
+        str_field("date"),
+        str_field("timezone"),
+        str_field("starts_at"),
+        str_field("ends_at"),
+        str_field("cadence"),
+        str_field("updated_at"),
+    ) else {
+        return Ok(());
+    };
+    let Ok(parsed_date) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") else {
+        return Ok(());
+    };
+    let parse_utc = |raw: &str| {
+        DateTime::parse_from_rfc3339(raw)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+    };
+    let (Some(starts_dt), Some(ends_dt), Some(updated_dt)) = (
+        parse_utc(starts_raw),
+        parse_utc(ends_raw),
+        parse_utc(updated_raw),
+    ) else {
+        return Ok(());
+    };
+    let span_secs = (ends_dt - starts_dt).num_seconds();
+    if !(79_200..=93_600).contains(&span_secs) {
+        return Ok(());
+    }
+    let utc_today = now.date_naive();
+    if parsed_date < utc_today - chrono::Duration::days(370)
+        || parsed_date > utc_today + chrono::Duration::days(2)
+    {
+        return Ok(());
+    }
+    let utc_midnight = parsed_date.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
+    if !(-54_000..=54_000).contains(&(starts_dt - utc_midnight).num_seconds()) {
+        return Ok(());
+    }
+    if updated_dt > now + chrono::Duration::seconds(300) {
+        return Ok(());
+    }
+    let starts_at_ns = timestamp_to_ns(starts_dt);
+    let ends_at_ns = timestamp_to_ns(ends_dt);
+    let updated_at_ns = timestamp_to_ns(updated_dt);
+    let complete = i64::from(obj.get("complete").and_then(|v| v.as_bool()).unwrap_or(false));
+    let kwh = |k: &str| -> Option<f64> {
+        obj.get(k)
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_METRIC_MAGNITUDE)
+    };
+    let metric_pairs: [(&str, Option<f64>); 7] = [
+        ("solar_kwh", kwh("solar_kwh")),
+        ("consumption_kwh", kwh("consumption_kwh")),
+        ("grid_import_kwh", kwh("grid_import_kwh")),
+        ("grid_export_kwh", kwh("grid_export_kwh")),
+        ("self_consumed_kwh", kwh("self_consumed_kwh")),
+        ("battery_charge_kwh", kwh("battery_charge_kwh")),
+        ("battery_discharge_kwh", kwh("battery_discharge_kwh")),
+    ];
+    if !metric_pairs.iter().any(|(_, v)| v.is_some()) {
+        return Ok(());
+    }
+    let thing_id = event.thing_id.to_string();
+    let path = event.path.as_str();
+    let source = path;
+    let tainted = i64::from(event.provenance().tainted_by_external);
+    let llm = i64::from(event.provenance().llm_derived);
+
+    let existing: Option<(i64, i64, i64, i64, i64)> = tx
+        .query_row(
+            "SELECT complete, updated_at_ns, starts_at_ns, tainted_by_external, llm_derived FROM energy_daily WHERE thing_id = ?1 AND date = ?2",
+            rusqlite::params![thing_id, date],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|e| CoreError::Adapter(format!("failed to read energy_daily row: {e}")))?;
+    let mut old_starts_to_clear: Option<i64> = None;
+    let mut merged_tainted = tainted;
+    let mut merged_llm = llm;
+    if let Some((old_complete, old_updated, old_starts, old_tainted, old_llm)) = existing {
+        if old_complete != 0 && complete == 0 {
+            return Ok(());
+        }
+        // An untainted finalized or provisional row is not overwritten by a tainted/LLM provisional row.
+        if old_tainted == 0 && old_llm == 0 && (tainted != 0 || llm != 0) && complete == 0 {
+            return Ok(());
+        }
+        if !(old_complete == 0 && complete != 0) && updated_at_ns < old_updated {
+            return Ok(());
+        }
+        if old_starts != starts_at_ns {
+            old_starts_to_clear = Some(old_starts);
+        }
+        merged_tainted |= old_tainted;
+        merged_llm |= old_llm;
+    }
+
+    tx.execute(
+        r#"
+        INSERT INTO energy_daily (
+            thing_id, path, source, date, timezone, starts_at_ns, ends_at_ns, cadence,
+            complete, updated_at_ns, solar_kwh, consumption_kwh, grid_import_kwh,
+            grid_export_kwh, self_consumed_kwh, battery_charge_kwh, battery_discharge_kwh,
+            tainted_by_external, llm_derived
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+        ON CONFLICT(thing_id, date) DO UPDATE SET
+            path = excluded.path,
+            source = excluded.source,
+            timezone = excluded.timezone,
+            starts_at_ns = excluded.starts_at_ns,
+            ends_at_ns = excluded.ends_at_ns,
+            cadence = excluded.cadence,
+            complete = excluded.complete,
+            updated_at_ns = excluded.updated_at_ns,
+            solar_kwh = excluded.solar_kwh,
+            consumption_kwh = excluded.consumption_kwh,
+            grid_import_kwh = excluded.grid_import_kwh,
+            grid_export_kwh = excluded.grid_export_kwh,
+            self_consumed_kwh = excluded.self_consumed_kwh,
+            battery_charge_kwh = excluded.battery_charge_kwh,
+            battery_discharge_kwh = excluded.battery_discharge_kwh,
+            tainted_by_external = excluded.tainted_by_external,
+            llm_derived = excluded.llm_derived
+        "#,
+        rusqlite::params![
+            thing_id, path, source, date, timezone, starts_at_ns, ends_at_ns, cadence,
+            complete, updated_at_ns,
+            metric_pairs[0].1, metric_pairs[1].1, metric_pairs[2].1, metric_pairs[3].1,
+            metric_pairs[4].1, metric_pairs[5].1, metric_pairs[6].1,
+            merged_tainted, merged_llm,
+        ],
+    )
+    .map_err(|e| CoreError::Adapter(format!("failed to upsert energy_daily row: {e}")))?;
+    if let Some(stale_starts) = old_starts_to_clear {
+        tx.execute(
+            "DELETE FROM statistics_daily WHERE thing_id = ?1 AND schema_name = 'energy_daily@1' AND bucket_start_ns = ?2",
+            rusqlite::params![thing_id, stale_starts],
+        )
+        .map_err(|e| CoreError::Adapter(format!("failed to clear stale energy_daily stat: {e}")))?;
+    }
+
+    for (metric_key, value) in metric_pairs {
+        let Some(val) = value else { continue };
+        tx.execute(
+            r#"
+            INSERT OR IGNORE INTO statistics_series (
+                thing_id, path, schema_name, metric_key, first_seen_ns
+            ) VALUES (?1, ?2, 'energy_daily@1', ?3, ?4)
+            "#,
+            rusqlite::params![thing_id, path, metric_key, recorded_at_ns],
+        )
+        .map_err(|e| CoreError::Adapter(format!("failed to register energy_daily series: {e}")))?;
+        tx.execute(
+            r#"
+            INSERT OR REPLACE INTO statistics_daily (
+                thing_id, path, schema_name, metric_key, bucket_start_ns, recorded_at_ns,
+                sample_count, "sum", "min", "max", mean, tainted_by_external, llm_derived, cumulative
+            ) VALUES (?1, ?2, 'energy_daily@1', ?3, ?4, ?5, 1, ?6, ?6, ?6, ?6, ?7, ?8, 0)
+            "#,
+            rusqlite::params![
+                thing_id, path, metric_key, starts_at_ns, recorded_at_ns, val, merged_tainted, merged_llm
+            ],
+        )
+        .map_err(|e| CoreError::Adapter(format!("failed to mirror energy_daily stat: {e}")))?;
+    }
+    Ok(())
 }
 
 /// Extracts at most [`MAX_METRICS_PER_EVENT`] finite top-level numeric payload fields.

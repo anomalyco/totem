@@ -177,6 +177,8 @@ pub fn classify(f: &DeviceFacts<'_>, name: &str) -> DeviceKind {
         "energy.summary@1",
         "energy.kwh@1",
         "energy_price@1",
+        "energy_daily@1",
+        "energy_interval@1",
         "weather@1",
     ];
     if SENSORS.iter().any(|s| f.has(s)) {

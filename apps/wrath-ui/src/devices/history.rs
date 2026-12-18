@@ -69,6 +69,10 @@ pub fn resolution(bucket: &str) -> (u64, usize) {
 const READINGS: &[(&str, &str)] = &[
     ("thermostat@1", "current_celsius"),
     ("thermostat@1", "current_temp"),
+    ("energy_daily@1", "solar_kwh"),
+    ("energy_daily@1", "consumption_kwh"),
+    ("energy_daily@1", "grid_export_kwh"),
+    ("energy_daily@1", "grid_import_kwh"),
     ("energy.summary@1", "grid_import_kwh"),
     ("energy@1", "kwh"),
     ("energy.kwh@1", "kwh"),
@@ -87,7 +91,7 @@ pub fn supports_history(kind: DeviceKind, thing: &ThingRecord) -> bool {
         || thing.schemas_emitted.iter().any(|s| {
             matches!(
                 s.as_str(),
-                "power@1" | "energy@1" | "energy.kwh@1" | "energy.summary@1"
+                "power@1" | "energy@1" | "energy.kwh@1" | "energy.summary@1" | "energy_daily@1"
             )
         })
 }

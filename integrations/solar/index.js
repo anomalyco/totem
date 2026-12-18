@@ -1,6 +1,7 @@
 // SunSpec Modbus: https://sunspec.org/sunspec-modbus-specifications/
 // DSMR P1: https://www.netbeheernederland.nl/
 export const spec = (() => {
+  // Do not reformat: crates/wrath-daemon/src/plugins/bundled.rs rewrites these two lines verbatim per device.
   const transport = "https";
   const authenticated = true;
   const fields = [{ key: "devices", label: "Meters", kind: "group", required: true, items: [

@@ -5102,6 +5102,7 @@ dependencies = [
  "parking_lot",
  "qrcode",
  "rand_core 0.10.1",
+ "reqwest",
  "semver",
  "serde",
  "serde_json",

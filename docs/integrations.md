@@ -345,6 +345,29 @@ are unavailable. Review those settings before upgrading.
 devices = [{ name = "Roof", host = "192.168.1.70", dialect = "sunspec" }]
 ```
 
+### Sunrun
+
+Read daily solar production, consumption, grid import/export and Brightbox
+battery charge from a mySunrun account. Sunrun publishes no public homeowner
+API; this uses the same `gateway.sunrun.com` endpoints as the mySunrun app
+and reports home-local daily totals (`energy_daily@1`) on an hourly 3-day
+rolling poll.
+
+1. Turn on the hub's [vault](configuration.md#vault) (`enabled = true` under
+   `[vault]` in `wrath.toml`) if it is not already enabled.
+2. Run the interactive login helper to request a 6-digit SMS or email code
+   and seal both tokens straight into the hub vault (nothing is printed):
+
+```sh
+wrath sunrun login
+```
+
+Alternatively, add **Sunrun** in the app and paste your `access_token` and
+`refresh_token` (and optional `prospect_id` if your account has multiple
+homes). The hub rotates the 24-hour access token automatically inside the
+encrypted vault using `GET https://gateway.sunrun.com/portal-auth/get-user`.
+When Sunrun eventually expires the refresh token, re-run `wrath sunrun login`.
+
 ### Irrigation
 
 Enter the address of an OpenSprinkler controller on port 80. Enter the

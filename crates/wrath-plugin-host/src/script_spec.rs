@@ -268,6 +268,8 @@ impl ScriptPackage {
                 ("clientSecret", "client_secret"),
                 ("authCodeUrl", "auth_code_url"),
                 ("redirectUri", "redirect_uri"),
+                ("accessSecret", "access_secret"),
+                ("rawHeader", "raw_header"),
             ] {
                 rename(auth, key, dest)?;
             }

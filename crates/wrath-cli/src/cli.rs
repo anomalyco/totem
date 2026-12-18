@@ -136,6 +136,9 @@ example: wrath set \"House mode\" option away"
     /// Commission, inspect, list, share and remove native Matter devices
     Matter(crate::matter::MatterArgs),
 
+    /// Sign in to Sunrun via one-time code and seal tokens in the hub vault
+    Sunrun(crate::sunrun::SunrunArgs),
+
     /// Test, install, list and remove plugins: plugin.toml and codec.js (needs no hub)
     Plugins(crate::plugins::PluginsArgs),
 

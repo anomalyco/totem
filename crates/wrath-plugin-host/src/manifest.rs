@@ -958,7 +958,7 @@ impl PluginManifest {
                 let named = |value: &String| secrets_named(value).contains(&field.key);
                 let as_is = http.headers.values().any(named)
                     || http.query.values().any(named)
-                    || matches!(&http.auth, Some(HttpAuth::Basic { secret, .. }) | Some(HttpAuth::Bearer { secret }) if *secret == field.key);
+                    || matches!(&http.auth, Some(HttpAuth::Basic { secret, .. }) | Some(HttpAuth::Bearer { secret }) | Some(HttpAuth::Raw { secret }) if *secret == field.key);
                 if as_is {
                     field.cleartext_warning =
                         Some(format!("{} crosses your network unencrypted", field.label));
@@ -1328,10 +1328,17 @@ fn http_transport(
             {
                 return problem("oauth2 credentials belong only in [http.auth]");
             }
+            let raw = plan.raw_header;
             oauth = Some(plan);
-            Some(HttpAuth::Bearer {
-                secret: OAUTH_ACCESS.into(),
-            })
+            if raw {
+                Some(HttpAuth::Raw {
+                    secret: OAUTH_ACCESS.into(),
+                })
+            } else {
+                Some(HttpAuth::Bearer {
+                    secret: OAUTH_ACCESS.into(),
+                })
+            }
         }
         Some(AuthDecl::Bearer { secret }) => Some(HttpAuth::Bearer {
             secret: checked_secret(secret)?,
@@ -1411,7 +1418,7 @@ fn http_transport(
         || section.query.values().any(|v| v.contains("secret://"))
         || matches!(
             auth,
-            Some(HttpAuth::Basic { .. }) | Some(HttpAuth::Bearer { .. })
+            Some(HttpAuth::Basic { .. }) | Some(HttpAuth::Bearer { .. }) | Some(HttpAuth::Raw { .. })
         );
     if secret_as_is && !tls && !section.cleartext {
         return problem("on the local network a secret in a header, a query or basic/bearer auth crosses the LAN unencrypted; use digest, or add [http] cleartext = true if the device offers nothing better (the setup screen will say so)");

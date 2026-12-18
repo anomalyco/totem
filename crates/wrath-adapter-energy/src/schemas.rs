@@ -12,7 +12,10 @@ use serde_json::json;
 use wrath_adapter_sdk::TypedSchema;
 use wrath_adapter_sdk::wrath_core::{SafetyClass, Schema, SchemaName};
 
-pub use wrath_adapter_sdk::schemas::{energy_price, energy_price_schema, EnergyPrice};
+pub use wrath_adapter_sdk::schemas::{
+    energy_daily, energy_daily_schema, energy_interval, energy_interval_schema, energy_price,
+    energy_price_schema, EnergyDaily, EnergyInterval, EnergyPrice,
+};
 
 /// Canonical schema name for `power@1`.
 pub fn power() -> SchemaName {
@@ -145,6 +148,7 @@ pub fn energy_summary_schema() -> Schema {
                 "active_export_rate_per_kwh": { "type": "number" },
                 "current_import_price_per_kwh": { "type": "number" },
                 "current_export_price_per_kwh": { "type": "number" },
+                "daily": { "type": "object" },
                 "tier_breakdown": { "type": "object" },
                 "sources": { "type": "object" }
             }
@@ -293,6 +297,9 @@ pub struct EnergySummary {
     pub current_export_price_per_kwh: Option<f64>,
     pub tier_breakdown: BTreeMap<String, TierTotals>,
     pub sources: BTreeMap<String, SourceTotals>,
+    /// Winning provider-reported daily rollup for the summary's home-local date, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily: Option<EnergyDaily>,
 }
 
 impl TypedSchema for EnergySummary {

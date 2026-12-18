@@ -84,6 +84,7 @@ fn first_party_specs_have_valid_authority_and_profiles() {
                 | "frigate"
                 | "sonos"
                 | "unifi"
+                | "sunrun"
         ) {
             let legacy = load_plugin(&example(id), None).unwrap().derived;
             assert_eq!(derived.secret_fields, legacy.secret_fields, "{id}");
@@ -115,7 +116,7 @@ fn first_party_specs_have_valid_authority_and_profiles() {
         count += 1;
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
-    assert_eq!(count, 34);
+    assert_eq!(count, 35);
 }
 
 fn script_source(id: &str) -> String {

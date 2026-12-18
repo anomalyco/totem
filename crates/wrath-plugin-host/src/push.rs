@@ -390,6 +390,19 @@ pub async fn resolve_push_target(spec: &PushStreamSpec) -> Result<ResolvedPushTa
     // Resolve host-owned Basic / Bearer auth if configured.
     if let Some(auth) = &spec.options.auth {
         match auth {
+            HttpAuth::Raw { secret } => {
+                if let Some(val) = resolve_secret_value(
+                    &spec.manifest,
+                    &spec.vault,
+                    &spec.options,
+                    secret,
+                    &host_str,
+                    is_tls,
+                )? {
+                    secrets_for_redaction.push(val.clone());
+                    resolved_headers.push(("Authorization".to_string(), val));
+                }
+            }
             HttpAuth::Bearer { secret } => {
                 if let Some(val) = resolve_secret_value(
                     &spec.manifest,

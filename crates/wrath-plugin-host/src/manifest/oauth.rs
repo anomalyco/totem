@@ -13,6 +13,9 @@ pub struct OAuthDecl {
     #[serde(default)]
     token_auth: TokenAuthMethod,
     secret: Option<String>,
+    access_secret: Option<String>,
+    #[serde(default)]
+    raw_header: bool,
     client_id: Option<String>,
     client_secret: Option<String>,
     auth_code_url: Option<String>,
@@ -33,6 +36,8 @@ pub struct OAuthPlan {
     pub token_url: String,
     pub token_auth: TokenAuthMethod,
     pub refresh_token: Option<String>,
+    pub access_token: Option<String>,
+    pub raw_header: bool,
     pub client_id: Option<ClientId>,
     pub client_secret: Option<String>,
     pub bootstrap: Option<BootstrapPlan>,
@@ -59,6 +64,7 @@ impl OAuthPlan {
 
     pub fn uses_secret(&self, key: &str) -> bool {
         self.refresh_token.as_deref() == Some(key)
+            || self.access_token.as_deref() == Some(key)
             || self.client_secret.as_deref() == Some(key)
             || self.bootstrap.as_ref().is_some_and(|p| p.password == key)
     }
@@ -115,6 +121,8 @@ impl OAuthDecl {
             token_url: endpoint("token_url", &self.token_url)?,
             token_auth: self.token_auth,
             refresh_token: self.secret.as_deref().map(secret).transpose()?,
+            access_token: self.access_secret.as_deref().map(secret).transpose()?,
+            raw_header: self.raw_header,
             client_id,
             client_secret: self.client_secret.as_deref().map(secret).transpose()?,
             bootstrap,

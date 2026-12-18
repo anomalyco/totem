@@ -171,13 +171,18 @@ pub enum HttpAuth {
     Basic { user: String, secret: String },
     /// `Authorization: Bearer`, sent with every request.
     Bearer { secret: String },
+    /// `Authorization: <secret>`, sent verbatim without a scheme prefix.
+    Raw { secret: String },
 }
 
 impl HttpAuth {
     /// The secret's handle or name (`secret://password` or `password`).
     pub fn secret(&self) -> &str {
         match self {
-            Self::Digest { secret, .. } | Self::Basic { secret, .. } | Self::Bearer { secret } => {
+            Self::Digest { secret, .. }
+            | Self::Basic { secret, .. }
+            | Self::Bearer { secret }
+            | Self::Raw { secret } => {
                 secret
             }
         }
@@ -559,6 +564,14 @@ impl EgressBroker {
                         resolved_headers.push((
                             "Authorization".to_string(),
                             format!("Bearer {}", entry.value.as_str()?),
+                        ));
+                        injected_header_names.insert("authorization".to_string());
+                        sent_as_is = true;
+                    }
+                    HttpAuth::Raw { .. } => {
+                        resolved_headers.push((
+                            "Authorization".to_string(),
+                            entry.value.as_str()?.to_string(),
                         ));
                         injected_header_names.insert("authorization".to_string());
                         sent_as_is = true;

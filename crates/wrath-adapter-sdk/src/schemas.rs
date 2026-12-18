@@ -733,6 +733,85 @@ impl TypedSchema for EnergyPrice {
     }
 }
 
+/// Canonical schema name for `energy_daily@1`.
+pub fn energy_daily() -> SchemaName {
+    traits::ENERGY_DAILY.schema_name()
+}
+
+/// Provider-reported unsigned energy totals for one home-local calendar day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnergyDaily {
+    pub date: String,
+    pub timezone: String,
+    pub starts_at: String,
+    pub ends_at: String,
+    pub source: String,
+    pub cadence: String,
+    pub complete: bool,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solar_kwh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumption_kwh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_import_kwh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_export_kwh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_consumed_kwh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_charge_kwh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_discharge_kwh: Option<f64>,
+}
+
+pub fn energy_daily_schema() -> Schema {
+    traits::ENERGY_DAILY.to_schema()
+}
+
+impl TypedSchema for EnergyDaily {
+    fn schema_name() -> SchemaName {
+        energy_daily()
+    }
+
+    fn schema_descriptor() -> Schema {
+        energy_daily_schema()
+    }
+}
+
+/// Canonical schema name for `energy_interval@1`.
+pub fn energy_interval() -> SchemaName {
+    traits::ENERGY_INTERVAL.schema_name()
+}
+
+/// Unsigned energy total for one fixed reporting bucket (5m, 15m, or 1h).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnergyInterval {
+    pub role: String,
+    pub kwh: f64,
+    pub start: String,
+    pub end: String,
+    pub cadence: String,
+    pub source: String,
+    pub complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+pub fn energy_interval_schema() -> Schema {
+    traits::ENERGY_INTERVAL.to_schema()
+}
+
+impl TypedSchema for EnergyInterval {
+    fn schema_name() -> SchemaName {
+        energy_interval()
+    }
+
+    fn schema_descriptor() -> Schema {
+        energy_interval_schema()
+    }
+}
+
 /// Descriptor for `energy@1` (retained, `SafetyClass::Standard`).
 ///
 /// `cumulative` (the default) means `kwh` is a counter that only grows until it is reset;

@@ -21,6 +21,7 @@ pub mod problem;
 pub mod rooms;
 pub mod routines;
 pub mod setup;
+pub mod sunrun;
 
 use std::io::{BufRead, Write};
 
@@ -282,6 +283,11 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             use std::io::IsTerminal as _;
             let interactive = !json && std::io::stdin().is_terminal();
             matter::run(&hub, &args.command, input, interactive, out, err).await
+        }
+        Command::Sunrun(args) => {
+            use std::io::IsTerminal as _;
+            let interactive = !json && std::io::stdin().is_terminal();
+            sunrun::run(&hub, &args.command, input, interactive, json, out, err).await
         }
         Command::Completions(_) | Command::Dev(_) | Command::Plugins(_) | Command::Import(_) => Err(Problem::new(
             Exit::Failed,

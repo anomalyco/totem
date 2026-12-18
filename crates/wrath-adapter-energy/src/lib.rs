@@ -29,6 +29,7 @@
 //!   [`DEFAULT_MAX_DELTA_KWH`] kWh are rejected, and every computed total is checked
 //!   for finiteness before it is committed.
 
+pub mod daily;
 pub mod integrator;
 pub mod schemas;
 pub mod tariff;
@@ -51,10 +52,11 @@ pub use integrator::{
     DEFAULT_MAX_BACKFILL_SECS, DEFAULT_MAX_DELTA_KWH, DEFAULT_MAX_FUTURE_SKEW_SECS,
     DEFAULT_MAX_GAP_SECS, MAX_TIMESTAMP_YEAR, MAX_TRACKED_SOURCES, MIN_TIMESTAMP_YEAR,
 };
+pub use daily::DailyLedger;
 pub use schemas::{
-    energy, energy_price, energy_summary, energy_summary_request, power, EnergyPrice,
-    EnergyReading, EnergyRole, EnergySummary, EnergySummaryRequest, PowerReading, SourceTotals,
-    TierTotals,
+    energy, energy_daily, energy_interval, energy_price, energy_summary, energy_summary_request,
+    power, EnergyDaily, EnergyInterval, EnergyPrice, EnergyReading, EnergyRole, EnergySummary,
+    EnergySummaryRequest, PowerReading, SourceTotals, TierTotals,
 };
 pub use tariff::{DayFilter, TariffRule, TariffSchedule, TariffSegment, TariffTier};
 
@@ -99,6 +101,9 @@ pub struct EnergyConfig {
     pub tariff: TariffSchedule,
     /// Follow the hub zone instead of the tariff's explicit fixed offset.
     pub zone: Option<wrath_adapter_flow::HomeZone>,
+    /// Ordered trusted paths allowed to supply `energy_daily@1` rollups (earlier wins).
+    /// When empty, `energy_daily@1` follows `allow_self_declared_roles` or `bindings`.
+    pub daily_precedence: Vec<String>,
     /// Exact Thing publishing dated prices, independent of the meter glob.
     pub price_source: Option<Path>,
     /// Private checkpoint file, when running with persistent storage.
@@ -136,6 +141,7 @@ impl EnergyConfig {
             bindings: Vec::new(),
             tariff,
             zone: None,
+            daily_precedence: Vec::new(),
             price_source: None,
             snapshot: None,
             max_gap_secs: DEFAULT_MAX_GAP_SECS,
@@ -250,6 +256,7 @@ impl EnergyEngine {
         let mut tracker = EnergyTracker::new(config.tariff.clone(), config.max_gap_secs)
             .with_limits(config.max_abs_watts, config.max_delta_kwh);
         tracker.zone = config.zone;
+        tracker.daily_precedence = config.daily_precedence.clone();
         let now = config.max_backfill_secs.map(|_| Utc::now());
         if let Some(path) = &config.snapshot {
             let mut bytes = Vec::new();
@@ -365,6 +372,41 @@ impl EnergyEngine {
                 tracker.note_provenance(&event.provenance());
                 true
             }));
+        }
+        if event.schema == energy_daily() {
+            let allowed = if !self.config.daily_precedence.is_empty() {
+                self.config.daily_precedence.iter().any(|p| p == path.as_str())
+            } else {
+                self.config.allow_self_declared_roles
+                    || self.config.resolve_role(path, None).is_some()
+            };
+            if !allowed {
+                return Ok(false);
+            }
+            let row: EnergyDaily = serde_json::from_value(event.payload.clone())?;
+            let now = Utc::now();
+            let mut outcome = Ok(false);
+            let modified = self.tracker.send_if_modified(|state| {
+                let tracker = Arc::make_mut(state);
+                match tracker.ingest_daily(path.as_str(), row.clone(), now) {
+                    Ok(true) => {
+                        tracker.note_provenance(&event.provenance());
+                        outcome = Ok(true);
+                        true
+                    }
+                    Ok(false) => {
+                        outcome = Ok(false);
+                        false
+                    }
+                    Err(err) => {
+                        outcome = Err(err);
+                        false
+                    }
+                }
+            });
+            return outcome
+                .map(|changed| changed && modified)
+                .map_err(|err| SdkError::handler("invalid_energy_reading", err.to_string()));
         }
         let result = if event.schema == power() {
             let reading: PowerReading = serde_json::from_value(event.payload.clone())?;
@@ -485,6 +527,10 @@ pub fn build_energy_app(config: EnergyConfig) -> SdkResult<(Arc<AdapterApp>, Arc
         .allow_receive(
             subscribe_glob.as_str(),
             SchemaPattern::Exact(schemas::energy()),
+        )?
+        .allow_receive(
+            subscribe_glob.as_str(),
+            SchemaPattern::Exact(schemas::energy_daily()),
         )?
         .mount_thing(
             &summary_path_str,
@@ -674,11 +720,19 @@ async fn run_ingest_loop(
     );
     let energy_sub = ctx.subscribe_observer(
         RouteFilter::new(
-            GrantTarget::PathGlob(subscribe_glob),
+            GrantTarget::PathGlob(subscribe_glob.clone()),
             SchemaPattern::Exact(schemas::energy()),
         )
         .with_retained(false),
         DeliveryClass::Latest { capacity: 256 },
+    );
+    let daily_sub = ctx.subscribe_observer(
+        RouteFilter::new(
+            GrantTarget::PathGlob(subscribe_glob),
+            SchemaPattern::Exact(schemas::energy_daily()),
+        )
+        .with_retained(true),
+        DeliveryClass::Latest { capacity: 128 },
     );
 
     let price_sub = engine.config.price_source.as_ref().map(|path| {
@@ -726,6 +780,7 @@ async fn run_ingest_loop(
             price = async { price_sub.as_ref()?.recv().await }, if price_sub.is_some() => price,
             power = power_sub.recv() => power,
             counter = energy_sub.recv() => counter,
+            daily = daily_sub.recv() => daily,
         };
         let Some(delivery) = delivery else {
             break;

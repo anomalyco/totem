@@ -28,7 +28,7 @@ pub use network::{
 };
 pub use oauth::{
     DisabledOAuthRefresher, HttpOAuthRefresher, OAuthBroker, OAuthCredential, OAuthRefresher,
-    PkceBootstrap, RefreshedToken, TokenAuthMethod,
+    decode_jwt_expiry, PkceBootstrap, RefreshedToken, TokenAuthMethod,
 };
 pub use secret::{
     find_secret_placeholders, host_matches_pattern, is_valid_secret_name, normalize_secret_name,

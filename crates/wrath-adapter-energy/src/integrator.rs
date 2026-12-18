@@ -52,6 +52,7 @@ pub const DEFAULT_MAX_FUTURE_SKEW_SECS: i64 = 300;
 /// Every variant is a rejection: the tracker state is never partially updated.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EnergyError {
+    InvalidReading(String),
     /// A `power@1` reading was NaN or infinite.
     NonFinitePower { source: String },
     /// An unsigned role received a negative `power@1` reading.
@@ -137,6 +138,7 @@ impl fmt::Display for EnergyError {
                 value,
                 limit,
             } => write!(f, "{field} value {value} exceeds the supported limit {limit}"),
+            Self::InvalidReading(msg) => write!(f, "invalid energy reading: {msg}"),
         }
     }
 }
@@ -331,6 +333,7 @@ pub struct EnergyTracker {
     max_abs_watts: f64,
     max_delta_kwh: f64,
     pub(crate) zone: Option<HomeZone>,
+    pub(crate) daily_precedence: Vec<String>,
     ledger: Ledger,
 }
 
@@ -349,6 +352,8 @@ struct Ledger {
     tier_breakdown: BTreeMap<String, TierTotals>,
     window_start: Option<DateTime<Utc>>,
     updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    daily: crate::daily::DailyLedger,
     tainted_by_external: bool,
     llm_derived: bool,
 }
@@ -372,6 +377,7 @@ impl EnergyTracker {
             max_abs_watts: DEFAULT_MAX_ABS_WATTS,
             max_delta_kwh: DEFAULT_MAX_DELTA_KWH,
             zone: None,
+            daily_precedence: Vec::new(),
             ledger: Ledger::default(),
         }
     }
@@ -730,7 +736,38 @@ impl EnergyTracker {
             current_export_price_per_kwh: has_reading.then_some(export_rate),
             tier_breakdown,
             sources,
+            daily: self
+                .ledger
+                .daily
+                .winner_for(self.local_date(reference), &self.daily_precedence),
         }
+    }
+
+    fn local_date(&self, ts: DateTime<Utc>) -> chrono::NaiveDate {
+        if let Some(zone) = self.zone {
+            zone.local_date(ts)
+        } else {
+            self.tariff.local_datetime(ts).date()
+        }
+    }
+
+    /// Admits a provider-reported daily rollup without adding to live integrated totals.
+    pub fn ingest_daily(
+        &mut self,
+        trusted_source: &str,
+        row: crate::schemas::EnergyDaily,
+        now: DateTime<Utc>,
+    ) -> Result<bool, EnergyError> {
+        let today = self.local_date(now);
+        let expected_zone = self.zone.and_then(|z| z.name());
+        let changed = self
+            .ledger
+            .daily
+            .ingest(row, trusted_source, today, now, expected_zone)?;
+        if changed {
+            self.ledger.updated_at = Some(now);
+        }
+        Ok(changed)
     }
 
     /// Returns the accumulation mode currently in force for `source`.

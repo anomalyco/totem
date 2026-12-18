@@ -251,6 +251,21 @@ fn seal_oauth(
             )?),
             _ => None,
         };
+        let access_token = match &plan.access_token {
+            Some(key) if settings.secrets.contains(key) || submitted.contains_key(key) => {
+                secret(key, previous.map(|p| &p.access_token))?
+            }
+            _ => SecretValue::new(Vec::new()),
+        };
+        let now = chrono::Utc::now();
+        let max_initial = now + chrono::Duration::hours(24);
+        let expires_at = plan
+            .access_token
+            .as_deref()
+            .and_then(|key| submitted.get(key))
+            .and_then(|tok| wrath_adapter_vault::decode_jwt_expiry(tok))
+            .map(|dt| dt.min(max_initial))
+            .or_else(|| previous.and_then(|p| p.expires_at));
         edit.grant = Some((SecretKey::new(principal(installed), OAUTH_ACCESS), saved));
         Ok(OAuthCredential {
             token_url: plan.token_url.clone(),
@@ -258,11 +273,11 @@ fn seal_oauth(
             client_id,
             client_secret,
             pkce_bootstrap,
-            access_token: SecretValue::new(Vec::new()),
+            access_token,
             refresh_token,
             scopes: Vec::new(),
             allowed_hosts: hosts.clone(),
-            expires_at: None,
+            expires_at,
         })
     };
     OAuthBroker::disabled(Arc::clone(edit.store))
