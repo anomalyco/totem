@@ -1198,19 +1198,23 @@ pub(super) fn signal_danger(k: &Kit) -> Color {
 }
 
 pub(super) const fn ty_large_title() -> TextStyle {
-    TextStyle::new(28.0, 700.0).lh(34.0).tracking(-0.55)
+    TextStyle::new(30.0, 650.0).lh(36.0).tracking(-0.38)
+}
+
+pub(super) const fn ty_metric() -> TextStyle {
+    TextStyle::new(19.0, 600.0).lh(22.0).tracking(-0.3)
 }
 
 pub(super) const fn ty_page_title() -> TextStyle {
-    TextStyle::new(18.0, 650.0).lh(24.0).tracking(-0.25)
+    TextStyle::new(18.0, 620.0).lh(24.0).tracking(-0.2)
 }
 
 pub(super) const fn ty_section_title() -> TextStyle {
-    TextStyle::new(15.0, 620.0).lh(20.0).tracking(-0.18)
+    TextStyle::new(13.0, 600.0).lh(18.0).tracking(0.08)
 }
 
 pub(super) const fn ty_device_title() -> TextStyle {
-    TextStyle::new(14.5, 580.0).lh(19.0).tracking(-0.08)
+    TextStyle::new(14.5, 560.0).lh(19.0).tracking(-0.05)
 }
 
 pub(super) const fn ty_overline() -> TextStyle {

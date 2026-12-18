@@ -97,7 +97,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 .w_full()
                 .gap(6.0)
                 .child(
-                    text("To see the access token, run this on the computer the hub runs on:")
+                    text("Run on your hub:")
                         .key("connect-hint")
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted)
@@ -199,19 +199,16 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 .justify_between()
                 .gap(12.0)
                 .child(
-                    text("No hub yet? Try the app with sample devices.")
+                    text("Demo")
                         .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
+                        .color(k.c.text_muted),
                 )
                 .child(
                     pill_action_button(
                         k,
                         dark,
                         "connect-demo".to_owned(),
-                        "Explore a demo home",
+                        "Try sample home",
                         None,
                         false,
                         false,

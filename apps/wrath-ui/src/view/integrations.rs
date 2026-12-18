@@ -154,7 +154,7 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
             k,
             dark,
             "integrations-add-btn".to_owned(),
-            "Add an integration",
+            if k.narrow { "Add integration" } else { "Add an integration" },
             Some(&icons::PLUS),
             false,
             blocked.is_some(),
@@ -176,7 +176,7 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
         .key("integrations-section")
         .w_full()
         .gap(12.0)
-        .child(header);
+        .children((!k.narrow).then_some(header));
     if let ManagePage::List { notice: Some(notice) } = &s.manage.page {
         section = section.child(
             text(notice)
@@ -210,7 +210,7 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
                 .w_full()
                 .gap(10.0)
                 .pt(12.0)
-                .child(section_heading(k, "Found on your network"))
+                .child(section_heading(k, if k.narrow { "Nearby" } else { "Found on your network" }))
                 .child(found),
         );
     }

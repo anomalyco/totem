@@ -83,31 +83,41 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
         .center_y()
         .gap(8.0);
 
-    if s.routines_tab == RoutinesTab::Routines && !s.routines_not_allowed() && s.may_manage_routines() {
-        controls = controls.child(pill_action_button_compact(
+    let can_new = s.routines_tab == RoutinesTab::Routines && !s.routines_not_allowed() && s.may_manage_routines();
+    let new_btn = can_new.then(|| {
+        pill_action_button_compact(
             k,
             dark,
             "routine-new-btn".to_owned(),
-            "New routine",
+            if k.narrow { "New" } else { "New routine" },
             Some(&icons::PLUS),
             true,
             false,
             |s: &mut State, tx| dispatch(s, Msg::OpenNewRoutine, tx),
-        ));
-    }
-
-    controls
-        .child(
-            IconButton::new(&icons::REFRESH)
-                .label("Refresh routines")
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::RefreshRoutines, tx))
-                .build(k)
-                .min_h(k.min_target())
-                .key("routines-refresh-btn"),
         )
-        .child(routines_tabs(s, k))
+    });
+    if k.narrow {
+        controls = controls
+            .w_full()
+            .justify_between()
+            .child(routines_tabs(s, k))
+            .children(new_btn);
+        controls
+    } else {
+        controls
+            .children(new_btn)
+            .child(
+                IconButton::new(&icons::REFRESH)
+                    .label("Refresh routines")
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::RefreshRoutines, tx))
+                    .build(k)
+                    .min_h(k.min_target())
+                    .key("routines-refresh-btn"),
+            )
+            .child(routines_tabs(s, k))
+    }
 }
 
 /// Quiet segmented control switching between Routines and Scenes.
@@ -121,7 +131,7 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
         .gap(2.0)
         .padding(2.0)
         .radius(tab_size / 2.0 + 2.0)
-        .fill(k.c.layer_01);
+        .fill(super::surface::control(k.dark));
 
     for tab in RoutinesTab::ALL {
         let active = s.routines_tab == tab;
@@ -136,7 +146,7 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
                 .center()
                 .radius(tab_size / 2.0)
                 .fill(if active {
-                    k.c.layer_03
+                    super::surface::control_active(k.dark)
                 } else {
                     Color::TRANSPARENT
                 })
@@ -258,9 +268,8 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
     let mut card = col()
         .key("routines-card")
         .w_full()
-        .fill(k.c.layer_01)
-        .radius(14.0)
-        .clip_rounded(14.0);
+        .fill(super::surface::card(dark))
+        .radius(20.0);
 
     if beside_builder {
         card = card.grow(1.0).min_w(0.0);
@@ -296,8 +305,8 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
             card = card.child(
                 el().key(format!("routine-sep-{}", flow.id))
                     .w_full()
-                    .h(1.0)
-                    .fill(k.c.border_muted)
+                    .px(18.0)
+                    .child(el().w_full().h(1.0).fill(super::surface::hairline(dark)))
                     .a11y_hidden(),
             );
         }
@@ -308,7 +317,7 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
 
 /// One tappable routine row: name and summary, Run now, and its on/off switch. After Run now the
 /// row says what was sent.
-fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
+fn routine_row(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El {
     let selected = s.routine_builder.editing_id.as_deref() == Some(flow.id.as_str());
     let edit_id = flow.id.clone();
     let toggle_id = flow.id.clone();
@@ -388,30 +397,24 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
             })
             .font(k.ty.text_xsmall)
             .color(k.c.text_muted)
-            .w_full()
-            .wrap(),
+            .truncate()
+            .shrink(),
         );
-    let run_button =
-        Button::new("Run now")
-            .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                dispatch(s, Msg::Routine(RoutineMsg::RunNow(run_id.clone())), tx);
-            })
-            .build(k)
-            .min_h(k.min_target())
-            // Every row has one: its name says which routine runs.
-            .label(format!("Run {} now", flow.name))
-            .key(format!("routine-run-{}", flow.id));
-    // A phone-width row keeps its summary readable: Run now sits under it instead of beside it.
-    let narrow = k.narrow;
-    let (inline_run, stacked_run) = if !manage {
-        (None, None)
-    } else if narrow {
-        (None, Some(run_button))
-    } else {
-        (Some(run_button), None)
-    };
+    let run_button = pill_action_button_compact(
+        k,
+        dark,
+        format!("routine-run-{}", flow.id),
+        "Run",
+        None,
+        false,
+        false,
+        move |s: &mut State, tx| {
+            dispatch(s, Msg::Routine(RoutineMsg::RunNow(run_id.clone())), tx);
+        },
+    )
+    .label(format!("Run {} now", flow.name));
+    let inline_run = manage.then_some(run_button);
+    let stacked_run: Option<El> = None;
     if let Some(message) = ran {
         text_col = text_col.child(
             text(message)
@@ -423,30 +426,26 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
         );
     }
 
-    if let Some(button) = stacked_run {
-        text_col = col().grow(1.0).min_w(0.0).gap(2.0).child(text_col).child(button);
-    }
-    let row_el = row()
+    let container = col()
         .key(format!("routine-row-{}", flow.id))
         .w_full()
         .min_h(60.0)
-        .px(18.0)
-        .py(10.0)
-        .center_y()
-        .justify_between()
-        .gap(12.0)
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
         .fill(if selected {
-            k.c.layer_02
+            super::surface::control_active(dark)
         } else {
             Color::TRANSPARENT
         });
     if !manage {
-        return row_el.child(text_col);
+        return container.child(text_col);
     }
-    row_el
-        .hover(k.c.hover)
-        .press(k.c.pressed)
-        .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::EditRoutine(edit_id.clone()), tx))
+    let top_row = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
         .child(text_col)
         .children(inline_run)
         .child(
@@ -465,7 +464,13 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
                 .build(k)
                 .min_h(k.min_target())
                 .key(format!("routine-switch-{}", flow.id)),
-        )
+        );
+    container
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::EditRoutine(edit_id.clone()), tx))
+        .child(top_row)
+        .children(stacked_run.map(|button| row().w_full().child(button)))
 }
 
 /// Visual sentence-shaped routine builder: prompt bar, proposal preview, then the clauses.

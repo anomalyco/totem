@@ -2,7 +2,7 @@
 //! happen?" panel that walks back through what led to an event. Identifiers, message types and
 //! the raw message stay inside its Technical details.
 
-use rune::{Align, Color, El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{Align, Color, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 
@@ -88,22 +88,91 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         },
     );
 
-    // Give search its own line when the filter labels would squeeze it off screen.
-    let controls = if k.narrow { col().w_full().items_start() } else { row().center_y() };
-    let trailing = controls
-        .key("timeline-hdr-controls")
-        .gap(10.0)
-        .child(filter_pills)
-        .child(
-            TextInput::new(&s.event_search)
-                .label("Search activity")
-                .placeholder("Search activity…")
-                .width((!k.narrow).then_some(190.0))
-                .on_edit(|s: &mut State| &mut s.event_search)
-                .build(k)
-                .min_h(k.min_target())
-                .key("timeline-search"),
-        );
+    let event_search_open = s.event_search_open || !s.event_search.text.is_empty();
+    let trailing = if k.narrow {
+        if event_search_open {
+            row()
+                .key("timeline-hdr-controls")
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(44.0)
+                        .px(14.0)
+                        .center_y()
+                        .gap(8.0)
+                        .radius(22.0)
+                        .fill(super::surface::control(dark))
+                        .child(icon(&super::surface::ICON_SEARCH, 16.0).color(k.c.text_muted).a11y_hidden())
+                        .child(
+                            text_input(&s.event_search, k.ty.ui)
+                                .key("timeline-search")
+                                .label("Search activity")
+                                .color(k.c.text_base)
+                                .placeholder("Search", k.c.text_muted)
+                                .on_edit(|s: &mut State| &mut s.event_search)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        ),
+                )
+                .child(
+                    el().key("timeline-search-close")
+                        .role("button")
+                        .label("Close search")
+                        .focusable(true)
+                        .h(44.0)
+                        .px(12.0)
+                        .center()
+                        .radius(22.0)
+                        .fill(super::surface::control(dark))
+                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleEventSearch, tx))
+                        .child(text("Done").font(k.ty.text_xsmall_medium).color(k.c.text_base).a11y_hidden()),
+                )
+        } else {
+            row()
+                .key("timeline-hdr-controls")
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(filter_pills)
+                .child(
+                    el().key("timeline-search-open")
+                        .role("button")
+                        .label("Search activity")
+                        .focusable(true)
+                        .size(44.0, 44.0)
+                        .center()
+                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleEventSearch, tx))
+                        .child(
+                            el().size(36.0, 36.0)
+                                .radius(18.0)
+                                .center()
+                                .fill(super::surface::control(dark))
+                                .child(icon(&super::surface::ICON_SEARCH, 16.0).color(k.c.text_base).a11y_hidden()),
+                        ),
+                )
+        }
+    } else {
+        row()
+            .key("timeline-hdr-controls")
+            .center_y()
+            .gap(10.0)
+            .child(filter_pills)
+            .child(
+                TextInput::new(&s.event_search)
+                    .label("Search activity")
+                    .placeholder("Search")
+                    .width(Some(190.0))
+                    .on_edit(|s: &mut State| &mut s.event_search)
+                    .build(k)
+                    .min_h(k.min_target())
+                    .key("timeline-search"),
+            )
+    };
 
     let mut rail_list = col()
         .key("timeline-list")
@@ -207,7 +276,7 @@ fn day_header(k: &Kit, label: &str, index: usize, pending_new: Option<usize>) ->
         .h(if k.narrow && pending_new > 0 { k.target_size(26.0) + 6.0 } else { 26.0 })
         .pb(6.0)
         .pt(if index == 0 { 0.0 } else { 10.0 })
-        .pl(94.0)
+        .pl(if k.narrow { 0.0 } else { 94.0 })
         .center_y()
         .justify_between()
         .child(
@@ -324,6 +393,77 @@ fn timeline_node_row(
     };
     let action = crate::state::scene_run_words(s, ev).unwrap_or_else(|| human_event_headline(s.devices.unit, ev));
     let context = human_event_context(s, ev);
+
+    if narrow {
+        let mut sub = action.clone();
+        if let Some(room) = context
+            .split(',')
+            .next()
+            .map(str::trim)
+            .and_then(|c| c.strip_prefix("In "))
+            .filter(|r| !r.is_empty())
+            && !sub.to_ascii_lowercase().contains(&room.to_ascii_lowercase())
+        {
+            sub = format!("{room}, {sub}");
+        }
+        return col()
+            .w_full()
+            .pb(6.0)
+            .child(
+                col()
+                    .key(format!("tl-row-{}", ev.id))
+                    .role("button")
+                    .label(format!("{subject}, {action}, {time_label}"))
+                    .checked(selected)
+                    .focusable(true)
+                    .w_full()
+                    .px(16.0)
+                    .py(12.0)
+                    .gap(3.0)
+                    .radius(16.0)
+                    .fill(if selected { super::surface::control_active(dark) } else { super::surface::card(dark) })
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        dispatch(s, Msg::SelectEvent(Some(id.clone())), tx);
+                        tx.focus_when_shown("why-close".to_owned(), false);
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .gap(8.0)
+                            .child(
+                                row()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .center_y()
+                                    .gap(8.0)
+                                    .child(el().size(6.0, 6.0).radius(3.0).fill(dot_col).a11y_hidden())
+                                    .child(
+                                        text(&subject)
+                                            .font(ty_device_title())
+                                            .color(k.c.text_base)
+                                            .truncate()
+                                            .shrink(),
+                                    ),
+                            )
+                            .child(
+                                text(&time_label)
+                                    .font(k.ty.text_xsmall.features("'tnum' 1"))
+                                    .color(k.c.text_faint)
+                                    .nowrap(),
+                            ),
+                    )
+                    .child(
+                        text(&sub)
+                            .pl(14.0)
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .shrink(),
+                    ),
+            );
+    }
 
     // Continuous hairline spine with subtle horizontal tick (no generic colored dots).
     let spine = col()

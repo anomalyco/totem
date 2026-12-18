@@ -497,8 +497,10 @@ fn pill_action_button_sized(
     px: f32,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let height = k.target_size(height);
-    let radius = height / 2.0;
+    let hit_h = k.target_size(height);
+    let compact_touch = k.narrow && height <= 30.0;
+    let vis_h = if compact_touch { 34.0 } else { hit_h };
+    let radius = vis_h / 2.0;
     let (bg, _border, fg) = if disabled && primary {
         (super::surface::control(dark), Color::TRANSPARENT, k.c.text_faint)
     } else if primary {
@@ -519,31 +521,53 @@ fn pill_action_button_sized(
         text(label)
             .font(k.ty.text_xsmall_medium)
             .color(if disabled { k.c.text_faint } else { fg })
+            .nowrap()
             .a11y_hidden(),
     );
 
-    let mut btn = el()
-        .key(key)
-        .role("button")
-        .label(label)
-        .disabled(disabled)
-        .focusable(!disabled)
-        .h(height)
-        .px(px)
-        .center()
-        .radius(radius)
-        .fill(bg)
-        .hover(if primary {
-            k.c.contrast_hover
-        } else {
-            k.c.hover
-        })
-        .press(if primary {
-            k.c.contrast_pressed
-        } else {
-            k.c.pressed
-        })
-        .child(content);
+    let mut btn = if compact_touch {
+        el()
+            .key(key)
+            .role("button")
+            .label(label)
+            .disabled(disabled)
+            .focusable(!disabled)
+            .min_w(hit_h)
+            .h(hit_h)
+            .center()
+            .child(
+                el()
+                    .h(vis_h)
+                    .px(px.max(14.0))
+                    .center()
+                    .radius(radius)
+                    .fill(bg)
+                    .child(content),
+            )
+    } else {
+        el()
+            .key(key)
+            .role("button")
+            .label(label)
+            .disabled(disabled)
+            .focusable(!disabled)
+            .h(vis_h)
+            .px(px)
+            .center()
+            .radius(radius)
+            .fill(bg)
+            .hover(if primary {
+                k.c.contrast_hover
+            } else {
+                k.c.hover
+            })
+            .press(if primary {
+                k.c.contrast_pressed
+            } else {
+                k.c.pressed
+            })
+            .child(content)
+    };
 
     if !disabled {
         btn = btn.on_press(on_press);
