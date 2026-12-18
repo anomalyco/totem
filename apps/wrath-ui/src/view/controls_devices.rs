@@ -1164,9 +1164,8 @@ fn color_wheel_control(
                 match d.phase {
                     rune::Phase::Down => {
                         tx.instant();
-                        s.drag_origin
-                            .entry(key.clone())
-                            .or_insert_with(|| s.values.get(&key).cloned());
+                        let prior = s.values.get(&key).cloned();
+                        s.drag_origin.insert(key.clone(), prior);
                         s.values.insert(key, serde_json::json!({ "hue": hue, "saturation": sat }));
                     }
                     rune::Phase::Move => {

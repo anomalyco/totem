@@ -6,6 +6,7 @@
 
 use rune::tok::motion;
 use std::time::Duration;
+
 use rune::{Color, Drag, El, Haptic, Icon, ImpactStrength, Key, KeyEvent, Phase, TextStyle, Tx, el, icon, row, text};
 
 use crate::view::Kit;
@@ -131,7 +132,6 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
             }
         });
     }
-    let _ = motion::SNAPPY;
     let groove_y = (hit_h - vis_h) * 0.5;
     let mut groove = super::surface::style_slider_track(
         el().absolute(0.0, groove_y).w(width).h(vis_h).a11y_hidden(),
@@ -207,7 +207,7 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
         label_row.child(
             text(readout)
                 .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
-                .color(if clamped > 0.72 && !dark { k.c.black } else { k.c.text_base })
+                .color(if clamped > 0.72 { super::surface::srgba(18, 16, 12, 0.92) } else { k.c.text_base })
                 .a11y_hidden(),
         ),
     )
@@ -484,7 +484,7 @@ pub fn cover_position_pill(
         label_row.child(
             text(readout)
                 .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
-                .color(if clamped > 0.72 && !dark { k.c.black } else { k.c.text_base })
+                .color(if clamped > 0.72 { super::surface::srgba(18, 16, 12, 0.92) } else { k.c.text_base })
                 .a11y_hidden(),
         ),
     )

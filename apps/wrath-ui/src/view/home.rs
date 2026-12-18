@@ -903,40 +903,35 @@ fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
             continue;
         }
         let v = crate::devices::view_for(s, t);
-        let (on, _) = device_is_active(s, t, v.kind);
-        if v.kind == DeviceKind::Light && on {
+        if s.is_active_light(t) {
             lights_on += 1;
         }
-        let p = t.primary_path.as_str();
-        if v.kind == DeviceKind::Thermostat {
+        if s.is_climate_device(t) {
             climate_count += 1;
-            if thermo_temp.is_none() {
-                thermo_temp = s
-                    .latest_value(p, "thermostat@1")
-                    .and_then(|val| {
-                        val.get("current_celsius")
-                            .or_else(|| val.get("current_temp"))
-                            .or_else(|| val.get("current_temperature_c"))
-                    })
-                    .and_then(Value::as_f64)
-                    .or_else(|| {
-                        s.latest_value(p, "temperature@1")
-                            .and_then(|val| val.get("celsius").or_else(|| val.get("value")))
-                            .and_then(Value::as_f64)
-                    });
-            }
-        } else if v.kind == DeviceKind::Sensor {
-            let temp = s
+            let p = t.primary_path.as_str();
+            if v.kind == DeviceKind::Thermostat {
+                if thermo_temp.is_none() {
+                    thermo_temp = s
+                        .latest_value(p, "thermostat@1")
+                        .and_then(|val| {
+                            val.get("current_celsius")
+                                .or_else(|| val.get("current_temp"))
+                                .or_else(|| val.get("current_temperature_c"))
+                                .or_else(|| val.get("current_c"))
+                                .or_else(|| val.get("ambient_c"))
+                        })
+                        .and_then(Value::as_f64)
+                        .or_else(|| {
+                            s.latest_value(p, "temperature@1")
+                                .and_then(|val| val.get("celsius").or_else(|| val.get("value")))
+                                .and_then(Value::as_f64)
+                        });
+                }
+            } else if let Some(c) = s
                 .latest_value(p, "temperature@1")
                 .and_then(|val| val.get("celsius").or_else(|| val.get("value")))
                 .and_then(Value::as_f64)
-                .or_else(|| {
-                    s.latest_value(p, "weather@1")
-                        .and_then(|val| val.get("temperature_c"))
-                        .and_then(Value::as_f64)
-                });
-            if let Some(c) = temp {
-                climate_count += 1;
+            {
                 sensor_temp_sum += c;
                 sensor_temp_count += 1;
             }
