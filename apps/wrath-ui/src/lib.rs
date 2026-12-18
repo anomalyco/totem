@@ -540,6 +540,7 @@ pub fn build_app() -> App<State> {
     #[cfg(not(target_arch = "wasm32"))]
     let first_frame_prefs = saved.clone();
     app.init(move || launch_state(Some(init_handle.clone()), &saved))
+    .on_open_url(|s, url, tx| state::dispatch(s, state::Msg::OpenUrl(url.to_owned()), tx))
     .on_ready(move |_window| {
         #[cfg(target_arch = "wasm32")]
         {

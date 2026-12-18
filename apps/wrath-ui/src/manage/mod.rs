@@ -1870,7 +1870,7 @@ mod tests {
         assert_eq!(pairing.setup_code, "482-91-375");
         assert!(pixels.is_some());
         let mut oversized = samples::homekit_json();
-        oversized["setup_uri"] = json!("x".repeat(107));
+        oversized["setup_uri"] = json!("x".repeat(181));
         hub(&mut s, AdminOp::Homekit, oversized);
         let (pairing, pixels) = s.manage.homekit.ready().unwrap();
         assert_eq!(pairing.setup_code, "482-91-375");

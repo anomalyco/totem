@@ -1,7 +1,7 @@
 //! A small QR code encoder for the Apple Home setup link.
 //!
 //! Written from the QR code standard (ISO/IEC 18004): byte mode, error correction level M,
-//! versions 1 to 6 (up to 106 bytes), with the mask chosen by the standard's penalty rules.
+//! versions 1 to 9 (up to 180 bytes), with the mask chosen by the standard's penalty rules.
 //! The setup link is about 20 characters, so version 2 is the usual result.
 
 /// A square grid of modules; `true` is dark.
@@ -11,26 +11,39 @@ pub struct QrCode {
     modules: Vec<bool>,
 }
 
-/// Error correction codewords per block and the blocks' data lengths, level M, versions 1 to 6.
-const LEVEL_M: [(usize, &[usize]); 6] = [
+/// Error correction codewords per block and the blocks' data lengths, level M, versions 1 to 9.
+const LEVEL_M: [(usize, &[usize]); 9] = [
     (10, &[16]),
     (16, &[28]),
     (26, &[44]),
     (18, &[32, 32]),
     (24, &[43, 43]),
     (16, &[27, 27, 27, 27]),
+    (18, &[31, 31, 31, 31]),
+    (22, &[38, 38, 39, 39]),
+    (22, &[36, 36, 36, 37, 37]),
 ];
 
-/// The second alignment pattern coordinate per version (the first is always 6).
-const ALIGN: [usize; 6] = [0, 18, 22, 26, 30, 34];
+/// Alignment pattern coordinates per version (ISO/IEC 18004 Annex E).
+const ALIGN: [&[usize]; 9] = [
+    &[],
+    &[6, 18],
+    &[6, 22],
+    &[6, 26],
+    &[6, 30],
+    &[6, 34],
+    &[6, 22, 38],
+    &[6, 24, 42],
+    &[6, 26, 46],
+];
 
 /// Format bits for level M: the two level bits are `00`.
 const LEVEL_M_BITS: u32 = 0b00;
 
 impl QrCode {
-    /// Encodes `data`, or `None` when it does not fit in version 6.
+    /// Encodes `data`, or `None` when it does not fit in version 9 (180 bytes at level M).
     pub fn encode(data: &[u8]) -> Option<Self> {
-        let version = (1..=6).find(|&v| capacity(v) >= data.len())?;
+        let version = (1..=LEVEL_M.len()).find(|&v| capacity(v) >= data.len())?;
         let codewords = codewords(version, data);
         let mut best: Option<(u32, QrCode)> = None;
         for mask in 0..8 {
@@ -48,7 +61,7 @@ impl QrCode {
     }
 
     /// One pixel per module, with a four-module white quiet zone on every side.
-    pub(super) fn pixels(&self) -> rune::Pixels {
+    pub(crate) fn pixels(&self) -> rune::Pixels {
         let side = self.size + 8;
         let mut rgba = vec![255; side * side * 4];
         for y in 0..self.size {
@@ -113,14 +126,33 @@ impl QrCode {
                 }
             }
         }
-        // Alignment pattern (versions 2 to 6 have one, away from the finders).
-        if version >= 2 {
-            let c = ALIGN[version - 1];
-            for dy in -2i32..=2 {
-                for dx in -2i32..=2 {
-                    let ring = dx.abs().max(dy.abs());
-                    put(self, (c as i32 + dx) as usize, (c as i32 + dy) as usize, ring != 1);
+        // Alignment patterns (skipping the three corners occupied by finder patterns).
+        let centers = ALIGN[version - 1];
+        for &cy in centers {
+            for &cx in centers {
+                let on_finder = (cx == 6 && cy == 6)
+                    || (cx == 6 && cy == size - 7)
+                    || (cx == size - 7 && cy == 6);
+                if on_finder {
+                    continue;
                 }
+                for dy in -2i32..=2 {
+                    for dx in -2i32..=2 {
+                        let ring = dx.abs().max(dy.abs());
+                        put(self, (cx as i32 + dx) as usize, (cy as i32 + dy) as usize, ring != 1);
+                    }
+                }
+            }
+        }
+        // 18-bit BCH(18, 6) version information (required for versions 7 and up).
+        if version >= 7 {
+            let bits = version_bits(version);
+            for i in 0..18 {
+                let dark = ((bits >> i) & 1) == 1;
+                let a = i / 3;
+                let b = size - 11 + (i % 3);
+                put(self, a, b, dark);
+                put(self, b, a, dark);
             }
         }
         // Format areas, drawn for real once the mask is chosen.
@@ -279,6 +311,18 @@ fn capacity(version: usize) -> usize {
     let data: usize = blocks.iter().sum();
     // Four mode bits and eight length bits come first.
     data - 2
+}
+
+/// The 18 version information bits for versions 7 and up, BCH(18, 6) with generator 0x1F25.
+fn version_bits(version: usize) -> u32 {
+    let data = version as u32;
+    let mut rem = data << 12;
+    for shift in (0..6).rev() {
+        if (rem >> (shift + 12)) & 1 == 1 {
+            rem ^= 0x1F25 << shift;
+        }
+    }
+    (data << 12) | (rem & 0xFFF)
 }
 
 /// The 15 format bits for level M and `mask`, BCH-protected and XOR-masked.
@@ -457,9 +501,20 @@ mod tests {
 
     #[test]
     fn longer_data_picks_a_larger_version_and_too_much_is_refused() {
+        assert_eq!(version_bits(7), 0x07C94);
+        assert_eq!(version_bits(8), 0x085BC);
+        assert_eq!(version_bits(9), 0x09A99);
         assert_eq!(QrCode::encode(&[b'a'; 14]).unwrap().size(), 21);
         assert_eq!(QrCode::encode(&[b'a'; 15]).unwrap().size(), 25);
         assert_eq!(QrCode::encode(&[b'a'; 106]).unwrap().size(), 41);
-        assert!(QrCode::encode(&[b'a'; 107]).is_none());
+        assert_eq!(QrCode::encode(&[b'a'; 107]).unwrap().size(), 45);
+        assert_eq!(QrCode::encode(&[b'a'; 122]).unwrap().size(), 45);
+        assert_eq!(QrCode::encode(&[b'a'; 152]).unwrap().size(), 49);
+        let v9 = QrCode::encode(&[b'a'; 180]).unwrap();
+        assert_eq!(v9.size(), 53);
+        // Version 9 alignment pattern centers at (26, 26) and (46, 46).
+        assert!(v9.dark(26, 26) && !v9.dark(25, 26) && v9.dark(24, 26));
+        assert!(v9.dark(46, 46) && !v9.dark(45, 46) && v9.dark(44, 46));
+        assert!(QrCode::encode(&[b'a'; 181]).is_none());
     }
 }

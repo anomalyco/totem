@@ -874,6 +874,8 @@ pub struct ConnectForm {
     pub fixed_address: bool,
     /// Height still visible above the software keyboard in a browser.
     pub visible_height: Option<f32>,
+    /// `true` while the iOS camera QR scanner sheet is open.
+    pub scanning: bool,
 }
 
 impl ConnectForm {
@@ -883,6 +885,7 @@ impl ConnectForm {
             token: TextEdit::new(""),
             fixed_address: false,
             visible_height: None,
+            scanning: false,
         }
     }
 }
@@ -1010,6 +1013,8 @@ pub enum Effect {
     /// Desktop only: reads the access token of the hub on this computer from its files and
     /// signs in with it ([`Msg::LocalHubSignIn`]), or says why not ([`Msg::LocalHubProblem`]).
     ConnectLocalHub,
+    /// iOS only: opens the native camera QR scanner and delivers [`Msg::QrScanned`].
+    ScanQr,
 }
 
 /// Messages driving every state transition in `wrath-ui`.
@@ -1272,6 +1277,14 @@ pub enum Msg {
     ConnectLocalHub,
     /// The hub on this computer could not be signed in to without typing; why, in words.
     LocalHubProblem(String),
+    /// Opens the iOS camera QR scanner from the Connect screen.
+    StartQrScan,
+    /// Result of an iOS camera QR scan (`Ok(None)` means cancelled).
+    QrScanned(Result<Option<String>, String>),
+    /// Incoming custom URL (such as `wrath://connect#...`) opened by the OS.
+    OpenUrl(String),
+    /// Settings > General: toggles the sign-in QR code for connecting another device.
+    TogglePairQr,
     /// Routine editing beyond the builder basics (see [`crate::routine_edit::RoutineMsg`]).
     Routine(crate::routine_edit::RoutineMsg),
     /// Rooms: moving and naming devices, and Settings > Rooms (see [`crate::rooms::RoomsMsg`]).
@@ -1397,6 +1410,8 @@ pub struct State {
     pub rooms: crate::rooms::Rooms,
     /// Settings > General: strictly local-only redacted hub error logs.
     pub error_logs: ErrorLogsState,
+    /// Settings > General: whether the sign-in QR code is currently revealed.
+    pub pair_qr_open: bool,
 }
 
 impl Default for State {
@@ -1522,6 +1537,7 @@ impl State {
             manage: crate::manage::ManageUi::default(),
             rooms: crate::rooms::Rooms::default(),
             error_logs: ErrorLogsState::Idle,
+            pair_qr_open: false,
         };
         state.refresh_room_index();
         state
@@ -3557,6 +3573,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             state.connect.address = TextEdit::new(&state.config.base_url);
             state.connect.token.clear();
+            state.connect.scanning = false;
             clear_hub_derived_state(state);
             state.last_error = None;
             begin_connecting(state);
@@ -3596,7 +3613,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             state.section = Section::Home;
             state.connect.token.clear();
+            state.connect.scanning = false;
             state.connect.address = TextEdit::new(&state.config.base_url);
+            state.pair_qr_open = false;
             state.connection = SessionState::signed_out();
             let mut effects = vec![Effect::ForgetConnection];
             if state.looks_for_local_hub() {
@@ -3622,6 +3641,67 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::LocalHubProblem(sentence) => {
             if let SessionState::Connecting(ConnectAttempt::ReadingLocalToken { url }) = &state.connection {
                 state.connection = SessionState::SignedOut { notice: Some(sentence), local_hub: Some(url.clone()) };
+            }
+            Vec::new()
+        }
+        Msg::StartQrScan => {
+            if state.connect.scanning || !matches!(state.connection, SessionState::SignedOut { .. }) {
+                return Vec::new();
+            }
+            state.connect.scanning = true;
+            if let SessionState::SignedOut { notice, .. } = &mut state.connection {
+                *notice = None;
+            }
+            vec![Effect::ScanQr]
+        }
+        Msg::QrScanned(outcome) => {
+            state.connect.scanning = false;
+            match outcome {
+                Ok(None) => Vec::new(),
+                Ok(Some(raw)) => match crate::connection::parse_connect_link(&raw) {
+                    Some(config) => update(state, Msg::SignInLink(config)),
+                    None => {
+                        if let SessionState::SignedOut { notice, .. } = &mut state.connection {
+                            *notice = Some(
+                                "That QR code isn't a Wrath sign-in link. Show the QR code in Wrath Settings or run wrathd token."
+                                    .to_owned(),
+                            );
+                        }
+                        Vec::new()
+                    }
+                },
+                Err(message) => {
+                    if let SessionState::SignedOut { notice, .. } = &mut state.connection {
+                        *notice = Some(message);
+                    }
+                    Vec::new()
+                }
+            }
+        }
+        Msg::OpenUrl(raw) => {
+            // Prefill the Connect form and ask the user to confirm rather than auto-connecting,
+            // since custom URL schemes can be triggered by any app or page.
+            if !state.connection.form_open() && !state.connection.is_demo() {
+                return Vec::new();
+            }
+            let Some(config) = crate::connection::parse_connect_link(&raw) else {
+                return Vec::new();
+            };
+            let host = display_host(&config.base_url).to_owned();
+            state.connect.address = TextEdit::new(&config.base_url);
+            state.connect.token = TextEdit::new(config.token.as_deref().unwrap_or_default());
+            state.connect.scanning = false;
+            state.connection = SessionState::SignedOut {
+                notice: Some(format!("Review the address ({host}) and select Connect to sign in.")),
+                local_hub: None,
+            };
+            Vec::new()
+        }
+        Msg::TogglePairQr => {
+            if state.connection.is_connected() && !state.connection.is_demo() && state.config.token.is_some() {
+                state.pair_qr_open = !state.pair_qr_open;
+            } else {
+                state.pair_qr_open = false;
             }
             Vec::new()
         }
@@ -6928,6 +7008,47 @@ mod tests {
             assert!(update(&mut state, Msg::LocalHubSignIn(config)).is_empty());
             assert_eq!(state.connection, before);
         }
+    }
+
+    #[test]
+    fn qr_scan_and_open_url_connect_only_when_appropriate() {
+        let mut s = State::new(None, None);
+        let fx = update(&mut s, Msg::StartQrScan);
+        assert!(s.connect.scanning);
+        assert!(fx.iter().any(|e| matches!(e, Effect::ScanQr)));
+        // Second press while scanning is ignored.
+        assert!(update(&mut s, Msg::StartQrScan).is_empty());
+        // Cancel clears scanning without changing notice.
+        assert!(update(&mut s, Msg::QrScanned(Ok(None))).is_empty());
+        assert!(!s.connect.scanning);
+        // Invalid QR shows a helpful notice.
+        update(&mut s, Msg::QrScanned(Ok(Some("not-a-wrath-qr".into()))));
+        assert!(s.connection.notice().unwrap().contains("Wrath sign-in link"));
+        // Camera denied surfaces the error message.
+        update(&mut s, Msg::QrScanned(Err("Camera access is turned off.".into())));
+        assert_eq!(s.connection.notice(), Some("Camera access is turned off."));
+        // External OpenUrl while signed out prefills the form without auto-connecting.
+        let fx = update(&mut s, Msg::OpenUrl("wrath://connect#url=http%3A%2F%2F192.0.2.20%3A8787&token=prefill".into()));
+        assert!(fx.is_empty());
+        assert_eq!(s.connect.address.text, "http://192.0.2.20:8787");
+        assert_eq!(s.connect.token.text, "prefill");
+        assert!(s.connection.notice().unwrap().contains("192.0.2.20:8787"));
+        // Valid scanned link starts connecting with that hub and token.
+        let fx = update(&mut s, Msg::QrScanned(Ok(Some("http://192.0.2.10:8787/#token=secret123".into()))));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Bootstrap)));
+        assert_eq!(s.config.base_url, "http://192.0.2.10:8787");
+        assert_eq!(s.config.token.as_deref(), Some("secret123"));
+        // An external OpenUrl cannot replace a live non-demo connection.
+        update(&mut s, Msg::SnapshotLoaded(Box::new(crate::empty_snapshot())));
+        let fx = update(&mut s, Msg::OpenUrl("wrath://connect#url=http%3A%2F%2F192.0.2.99%3A8787&token=evil".into()));
+        assert!(fx.is_empty());
+        assert_eq!(s.config.base_url, "http://192.0.2.10:8787");
+        // TogglePairQr reveals only while connected and clears on sign-out.
+        assert!(!s.pair_qr_open);
+        update(&mut s, Msg::TogglePairQr);
+        assert!(s.pair_qr_open);
+        update(&mut s, Msg::SignOut);
+        assert!(!s.pair_qr_open);
     }
 
     #[test]

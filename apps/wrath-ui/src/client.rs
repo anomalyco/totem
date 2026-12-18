@@ -165,6 +165,20 @@ pub fn run_effects(
             Effect::ConnectLocalHub => native::spawn_connect_local_hub(handle.clone()),
             #[cfg(target_arch = "wasm32")]
             Effect::FindLocalHub | Effect::ConnectLocalHub => {}
+            #[cfg(target_os = "ios")]
+            Effect::ScanQr => {
+                let h = handle.clone();
+                wrath_ios_qr::scan_qr(move |outcome| {
+                    h.update(move |s, _| {
+                        let effects = crate::state::update(s, Msg::QrScanned(outcome));
+                        let handle = s.app_handle.clone();
+                        let config = s.config.clone();
+                        run_effects(handle.as_ref(), &config, effects);
+                    });
+                });
+            }
+            #[cfg(not(target_os = "ios"))]
+            Effect::ScanQr => {}
         }
     }
 }

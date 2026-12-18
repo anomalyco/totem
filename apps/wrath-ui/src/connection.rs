@@ -76,6 +76,100 @@ pub fn token_from_fragment(fragment: &str) -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
+/// Builds a sign-in link matching `wrathd token` (`<base_url>/#token=<encoded>`).
+pub fn connect_link(base_url: &str, token: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    format!("{base}/#token={}", percent_encode(token.trim()))
+}
+
+/// Parses a scanned QR payload or `wrath://` link into a hub address and access token.
+///
+/// Accepts either:
+/// - `http(s)://host[:port][/]#token=<token>` (the link `wrathd token` prints), or
+/// - `wrath://connect#url=<encoded>&token=<encoded>` (or `?` instead of `#`).
+pub fn parse_connect_link(raw: &str) -> Option<crate::client::ConnectionConfig> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let (base_raw, raw_token) = if let Some(rest) = trimmed.strip_prefix("wrath://") {
+        let (path, params) = rest
+            .split_once('#')
+            .or_else(|| rest.split_once('?'))?;
+        if !path.trim_end_matches('/').eq_ignore_ascii_case("connect") {
+            return None;
+        }
+        let mut url = None;
+        let mut token = None;
+        for pair in params.split('&') {
+            if let Some(v) = pair.strip_prefix("url=") {
+                url = Some(strict_percent_decode(v)?);
+            } else if let Some(v) = pair.strip_prefix("token=") {
+                token = Some(v);
+            }
+        }
+        (url?, token?)
+    } else {
+        let (base_part, fragment) = trimmed.split_once('#')?;
+        let token = fragment
+            .strip_prefix('#')
+            .unwrap_or(fragment)
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("token="))?;
+        (base_part.to_owned(), token)
+    };
+    let base_trimmed = base_raw.trim();
+    if base_trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let (scheme, after_scheme) = base_trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = after_scheme.trim_end_matches('/');
+    if authority.contains(['/', '?', '#', '\\', '@']) {
+        return None;
+    }
+    let base_url = normalize_address(base_trimmed).ok()?;
+    let decoded_token = strict_percent_decode(raw_token)?;
+    if decoded_token.is_empty() || decoded_token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    Some(crate::client::ConnectionConfig { base_url, token: Some(decoded_token) })
+}
+
+fn strict_percent_decode(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = (bytes.get(i + 1).copied()? as char).to_digit(16)?;
+            let lo = (bytes.get(i + 2).copied()? as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn percent_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 /// The fragment left after removing `token=` from it, or `None` when nothing else remains.
 pub fn fragment_without_token(fragment: &str) -> Option<String> {
     let body = fragment.strip_prefix('#').unwrap_or(fragment);
@@ -321,5 +415,38 @@ mod tests {
             Some(PathBuf::from("C:/a/Wrath"))
         );
         assert_eq!(config_dir("linux", env(&[])), None);
+    }
+
+    #[test]
+    fn parse_connect_link_accepts_sign_in_and_wrath_links_and_rejects_junk() {
+        let link = connect_link("http://192.0.2.10:8787/", "tok+1/2=3");
+        let parsed = parse_connect_link(&link).expect("round-trip");
+        assert_eq!(parsed.base_url, "http://192.0.2.10:8787");
+        assert_eq!(parsed.token.as_deref(), Some("tok+1/2=3"));
+
+        let deep = parse_connect_link("wrath://connect#url=https%3A%2F%2Fhub.example%2F&token=abc")
+            .expect("deep link");
+        assert_eq!(deep.base_url, "https://hub.example");
+        assert_eq!(deep.token.as_deref(), Some("abc"));
+
+        let deep_q = parse_connect_link("wrath://connect?url=http%3A%2F%2F192.0.2.10%3A8787&token=xyz")
+            .expect("query deep link");
+        assert_eq!(deep_q.base_url, "http://192.0.2.10:8787");
+        assert_eq!(deep_q.token.as_deref(), Some("xyz"));
+
+        assert!(parse_connect_link("not a link").is_none());
+        assert!(parse_connect_link("http://192.0.2.10:8787/").is_none());
+        assert!(parse_connect_link("http://192.0.2.10:8787/#token=").is_none());
+        assert!(parse_connect_link("http://192.0.2.10:8787/extra#token=abc").is_none());
+        assert!(parse_connect_link("ftp://192.0.2.10/#token=abc").is_none());
+        assert!(parse_connect_link("wrath://other#url=http://192.0.2.10:8787&token=abc").is_none());
+        assert!(parse_connect_link("http://192.0.2.1@evil.example/#token=abc").is_none());
+        assert!(parse_connect_link("wrath://connect#url=http%3A%2F%2F192.0.2.10%23evil&token=abc").is_none());
+        assert!(parse_connect_link("wrath://connect#url=http%3A%2F%2F192.0.2.10%5Cevil&token=abc").is_none());
+        assert!(parse_connect_link("wrath://connect#url=http%3A%2F%2F192.0.2.10%2Fextra&token=abc").is_none());
+        assert!(parse_connect_link("http://192.0.2.10:8787/#token=bad%0D%0A").is_none());
+        assert!(parse_connect_link("http://192.0.2.10:8787/#token=bad%00").is_none());
+        assert!(parse_connect_link("http://192.0.2.10:8787/#token=%FF").is_none());
+        assert!(parse_connect_link("http://192.0.2.10:8787/#token=%2").is_none());
     }
 }

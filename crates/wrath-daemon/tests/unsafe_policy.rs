@@ -11,10 +11,16 @@ use std::process::Command;
 
 /// Crates that deny unsafe code instead of forbidding it, and why. `deny` still fails the
 /// build on `unsafe`; it lets the named module carry an `#[allow(unsafe_code)]`.
-const DENY_INSTEAD_OF_FORBID: &[(&str, &str)] = &[(
-    "crates/wrath-alloc-counter/Cargo.toml",
-    "implementing GlobalAlloc is unsafe by definition",
-)];
+const DENY_INSTEAD_OF_FORBID: &[(&str, &str)] = &[
+    (
+        "crates/wrath-alloc-counter/Cargo.toml",
+        "implementing GlobalAlloc is unsafe by definition",
+    ),
+    (
+        "apps/wrath-ui/ios/qr-scanner/Cargo.toml",
+        "FFI boundary to Apple AVFoundation QR scanner on iOS",
+    ),
+];
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -31,6 +31,9 @@ wrath-traits = { path = "../../crates/wrath-traits", default-features = false }
 # The routine sentence reader and builder, shared with the wrath command.
 wrath-routines = { path = "../../crates/wrath-routines" }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+wrath-ios-qr = { path = "ios/qr-scanner" }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ureq = { version = "2.12", features = ["json"] }

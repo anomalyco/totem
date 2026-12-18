@@ -155,6 +155,17 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 .w_full(),
             ),
         )
+        .children((cfg!(target_os = "ios") && !form.fixed_address).then(|| {
+            Button::new(if form.scanning { "Opening camera…" } else { "Scan QR code" })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .disabled(form.scanning || s.connection.submitting())
+                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::StartQrScan, tx))
+                .build(k)
+                .w_full()
+                .min_h(k.min_target())
+                .key("connect-scan-qr")
+        }))
         .child(
             el().w_full()
                 .h(1.0)

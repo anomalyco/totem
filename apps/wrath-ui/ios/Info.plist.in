@@ -53,6 +53,21 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>@BUNDLE_ID@</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>wrath</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Wrath uses the camera to scan your hub's sign-in QR code.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Wrath connects to your home hub on your local network.</string>
 	<key>UIApplicationSceneManifest</key>

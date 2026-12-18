@@ -2,7 +2,7 @@
 //! Developer area that holds the raw paths, message types and permissions behind closed
 //! disclosures.
 
-use rune::{Align, Color, El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{Align, Color, El, ImageFilter, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Switch};
 use rune_theme_opencode::icons;
 
@@ -178,7 +178,91 @@ fn general_section(s: &State, k: &Kit) -> El {
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted),
         )
+        .children(pair_device_section(s, k))
         .children(local_error_logs_section(s, k))
+}
+
+/// Settings > General: reveals a scannable sign-in QR code for connecting another device.
+fn pair_device_section(s: &State, k: &Kit) -> Option<El> {
+    if !s.connection.is_connected() || s.connection.is_demo() {
+        return None;
+    }
+    let token = s.config.token.as_deref().filter(|t| !t.trim().is_empty())?;
+    let toggle = Button::new(if s.pair_qr_open { "Hide QR code" } else { "Show QR code" })
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::TogglePairQr, tx))
+        .build(k)
+        .min_h(k.min_target())
+        .key("pair-qr-toggle");
+    let header_layout = if k.narrow { col().items_start() } else { row().center_y().justify_between() };
+    let header = header_layout
+        .w_full()
+        .min_h(52.0)
+        .px(18.0)
+        .py(10.0)
+        .gap(if k.narrow { 10.0 } else { 16.0 })
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Connect another device").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text("Scan with the Wrath iOS app to sign in without typing your token.")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+        .child(toggle);
+    let mut c = card(k, "general-pair-qr-card").child(header);
+    if s.pair_qr_open {
+        let link = crate::connection::connect_link(&s.config.base_url, token);
+        let qr_el = crate::manage::qr::QrCode::encode(link.as_bytes()).map(|code| {
+            let pixels = code.pixels();
+            el().key("pair-qr-image")
+                .role("img")
+                .label("QR code to sign in to this hub")
+                .size(196.0, 196.0)
+                .radius(10.0)
+                .border(1.0, k.c.border_muted)
+                .clip_rounded(10.0)
+                .pixels(&pixels)
+                .image_filter(ImageFilter::Nearest)
+        });
+        let mut body = col().w_full().px(18.0).py(16.0).gap(10.0);
+        if let Some(img) = qr_el {
+            body = body.child(img);
+        } else {
+            body = body.child(
+                text("This sign-in link is too long for a QR code. Use wrathd token instead.")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        if crate::connection::is_loopback(&s.config.base_url) {
+            body = body.child(
+                text("Connected over localhost. Open Wrath at your home network address so your phone can reach it.")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        body = body.child(
+            text("Anyone who scans this gets the same access token as this device.")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        );
+        c = c.child(hairline(k, "pair-qr-sep")).child(body);
+    }
+    Some(col().w_full().pt(12.0).child(c))
 }
 
 /// Strictly local-only hub error log controls shown to the hub owner or an admin.

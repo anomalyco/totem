@@ -1,0 +1,10 @@
+[package]
+name = "wrath-ios-qr"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Isolated AVFoundation QR code scanner sheet for Wrath on iOS."
+publish = false
+
+[lints.rust]
+unsafe_code = "deny"

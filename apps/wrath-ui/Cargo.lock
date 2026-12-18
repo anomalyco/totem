@@ -1731,6 +1731,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wrath-ios-qr"
+version = "0.1.0"
+
+[[package]]
 name = "wrath-routines"
 version = "0.1.0"
 dependencies = [
@@ -1764,6 +1768,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "wrath-ios-qr",
  "wrath-routines",
  "wrath-traits",
 ]
