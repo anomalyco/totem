@@ -1021,6 +1021,7 @@ pub enum Effect {
 #[derive(Debug, Clone)]
 pub enum Msg {
     ToggleMaintenance,
+    ToggleLightsOnly,
     SelectHistory { path: String, bucket: &'static str },
     StatisticsLoaded { generation: u64, result: crate::devices::history::Statistics },
     StatisticsFailed { path: String, generation: u64 },
@@ -1299,6 +1300,7 @@ pub enum Msg {
 /// Complete UI application state.
 pub struct State {
     pub maintenance_only: bool,
+    pub lights_only: bool,
     pub detail_generation: u64,
     pub statistics: BTreeMap<String, crate::devices::history::History>,
     pub snapshots: BTreeMap<String, crate::devices::history::Snapshot>,
@@ -1473,6 +1475,7 @@ impl State {
         };
         let mut state = Self {
             maintenance_only: false,
+            lights_only: false,
             detail_generation: 0,
             statistics: BTreeMap::new(),
             snapshots: BTreeMap::new(),
@@ -1645,6 +1648,19 @@ impl State {
         self.rooms.layout.room_index.as_ref().is_some_and(|i| i.home_rows.contains(&thing.primary_path))
     }
 
+    /// True when `thing` is a light currently switched on (including optimistic brightness > 0).
+    pub fn is_active_light(&self, thing: &ThingRecord) -> bool {
+        if crate::devices::view_for(self, thing).kind != crate::devices::model::DeviceKind::Light {
+            return false;
+        }
+        let path = thing.primary_path.as_str();
+        self.latest_value(path, "switch@1")
+            .or_else(|| self.latest_value(path, "outlet@1"))
+            .and_then(|v| v.get("on"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
     /// Home rows filtered by the selected room and the search, grouped by room in the order
     /// the rail lists rooms, with the devices in no room together last.
     pub fn grouped_things(&self) -> Vec<(String, Vec<&ThingRecord>)> {
@@ -1656,6 +1672,9 @@ impl State {
                 continue;
             }
             if self.maintenance_only && !crate::devices::needs_maintenance(self, thing) {
+                continue;
+            }
+            if self.lights_only && !self.is_active_light(thing) {
                 continue;
             }
             let room = self.room_id_for(thing);
@@ -2074,6 +2093,18 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::Device(msg) => crate::devices::ui::update(state, msg),
         Msg::ToggleMaintenance => {
             state.maintenance_only = !state.maintenance_only;
+            if state.maintenance_only {
+                state.lights_only = false;
+            }
+            state.selected_room = None;
+            state.thing_search = TextEdit::new("");
+            Vec::new()
+        }
+        Msg::ToggleLightsOnly => {
+            state.lights_only = !state.lights_only;
+            if state.lights_only {
+                state.maintenance_only = false;
+            }
             state.selected_room = None;
             state.thing_search = TextEdit::new("");
             Vec::new()
@@ -2107,11 +2138,13 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             if sec != Section::Timeline {
                 state.selected_event_id = None;
             }
-            if crate::manage::is_shown(state) {
-                return crate::manage::on_shown(state);
-            }
-            if sec == Section::System && state.system_tab == SystemTab::General {
-                return maybe_load_error_logs(state);
+            if sec == Section::System {
+                let mut fx = Vec::new();
+                fx.extend(crate::manage::on_shown(state));
+                if state.system_tab == SystemTab::General {
+                    fx.extend(maybe_load_error_logs(state));
+                }
+                return fx;
             }
             // Each routine's last run as the hub has it now.
             if opened && sec == Section::Routines && state.connection.is_connected() {
@@ -2129,6 +2162,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::SelectRoom(room) => {
             state.maintenance_only = false;
+            state.lights_only = false;
             state.room_picker_open = false;
             // Accept a room id, a room's name or a path prefix, so callers can pass whichever
             // they hold; a room the home doesn't have selects every room.

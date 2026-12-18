@@ -298,6 +298,44 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
         );
     }
 
+    if k.narrow {
+        let mut active_list: Vec<&FlowSummary> = Vec::new();
+        let mut off_list: Vec<&FlowSummary> = Vec::new();
+        for flow in &s.flows {
+            if flow.active {
+                active_list.push(flow);
+            } else {
+                off_list.push(flow);
+            }
+        }
+        let mut stack = col().key("routines-card").w_full().gap(10.0);
+        if !s.may_manage_routines() {
+            stack = stack.child(
+                text(crate::state::OWNER_ONLY_ROUTINES)
+                    .key("routines-owner-only")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        for flow in active_list {
+            stack = stack.child(routine_card_narrow(s, k, dark, flow));
+        }
+        if !off_list.is_empty() {
+            stack = stack.child(
+                text("Off")
+                    .pt(8.0)
+                    .font(super::ty_section_title())
+                    .color(k.c.text_muted),
+            );
+            for flow in off_list {
+                stack = stack.child(routine_card_narrow(s, k, dark, flow));
+            }
+        }
+        return stack;
+    }
+
     for (index, flow) in s.flows.iter().enumerate() {
         card = card.child(routine_row(s, k, dark, flow));
         if index + 1 < s.flows.len() {
@@ -316,6 +354,171 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
 
 /// One tappable routine row: name and summary, Run now, and its on/off switch. After Run now the
 /// row says what was sent.
+/// Individual scannable routine card for phone screens with trigger badge, readable title and
+/// full summary, toggle switch, and compact Run button.
+fn routine_card_narrow(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El {
+    let manage = s.may_manage_routines();
+    let edit_id = flow.id.clone();
+    let toggle_id = flow.id.clone();
+    let run_id = flow.id.clone();
+    let unit = s.devices.unit;
+    let readable = flow
+        .raw_spec
+        .as_ref()
+        .is_none_or(|raw| crate::routine_wire::read(raw).is_some());
+    let summary = match &flow.spec {
+        Some(spec) if readable => format!(
+            "{}, {}",
+            spec.trigger_summary_in(unit),
+            crate::state::lowercase_first(&spec.action_summary_in(unit, Some(s)))
+        ),
+        _ => format!(
+            "{}, {}",
+            flow.trigger_summary,
+            crate::state::lowercase_first(&flow.action_summary)
+        ),
+    };
+    let ran = s
+        .routine_ui
+        .last_run
+        .as_ref()
+        .filter(|(id, _)| id == &flow.id)
+        .map(|(_, message)| message.clone())
+        .or_else(|| flow.last_run.as_ref().map(|run| run.words(s.clock_ms)));
+    let lower_sum = summary.to_ascii_lowercase();
+    let glyph = if lower_sum.contains("sunset")
+        || lower_sum.contains("sunrise")
+        || lower_sum.contains("every ")
+        || lower_sum.contains("weekday")
+        || lower_sum.contains("weekend")
+        || lower_sum.contains(" at ")
+        || lower_sum.starts_with("at ")
+    {
+        &super::surface::ICON_CLOCK
+    } else if lower_sum.contains("motion")
+        || lower_sum.contains("detect")
+        || lower_sum.contains("opens")
+        || lower_sum.contains("door")
+    {
+        &super::surface::ICON_SENSOR
+    } else {
+        &super::surface::ICON_BOLT
+    };
+    let (badge_bg, badge_fg) = if flow.active {
+        if dark {
+            (super::surface::srgba(255, 198, 76, 0.16), super::surface::srgba(255, 206, 98, 1.0))
+        } else {
+            (super::surface::srgba(218, 148, 16, 0.14), super::surface::srgba(172, 110, 0, 1.0))
+        }
+    } else {
+        (super::surface::control(dark), k.c.text_muted)
+    };
+    let badge = el()
+        .size(34.0, 34.0)
+        .radius(17.0)
+        .center()
+        .fill(badge_bg)
+        .child(icon(glyph, 16.0).color(badge_fg).a11y_hidden());
+    let mut header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .gap(10.0)
+                .child(badge)
+                .child(
+                    text(&flow.name)
+                        .font(super::ty_device_title())
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink(),
+                ),
+        );
+    if manage {
+        header = header.child(
+            Switch::new(flow.active)
+                .label(format!("{} routine", flow.name))
+                .hide_label()
+                .on_toggle_tx(move |s: &mut State, tx| {
+                    dispatch(s, Msg::ToggleFlow { flow_id: toggle_id.clone() }, tx);
+                })
+                .build(k)
+                .min_h(k.min_target())
+                .key(format!("routine-switch-{}", flow.id)),
+        );
+    }
+    let mut footer = row()
+        .w_full()
+        .pl(44.0)
+        .mt(-4.0)
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text(&summary)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap(),
+                )
+                .children(ran.map(|msg| {
+                    text(msg)
+                        .key(format!("routine-ran-{}", flow.id))
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_faint)
+                        .w_full()
+                        .wrap()
+                })),
+        );
+    if manage {
+        footer = footer.child(
+            pill_action_button_compact(
+                k,
+                dark,
+                format!("routine-run-{}", flow.id),
+                "Run",
+                None,
+                false,
+                false,
+                move |s: &mut State, tx| {
+                    dispatch(s, Msg::Routine(RoutineMsg::RunNow(run_id.clone())), tx);
+                },
+            )
+            .label(format!("Run {} now", flow.name)),
+        );
+    }
+    let mut card = super::surface::style_card(
+        col()
+            .key(format!("routine-row-{}", flow.id))
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(4.0),
+        dark,
+        18.0,
+    )
+    .opacity(if flow.active { 1.0 } else { 0.62 })
+    .child(header)
+    .child(footer);
+    if manage {
+        card = super::surface::tactile_press(card, 0.985, dark)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                dispatch(s, Msg::EditRoutine(edit_id.clone()), tx);
+            });
+    }
+    card
+}
+
 fn routine_row(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El {
     let selected = s.routine_builder.editing_id.as_deref() == Some(flow.id.as_str());
     let edit_id = flow.id.clone();

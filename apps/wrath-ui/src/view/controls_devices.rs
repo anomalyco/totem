@@ -727,6 +727,17 @@ fn history_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
     let summary = chart_summary(chart, s.devices.unit);
     let floor = if chart.total.is_some() { 0.0 } else { chart.low };
     let span = chart.high - floor;
+    let thermo_val = (chart.metric == "current_celsius" || chart.metric == "current_temp")
+        .then(|| s.latest_value(path, "thermostat@1"))
+        .flatten();
+    let hvac_mode = thermo_val
+        .and_then(|v| v.get("hvac_action").or_else(|| v.get("action")).or_else(|| v.get("mode")).or_else(|| v.get("hvac_mode")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase);
+    let heat_sp = thermo_val.and_then(|v| v.get("heat_setpoint_c").or_else(|| v.get("low_c")).or_else(|| v.get("target_celsius")).and_then(serde_json::Value::as_f64));
+    let cool_sp = thermo_val.and_then(|v| v.get("cool_setpoint_c").or_else(|| v.get("high_c")).or_else(|| v.get("target_celsius")).and_then(serde_json::Value::as_f64));
+    let cool_col = if dark { super::surface::srgba(96, 178, 255, 0.92) } else { super::surface::srgba(0, 118, 224, 0.88) };
+    let heat_col = if dark { super::surface::srgba(255, 118, 86, 0.92) } else { super::surface::srgba(214, 68, 36, 0.88) };
     let mut bars = row().key(format!("history-chart-{path}")).role("img").label(summary.clone())
         .w_full().h(48.0).gap(3.0);
     for value in &chart.values {
@@ -734,11 +745,44 @@ fn history_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
         if let Some(n) = value {
             let fraction = if span > 0.0 { ((n - floor) / span).clamp(0.0, 1.0) as f32 }
                 else if chart.total.is_some() { 0.0 } else { 0.5 };
-            slot = slot.child(el().w_full().h(2.0 + 46.0 * fraction).radius(2.0).fill(k.c.icon_base));
+            let bar_color = match hvac_mode.as_deref() {
+                Some("cooling" | "cool") => cool_col,
+                Some("heating" | "heat") => heat_col,
+                Some("auto" | "heat_cool") => {
+                    if cool_sp.is_some_and(|sp| *n >= sp + 0.3) {
+                        cool_col
+                    } else if heat_sp.is_some_and(|sp| *n <= sp - 0.3) {
+                        heat_col
+                    } else {
+                        k.c.icon_base
+                    }
+                }
+                _ => k.c.icon_base,
+            };
+            slot = slot.child(el().w_full().h(2.0 + 46.0 * fraction).radius(2.0).fill(bar_color));
         }
         bars = bars.child(slot);
     }
-    body.child(bars).child(text(summary).font(ty_label()).color(k.c.text_muted).w_full().wrap().a11y_hidden())
+    let legend = match hvac_mode.as_deref() {
+        Some("cooling" | "cool") => Some(("Cooling", cool_col)),
+        Some("heating" | "heat") => Some(("Heating", heat_col)),
+        _ => None,
+    };
+    let footer = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(text(summary).font(ty_label()).color(k.c.text_muted).grow(1.0).min_w(0.0).wrap().a11y_hidden())
+        .children(legend.map(|(lbl, col_c)| {
+            row()
+                .center_y()
+                .gap(4.0)
+                .a11y_hidden()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(col_c))
+                .child(text(lbl).font(ty_label()).color(col_c).nowrap())
+        }));
+    body.child(bars).child(footer)
 }
 
 fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {

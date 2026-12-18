@@ -61,6 +61,54 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
         },
     );
 
+    if k.narrow {
+        let in_manage_subview = !matches!(s.manage.page, crate::manage::ManagePage::List { .. });
+        let body = if in_manage_subview {
+            super::integrations::section(s, k, dark)
+        } else {
+            col()
+                .key("settings-unified-scroll")
+                .w_full()
+                .gap(26.0)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(section_heading(k, "General"))
+                        .child(general_section(s, k)),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(section_heading(k, "Integrations"))
+                        .child(super::integrations::section(s, k, dark)),
+                )
+                .child(super::rooms::settings_section(s, k, dark))
+                .child(about_section(s, k))
+                .child(developer_section(s, k))
+        };
+        return col()
+            .key("settings-pane")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(workspace_header(k, "Settings", el().a11y_hidden()))
+            .children(error_banner(s, k))
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .px(k.page_gutter())
+                    .pt(6.0)
+                    .clip_fade(0.0, 0.0, 0.0, k.bottom_fade())
+                    .pb(k.bottom_scroll_pad())
+                    .child(body),
+            );
+    }
+
     let content = match s.system_tab {
         SystemTab::Integrations => super::integrations::section(s, k, dark),
         SystemTab::Rooms => super::rooms::settings_section(s, k, dark),

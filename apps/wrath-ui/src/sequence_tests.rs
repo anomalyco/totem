@@ -116,11 +116,7 @@ fn a_phone_can_switch_homes_from_settings() {
     rt.pointer_down(sx, sy);
     rt.pointer_up(sx, sy);
     rt.frame(1.0 / 60.0);
-    let (gx, gy) = rt.find("settings-tab-General").expect("general tab");
-    rt.pointer_down(gx, gy);
-    rt.pointer_up(gx, gy);
-    rt.frame(1.0 / 60.0);
-    let (x, y) = rt.find("home-switcher-btn").expect("switch home in Settings > General");
+    let (x, y) = rt.find("home-switcher-btn").expect("switch home in Settings");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
@@ -185,7 +181,7 @@ fn phone_activity_replaces_the_list_and_close_returns_to_it() {
 #[test]
 fn phone_filters_and_settings_fit_the_minimum_window() {
     use crate::devices::format::TempUnit;
-    use crate::state::{EventFilter, SystemTab};
+    use crate::state::EventFilter;
 
     let check = |scene: &str, keys: Vec<String>| {
         let mut rt = render_scene(scene);
@@ -198,9 +194,9 @@ fn phone_filters_and_settings_fit_the_minimum_window() {
     };
     check("narrow-activity-dark", EventFilter::ALL.into_iter()
         .map(|f| format!("tl-filter-{}", f.label())).collect());
-    check("narrow-settings-dark", SystemTab::ALL.into_iter()
-        .map(|tab| format!("settings-tab-{}", tab.label()))
-        .chain(TempUnit::ALL.into_iter().map(|unit| format!("temp-unit-{}", unit.key()))).collect());
+    check("narrow-settings-dark", TempUnit::ALL.into_iter()
+        .map(|unit| format!("temp-unit-{}", unit.key()))
+        .chain(["theme-toggle-dark".into(), "theme-toggle-light".into(), "home-switcher-btn".into()]).collect());
     check("narrow-integrations-picker-dark", vec!["picker-back".into()]);
 }
 

@@ -128,7 +128,13 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                         .center()
                         .radius(22.0)
                         .fill(super::surface::control(dark))
-                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleEventSearch, tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            let opening = !s.event_search_open;
+                            dispatch(s, Msg::ToggleEventSearch, tx);
+                            if opening {
+                                tx.focus_when_shown("timeline-search".to_owned(), false);
+                            }
+                        })
                         .child(text("Done").font(k.ty.text_xsmall_medium).color(k.c.text_base).a11y_hidden()),
                 )
         } else {
@@ -146,7 +152,13 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                         .focusable(true)
                         .size(44.0, 44.0)
                         .center()
-                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleEventSearch, tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            let opening = !s.event_search_open;
+                            dispatch(s, Msg::ToggleEventSearch, tx);
+                            if opening {
+                                tx.focus_when_shown("timeline-search".to_owned(), false);
+                            }
+                        })
                         .child(
                             el().size(36.0, 36.0)
                                 .radius(18.0)
@@ -207,26 +219,75 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         let day_of = |ts: &str| crate::activity::home_day(ts, zone, offset);
         let mut first_header = true;
         let total = filtered.len();
-        for (idx, ev) in filtered.iter().enumerate() {
-            let day = day_of(&ev.timestamp);
-            if let Some(Some(label)) = headers.get(idx) {
-                rail_list = rail_list.child(day_header(k, label, idx, first_header.then_some(pending_new)));
-                first_header = false;
+        if k.narrow {
+            // Group consecutive same-minute events inside one flat Apple-style inset card so rapid
+            // bursts stay dense, calm, and easy to scan under a single clock label.
+            let mut idx = 0usize;
+            while idx < total {
+                let day = day_of(&filtered[idx].timestamp);
+                if let Some(Some(label)) = headers.get(idx) {
+                    rail_list = rail_list.child(day_header(k, label, idx, first_header.then_some(pending_new)));
+                    first_header = false;
+                }
+                let clock = s.clock_at_home(&filtered[idx].timestamp);
+                let mut end = idx + 1;
+                while end < total
+                    && day_of(&filtered[end].timestamp) == day
+                    && s.clock_at_home(&filtered[end].timestamp) == clock
+                {
+                    end += 1;
+                }
+                let mut group_card = super::surface::style_card(col().w_full(), dark, 16.0);
+                for (g_i, ev) in filtered[idx..end].iter().enumerate() {
+                    let is_selected = s.selected_event_id.as_deref() == Some(ev.id.as_str());
+                    group_card = group_card.child(compact_timeline_row(s, k, dark, ev, is_selected));
+                    if g_i + 1 < end - idx {
+                        group_card = group_card.child(
+                            el().w_full()
+                                .pl(28.0)
+                                .pr(14.0)
+                                .child(el().w_full().h(1.0).fill(super::surface::hairline(dark)))
+                                .a11y_hidden(),
+                        );
+                    }
+                }
+                rail_list = rail_list.child(
+                    col()
+                        .w_full()
+                        .pb(12.0)
+                        .gap(4.0)
+                        .child(
+                            text(&clock)
+                                .pl(4.0)
+                                .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
+                                .color(k.c.text_faint),
+                        )
+                        .child(group_card),
+                );
+                idx = end;
             }
-            let is_selected = s.selected_event_id.as_deref() == Some(ev.id.as_str());
-            let next_same_day = filtered
-                .get(idx + 1)
-                .is_some_and(|next| day_of(&next.timestamp) == day);
-            let prev_same_day = idx > 0 && day_of(&filtered[idx - 1].timestamp) == day;
-            rail_list = rail_list.child(timeline_node_row(
-                s,
-                k,
-                dark,
-                ev,
-                is_selected,
-                !prev_same_day,
-                idx + 1 == total || !next_same_day,
-            ));
+        } else {
+            for (idx, ev) in filtered.iter().enumerate() {
+                let day = day_of(&ev.timestamp);
+                if let Some(Some(label)) = headers.get(idx) {
+                    rail_list = rail_list.child(day_header(k, label, idx, first_header.then_some(pending_new)));
+                    first_header = false;
+                }
+                let is_selected = s.selected_event_id.as_deref() == Some(ev.id.as_str());
+                let next_same_day = filtered
+                    .get(idx + 1)
+                    .is_some_and(|next| day_of(&next.timestamp) == day);
+                let prev_same_day = idx > 0 && day_of(&filtered[idx - 1].timestamp) == day;
+                rail_list = rail_list.child(timeline_node_row(
+                    s,
+                    k,
+                    dark,
+                    ev,
+                    is_selected,
+                    !prev_same_day,
+                    idx + 1 == total || !next_same_day,
+                ));
+            }
         }
     }
 
@@ -369,6 +430,56 @@ fn node_color(k: &Kit, dark: bool, ev: &Event) -> Color {
     } else {
         k.c.border_strong
     }
+}
+
+fn compact_timeline_row(s: &State, k: &Kit, dark: bool, ev: &Event, selected: bool) -> El {
+    let id = ev.id.clone();
+    let dot_col = node_color(k, dark, ev);
+    let time_label = s.clock_at_home(&ev.timestamp);
+    let subject = match ev.payload.get("routine_name").and_then(serde_json::Value::as_str) {
+        Some(name) if ev.schema == ROUTINE_RUN_SCHEMA => name.to_owned(),
+        _ => crate::state::scene_run_subject(ev).unwrap_or_else(|| s.device_name(&ev.path)),
+    };
+    let action = crate::state::scene_run_words(s, ev)
+        .unwrap_or_else(|| human_event_headline(s.devices.unit, ev));
+    row()
+        .key(format!("tl-row-{}", ev.id))
+        .role("button")
+        .label(format!("{subject}, {action}, {time_label}"))
+        .checked(selected)
+        .focusable(true)
+        .w_full()
+        .min_h(44.0)
+        .px(14.0)
+        .py(8.0)
+        .center_y()
+        .gap(10.0)
+        .fill(if selected { super::surface::control_active(dark) } else { Color::TRANSPARENT })
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            dispatch(s, Msg::SelectEvent(Some(id.clone())), tx);
+            tx.focus_when_shown("why-close".to_owned(), false);
+        })
+        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_col).a11y_hidden())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(&subject)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(
+                    text(&action)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink(),
+                ),
+        )
 }
 
 fn timeline_node_row(
