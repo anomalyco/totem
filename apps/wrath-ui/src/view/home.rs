@@ -1342,7 +1342,7 @@ fn tile_inline_slider(
                         if !is_fan {
                             dispatch(
                                 s,
-                                Msg::SetDimmer { path: path_drag.clone(), level: d.data, commit: false },
+                                Msg::SetDimmer { path: path_drag.clone(), level: d.data, commit: true },
                                 tx,
                             );
                         }

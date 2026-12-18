@@ -95,7 +95,7 @@ pub fn dimmer_pill(k: &Kit, dark: bool, path: &str, name: &str, level: f32, widt
                         if d.cancelled() {
                             dispatch(
                                 s,
-                                Msg::SetDimmer { path: path_drag.clone(), level: d.data, commit: false },
+                                Msg::SetDimmer { path: path_drag.clone(), level: d.data, commit: true },
                                 tx,
                             );
                         } else {
