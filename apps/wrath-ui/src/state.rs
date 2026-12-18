@@ -889,7 +889,7 @@ impl ConnectForm {
 
 impl State {
     fn looks_for_local_hub(&self) -> bool {
-        !cfg!(target_arch = "wasm32") && matches!(self.connection, SessionState::SignedOut { .. }) && !self.connect.fixed_address
+        !cfg!(any(target_arch = "wasm32", target_os = "ios")) && matches!(self.connection, SessionState::SignedOut { .. }) && !self.connect.fixed_address
     }
 
     pub fn can_submit(&self) -> bool {

@@ -2,7 +2,7 @@
 //! Developer area that holds the raw paths, message types and permissions behind closed
 //! disclosures.
 
-use rune::{Align, Color, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Align, Color, El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Switch};
 use rune_theme_opencode::icons;
 
@@ -50,7 +50,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
                     } else {
                         k.c.hover
                     })
-                    .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SelectSystemTab(tab), tx))
+                    .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SelectSystemTab(tab), tx))
                     .child(
                         text(tab.label())
                             .font(k.ty.text_xsmall)
@@ -131,7 +131,7 @@ fn general_section(s: &State, k: &Kit) -> El {
                     .radius(size / 2.0)
                     .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
                     .hover(if active { Color::TRANSPARENT } else { k.c.hover })
-                    .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SetTempUnit(unit), tx))
+                    .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SetTempUnit(unit), tx))
                     .child(
                         text(format!("{} {}", unit.label(), unit.suffix()))
                             .font(k.ty.text_xsmall.features("'tnum' 1"))
@@ -227,7 +227,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                     Button::new("Retry")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::LoadErrorLogs, tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::LoadErrorLogs, tx))
                         .build(k)
                         .min_h(k.min_target())
                         .key("error-logs-retry"),
@@ -274,7 +274,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(!can_copy)
-                        .on_press_tx(|s: &mut State, tx| {
+                        .on_press(|s: &mut State, tx: &mut Tx| {
                             if let Some(exported) = s.error_logs.export_text_to_copy() {
                                 tx.copy(exported.to_owned());
                                 dispatch(s, Msg::ErrorLogsCopied, tx);
@@ -289,7 +289,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
                         .disabled(!can_clear)
-                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ClearErrorLogs, tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ClearErrorLogs, tx))
                         .build(k)
                         .min_h(k.min_target())
                         .key("error-logs-clear"),
@@ -462,7 +462,7 @@ fn about_section(s: &State, k: &Kit) -> El {
             Button::new(action_label)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(move |s: &mut State, tx| dispatch(s, msg.clone(), tx))
+                .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx))
                 .build(k)
                 .min_h(k.min_target())
                 .key(if s.connection.is_demo() { "about-connect" } else { "about-sign-out" }),
@@ -524,7 +524,7 @@ fn dev_toggle(k: &Kit, panel: DevPanel, title: &str, count: usize, open: bool) -
         .gap(10.0)
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::ToggleDevPanel(panel), tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleDevPanel(panel), tx))
         .child(
             icon(
                 if open {
@@ -632,7 +632,7 @@ fn adapter_row(k: &Kit, ad: &AdapterSummary, expanded: bool) -> El {
         })
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             dispatch(s, Msg::ToggleAdapterExpanded(principal.clone()), tx);
         });
     let button = if k.narrow {

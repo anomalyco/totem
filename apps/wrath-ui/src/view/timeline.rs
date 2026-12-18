@@ -2,7 +2,7 @@
 //! happen?" panel that walks back through what led to an event. Identifiers, message types and
 //! the raw message stay inside its Technical details.
 
-use rune::{Align, Color, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Align, Color, El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 
@@ -78,7 +78,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                     } else {
                         k.c.hover
                     })
-                    .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SetEventFilter(f), tx))
+                    .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SetEventFilter(f), tx))
                     .child(
                         text(label)
                             .font(k.ty.text_xsmall)
@@ -225,7 +225,7 @@ fn day_header(k: &Kit, label: &str, index: usize, pending_new: Option<usize>) ->
             Button::new(label)
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ResumeTimeline, tx))
+                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ResumeTimeline, tx))
                 .build(k)
                 .min_h(k.min_target())
                 .key("timeline-resume-btn")
@@ -277,7 +277,7 @@ fn empty_or_no_results(s: &State, k: &Kit) -> El {
             Button::new("Show all activity")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut State, tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     s.event_search = rune::TextEdit::new("");
                     dispatch(s, Msg::SetEventFilter(EventFilter::All), tx);
                     dispatch(s, Msg::SelectRoom(None), tx);
@@ -386,7 +386,7 @@ fn timeline_node_row(
             },
         )
         .hover(k.c.hover)
-        .on_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             dispatch(s, Msg::SelectEvent(Some(id.clone())), tx);
             if narrow {
                 tx.focus_when_shown("why-close".to_owned(), false);
@@ -507,7 +507,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                 .label("Close details")
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(close)
+                .on_press(close)
                 .build(k)
                 .min_h(k.min_target())
                 .min_w(k.min_target())
@@ -629,7 +629,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                 Color::TRANSPARENT
             })
             .hover(k.c.hover)
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 dispatch(s, Msg::SelectEvent(Some(hop_id.clone())), tx);
             })
             .child(
@@ -758,7 +758,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .gap(6.0)
         .radius(8.0)
         .hover(k.c.hover)
-        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ToggleInspectorRawJson, tx))
+        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleInspectorRawJson, tx))
         .child(
             icon(
                 if s.inspector_raw_json_open {
@@ -811,7 +811,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                 Button::new("Copy")
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |_: &mut State, tx| tx.copy(copy_trace_id.clone()))
+                    .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(copy_trace_id.clone()))
                     .build(k)
                     .min_h(k.min_target())
                     .key("why-copy-trace"),
@@ -828,7 +828,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                         Button::new("Copy")
                             .variant(ButtonVariant::GhostMuted)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |_: &mut State, tx| tx.copy(copy_payload.clone()))
+                            .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(copy_payload.clone()))
                             .build(k)
                             .min_h(k.min_target())
                             .key("why-copy-json"),

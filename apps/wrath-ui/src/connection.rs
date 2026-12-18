@@ -191,7 +191,7 @@ pub fn config_dir(os: &str, env: impl Fn(&str) -> Option<String>) -> Option<Path
         return Some(PathBuf::from(xdg).join("wrath"));
     }
     match os {
-        "macos" => non_empty("HOME")
+        "macos" | "ios" => non_empty("HOME")
             .map(|home| PathBuf::from(home).join("Library/Application Support/Wrath")),
         "windows" => non_empty("APPDATA").map(|dir| PathBuf::from(dir).join("Wrath")),
         _ => non_empty("HOME").map(|home| PathBuf::from(home).join(".config/wrath")),
@@ -302,6 +302,10 @@ mod tests {
         };
         assert_eq!(
             config_dir("macos", env(&[("HOME", "/h")])),
+            Some(PathBuf::from("/h/Library/Application Support/Wrath"))
+        );
+        assert_eq!(
+            config_dir("ios", env(&[("HOME", "/h")])),
             Some(PathBuf::from("/h/Library/Application Support/Wrath"))
         );
         assert_eq!(

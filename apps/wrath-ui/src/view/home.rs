@@ -4,7 +4,7 @@
 //! calm inline pending requests at the top, crisp tactile pill controls aligned onto
 //! one strict vertical spine, and zero developer clutter.
 
-use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Switch, TextInput};
 use rune_theme_opencode::icons;
 use serde_json::Value;
@@ -83,7 +83,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
                     } else {
                         k.c.hover
                     })
-                    .on_press_tx(move |s: &mut State, tx| {
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
                         dispatch(s, Msg::SetHomeLayout(mode), tx);
                     })
                     .child(
@@ -289,7 +289,7 @@ fn integration_notice(s: &State, k: &Kit, dark: bool) -> Option<El> {
             .radius(k.radius.md)
             .hover(k.c.hover)
             .press(k.c.pressed)
-            .on_press_tx(|s: &mut State, tx| {
+            .on_press(|s: &mut State, tx: &mut Tx| {
                 dispatch(s, Msg::Manage(crate::manage::ManageMsg::ShowList), tx);
             })
             .child(icon(&icons::WARNING, 12.0).color(signal_warn(k, dark)).a11y_hidden())
@@ -325,7 +325,7 @@ fn maintenance_strip(s: &State, k: &Kit, dark: bool) -> Option<El> {
     Some(row().key("home-maintenance").role("button").label(format!("{message}. {action}"))
         .focusable(true).w_full().min_h(k.target_size(30.0)).gap(8.0).center_y()
         .radius(k.radius.md).hover(k.c.hover).press(k.c.pressed)
-        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ToggleMaintenance, tx))
+        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleMaintenance, tx))
         .child(icon(&icons::WARNING, 13.0).color(warn).a11y_hidden())
         .child(text(message).font(k.ty.text_xsmall).color(warn).min_w(0.0).grow(1.0).truncate().a11y_hidden())
         .child(text(action).font(k.ty.text_xsmall_medium).color(k.c.text_base).nowrap().a11y_hidden()))
@@ -418,7 +418,7 @@ fn inline_request_banner(
                     Button::new(review_label)
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| {
+                        .on_press(|s: &mut State, tx: &mut Tx| {
                             dispatch(s, Msg::SelectSection(Section::Requests), tx);
                         })
                         .build(k)
@@ -616,7 +616,7 @@ fn device_row(
                 .center()
                 .hover(k.c.hover)
                 .press(k.c.pressed)
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     dispatch(
                         s,
                         Msg::Device(crate::devices::ui::DeviceMsg::ToggleExpanded(

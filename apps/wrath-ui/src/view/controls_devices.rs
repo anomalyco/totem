@@ -123,7 +123,7 @@ fn icon_button(
                 .a11y_hidden(),
         );
     if !disabled {
-        b = b.on_press_tx(on_press);
+        b = b.on_press(on_press);
     }
     b
 }
@@ -172,8 +172,8 @@ fn stepper(
     let mut dec = cap("dec", format!("Decrease {noun}"), &icons::MINUS);
     let mut inc = cap("inc", format!("Increase {noun}"), &icons::PLUS);
     if !disabled {
-        dec = dec.on_press_tx(on_dec);
-        inc = inc.on_press_tx(on_inc);
+        dec = dec.on_press(on_dec);
+        inc = inc.on_press(on_inc);
     }
     row()
         .key(key.clone())
@@ -245,7 +245,7 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>) -> El {
                         .a11y_hidden(),
                 );
             if !seg.disabled && !seg.active {
-                item = item.on_press_tx(seg.on_press);
+                item = item.on_press(seg.on_press);
             }
             r.child(item)
         },
@@ -857,7 +857,7 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
             .border(1.0, k.c.border_base)
             .hover(k.c.hover)
             .press(k.c.pressed)
-            .on_press_tx(device_msg(msg))
+            .on_press(device_msg(msg))
             .child(text(label.to_owned()).font(ty_value()).color(k.c.text_base).a11y_hidden())
     };
     let mut grid = col().gap(6.0);
@@ -965,7 +965,7 @@ pub(super) fn failure_line(k: &Kit, dark: bool, path: &str, message: &str) -> El
                 .radius(k.target_size(22.0) / 2.0)
                 .center()
                 .hover(k.c.hover)
-                .on_press_tx(device_msg(DeviceMsg::DismissFailure(path.to_owned())))
+                .on_press(device_msg(DeviceMsg::DismissFailure(path.to_owned())))
                 .child(icon(&icons::CLOSE_SMALL, 12.0).color(k.c.icon_base).a11y_hidden()),
         )
 }
@@ -1025,7 +1025,7 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
                                 .a11y_hidden(),
                         );
                     if !busy {
-                        sw = sw.on_press_tx(send(path, DeviceAction::SetColor { hue, saturation: 1.0 }));
+                        sw = sw.on_press(send(path, DeviceAction::SetColor { hue, saturation: 1.0 }));
                     }
                     swatches = swatches.child(sw);
                 }

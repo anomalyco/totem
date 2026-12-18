@@ -45,7 +45,7 @@ pub(super) fn back_link(k: &Kit, key: &str, label: &str, msg: ManageMsg) -> El {
         .radius(k.radius.lg)
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(send(msg))
+        .on_press(send(msg))
         .child(icon(&icons::CHEVRON_LEFT, 12.0).color(k.c.icon_muted).a11y_hidden())
         .child(
             text(label)
@@ -239,7 +239,7 @@ fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
         .gap(16.0)
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(send(ManageMsg::OpenDetails(status.id.clone())))
+        .on_press(send(ManageMsg::OpenDetails(status.id.clone())))
         .child(
             col()
                 .grow(1.0)
@@ -399,7 +399,7 @@ fn picker_page(s: &State, k: &Kit) -> El {
                     .icon(&icons::REFRESH)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(send(ManageMsg::ReloadCatalog))
+                    .on_press(send(ManageMsg::ReloadCatalog))
                     .build(k)
                     .min_h(k.min_target())
                     .key("picker-retry"),
@@ -487,7 +487,7 @@ fn entry_row(k: &Kit, entry: &CatalogEntry, reason: Option<String>) -> El {
         .gap(16.0)
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(send(msg))
+        .on_press(send(msg))
         .child(
             col()
                 .grow(1.0)
@@ -544,7 +544,7 @@ fn no_match(k: &Kit, query: &str) -> El {
                 Button::new("Clear search")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(send(ManageMsg::ClearSearch))
+                    .on_press(send(ManageMsg::ClearSearch))
                     .build(k)
                     .min_h(k.min_target())
                     .key("picker-clear"),

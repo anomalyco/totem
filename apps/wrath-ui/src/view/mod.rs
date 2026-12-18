@@ -19,7 +19,7 @@ mod routines_scenes;
 mod system;
 mod timeline;
 
-use rune::{Color, ColorScheme, Cx, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text};
+use rune::{Color, ColorScheme, Cx, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, TextInput,
 };
@@ -80,6 +80,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         room_picker_open: s.room_picker_open,
     };
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    let keyboard_inset = cx.keyboard_inset();
 
     if s.connection.form_open() {
         let screen = col()
@@ -87,10 +88,10 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
             .h_full()
             .pt(safe_top)
             .pr(safe_right)
-            .pb(safe_bottom)
+            .pb(safe_bottom.max(keyboard_inset))
             .pl(safe_left)
             .fill(k.c.bg_base)
-            .child(connect::view(s, k, dark, window_h));
+            .child(connect::view(s, k, dark, (window_h - keyboard_inset).max(0.0)));
         return rune_kit::root(screen, Vec::new());
     }
 
@@ -191,7 +192,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                 })
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ToggleColorScheme, tx))
+                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleColorScheme, tx))
                 .build(k)
                 .key("theme-toggle"),
         );
@@ -297,7 +298,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                 .fill(Color::TRANSPARENT)
                 .hover(k.c.hover)
                 .press(k.c.pressed)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::OpenHomeSwitcher, tx))
+                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::OpenHomeSwitcher, tx))
                 .child(
                     col()
                         .grow(1.0)
@@ -426,7 +427,7 @@ fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
                 .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
                 .hover(k.c.hover)
                 .press(k.c.pressed)
-                .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SelectSection(section), tx))
+                .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SelectSection(section), tx))
                 .child(
                     row()
                         .center_y()
@@ -553,7 +554,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                 })
                 .hover(k.c.hover)
                 .press(k.c.pressed)
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     dispatch(s, Msg::SelectHome(home_id.clone()), tx);
                 })
                 .child(
@@ -685,7 +686,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                             Button::new("Cancel")
                                 .variant(ButtonVariant::GhostMuted)
                                 .control_size(ControlSize::Regular)
-                                .on_press_tx(|s: &mut State, tx| {
+                                .on_press(|s: &mut State, tx: &mut Tx| {
                                     dispatch(s, Msg::ToggleAddHomeForm, tx);
                                 })
                                 .build(k)
@@ -725,7 +726,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                     Button::new("Connect to your hub")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::OpenConnect, tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::OpenConnect, tx))
                         .build(k)
                         .min_h(k.min_target())
                         .key("home-switcher-connect")
@@ -735,7 +736,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                         .icon(&icons::REFRESH)
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| {
+                        .on_press(|s: &mut State, tx: &mut Tx| {
                             let _ = crate::state::update(s, Msg::CloseHomeSwitcher);
                             dispatch(s, Msg::RetryConnect, tx);
                         })
@@ -823,7 +824,7 @@ fn nav_row(
         })
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::SelectSection(section), tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SelectSection(section), tx))
         .child(icon(glyph, 15.0).color(icon_color).a11y_hidden())
         .child(
             text(section.title())
@@ -871,7 +872,7 @@ fn room_row(
         })
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             dispatch(s, Msg::SelectRoom(prefix.clone()), tx);
         })
         .child(
@@ -960,7 +961,7 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
                 .icon(&icons::CHEVRON_DOWN)
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::OpenHomeSwitcher, tx))
+                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::OpenHomeSwitcher, tx))
                 .build(k)
                 .h(44.0)
                 .key("home-switcher-btn"),
@@ -974,7 +975,7 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
                 })
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ToggleColorScheme, tx))
+                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleColorScheme, tx))
                 .build(k)
                 .size(44.0, 44.0)
                 .key("theme-toggle"),
@@ -997,7 +998,7 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
             .radius(k.radius.lg)
             .hover(k.c.hover)
             .press(k.c.pressed)
-            .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ToggleRoomPicker, tx))
+            .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleRoomPicker, tx))
             .child(
                 text(title)
                     .key("hdr-title")
@@ -1113,7 +1114,7 @@ fn offline_banner(s: &State, k: &Kit) -> Option<El> {
                             .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Small)
                             .disabled(connecting)
-                            .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RetryConnect, tx))
+                            .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::RetryConnect, tx))
                             .build(k)
                             .min_h(k.min_target())
                             .key("offline-retry")
@@ -1151,7 +1152,7 @@ fn error_strip(k: &Kit, msg: &str) -> El {
                     Button::new("Dismiss")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::DismissError, tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::DismissError, tx))
                         .build(k)
                         .min_h(k.min_target())
                         .key("error-dismiss")

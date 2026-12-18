@@ -8,7 +8,7 @@
 //! [`crate::state::Msg`] and previewed live in plain English. Both sub-views share this
 //! pane's header, gutter, padding and scroll behaviour.
 
-use rune::{Color, El, ScrollSpec, TextEdit, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Switch, TextInput,
 };
@@ -102,7 +102,7 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
                 .label("Refresh routines")
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RefreshRoutines, tx))
+                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::RefreshRoutines, tx))
                 .build(k)
                 .min_h(k.min_target())
                 .key("routines-refresh-btn"),
@@ -147,7 +147,7 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
                     k.c.hover
                 })
                 .press(k.c.pressed)
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     dispatch(s, Msg::SelectRoutinesTab(tab), tx);
                 })
                 .child(
@@ -363,7 +363,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
             .description(described)
             .checked(selected)
             .focusable(true)
-            .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::EditRoutine(edit_from_text.clone()), tx))
+            .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::EditRoutine(edit_from_text.clone()), tx))
     } else {
         text_col.label(flow.name.clone()).description(described)
     };
@@ -397,7 +397,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
         Button::new("Run now")
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 dispatch(s, Msg::Routine(RoutineMsg::RunNow(run_id.clone())), tx);
             })
             .build(k)
@@ -448,7 +448,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
     row_el
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::EditRoutine(edit_id.clone()), tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::EditRoutine(edit_id.clone()), tx))
         .child(text_col)
         .children(inline_run)
         .child(
@@ -495,7 +495,7 @@ fn builder_card(s: &State, k: &Kit, dark: bool) -> El {
                 .label("Close routine builder")
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::CloseRoutineBuilder, tx))
+                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::CloseRoutineBuilder, tx))
                 .build(k)
                 .min_h(k.min_target())
                 .key("routine-builder-close"),
@@ -772,7 +772,7 @@ fn proposal_card(s: &State, k: &Kit, dark: bool, proposal: &RoutineProposal, dra
             Button::new(if understood_nothing { "Close" } else { "Discard" })
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut State, tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     dispatch(s, Msg::DiscardRoutineProposal, tx);
                 })
                 .build(k)
@@ -1247,7 +1247,7 @@ fn condition_row(s: &State, k: &Kit, dark: bool, index: usize, condition: &Routi
                     Button::new("Remove")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut State, tx| {
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
                             dispatch(s, Msg::RemoveRoutineCondition(index), tx);
                         })
                         .build(k)
@@ -1575,7 +1575,7 @@ fn action_head(s: &State, k: &Kit, index: usize, action: &RoutineAction, removab
             Button::new("Remove")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     dispatch(s, Msg::RemoveRoutineAction(index), tx);
                 })
                 .build(k)
@@ -1993,7 +1993,7 @@ fn option_list(
         Button::new(label)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             dispatch(s, Msg::Routine(RoutineMsg::ToggleList(toggle_key.clone())), tx);
         })
         .build(k)
@@ -2043,7 +2043,7 @@ fn option_row(k: &Kit, option: ListOption) -> El {
             k.c.hover
         })
         .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| dispatch(s, msg.clone(), tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx))
         .child(
             col()
                 .grow(1.0)
@@ -2164,7 +2164,7 @@ pub(super) fn choice_chip(
         } else {
             k.c.pressed
         })
-        .on_press_tx(move |s: &mut State, tx| dispatch(s, msg.clone(), tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx))
         .child(
             text(label)
                 .font(k.ty.text_xsmall_medium)
@@ -2243,7 +2243,7 @@ fn step_cap(
         .border(1.0, k.c.border_muted)
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| dispatch(s, msg.clone(), tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx))
         .child(icon(glyph, 11.0).color(k.c.icon_base).a11y_hidden())
 }
 
@@ -2352,7 +2352,7 @@ fn builder_footer(s: &State, k: &Kit, dark: bool, editing: bool, blocker: Option
                         Button::new("Keep it")
                             .variant(ButtonVariant::GhostMuted)
                             .control_size(ControlSize::Regular)
-                            .on_press_tx(|s: &mut State, tx| {
+                            .on_press(|s: &mut State, tx: &mut Tx| {
                                 dispatch(s, Msg::Routine(RoutineMsg::CancelDelete), tx);
                             })
                             .build(k)
@@ -2379,7 +2379,7 @@ fn builder_footer(s: &State, k: &Kit, dark: bool, editing: bool, blocker: Option
             .icon(&icons::TRASH)
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Regular)
-            .on_press_tx(|s: &mut State, tx| {
+            .on_press(|s: &mut State, tx: &mut Tx| {
                 dispatch(s, Msg::Routine(RoutineMsg::ArmDelete), tx);
             })
             .build(k)
@@ -2416,7 +2416,7 @@ fn builder_footer(s: &State, k: &Kit, dark: bool, editing: bool, blocker: Option
                             Button::new("Cancel")
                                 .variant(ButtonVariant::GhostMuted)
                                 .control_size(ControlSize::Regular)
-                                .on_press_tx(|s: &mut State, tx| {
+                                .on_press(|s: &mut State, tx: &mut Tx| {
                                     dispatch(s, Msg::CloseRoutineBuilder, tx);
                                 })
                                 .build(k)

@@ -4,7 +4,7 @@
 //! The report is deliberately plain: which actions would have gone out, why each condition
 //! passed or failed, and which triggers were skipped. Raw payloads never reach the screen.
 
-use rune::{El, col, el, icon, row, text};
+use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize};
 use rune_theme_opencode::icons;
 
@@ -42,7 +42,7 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
                         .disabled(s.dry_run.running())
-                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::RunDryRun, tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::RunDryRun, tx))
                         .build(k)
                         .min_h(k.min_target())
                         .label(format!("Dry run {}", flow.name))
@@ -52,7 +52,7 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
                     Button::new("Run if conditions met")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut State, tx| {
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
                             dispatch(s, Msg::Routine(RoutineMsg::RunNowIfConditions(checked_id.clone())), tx);
                         })
                         .build(k)
@@ -64,7 +64,7 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
                     Button::new("Clear")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ClearDryRun, tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ClearDryRun, tx))
                         .build(k)
                         .min_h(k.min_target())
                         .key("dryrun-clear-btn")

@@ -560,7 +560,7 @@ fn pill_action_button_sized(
         .child(content);
 
     if !disabled {
-        btn = btn.on_press_tx(on_press);
+        btn = btn.on_press(on_press);
     }
     btn
 }

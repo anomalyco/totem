@@ -1,7 +1,7 @@
 //! The Connect screen: the first thing a new install shows, and where an access token the hub
 //! stopped accepting is replaced. The demo home is an explicit second choice here.
 
-use rune::{El, ScrollSpec, col, el, row, text};
+use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 
@@ -111,7 +111,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                                 .label("Copy the command")
                                 .variant(IconButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(|_: &mut State, tx| tx.copy(TOKEN_COMMAND.to_owned()))
+                                .on_press(|_: &mut State, tx: &mut Tx| tx.copy(TOKEN_COMMAND.to_owned()))
                                 .build(k)
                                 .min_h(k.min_target())
                                 .min_w(k.min_target())
@@ -180,7 +180,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                     Button::new("Explore a demo home")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ExploreDemo, tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ExploreDemo, tx))
                         .build(k)
                         .min_h(k.min_target())
                         .key("connect-demo"),

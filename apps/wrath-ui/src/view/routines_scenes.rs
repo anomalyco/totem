@@ -2,7 +2,7 @@
 //! Renaming a scene leaves its settings alone.
 
 use super::routines::{choice_chip, stepper};
-use rune::{Align, Color, El, col, el, icon, row, text};
+use rune::{Align, Color, El, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 
@@ -323,7 +323,7 @@ fn scene_row(s: &State, k: &Kit, dark: bool, scene: &SceneSummary, open: bool, a
                 .description(meta.clone())
                 .checked(open)
                 .focusable(true)
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     dispatch(s, Msg::InspectScene(inspect_id.clone()), tx);
                 })
                 .gap(2.0)
@@ -465,7 +465,7 @@ fn inspector_header(k: &Kit, name: &str, left_out: usize, total: usize, updating
                 .label("Close scene")
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::CloseSceneInspector, tx))
+                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::CloseSceneInspector, tx))
                 .build(k)
                 .min_h(k.min_target())
                 .key("scene-inspector-close"),
@@ -626,7 +626,7 @@ fn include_toggle(k: &Kit, key: String, label: &str, included: bool, msg: Msg) -
         .radius(5.0)
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| dispatch(s, msg.clone(), tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx))
         .child(check)
 }
 
@@ -659,7 +659,7 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
                         Button::new("Keep it")
                             .variant(ButtonVariant::GhostMuted)
                             .control_size(ControlSize::Regular)
-                            .on_press_tx(|s: &mut State, tx| {
+                            .on_press(|s: &mut State, tx: &mut Tx| {
                                 dispatch(s, Msg::CancelSceneDelete, tx)
                             })
                             .build(k)
@@ -671,7 +671,7 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
                             .icon(&icons::TRASH)
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Regular)
-                            .on_press_tx(move |s: &mut State, tx| {
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
                                 dispatch(s, Msg::DeleteScene(delete_id.clone()), tx);
                             })
                             .build(k)
@@ -693,7 +693,7 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
                 .icon(&icons::TRASH)
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ArmSceneDelete, tx))
+                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ArmSceneDelete, tx))
                 .build(k)
                 .min_h(k.min_target())
                 .key("scene-delete-btn"),
@@ -707,7 +707,7 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
                     Button::new("Edit settings")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut State, tx| {
+                        .on_press(|s: &mut State, tx: &mut Tx| {
                             dispatch(s, Msg::Routine(RoutineMsg::ArmRecapture), tx);
                         })
                         .build(k)
@@ -757,7 +757,7 @@ fn rename_block(s: &State, k: &Kit, name: &str) -> El {
                     ButtonVariant::GhostMuted
                 })
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut State, tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     dispatch(s, Msg::Routine(RoutineMsg::RenameScene), tx);
                 })
                 .build(k)
@@ -801,7 +801,7 @@ fn update_block(s: &State, k: &Kit, dark: bool) -> El {
                     Button::new("Cancel")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(move |s: &mut State, tx| {
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
                             let msg = if creating { Msg::CloseSceneInspector } else { Msg::Routine(RoutineMsg::CancelRecapture) };
                             dispatch(s, msg, tx);
                         })

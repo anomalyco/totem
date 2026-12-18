@@ -4,7 +4,7 @@
 //! Raw identifiers (path, schema, payload fingerprint) stay inside a closed "Technical details"
 //! disclosure.
 
-use rune::{El, ScrollSpec, col, el, icon, row, text};
+use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant};
 use rune_theme_opencode::icons;
 
@@ -41,7 +41,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
             Button::new("Back to Home")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::SelectSection(Section::Home), tx))
+                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::SelectSection(Section::Home), tx))
                 .build(k)
                 .min_h(k.min_target())
                 .key("requests-back-home"),
@@ -246,7 +246,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                                     .label("Copy fingerprint")
                                     .variant(IconButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |_: &mut State, tx| {
+                                    .on_press(move |_: &mut State, tx: &mut Tx| {
                                         tx.copy(full_hash.clone());
                                     })
                                     .build(k)
@@ -263,7 +263,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                         Button::new("Open in Activity")
                             .variant(ButtonVariant::GhostMuted)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut State, tx| {
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
                                 dispatch(s, Msg::InspectEventById(ev_jump.clone()), tx);
                             })
                             .build(k)
@@ -294,7 +294,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                 .gap(6.0)
                 .radius(k.radius.md)
                 .hover(k.c.hover)
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     dispatch(s, Msg::ToggleRequestTrace(id_toggle.clone()), tx);
                 })
                 .child(

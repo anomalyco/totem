@@ -69,7 +69,7 @@ fn chip(k: &Kit, key: String, label: &str, active: bool, on_press: impl Fn(&mut 
                 .a11y_hidden(),
         );
     if !active {
-        c = c.on_press_tx(on_press);
+        c = c.on_press(on_press);
     }
     c
 }
@@ -86,7 +86,7 @@ fn text_button(k: &Kit, key: String, label: &str, a11y: String, on_press: impl F
         .radius(12.0)
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(
             text(label)
                 .font(k.ty.text_xsmall_medium)
@@ -126,7 +126,7 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
             .border(1.0, k.c.border_muted)
             .hover(k.c.hover)
             .press(k.c.pressed)
-            .on_press_tx(send(RoomsMsg::TogglePicker(path.to_owned())))
+            .on_press(send(RoomsMsg::TogglePicker(path.to_owned())))
             .child(
                 text(&room_label)
                     .font(k.ty.text_xsmall)
@@ -279,7 +279,7 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
                 .border(1.0, k.c.border_muted)
                 .hover(k.c.hover)
                 .press(k.c.pressed)
-                .on_press_tx(move_focus(send(RoomsMsg::StartNewRoom), format!("room-new-input-{path}")))
+                .on_press(move_focus(send(RoomsMsg::StartNewRoom), format!("room-new-input-{path}")))
                 .child(
                     text("New room…")
                         .font(k.ty.text_xsmall)
@@ -349,7 +349,7 @@ pub(super) fn unplaced_notice(s: &State, k: &Kit) -> Option<El> {
             .radius(k.radius.md)
             .hover(k.c.hover)
             .press(k.c.pressed)
-            .on_press_tx(send(RoomsMsg::ShowSettings))
+            .on_press(send(RoomsMsg::ShowSettings))
             .child(
                 text(message)
                     .font(k.ty.text_xsmall)
@@ -520,7 +520,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
                                     .variant(ButtonVariant::Danger)
                                     .control_size(ControlSize::Small)
                                     .disabled(matches!(ui.operation, RoomEdit::Removing { .. }))
-                                    .on_press_tx(send(RoomsMsg::ConfirmRemove))
+                                    .on_press(send(RoomsMsg::ConfirmRemove))
                                     .build(k)
                                     .min_h(k.min_target())
                                     .key(format!("room-remove-yes-{room_id}")),
@@ -604,7 +604,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
                 .a11y_hidden()
         }));
     let count_toggle = if count > 0 {
-        count_toggle.on_press_tx(send(RoomsMsg::ToggleOpen(toggle_key)))
+        count_toggle.on_press(send(RoomsMsg::ToggleOpen(toggle_key)))
     } else {
         count_toggle
     };
