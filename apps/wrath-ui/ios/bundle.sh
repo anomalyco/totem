@@ -66,7 +66,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "bundle.sh builds an iOS app and must run on macOS." >&2
   exit 2
 fi
-for tool in cargo sips codesign plutil security; do
+for tool in cargo sips codesign plutil security install_name_tool otool; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "bundle.sh needs \`$tool\`, which was not found on PATH." >&2
     exit 2
@@ -116,7 +116,7 @@ else
   if [[ "$profile" == "release" ]]; then
     cargo_args+=(--release)
   fi
-  WRATH_VERSION="$raw_version" cargo "${cargo_args[@]}"
+  IPHONEOS_DEPLOYMENT_TARGET="$min_os" WRATH_VERSION="$raw_version" cargo "${cargo_args[@]}"
 
   if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
     target_dir="$CARGO_TARGET_DIR"
@@ -137,6 +137,12 @@ rm -rf "$app"
 mkdir -p "$app"
 cp "$binary" "$app/Wrath"
 chmod +x "$app/Wrath"
+existing_rpaths="$(otool -l "$app/Wrath" | awk '/cmd LC_RPATH/{f=2} f&&/path /{print $2; f=0}')"
+for rp in /usr/lib/swift @executable_path/Frameworks; do
+  if ! printf '%s\n' "$existing_rpaths" | grep -Fxq "$rp"; then
+    install_name_tool -add_rpath "$rp" "$app/Wrath"
+  fi
+done
 printf 'APPL????' > "$app/PkgInfo"
 
 source_icon="$app_root/assets/wrath-icon-512.png"
