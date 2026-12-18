@@ -175,11 +175,9 @@ fn yes() -> bool {
 }
 
 impl CatalogEntry {
-    /// `true` when the app can add it: a form or pairing the hub allows, on this hub's network.
+    /// `true` when the app can add it: a form or pairing the hub allows.
     pub fn addable_here(&self) -> bool {
-        self.allowed
-            && self.connection != Connection::Cloud
-            && matches!(self.add, AddKind::Form | AddKind::Pairing)
+        self.allowed && matches!(self.add, AddKind::Form | AddKind::Pairing)
     }
 
     /// `true` once the hub runs it, from the app or its config file.
@@ -489,14 +487,16 @@ mod tests {
     }
 
     #[test]
-    fn cloud_and_config_file_entries_are_not_addable_here() {
+    fn allowed_forms_and_pairings_are_addable_here() {
         let entry = |connection: &str, add: &str, allowed: bool| {
             serde_json::from_value::<CatalogEntry>(json!({
                 "id": "x", "name": "X", "connection": connection, "add": add, "allowed": allowed
             }))
             .unwrap()
         };
-        assert!(!entry("cloud", "form", true).addable_here());
+        assert!(entry("cloud", "form", true).addable_here());
+        assert!(!entry("cloud", "config_file", false).addable_here());
+        assert!(!entry("cloud", "form", false).addable_here());
         assert!(!entry("local", "config_file", true).addable_here());
         assert!(!entry("local", "form", false).addable_here());
         assert!(entry("local", "form", true).addable_here());

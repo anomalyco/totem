@@ -493,23 +493,31 @@ pub(super) fn add_page(s: &State, k: &Kit, dark: bool, adding: &Adding) -> El {
         .child(title_block(k, &entry.name, &entry.summary));
 
     if let Some(reason) = not_addable_reason(entry) {
-        return column
+        let mut body = col()
+            .w_full()
+            .px(18.0)
+            .py(16.0)
+            .gap(8.0)
             .child(
-                card(k, "add-not-here").child(
-                    col()
-                        .w_full()
-                        .px(18.0)
-                        .py(16.0)
-                        .child(
-                            text(reason)
-                                .key("add-not-here-text")
-                                .font(k.ty.ui)
-                                .color(k.c.text_base)
-                                .w_full()
-                                .wrap(),
-                        ),
-                ),
-            )
+                text(reason)
+                    .key("add-not-here-text")
+                    .font(k.ty.ui)
+                    .color(k.c.text_base)
+                    .w_full()
+                    .wrap(),
+            );
+        if crate::manage::form::file_only(entry) {
+            body = body.child(
+                text("The hub never edits wrath.toml itself. Edit the hub's wrath.toml file using the integrations guide, then restart the hub.")
+                    .key("add-not-here-hint")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        return column
+            .child(card(k, "add-not-here").child(body))
             .child(actions(vec![outline(k, "add-not-here-back", "Back", false, ManageMsg::CancelAdd)]));
     }
 

@@ -31,14 +31,14 @@ const spec = {
             label: "Refresh token",
             kind: "secret",
             required: true,
-            help: "A refresh token for your Ring account. Ring replaces it at every use; the hub keeps the newest.",
+            help: "Raw refresh token for your Ring account (if you used ring-auth-cli, base64-decode its output and paste the rt field, not the whole string). Ring replaces it on every use, so do not reuse it elsewhere.",
         },
         {
             key: "hardware_id",
             label: "Hardware ID",
             kind: "secret",
             required: true,
-            help: "The device ID the refresh token was created with.",
+            help: "The device ID paired with that refresh token (the hid field if you used ring-auth-cli).",
         },
     ],
 };

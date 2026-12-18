@@ -18,7 +18,7 @@ use crate::protocol::is_safe_path_segment;
 use crate::state::{Effect, Section, State, SystemTab};
 use form::Form;
 use wire::{
-    AddKind, AdminFailure, CatalogEntry, Connection, EntryState, FoundItem, HomekitPairing,
+    AddKind, AdminFailure, CatalogEntry, EntryState, FoundItem, HomekitPairing,
     IntegrationSettings, PairingStatus, StepSpec,
 };
 
@@ -37,14 +37,14 @@ pub const ROOT_ONLY: &str =
     "This access token can't change integrations. Sign in with the one wrathd token prints.";
 /// Settings from the hub's own config file.
 pub const READ_ONLY: &str =
-    "Set in the hub's config file. Change it there, then restart the hub.";
+    "Managed by the hub's wrath.toml config file, so the app can't edit it. Change it there, then restart the hub.";
 /// A part of the hub that reports a status, such as device discovery.
 pub const HUB_PART: &str = "Part of the hub. It has no settings to change here.";
 /// A cloud sign-in the app cannot do, when the hub gave no reason of its own.
-pub const NEST_NOT_YET: &str = "Google Nest needs a sign-in with your Google account, which the app can't do. It can be set up in the hub's config file; the Google Nest guide shows how.";
+pub const NEST_NOT_YET: &str = "Google Nest needs a sign-in with your Google account, which the app can't do. Add it to the hub's wrath.toml config file and restart the hub; the Google Nest guide shows how.";
 /// Any other integration only the config file can add, when the hub gave no reason.
 pub const CONFIG_FILE_ONLY: &str =
-    "This integration is set up in the hub's config file. Its guide shows how.";
+    "This app can't set this one up yet. Add it to the hub's wrath.toml config file, then restart the hub. Its guide shows how.";
 
 /// HTTP method of one hub call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -807,16 +807,21 @@ pub fn not_addable_reason(entry: &CatalogEntry) -> Option<String> {
                 .unwrap_or_else(|| "This hub doesn't allow adding this integration.".to_owned()),
         );
     }
-    if entry.connection == Connection::Cloud {
-        return Some(if entry.id == "nest" {
-            NEST_NOT_YET.to_owned()
-        } else {
-            CONFIG_FILE_ONLY.to_owned()
-        });
-    }
     match entry.add {
         AddKind::Form | AddKind::Pairing => None,
-        AddKind::ConfigFile | AddKind::Unknown => Some(CONFIG_FILE_ONLY.to_owned()),
+        AddKind::ConfigFile | AddKind::Unknown => Some(
+            entry
+                .blocked_reason
+                .clone()
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if entry.id == "nest" {
+                        NEST_NOT_YET.to_owned()
+                    } else {
+                        CONFIG_FILE_ONLY.to_owned()
+                    }
+                }),
+        ),
     }
 }
 
@@ -1713,7 +1718,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_and_file_only_entries_never_send_a_form() {
+    fn file_only_entries_never_send_a_form_while_cloud_forms_do() {
         let mut s = loaded();
         m(&mut s, ManageMsg::Choose("nest".to_owned()));
         let adding = s.manage.adding().unwrap();
@@ -1725,6 +1730,14 @@ mod tests {
             "the hub's own reason"
         );
         assert!(m(&mut s, ManageMsg::Submit).is_empty());
+
+        m(&mut s, ManageMsg::Choose("ring".to_owned()));
+        assert!(not_addable_reason(&s.manage.adding().unwrap().entry).is_none());
+        *s.manage.edit_for(FormTarget::Add, "refresh_token") = TextEdit::new("rt-example");
+        *s.manage.edit_for(FormTarget::Add, "hardware_id") = TextEdit::new("hid-example");
+        let fx = m(&mut s, ManageMsg::Submit);
+        assert_eq!(calls(&fx)[0].1, "POST");
+        assert_eq!(calls(&fx)[0].2, "/v1/integrations/ring");
     }
 
     #[test]

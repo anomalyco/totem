@@ -380,8 +380,10 @@ fn picker_page(s: &State, k: &Kit) -> El {
                     }
                     list = list.child(picker_group(
                         k,
-                        "Set up in the hub's config file",
-                        picker.file_only_reason.as_deref(),
+                        "Add via the hub's config file",
+                        Some(picker.file_only_reason.as_deref().unwrap_or(
+                            "These can't be configured from the app yet. Add them to the hub's wrath.toml config file, then restart the hub.",
+                        )),
                         file_card,
                     ));
                 }
@@ -441,7 +443,7 @@ fn picker_group(k: &Kit, label: &str, caption: Option<&str>, group_card: El) -> 
 pub(crate) fn entry_note(entry: &CatalogEntry) -> Option<&'static str> {
     match entry.state {
         EntryState::Added => Some("Added"),
-        EntryState::AddedInConfigFile => Some("Set in the hub's config file"),
+        EntryState::AddedInConfigFile => Some("Managed in the hub's config file"),
         _ => None,
     }
 }

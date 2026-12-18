@@ -108,7 +108,7 @@ try {
   }
   await snap('picker');
   // The entries only the hub's config file can set up sit together, with the hub's reason.
-  await p.reveal("SET UP IN THE HUB'S CONFIG FILE", { role: 'p', top: 160 });
+  await p.reveal("ADD VIA THE HUB'S CONFIG FILE", { role: 'p', top: 160 });
   await snap('picker-config-file-section');
 
   // 4. Add Sun by form.

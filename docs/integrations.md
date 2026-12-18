@@ -956,12 +956,23 @@ presses, motion and its battery level. The hub reads Ring's cloud the
 way Ring's own app does. Ring publishes no interface for this, so it can stop working whenever
 Ring changes its service, and it has so far been tested only against a simulated service.
 
-Enable the hub's vault, then choose **Ring** in **Settings > Integrations > Add an integration**.
-Enter a refresh token for your account and the hardware ID it was created with.
-The hub does not sign in to Ring for you:
-Ring asks for a verification code when you sign in, so the token comes from a tool that
-signs in on your behalf. Ring replaces the token every time it is used and the vault keeps the
-newest, so a token saved here cannot also be used anywhere else.
+1. Turn on the hub's [vault](configuration.md#vault) (`enabled = true` under `[vault]` in
+   `wrath.toml`) and restart the hub if it is not already enabled.
+2. Obtain a Ring refresh token and the matching hardware ID. Ring requires a two-factor
+   verification code and publishes no official API, so the hub does not sign in to Ring for you:
+   - With `ring-client-api` (`npx -p ring-client-api ring-auth-cli`), the command prints a
+     base64-encoded JSON string. Run `base64 --decode`, paste the string, and press Ctrl-D (so the
+     token is not saved in shell history), then copy the `rt` value as **Refresh token** and the
+     `hid` value as **Hardware ID**; do not paste the entire encoded string.
+   - If `ring-auth-cli` fails on Ring's sign-in endpoint (for example with HTTP 406), use
+     `python-ring-doorbell` to fetch a token instead. Pass a fixed `hardware_id` to `Auth` (or
+     read it back with `get_hardware_id()`), since it generates a random one by default and it must
+     match the one used to create the token.
+   - Do not reuse the same token in another tool. Ring replaces the refresh token every time it is
+     used and the vault keeps the newest.
+3. Open **Settings > Integrations > Add an integration**, choose **Ring**, and enter **Refresh
+   token** and **Hardware ID**. You can also run `wrath integrations add ring` from the command
+   line, which prompts for both secrets (or accepts `--secret-env` and `--secret-stdin`).
 
 A press shows as a button press on the doorbell, up to 20 seconds after it happened, and can
 start a routine. Every press does, also when two come close together. Motion shows for a
