@@ -338,22 +338,28 @@ fn pair_device_rows(s: &State, k: &Kit) -> Option<(El, Option<El>)> {
             inner = inner.child(img);
         } else {
             inner = inner.child(
-                text("Link too long for a QR code. Use wrathd token.")
+                text("This sign-in link is too long for a QR code. Use wrathd token.")
                     .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted),
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
             );
         }
         if crate::connection::is_loopback(&s.config.base_url) {
             inner = inner.child(
-                text("Open at your LAN address so your phone can reach it.")
+                text("Open Wrath at your local network address so your phone can reach it.")
                     .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted),
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
             );
         }
         inner.child(
-            text("Grants this device's access token.")
+            text("Anyone who scans this gets the same access as this device.")
                 .font(k.ty.text_xsmall)
-                .color(k.c.text_faint),
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
         )
     });
     Some((header, body))

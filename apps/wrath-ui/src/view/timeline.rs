@@ -160,11 +160,13 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                             }
                         })
                         .child(
-                            el().size(36.0, 36.0)
-                                .radius(18.0)
-                                .center()
-                                .fill(super::surface::control(dark))
-                                .child(icon(&super::surface::ICON_SEARCH, 16.0).color(k.c.text_base).a11y_hidden()),
+                            super::surface::style_pill_3d(
+                                el().size(36.0, 36.0).radius(18.0).center(),
+                                super::surface::control(dark),
+                                false,
+                                dark,
+                            )
+                            .child(icon(&super::surface::ICON_SEARCH, 16.0).color(k.c.text_base).a11y_hidden()),
                         ),
                 )
         }
@@ -220,7 +222,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         let mut first_header = true;
         let total = filtered.len();
         if k.narrow {
-            // Group consecutive same-minute events inside one flat Apple-style inset card so rapid
+            // Group consecutive same-minute events inside one flat clean inset card so rapid
             // bursts stay dense, calm, and easy to scan under a single clock label.
             let mut idx = 0usize;
             while idx < total {
@@ -422,11 +424,11 @@ fn empty_or_no_results(s: &State, k: &Kit) -> El {
 
 fn node_color(k: &Kit, dark: bool, ev: &Event) -> Color {
     if ev.provenance.is_tainted_llm() || matches!(ev.kind, EventKind::Rejection { .. }) {
-        signal_danger(k)
+        if dark { super::surface::srgba(218, 118, 108, 0.86) } else { super::surface::srgba(196, 78, 68, 0.82) }
     } else if ev.schema == "grant.ask@1" || ev.provenance.tainted_by_external {
-        signal_warn(k, dark)
+        if dark { super::surface::srgba(220, 174, 96, 0.82) } else { super::surface::srgba(186, 128, 32, 0.80) }
     } else if matches!(ev.provenance.origin, crate::protocol::Origin::Human) {
-        k.c.text_base
+        k.c.text_muted
     } else {
         k.c.border_strong
     }

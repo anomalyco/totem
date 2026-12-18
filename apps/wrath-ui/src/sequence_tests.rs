@@ -133,7 +133,7 @@ fn phone_controls_have_room_for_a_finger() {
         ("devices-narrow-den-light", &[
             "device-more-/home/den/floor-lamp",
             "light-white-/home/den/floor-lamp-daylight",
-            "light-color-purple-/home/den/floor-lamp",
+            "light-color-wheel-/home/den/floor-lamp",
         ][..]),
         ("devices-narrow-bedroom-dark", &["fan-speed-/home/bedroom/ceiling-fan-off"]),
         ("routine-sunrise-thermostat-dark", &["builder-trigger-Sunrise", "routine-sunset-steps-inc"]),

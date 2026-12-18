@@ -526,49 +526,48 @@ fn pill_action_button_sized(
     );
 
     let mut btn = if compact_touch {
-        el()
-            .key(key)
-            .role("button")
-            .label(label)
-            .disabled(disabled)
-            .focusable(!disabled)
-            .min_w(hit_h)
-            .h(hit_h)
-            .center()
-            .child(
-                el()
-                    .h(vis_h)
-                    .px(px.max(14.0))
-                    .center()
-                    .radius(radius)
-                    .continuous_corners()
-                    .fill(bg)
-                    .child(content),
-            )
+        let visual_pill = super::surface::style_pill_3d(
+            el().h(vis_h).px(px.max(14.0)).center().radius(radius),
+            bg,
+            primary,
+            dark,
+        )
+        .child(content);
+        super::surface::tactile_press(
+            el().key(key)
+                .role("button")
+                .label(label)
+                .disabled(disabled)
+                .focusable(!disabled)
+                .min_w(hit_h)
+                .h(hit_h)
+                .center()
+                .child(visual_pill),
+            0.96,
+            dark,
+        )
     } else {
-        el()
-            .key(key)
-            .role("button")
-            .label(label)
-            .disabled(disabled)
-            .focusable(!disabled)
-            .h(vis_h)
-            .px(px)
-            .center()
-            .radius(radius)
-            .continuous_corners()
-            .fill(bg)
-            .hover(if primary {
-                k.c.contrast_hover
-            } else {
-                k.c.hover
-            })
-            .press(if primary {
-                k.c.contrast_pressed
-            } else {
-                k.c.pressed
-            })
-            .child(content)
+        super::surface::tactile_press(
+            super::surface::style_pill_3d(
+                el().key(key)
+                    .role("button")
+                    .label(label)
+                    .disabled(disabled)
+                    .focusable(!disabled)
+                    .h(vis_h)
+                    .px(px)
+                    .center()
+                    .radius(radius),
+                bg,
+                primary,
+                dark,
+            )
+            .hover(if primary { k.c.contrast_hover } else { k.c.hover })
+            .press(if primary { k.c.contrast_pressed } else { k.c.pressed })
+            .child(content),
+            0.97,
+            dark,
+        )
     };
 
     if !disabled {

@@ -616,7 +616,6 @@ fn routine_row(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El {
     )
     .label(format!("Run {} now", flow.name));
     let inline_run = manage.then_some(run_button);
-    let stacked_run: Option<El> = None;
     if let Some(message) = ran {
         text_col = text_col.child(
             text(message)
@@ -672,7 +671,6 @@ fn routine_row(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El {
         .press(k.c.pressed)
         .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::EditRoutine(edit_id.clone()), tx))
         .child(top_row)
-        .children(stacked_run.map(|button| row().w_full().child(button)))
 }
 
 /// Visual sentence-shaped routine builder: prompt bar, proposal preview, then the clauses.

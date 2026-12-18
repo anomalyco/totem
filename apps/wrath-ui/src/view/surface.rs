@@ -1,6 +1,6 @@
 //! Shared tactile skeuomorphic surface palette and clean home/device iconography.
 //!
-//! Dark mode uses a warm architectural charcoal ground (never stark black) and flat Apple-style
+//! Dark mode uses a warm architectural charcoal ground (never stark black) and flat grouped inset
 //! grouped inset cards without heavy dark drop shadows. Active lights illuminate organically with
 //! luminance and warmth proportional to their brightness level.
 
@@ -54,7 +54,7 @@ pub(super) fn style_canvas(node: El, dark: bool) -> El {
     }
 }
 
-/// Clean Apple-style grouped inset card: soft continuous corners, subtle top bevel catchlight,
+/// Clean grouped inset grouped inset card: soft continuous corners, subtle top bevel catchlight,
 /// and zero muddy dark drop shadows.
 pub(super) fn style_card(node: El, dark: bool, radius: f32) -> El {
     if dark {
@@ -93,38 +93,102 @@ pub(super) fn style_card(node: El, dark: bool, radius: f32) -> El {
     }
 }
 
-/// Slightly lighter warm-lifted tile styling for a resting device tile on Home.
+/// Converts HSV (`hue_deg` in 0..360, `sat` in 0..1, full value) into Rune's linear sRGB `Color`.
+pub(super) fn hsv_to_color(hue_deg: f64, sat: f64) -> Color {
+    let h = hue_deg.rem_euclid(360.0) / 60.0;
+    let s = sat.clamp(0.0, 1.0);
+    let c = s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = 1.0 - c;
+    let to_u8 = |v: f64| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    srgb(to_u8(r1), to_u8(g1), to_u8(b1))
+}
+
+/// Applies popped-out physical 3D keycap bevels (top catchlight, bottom lip, crisp tight lift shadow).
+fn apply_3d_lift(node: El, bevel_top: Color, dark: bool) -> El {
+    node.box_shadow(Shadow {
+        x: 0.0,
+        y: 1.0,
+        blur: 0.5,
+        spread: 0.0,
+        color: bevel_top,
+        inset: true,
+    })
+    .box_shadow(Shadow {
+        x: 0.0,
+        y: -1.5,
+        blur: 0.5,
+        spread: 0.0,
+        color: srgba(0, 0, 0, if dark { 0.34 } else { 0.065 }),
+        inset: true,
+    })
+    .box_shadow(Shadow {
+        x: 0.0,
+        y: 1.0,
+        blur: 0.0,
+        spread: 0.0,
+        color: srgba(0, 0, 0, if dark { 0.28 } else { 0.04 }),
+        inset: false,
+    })
+    .box_shadow(Shadow {
+        x: 0.0,
+        y: 3.0,
+        blur: 6.0,
+        spread: -1.0,
+        color: srgba(0, 0, 0, if dark { 0.38 } else { 0.08 }),
+        inset: false,
+    })
+}
+
+/// Tactile popped-out 3D styling for pill buttons and interactive chips.
+pub(super) fn style_pill_3d(node: El, fill: Color, primary: bool, dark: bool) -> El {
+    let bevel = if primary && dark {
+        srgba(255, 255, 255, 0.38)
+    } else if primary {
+        srgba(255, 255, 255, 0.22)
+    } else if dark {
+        srgba(255, 255, 255, 0.075)
+    } else {
+        srgba(255, 255, 255, 0.94)
+    };
+    apply_3d_lift(node.fill(fill).continuous_corners(), bevel, dark)
+}
+
+/// Resting popped-out physical device tile on Home.
 pub(super) fn style_tile_rest(node: El, dark: bool, radius: f32) -> El {
     if dark {
-        node.radius(radius)
-            .continuous_corners()
-            .fill(srgb(35, 35, 39))
-            .gradient(srgb(39, 39, 44), srgb(32, 32, 36))
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 1.0,
-                blur: 0.0,
-                spread: 0.0,
-                color: srgba(255, 255, 255, 0.04),
-                inset: true,
-            })
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: -1.0,
-                blur: 0.0,
-                spread: 0.0,
-                color: srgba(0, 0, 0, 0.16),
-                inset: true,
-            })
+        apply_3d_lift(
+            node.radius(radius)
+                .continuous_corners()
+                .fill(srgb(36, 36, 40))
+                .gradient(srgb(42, 42, 47), srgb(32, 32, 36)),
+            srgba(255, 255, 255, 0.075),
+            true,
+        )
     } else {
-        style_card(node, false, radius)
+        apply_3d_lift(
+            node.radius(radius)
+                .continuous_corners()
+                .fill(srgb(255, 255, 255))
+                .gradient(srgb(255, 255, 255), srgb(248, 248, 252)),
+            srgba(255, 255, 255, 0.98),
+            false,
+        )
     }
 }
 
-/// Skeuomorphic lit surface for active device tiles.
+/// Restrained, tactile popped-out 3D surface for active device tiles.
 ///
-/// Lights brighten organically from cozy dim ember (10%) to warm sunlit ivory-amber (100%) so the
-/// tile's own physical brightness mirrors the lamp without harsh neon halos.
+/// Surfaces stay calm smoked stone/graphite rather than loud saturated blocks, while light tiles
+/// brighten subtly with the lamp's brightness and reserve crisp hue for the inset icon and slider.
 pub(super) fn style_device_surface(
     node: El,
     kind: DeviceKind,
@@ -141,260 +205,237 @@ pub(super) fn style_device_surface(
     let (top, bottom, wash, wash_alpha, bevel) = match kind {
         DeviceKind::Light => if dark {
             (
-                lerp_srgb((48, 43, 36), (102, 84, 52), t),
-                lerp_srgb((38, 35, 30), (76, 62, 39), t),
-                srgb(255, 232, 178),
-                0.03 + 0.075 * t,
-                srgba(255, 245, 222, 0.045 + 0.07 * t),
+                lerp_srgb((45, 43, 40), (70, 62, 49), t),
+                lerp_srgb((35, 34, 32), (54, 48, 38), t),
+                srgb(255, 228, 172),
+                0.015 + 0.045 * t,
+                srgba(255, 244, 220, 0.075 + 0.055 * t),
             )
         } else {
             (
-                lerp_srgb((255, 253, 246), (255, 244, 212), t),
-                lerp_srgb((252, 248, 236), (252, 234, 186), t),
-                srgb(255, 216, 120),
-                0.04 + 0.08 * t,
-                srgba(255, 255, 255, 0.92),
+                lerp_srgb((255, 254, 250), (255, 248, 230), t),
+                lerp_srgb((251, 249, 244), (252, 241, 212), t),
+                srgb(255, 212, 118),
+                0.02 + 0.05 * t,
+                srgba(255, 255, 255, 0.98),
             )
         },
         DeviceKind::Fan => if dark {
             (
-                lerp_srgb((34, 48, 54), (44, 72, 84), t),
-                lerp_srgb((28, 38, 43), (33, 54, 64), t),
-                srgb(175, 232, 255),
-                0.025 + 0.055 * t,
-                srgba(210, 244, 255, 0.05 + 0.05 * t),
+                lerp_srgb((40, 46, 49), (48, 59, 65), t),
+                lerp_srgb((32, 37, 40), (38, 47, 52), t),
+                srgb(172, 224, 248),
+                0.015 + 0.03 * t,
+                srgba(216, 242, 255, 0.08 + 0.03 * t),
             )
         } else {
             (
-                lerp_srgb((242, 250, 255), (222, 243, 253), t),
-                lerp_srgb((232, 245, 252), (206, 236, 250), t),
-                srgb(120, 210, 250),
-                0.04 + 0.05 * t,
-                srgba(255, 255, 255, 0.92),
+                lerp_srgb((248, 252, 255), (238, 248, 254), t),
+                lerp_srgb((241, 247, 252), (228, 243, 252), t),
+                srgb(120, 204, 246),
+                0.02 + 0.035 * t,
+                srgba(255, 255, 255, 0.98),
             )
         },
         DeviceKind::Switch | DeviceKind::Outlet => if dark {
             (
-                srgb(38, 62, 46),
-                srgb(30, 48, 36),
-                srgb(160, 238, 186),
-                0.045,
-                srgba(204, 252, 220, 0.065),
+                srgb(41, 51, 45),
+                srgb(33, 41, 36),
+                srgb(160, 228, 182),
+                0.025,
+                srgba(212, 246, 224, 0.085),
             )
         } else {
             (
-                srgb(236, 250, 240),
-                srgb(220, 244, 228),
-                srgb(120, 218, 152),
-                0.05,
-                srgba(255, 255, 255, 0.92),
+                srgb(245, 252, 247),
+                srgb(236, 248, 240),
+                srgb(120, 210, 150),
+                0.03,
+                srgba(255, 255, 255, 0.98),
             )
         },
         DeviceKind::Lock | DeviceKind::GarageDoor | DeviceKind::Cover | DeviceKind::Blind => if dark {
             (
-                srgb(74, 54, 34),
-                srgb(56, 41, 26),
-                srgb(255, 212, 150),
-                0.055,
-                srgba(255, 230, 190, 0.075),
+                srgb(58, 48, 38),
+                srgb(46, 38, 30),
+                srgb(248, 206, 148),
+                0.03,
+                srgba(255, 232, 196, 0.09),
             )
         } else {
             (
-                srgb(255, 246, 230),
-                srgb(253, 235, 206),
-                srgb(250, 190, 108),
-                0.06,
-                srgba(255, 255, 255, 0.92),
+                srgb(255, 249, 240),
+                srgb(252, 242, 226),
+                srgb(244, 186, 108),
+                0.035,
+                srgba(255, 255, 255, 0.98),
             )
         },
         DeviceKind::Thermostat => match climate_mode {
             Some("heat") => if dark {
                 (
-                    srgb(76, 46, 36),
-                    srgb(58, 35, 28),
-                    srgb(255, 178, 150),
-                    0.055,
-                    srgba(255, 214, 198, 0.075),
+                    srgb(58, 43, 39),
+                    srgb(46, 34, 31),
+                    srgb(248, 174, 148),
+                    0.03,
+                    srgba(255, 218, 204, 0.09),
                 )
             } else {
                 (
-                    srgb(255, 242, 236),
-                    srgb(254, 226, 214),
-                    srgb(255, 156, 126),
-                    0.06,
-                    srgba(255, 255, 255, 0.92),
+                    srgb(255, 247, 244),
+                    srgb(252, 238, 232),
+                    srgb(248, 154, 126),
+                    0.035,
+                    srgba(255, 255, 255, 0.98),
                 )
             },
             _ => if dark {
                 (
-                    srgb(36, 56, 76),
-                    srgb(28, 44, 60),
-                    srgb(165, 214, 255),
-                    0.055,
-                    srgba(210, 234, 255, 0.075),
+                    srgb(40, 49, 58),
+                    srgb(32, 39, 47),
+                    srgb(164, 208, 248),
+                    0.03,
+                    srgba(214, 234, 255, 0.09),
                 )
             } else {
                 (
-                    srgb(236, 246, 255),
-                    srgb(218, 236, 254),
-                    srgb(126, 192, 255),
-                    0.06,
-                    srgba(255, 255, 255, 0.92),
+                    srgb(245, 250, 255),
+                    srgb(235, 244, 253),
+                    srgb(126, 188, 248),
+                    0.035,
+                    srgba(255, 255, 255, 0.98),
                 )
             },
         },
         _ => if dark {
             (
-                srgb(38, 54, 72),
-                srgb(30, 42, 56),
-                srgb(168, 212, 255),
-                0.045,
-                srgba(214, 234, 255, 0.065),
+                srgb(41, 49, 57),
+                srgb(33, 40, 46),
+                srgb(168, 208, 248),
+                0.025,
+                srgba(216, 234, 255, 0.085),
             )
         } else {
             (
-                srgb(238, 246, 255),
-                srgb(222, 238, 254),
-                srgb(132, 192, 255),
-                0.05,
-                srgba(255, 255, 255, 0.92),
+                srgb(246, 250, 255),
+                srgb(237, 245, 253),
+                srgb(132, 190, 248),
+                0.03,
+                srgba(255, 255, 255, 0.98),
             )
         },
     };
-    let mut styled = node
+    let styled = node
         .radius(radius)
         .continuous_corners()
         .fill(bottom)
         .gradient(top, bottom)
         .radial_gradient(
             [0.24, 0.24],
-            210.0,
+            190.0,
             [
                 (0.0, with_alpha(wash, wash_alpha)),
-                (0.7, with_alpha(wash, wash_alpha * 0.22)),
+                (0.75, with_alpha(wash, wash_alpha * 0.2)),
                 (1.0, Color::TRANSPARENT),
             ],
-        )
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 1.0,
-            blur: 0.0,
-            spread: 0.0,
-            color: bevel,
-            inset: true,
-        });
-    if dark {
-        styled = styled.box_shadow(Shadow {
-            x: 0.0,
-            y: -1.0,
-            blur: 0.0,
-            spread: 0.0,
-            color: srgba(0, 0, 0, 0.18),
-            inset: true,
-        });
-    } else {
-        styled = styled.box_shadow(Shadow {
-            x: 0.0,
-            y: 2.0,
-            blur: 8.0,
-            spread: -1.0,
-            color: srgba(0, 0, 0, 0.045),
-            inset: false,
-        });
-    }
-    styled
+        );
+    apply_3d_lift(styled, bevel, dark)
 }
 
-/// Tactile physical press compression for interactive tiles and cards.
+/// Tactile physical press-down motion for popped-out tiles and buttons.
 pub(super) fn tactile_press(node: El, scale: f32, dark: bool) -> El {
     node.press_scale(scale)
-        .press_brightness(if dark { 1.05 } else { 0.985 })
-        .press_motion(Spring::new(0.14, 0.0), Spring::new(0.28, 0.10))
+        .press_offset(0.0, 1.5)
+        .press_brightness(if dark { 1.04 } else { 0.98 })
+        .press_motion(Spring::new(0.12, 0.0), Spring::new(0.28, 0.12))
 }
 
-/// Skeuomorphic circular icon disc: warm raised lit button when active (no outer neon halo),
-/// softly recessed machined dimple when resting.
+/// Carved inset circular icon well: always recessed into the popped-out tile face, backlit gently
+/// from inside when the device is active.
 pub(super) fn style_badge(
     node: El,
     active: bool,
     kind: DeviceKind,
     intensity: f32,
-    icon_fg: Color,
-    badge_bg: Color,
+    climate_mode: Option<&str>,
     dark: bool,
 ) -> El {
-    let _ = icon_fg;
-    if active {
-        let t = intensity.clamp(0.15, 1.0);
-        let fill = if kind == DeviceKind::Light && dark {
-            lerp_srgb((76, 62, 36), (138, 108, 48), t)
-        } else {
-            badge_bg
-        };
-        node.continuous_corners()
-            .fill(fill)
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 1.0,
-                blur: 0.5,
-                spread: 0.0,
-                color: if dark {
-                    srgba(255, 255, 255, 0.16 + 0.12 * t)
-                } else {
-                    srgba(255, 255, 255, 0.9)
-                },
-                inset: true,
-            })
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: -1.0,
-                blur: 1.0,
-                spread: 0.0,
-                color: srgba(0, 0, 0, if dark { 0.20 } else { 0.05 }),
-                inset: true,
-            })
+    let t = intensity.clamp(0.12, 1.0);
+    let fill = if !active {
+        if dark { srgb(24, 24, 27) } else { srgb(228, 228, 234) }
     } else {
-        node.continuous_corners()
-            .fill(if dark { srgb(26, 26, 29) } else { srgb(236, 236, 241) })
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 1.0,
-                blur: 2.5,
-                spread: 0.0,
-                color: if dark { srgba(0, 0, 0, 0.34) } else { srgba(0, 0, 0, 0.06) },
-                inset: true,
-            })
-    }
+        match kind {
+            DeviceKind::Light => if dark {
+                lerp_srgb((38, 33, 24), (58, 46, 26), t)
+            } else {
+                lerp_srgb((244, 238, 222), (244, 226, 178), t)
+            },
+            DeviceKind::Fan => if dark {
+                lerp_srgb((26, 36, 40), (31, 48, 56), t)
+            } else {
+                srgb(214, 236, 248)
+            },
+            DeviceKind::Switch | DeviceKind::Outlet => if dark {
+                srgb(26, 40, 31)
+            } else {
+                srgb(216, 240, 224)
+            },
+            DeviceKind::Lock | DeviceKind::GarageDoor | DeviceKind::Cover | DeviceKind::Blind => if dark {
+                srgb(46, 36, 24)
+            } else {
+                srgb(246, 228, 200)
+            },
+            DeviceKind::Thermostat => match climate_mode {
+                Some("heat") => if dark { srgb(46, 31, 26) } else { srgb(248, 224, 214) },
+                _ => if dark { srgb(26, 36, 46) } else { srgb(216, 232, 248) },
+            },
+            _ => if dark { srgb(27, 36, 45) } else { srgb(218, 233, 248) },
+        }
+    };
+    node.continuous_corners()
+        .fill(fill)
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 1.5,
+            blur: 3.5,
+            spread: 0.0,
+            color: srgba(0, 0, 0, if dark { 0.54 } else { 0.14 }),
+            inset: true,
+        })
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: -1.0,
+            blur: 0.5,
+            spread: 0.0,
+            color: if dark {
+                srgba(255, 255, 255, if active { 0.08 + 0.04 * t } else { 0.055 })
+            } else {
+                srgba(255, 255, 255, 0.92)
+            },
+            inset: true,
+        })
 }
 
-/// High-gravity warm card styling for pending approval prompts.
+/// Elevated warm card styling for pending approval prompts.
 pub(super) fn style_approval_card(node: El, dark: bool, radius: f32) -> El {
     if dark {
-        node.radius(radius)
-            .continuous_corners()
-            .fill(srgb(48, 38, 28))
-            .gradient(srgb(56, 44, 32), srgb(42, 33, 25))
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 1.0,
-                blur: 0.0,
-                spread: 0.0,
-                color: srgba(255, 218, 168, 0.10),
-                inset: true,
-            })
+        apply_3d_lift(
+            node.radius(radius)
+                .continuous_corners()
+                .fill(srgb(46, 38, 30))
+                .gradient(srgb(54, 44, 34), srgb(40, 33, 26)),
+            srgba(255, 222, 178, 0.11),
+            true,
+        )
     } else {
-        node.radius(radius)
-            .continuous_corners()
-            .fill(srgb(255, 248, 238))
-            .gradient(srgb(255, 250, 242), srgb(254, 241, 222))
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 2.0,
-                blur: 10.0,
-                spread: -2.0,
-                color: srgba(120, 72, 10, 0.08),
-                inset: false,
-            })
+        apply_3d_lift(
+            node.radius(radius)
+                .continuous_corners()
+                .fill(srgb(255, 249, 240))
+                .gradient(srgb(255, 251, 245), srgb(252, 241, 224)),
+            srgba(255, 255, 255, 0.98),
+            false,
+        )
     }
 }
 
@@ -433,33 +474,33 @@ pub(super) fn device_palette(kind: DeviceKind, active: bool, climate_mode: Optio
     if active {
         return match kind {
             DeviceKind::Light => if dark {
-                (srgb(42, 34, 18), srgb(68, 52, 22), srgb(255, 198, 76))
+                (srgb(42, 34, 18), srgb(68, 52, 22), srgb(245, 192, 86))
             } else {
                 (srgb(255, 248, 230), srgb(255, 233, 178), srgb(184, 118, 0))
             },
             DeviceKind::Fan => if dark {
-                (srgb(19, 36, 44), srgb(28, 58, 72), srgb(100, 210, 255))
+                (srgb(19, 36, 44), srgb(28, 58, 72), srgb(120, 198, 240))
             } else {
                 (srgb(232, 248, 255), srgb(196, 236, 254), srgb(0, 126, 176))
             },
             DeviceKind::Switch | DeviceKind::Outlet => if dark {
-                (srgb(19, 38, 26), srgb(28, 60, 40), srgb(76, 217, 124))
+                (srgb(19, 38, 26), srgb(28, 60, 40), srgb(104, 198, 138))
             } else {
                 (srgb(234, 250, 239), srgb(198, 240, 212), srgb(22, 138, 66))
             },
             DeviceKind::Lock | DeviceKind::GarageDoor | DeviceKind::Cover | DeviceKind::Blind => if dark {
-                (srgb(40, 30, 18), srgb(66, 48, 24), srgb(255, 170, 58))
+                (srgb(40, 30, 18), srgb(66, 48, 24), srgb(238, 168, 82))
             } else {
                 (srgb(255, 245, 228), srgb(255, 228, 182), srgb(192, 108, 0))
             },
             DeviceKind::Thermostat => match climate_mode {
                 Some("heat") => if dark {
-                    (srgb(42, 24, 20), srgb(68, 36, 28), srgb(255, 126, 92))
+                    (srgb(42, 24, 20), srgb(68, 36, 28), srgb(236, 136, 108))
                 } else {
                     (srgb(255, 240, 236), srgb(255, 216, 206), srgb(204, 62, 32))
                 },
                 _ => if dark {
-                    (srgb(19, 32, 46), srgb(28, 50, 74), srgb(96, 182, 255))
+                    (srgb(19, 32, 46), srgb(28, 50, 74), srgb(118, 184, 242))
                 } else {
                     (srgb(234, 245, 255), srgb(198, 226, 255), srgb(0, 108, 218))
                 },

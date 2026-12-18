@@ -656,7 +656,41 @@ pub(super) fn strips(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, view: 
         } else if crate::devices::history::supports_history(view.kind, thing) {
             out.push(history_strip(s, k, dark, thing));
         }
-        out.push(super::rooms::device_strip(s, k, dark, thing));
+        let editing_room_or_name = s.rooms.picker.as_ref().is_some_and(|p| p.path == path)
+            || s.rooms.rename.as_ref().is_some_and(|r| r.path == path);
+        let settings_open = !k.narrow || s.devices.settings_expanded.contains(path) || editing_room_or_name;
+        if settings_open {
+            out.push(super::rooms::device_strip(s, k, dark, thing));
+        }
+        if k.narrow {
+            let toggle_path = path.to_owned();
+            out.push(
+                row()
+                    .w_full()
+                    .px(16.0)
+                    .pb(10.0)
+                    .justify_end()
+                    .child(
+                        pill_action_button_compact(
+                            k,
+                            dark,
+                            format!("device-settings-toggle-{path}"),
+                            if settings_open { "Done" } else { "Settings" },
+                            if settings_open { None } else { Some(&icons::SETTINGS_GEAR) },
+                            false,
+                            false,
+                            move |s: &mut State, tx| {
+                                dispatch(s, Msg::Device(DeviceMsg::ToggleSettings(toggle_path.clone())), tx);
+                            },
+                        )
+                        .label(if settings_open {
+                            format!("Hide settings for {name}")
+                        } else {
+                            format!("Room and name settings for {name}")
+                        }),
+                    ),
+            );
+        }
     }
     if let Some(failure) = s.devices.failures.get(path) {
         out.push(failure_line(k, dark, path, failure));
@@ -1008,19 +1042,143 @@ pub(super) fn failure_line(k: &Kit, dark: bool, path: &str, message: &str) -> El
         )
 }
 
-/// Colours offered on a colour bulb: hue, saturation, and the theme scale that previews it.
-const SWATCHES: [(&str, f64, &str); 7] = [
-    ("Red", 5.0, "coral"),
-    ("Orange", 32.0, "amber"),
-    ("Yellow", 52.0, "solaris"),
-    ("Green", 120.0, "apple"),
-    ("Cyan", 175.0, "mint"),
-    ("Blue", 225.0, "blue"),
-    ("Purple", 275.0, "lilac"),
-];
-
 /// White temperatures offered on a tunable bulb.
 const WHITES: [(&str, u32); 4] = [("Candle", 2200), ("Warm", 2700), ("Neutral", 4000), ("Daylight", 6500)];
+
+/// Smooth continuous HSV circular colour wheel built from a GPU conic hue disc and a radial
+/// white center diffuser, with a draggable thumb indicator.
+fn color_wheel_control(
+    k: &Kit,
+    dark: bool,
+    path: &str,
+    name: &str,
+    current: Option<(f64, f64)>,
+    busy: bool,
+) -> El {
+    let diameter: f32 = if k.narrow { 176.0 } else { 148.0 };
+    let radius = diameter / 2.0;
+    let thumb: f32 = 22.0;
+    let (cur_hue, cur_sat) = current
+        .filter(|(_, s)| *s >= 0.02)
+        .unwrap_or((36.0, 0.0));
+    let angle = (cur_hue as f32).to_radians();
+    let dist = (cur_sat.clamp(0.0, 1.0) as f32) * (radius - thumb * 0.5 - 2.0);
+    let tx_pos = radius + dist * angle.sin() - thumb * 0.5;
+    let ty_pos = radius - dist * angle.cos() - thumb * 0.5;
+    let thumb_fill = if cur_sat >= 0.02 {
+        super::surface::hsv_to_color(cur_hue, cur_sat)
+    } else {
+        super::surface::srgba(255, 252, 245, 1.0)
+    };
+    let path_drag = path.to_owned();
+    let wheel_stops = [
+        (0.0 / 12.0, super::surface::hsv_to_color(0.0, 1.0)),
+        (1.0 / 12.0, super::surface::hsv_to_color(30.0, 1.0)),
+        (2.0 / 12.0, super::surface::hsv_to_color(60.0, 1.0)),
+        (3.0 / 12.0, super::surface::hsv_to_color(90.0, 1.0)),
+        (4.0 / 12.0, super::surface::hsv_to_color(120.0, 1.0)),
+        (5.0 / 12.0, super::surface::hsv_to_color(150.0, 1.0)),
+        (6.0 / 12.0, super::surface::hsv_to_color(180.0, 1.0)),
+        (7.0 / 12.0, super::surface::hsv_to_color(210.0, 1.0)),
+        (8.0 / 12.0, super::surface::hsv_to_color(240.0, 1.0)),
+        (9.0 / 12.0, super::surface::hsv_to_color(270.0, 1.0)),
+        (10.0 / 12.0, super::surface::hsv_to_color(300.0, 1.0)),
+        (11.0 / 12.0, super::surface::hsv_to_color(330.0, 1.0)),
+        (1.0, super::surface::hsv_to_color(360.0, 1.0)),
+    ];
+    let mut disc = el()
+        .key(format!("light-color-wheel-{path}"))
+        .role("slider")
+        .label(format!("{name} colour"))
+        .focusable(!busy)
+        .size(diameter, diameter)
+        .radius(radius)
+        .conic_gradient([0.5, 0.5], 0.0, wheel_stops)
+        .box_shadow(rune::Shadow {
+            x: 0.0,
+            y: 2.0,
+            blur: 5.0,
+            spread: 0.0,
+            color: super::surface::srgba(0, 0, 0, if dark { 0.45 } else { 0.14 }),
+            inset: true,
+        })
+        .box_shadow(rune::Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 0.5,
+            spread: 0.0,
+            color: if dark { super::surface::srgba(255, 255, 255, 0.08) } else { super::surface::srgba(255, 255, 255, 0.9) },
+            inset: false,
+        })
+        .child(
+            el().absolute(0.0, 0.0)
+                .size(diameter, diameter)
+                .radius(radius)
+                .radial_gradient(
+                    [0.5, 0.5],
+                    radius,
+                    [
+                        (0.0, super::surface::srgba(255, 255, 255, 1.0)),
+                        (0.18, super::surface::srgba(255, 255, 255, 0.78)),
+                        (1.0, Color::TRANSPARENT),
+                    ],
+                )
+                .a11y_hidden(),
+        )
+        .child(
+            el().key(format!("light-color-thumb-{path}"))
+                .absolute(tx_pos, ty_pos)
+                .size(thumb, thumb)
+                .radius(thumb / 2.0)
+                .fill(thumb_fill)
+                .border(2.5, super::surface::srgba(255, 255, 255, 0.96))
+                .box_shadow(rune::Shadow {
+                    x: 0.0,
+                    y: 2.0,
+                    blur: 5.0,
+                    spread: 0.0,
+                    color: super::surface::srgba(0, 0, 0, 0.42),
+                    inset: false,
+                })
+                .a11y_hidden(),
+        );
+    if !busy {
+        disc = disc.on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
+            let cx = d.w.max(1.0) * 0.5;
+            let cy = d.h.max(1.0) * 0.5;
+            let dx = d.x - cx;
+            let dy = d.y - cy;
+            let hue = f64::from(dx.atan2(-dy).to_degrees()).rem_euclid(360.0);
+            let sat = f64::from((dx * dx + dy * dy).sqrt() / cx.min(cy).max(1.0)).clamp(0.0, 1.0);
+            match d.phase {
+                rune::Phase::Down | rune::Phase::Move => {
+                    tx.instant();
+                    let key = (path_drag.clone(), "color@1".to_owned());
+                    s.values.insert(key, serde_json::json!({ "hue": hue, "saturation": sat }));
+                }
+                rune::Phase::Up => {
+                    if !d.cancelled() {
+                        dispatch(
+                            s,
+                            Msg::Device(DeviceMsg::Run {
+                                path: path_drag.clone(),
+                                action: DeviceAction::SetColor { hue, saturation: sat },
+                            }),
+                            tx,
+                        );
+                    }
+                }
+            }
+        });
+    }
+    row()
+        .key(format!("light-colors-{path}"))
+        .w_full()
+        .py(4.0)
+        .center()
+        .child(disc)
+        .label(format!("{name} colour"))
+}
 
 fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &DeviceView) -> Vec<El> {
     let busy = s.devices.pending.contains_key(path);
@@ -1040,34 +1198,7 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
                 body = body.child(labeled(k, "White", segmented(k, format!("light-white-{path}"), &format!("{name} white"), opts)));
             }
             if l.supports_color {
-                let size = k.target_size(22.0);
-                let mut swatches = row().key(format!("light-colors-{path}")).role("radiogroup").label(format!("{name} colour")).gap(8.0).flex_wrap();
-                if k.narrow {
-                    swatches = swatches.w_full();
-                }
-                for (label, hue, scale) in SWATCHES {
-                    let active = l.color.is_some_and(|(h, sat)| sat >= 0.05 && crate::devices::model::color_name(h, sat) == label);
-                    let mut sw = el()
-                        .key(format!("light-color-{}-{path}", label.to_ascii_lowercase()))
-                        .role("radio")
-                        .label(label)
-                        .checked(active)
-                        .focusable(!busy)
-                        .size(size, size)
-                        .center()
-                        .child(
-                            el().size(22.0, 22.0)
-                                .radius(11.0)
-                                .fill(rune_theme_opencode::scale(scale, dark, 9))
-                                .border(if active { 2.0 } else { 1.0 }, if active { k.c.text_base } else { k.c.border_muted })
-                                .a11y_hidden(),
-                        );
-                    if !busy {
-                        sw = sw.on_press(send(path, DeviceAction::SetColor { hue, saturation: 1.0 }));
-                    }
-                    swatches = swatches.child(sw);
-                }
-                body = body.child(labeled(k, "Colour", swatches));
+                body = body.child(color_wheel_control(k, dark, path, name, l.color, busy));
             }
         }
         Detail::Thermostat(t) => {
