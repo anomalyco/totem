@@ -128,8 +128,27 @@ fn a_phone_can_switch_homes_from_settings() {
 }
 
 #[test]
+fn phone_grid_keeps_the_summary_on_one_line_and_the_thermostat_name_visible() {
+    let mut rt = render_scene("devices-narrow-grid-dark");
+    for width in [360.0, 390.0] {
+        rt.set_viewport((width, 844.0), 2.0);
+        rt.frame(2.0 / 60.0);
+        rt.settle_all();
+        rt.frame(3.0 / 60.0);
+        let summary = rt.presented("home-summary-lights").unwrap().0;
+        let notice = rt.presented("home-integration-notice").unwrap().0;
+        assert_eq!(summary[1], notice[1], "summary wrapped at {width}");
+        let name = rt.state.device_name(paths::UPSTAIRS);
+        let elements = rt.elements();
+        let title = elements.iter().find(|e| e.text.as_deref() == Some(&name)).unwrap();
+        assert!(!title.text_cut, "thermostat title truncated at {width}");
+    }
+}
+
+#[test]
 fn phone_controls_have_room_for_a_finger() {
     for (scene, keys) in [
+        ("narrow-connect-light", &["connect-command-copy"][..]),
         ("devices-narrow-den-light", &[
             "device-more-/home/den/floor-lamp",
             "light-white-/home/den/floor-lamp-daylight",
@@ -149,7 +168,7 @@ fn phone_controls_have_room_for_a_finger() {
         rt.frame(3.0 / 60.0);
         for key in keys {
             let [x, _, w, h] = rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
-            assert!(w >= 36.0 && h >= 44.0 && x >= 14.0 && x + w <= 376.0, "{key}: x={x}, size={w}x{h}");
+            assert!(w >= 44.0 && h >= 44.0 && x >= 14.0 && x + w <= 376.0, "{key}: x={x}, size={w}x{h}");
         }
     }
 }
@@ -189,7 +208,7 @@ fn phone_filters_and_settings_fit_the_minimum_window() {
         rt.frame(2.0 / 60.0);
         for key in keys {
             let [x, _, w, h] = rt.presented(&key).unwrap_or_else(|| panic!("missing {key}")).0;
-            assert!(x >= 0.0 && x + w <= 360.0 && h >= 44.0, "{key}: x={x}, size={w}x{h}");
+            assert!(x >= 0.0 && x + w <= 360.0 && w >= 44.0 && h >= 44.0, "{key}: x={x}, size={w}x{h}");
         }
     };
     check("narrow-activity-dark", EventFilter::ALL.into_iter()

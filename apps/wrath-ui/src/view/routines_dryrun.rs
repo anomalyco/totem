@@ -38,36 +38,40 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
                 .gap(8.0)
                 .flex_wrap()
                 .child(
-                    Button::new("Dry run")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .disabled(s.dry_run.running())
-                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::RunDryRun, tx))
-                        .build(k)
-                        .min_h(k.min_target())
-                        .label(format!("Dry run {}", flow.name))
-                        .key("dryrun-run-btn"),
+                    k.secondary(
+                        Button::new("Dry run")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .disabled(s.dry_run.running())
+                            .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::RunDryRun, tx)),
+                    )
+                    .label(format!("Dry run {}", flow.name))
+                    .key("dryrun-run-btn"),
                 )
                 .children(has_conditions.then(|| {
-                    Button::new("Run if conditions met")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State, tx: &mut Tx| {
-                            dispatch(s, Msg::Routine(RoutineMsg::RunNowIfConditions(checked_id.clone())), tx);
-                        })
-                        .build(k)
-                        .min_h(k.min_target())
-                        .label(format!("Run {} if its conditions are met", flow.name))
-                        .key(format!("routine-run-checked-{}", flow.id))
+                    k.secondary(
+                        Button::new("Run if conditions met")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    Msg::Routine(RoutineMsg::RunNowIfConditions(checked_id.clone())),
+                                    tx,
+                                );
+                            }),
+                    )
+                    .label(format!("Run {} if its conditions are met", flow.name))
+                    .key(format!("routine-run-checked-{}", flow.id))
                 }))
                 .children((s.dry_run.report().is_some() || s.dry_run.error().is_some()).then(|| {
-                    Button::new("Clear")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ClearDryRun, tx))
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key("dryrun-clear-btn")
+                    k.secondary(
+                        Button::new("Clear")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ClearDryRun, tx)),
+                    )
+                    .key("dryrun-clear-btn")
                 })),
         )
         .child(
@@ -117,48 +121,42 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
 
 /// The complete, readable replay report.
 fn report_view(s: &State, k: &Kit, report: &DryRunReport) -> El {
-    let mut body = col()
-        .key("dryrun-report")
-        .w_full()
-        .gap(16.0)
-        .child(
-            col()
-                .key("dryrun-summary")
+    let mut body = col().key("dryrun-report").w_full().gap(16.0).child(
+        super::surface::style_card(col(), k.dark, super::surface::R_PAGE)
+            .key("dryrun-summary")
+            .w_full()
+            .px(16.0)
+            .py(14.0)
+            .gap(4.0)
+            .child(
+                text(if report.events_considered == 0 {
+                    "Nothing has happened at home recently to test against.".to_owned()
+                } else if report.triggers_matched == 0 {
+                    format!(
+                        "None of the last {} things that happened would have started it.",
+                        report.events_considered
+                    )
+                } else {
+                    format!(
+                        "{} of the last {} things that happened would have started it.",
+                        report.triggers_matched, report.events_considered
+                    )
+                })
+                .key("dryrun-summary-text")
+                .font(ty_section_title())
+                .color(k.c.text_base)
                 .w_full()
-                .px(16.0)
-                .py(14.0)
-                .gap(4.0)
-                .radius(12.0)
-                .fill(k.c.layer_01)
-                .child(
-                    text(if report.events_considered == 0 {
-                        "Nothing has happened at home recently to test against.".to_owned()
-                    } else if report.triggers_matched == 0 {
-                        format!(
-                            "None of the last {} things that happened would have started it.",
-                            report.events_considered
-                        )
-                    } else {
-                        format!(
-                            "{} of the last {} things that happened would have started it.",
-                            report.triggers_matched, report.events_considered
-                        )
-                    })
-                    .key("dryrun-summary-text")
-                    .font(ty_section_title())
-                    .color(k.c.text_base)
+                .wrap(),
+            )
+            .children(report.truncated.then(|| {
+                text("The list is long, so only the first part is shown.")
+                    .key("dryrun-summary-truncated")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
                     .w_full()
-                    .wrap(),
-                )
-                .children(report.truncated.then(|| {
-                    text("The list is long, so only the first part is shown.")
-                        .key("dryrun-summary-truncated")
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .w_full()
-                        .wrap()
-                })),
-        );
+                    .wrap()
+            })),
+    );
 
     if let Some(message) = report.error.as_deref() {
         body = body.child(quiet_note(k, "dryrun-report-error", message));
@@ -381,26 +379,15 @@ fn plain_reason(reason: &str) -> String {
 
 /// Shared card shell for each report list.
 fn list_card(k: &Kit, key: &str, title: &str) -> El {
-    col()
-        .key(key)
-        .w_full()
-        .fill(k.c.layer_01)
-        .radius(14.0)
-        .clip_rounded(14.0)
-        .child(
-            row()
-                .key(format!("{key}-head"))
-                .w_full()
-                .px(18.0)
-                .py(12.0)
-                .center_y()
-                .child(
-                    text(title)
-                        .key(format!("{key}-title"))
-                        .font(ty_overline())
-                        .color(k.c.text_muted),
-                ),
-        )
+    super::surface::style_card(col().key(key).w_full(), k.dark, super::surface::R_PAGE).child(
+        row()
+            .key(format!("{key}-head"))
+            .w_full()
+            .px(18.0)
+            .py(12.0)
+            .center_y()
+            .child(text(title).key(format!("{key}-title")).font(ty_overline()).color(k.c.text_muted)),
+    )
 }
 
 fn list_empty(k: &Kit, key: &str, message: &str) -> El {

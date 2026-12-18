@@ -46,27 +46,14 @@ pub(super) fn device_count(n: usize) -> String {
 }
 
 /// One choice in the room picker, in the shape of the segmented controls beside it.
-fn chip(k: &Kit, key: String, label: &str, active: bool, on_press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
-    let mut c = el()
-        .key(key)
-        .role("radio")
-        .label(label)
-        .checked(active)
-        .focusable(true)
-        .h(k.target_size(24.0))
-        .px(10.0)
-        .center()
-        .radius(12.0)
-        .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
-        .hover(if active { Color::TRANSPARENT } else { k.c.hover })
-        .press(k.c.pressed)
-        .child(
-            text(label)
-                .font(k.ty.text_xsmall)
-                .color(if active { k.c.text_base } else { k.c.text_muted })
-                .nowrap()
-                .a11y_hidden(),
-        );
+fn chip(
+    k: &Kit,
+    key: String,
+    label: &str,
+    active: bool,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let mut c = k.choice(active, label).key(key);
     if !active {
         c = c.on_press(on_press);
     }
@@ -74,25 +61,14 @@ fn chip(k: &Kit, key: String, label: &str, active: bool, on_press: impl Fn(&mut 
 }
 
 /// A small text button for the secondary actions beside a value (Rename, Restore).
-fn text_button(k: &Kit, key: String, label: &str, a11y: String, on_press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
-    el().key(key)
-        .role("button")
-        .label(a11y)
-        .focusable(true)
-        .h(k.target_size(24.0))
-        .px(8.0)
-        .center()
-        .radius(12.0)
-        .hover(k.c.hover)
-        .press(k.c.pressed)
-        .on_press(on_press)
-        .child(
-            text(label)
-                .font(k.ty.text_xsmall_medium)
-                .color(k.c.text_muted)
-                .nowrap()
-                .a11y_hidden(),
-        )
+fn text_button(
+    k: &Kit,
+    key: String,
+    label: &str,
+    a11y: String,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    pill_action_button_compact(k, k.dark, key, label, None, false, false, on_press).label(a11y)
 }
 
 /// The Room and Name lines in a device row's details.
@@ -109,19 +85,19 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
     // Room: the current room, opening the picker.
     let room_control = if editable {
         let open = picker.is_some();
-        row()
+        let fill = if open { super::surface::control_active(dark) } else { super::surface::control(dark) };
+        super::surface::style_control_outset(row(), fill, dark)
             .key(format!("room-button-{path}"))
             .role("button")
             .label(format!("Move to room, now in {room_label}"))
             .checked(open)
             .focusable(true)
-            .h(k.target_size(24.0))
+            .h(k.target_size(super::surface::H_SM))
             .pl(10.0)
             .pr(8.0)
             .center_y()
             .gap(6.0)
-            .radius(12.0)
-            .fill(if open { k.c.layer_03 } else { k.c.layer_01 })
+            .radius(k.target_size(super::surface::H_SM) / 2.0)
             .hover(k.c.hover)
             .press(k.c.pressed)
             .on_press(send(RoomsMsg::TogglePicker(path.to_owned())))
@@ -154,16 +130,17 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
     let renaming = s.rooms.rename.as_ref().filter(|r| r.path == path);
     let name_control = match renaming {
         Some(r) if editable => {
-            let input = TextInput::new(&s.rooms.rename_text)
-                .label(format!("New name for {name}"))
-                .placeholder("Name")
-                .width(Some(200.0))
-                .invalid(r.error().is_some())
-                .on_edit(|s: &mut State| &mut s.rooms.rename_text)
-                .on_change(send(RoomsMsg::Edited))
-                .on_submit(send(RoomsMsg::SubmitRenameDevice))
-                .build(k)
-                .min_h(k.min_target())
+            let input = k
+                .input(
+                    TextInput::new(&s.rooms.rename_text)
+                        .label(format!("New name for {name}"))
+                        .placeholder("Name")
+                        .width(Some(200.0))
+                        .invalid(r.error().is_some())
+                        .on_edit(|s: &mut State| &mut s.rooms.rename_text)
+                        .on_change(send(RoomsMsg::Edited))
+                        .on_submit(send(RoomsMsg::SubmitRenameDevice)),
+                )
                 .key(format!("rename-input-{path}"))
                 .on_escape(send(RoomsMsg::CancelRenameDevice));
             row()
@@ -266,14 +243,15 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
     ));
     if picker.step == PickerStep::Choose {
         chips = chips.child(
-            el().key(format!("room-new-{path}"))
+            super::surface::style_control_outset(el(), super::surface::control(dark), dark)
+                .key(format!("room-new-{path}"))
                 .role("button")
                 .label("New room")
                 .focusable(true)
-                .h(k.target_size(24.0))
+                .h(k.target_size(super::surface::H_SM))
                 .px(10.0)
                 .center()
-                .radius(12.0)
+                .radius(k.target_size(super::surface::H_SM) / 2.0)
                 .hover(k.c.hover)
                 .press(k.c.pressed)
                 .on_press(move_focus(send(RoomsMsg::StartNewRoom), format!("room-new-input-{path}")))
@@ -288,16 +266,17 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
     }
     let mut column = col().w_full().pl(74.0).gap(8.0).child(chips);
     if picker.step != PickerStep::Choose {
-        let input = TextInput::new(&s.rooms.new_room)
-            .label("New room name")
-            .placeholder("Room name")
-            .width(Some(200.0))
-            .invalid(picker.error().is_some())
-            .on_edit(|s: &mut State| &mut s.rooms.new_room)
-            .on_change(send(RoomsMsg::Edited))
-            .on_submit(send(RoomsMsg::SubmitNewRoom))
-            .build(k)
-            .min_h(k.min_target())
+        let input = k
+            .input(
+                TextInput::new(&s.rooms.new_room)
+                    .label("New room name")
+                    .placeholder("Room name")
+                    .width(Some(200.0))
+                    .invalid(picker.error().is_some())
+                    .on_edit(|s: &mut State| &mut s.rooms.new_room)
+                    .on_change(send(RoomsMsg::Edited))
+                    .on_submit(send(RoomsMsg::SubmitNewRoom)),
+            )
             .key(format!("room-new-input-{path}"));
         column = column.child(
             row()
@@ -384,7 +363,7 @@ pub(super) fn settings_section(s: &State, k: &Kit, dark: bool) -> El {
         .child(section_heading(k, "Rooms"))
         .child(text(summary).key("rooms-summary").font(k.ty.text_xsmall).color(k.c.text_muted));
 
-    let mut section = col().key("rooms-section").w_full().gap(12.0).child(header);
+    let mut section = col().key("rooms-section").w_full().gap(8.0).child(header);
     // A change just refused for the same reason the rooms are locked says it once, as the alert.
     if let Some(reason) = s.rooms.access.reason()
         && ui.notice.as_deref() != Some(reason)
@@ -412,34 +391,31 @@ pub(super) fn settings_section(s: &State, k: &Kit, dark: bool) -> El {
     }
 
     if editable {
-        let input = TextInput::new(&ui.add)
-            .label("New room name")
-            .placeholder("Room name")
-            .width(Some(220.0))
-            .invalid(ui.add_error.is_some())
-            .on_edit(|s: &mut State| &mut s.rooms.settings.add)
-            .on_change(send(RoomsMsg::Edited))
-            .on_submit(send(RoomsMsg::SubmitAdd))
-            .build(k)
-            .min_h(k.min_target())
-            .key("rooms-add-input");
+        let input = k
+            .input(
+                TextInput::new(&ui.add)
+                    .label("New room name")
+                    .placeholder("Room name")
+                    .width(Some(220.0))
+                    .invalid(ui.add_error.is_some())
+                    .on_edit(|s: &mut State| &mut s.rooms.settings.add)
+                    .on_change(send(RoomsMsg::Edited))
+                    .on_submit(send(RoomsMsg::SubmitAdd)),
+            )
+            .key("rooms-add-input")
+            .grow(if k.narrow { 1.0 } else { 0.0 })
+            .min_w(0.0);
         let mut add = col().key("rooms-add").w_full().gap(6.0).child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .flex_wrap()
-                .child(input)
-                .child(pill_action_button_compact(
-                    k,
-                    dark,
-                    "rooms-add-btn".to_owned(),
-                    if ui.operation == RoomEdit::Adding { "Adding" } else { "Add room" },
-                    Some(&icons::PLUS),
-                    false,
-                    ui.operation.busy() || ui.add.text.trim().is_empty(),
-                    send(RoomsMsg::SubmitAdd),
-                )),
+            row().w_full().center_y().gap(8.0).child(input).child(pill_action_button_compact(
+                k,
+                dark,
+                "rooms-add-btn".to_owned(),
+                if ui.operation == RoomEdit::Adding { "Adding" } else { "Add room" },
+                Some(&icons::PLUS),
+                false,
+                ui.operation.busy() || ui.add.text.trim().is_empty(),
+                send(RoomsMsg::SubmitAdd),
+            )),
         );
         if let Some(error) = &ui.add_error {
             add = add.child(error_line(k, "rooms-add-error".to_owned(), error));
@@ -490,7 +466,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
             .role("alertdialog")
             .label(format!("Remove {name}?"))
             .w_full()
-            .px(18.0)
+            .px(16.0)
             .py(12.0)
             .gap(8.0)
             .fill(k.c.danger.bg.alpha(0.08))
@@ -527,18 +503,18 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
     }
 
     let title: El = if editing {
-        TextInput::new(&ui.edit)
-            .label(format!("New name for {name}"))
-            .placeholder("Room name")
-            .width(Some(200.0))
-            .invalid(ui.operation.edit_error().is_some())
-            .on_edit(|s: &mut State| &mut s.rooms.settings.edit)
-            .on_change(send(RoomsMsg::Edited))
-            .on_submit(send(RoomsMsg::SubmitRenameRoom))
-            .build(k)
-            .min_h(k.min_target())
-            .key(format!("room-rename-input-{key}"))
-            .on_escape(send(RoomsMsg::CancelRenameRoom))
+        k.input(
+            TextInput::new(&ui.edit)
+                .label(format!("New name for {name}"))
+                .placeholder("Room name")
+                .width(Some(200.0))
+                .invalid(ui.operation.edit_error().is_some())
+                .on_edit(|s: &mut State| &mut s.rooms.settings.edit)
+                .on_change(send(RoomsMsg::Edited))
+                .on_submit(send(RoomsMsg::SubmitRenameRoom)),
+        )
+        .key(format!("room-rename-input-{key}"))
+        .on_escape(send(RoomsMsg::CancelRenameRoom))
     } else {
         text(name)
             .key(format!("room-name-{key}"))
@@ -582,7 +558,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
         .label(format!("{name}: {}, {}", device_count(count), if open { "hide them" } else { "show them" }))
         .checked(open)
         .focusable(count > 0)
-        .h(k.target_size(24.0))
+        .h(k.target_size(super::surface::H_SM))
         .px(8.0)
         .center_y()
         .gap(4.0)
@@ -611,7 +587,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
             .key(format!("room-row-{key}"))
             .w_full()
             .min_h(48.0)
-            .pl(18.0)
+            .pl(16.0)
             .pr(10.0)
             .py(8.0)
             .center_y()
@@ -620,10 +596,14 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
             .child(trailing),
     );
     if editing && let Some(error) = ui.operation.edit_error() {
-        block = block.child(row().w_full().px(18.0).pb(10.0).child(error_line(k, format!("room-rename-error-{key}"), error)));
+        block = block.child(row().w_full().px(16.0).pb(10.0).child(error_line(
+            k,
+            format!("room-rename-error-{key}"),
+            error,
+        )));
     }
     if open && count > 0 {
-        let mut list = col().key(format!("room-devices-{key}")).w_full().px(18.0).pb(10.0).gap(2.0);
+        let mut list = col().key(format!("room-devices-{key}")).w_full().px(16.0).pb(10.0).gap(2.0);
         for thing in s.devices_in_room(id) {
             list = list.child(
                 text(s.device_name(&thing.primary_path))

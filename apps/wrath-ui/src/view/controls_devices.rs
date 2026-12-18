@@ -5,7 +5,7 @@
 //! [`DeviceMsg`]s; nothing here decides what a payload means.
 
 use rune::{Align, Color, El, Icon, Key, KeyEvent, TextStyle, Tx, col, el, icon, row, text};
-use super::Kit;
+use super::{Kit, surface};
 use rune_theme_opencode::icons;
 
 use crate::devices::command::{ArmMode, DeviceAction};
@@ -30,7 +30,7 @@ pub(super) const fn ty_label() -> TextStyle {
     TextStyle::new(11.5, 500.0).lh(15.0)
 }
 
-const STEP_CAP: f32 = 26.0;
+const STEP_CAP: f32 = surface::H_SM;
 
 pub(super) fn send(path: &str, action: DeviceAction) -> impl Fn(&mut State, &mut Tx) + 'static {
     let path = path.to_owned();
@@ -103,7 +103,8 @@ fn icon_button(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let size = k.target_size(30.0);
+    let face = if k.narrow { surface::H_MD } else { surface::H_SM };
+    let size = k.target_size(face);
     let mut b = el()
         .key(key)
         .role("button")
@@ -113,14 +114,11 @@ fn icon_button(
         .size(size, size)
         .radius(size / 2.0)
         .center()
-        .fill(super::surface::control(dark))
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .child(
-            icon(glyph, 13.0)
-                .color(if disabled { k.c.icon_faint } else { k.c.icon_base })
-                .a11y_hidden(),
-        );
+        .child(surface::icon_face(face, dark).child(
+            icon(glyph, 13.0).color(if disabled { k.c.icon_faint } else { k.c.icon_base }).a11y_hidden(),
+        ));
     if !disabled {
         b = b.on_press(on_press);
     }
@@ -140,9 +138,9 @@ fn stepper(
     on_dec: impl Fn(&mut State, &mut Tx) + 'static,
     on_inc: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let cap_bg = if dark { k.c.layer_03 } else { k.c.white };
     let size = k.target_size(STEP_CAP);
-    let height = size + 4.0;
+    let height = k.target_size(surface::H_MD);
+    let face = if k.narrow { surface::H_MD } else { STEP_CAP };
     let cap = |suffix: &str, label: String, glyph: &'static Icon| {
         let mut c = el()
             .key(format!("{key}-{suffix}"))
@@ -153,14 +151,11 @@ fn stepper(
             .size(size, size)
             .radius(size / 2.0)
             .center()
-            .fill(cap_bg)
             .hover(k.c.hover)
             .press(k.c.pressed)
-            .child(
-                icon(glyph, 11.0)
-                    .color(if disabled { k.c.icon_faint } else { k.c.icon_base })
-                    .a11y_hidden(),
-            );
+            .child(surface::icon_face(face, dark).child(
+                icon(glyph, 12.0).color(if disabled { k.c.icon_faint } else { k.c.icon_base }).a11y_hidden(),
+            ));
         if disabled {
             c = c.a11y_hidden();
         }
@@ -172,17 +167,16 @@ fn stepper(
         dec = dec.on_press(on_dec);
         inc = inc.on_press(on_inc);
     }
-    row()
+    surface::style_segment_track(row(), dark)
         .key(key.clone())
         .role("group")
         .label(format!("{noun} {value}"))
         .w(width + 2.0 * (size - STEP_CAP))
         .h(height)
-        .px(2.0)
+        .px(if k.narrow { 0.0 } else { 3.0 })
         .center_y()
         .justify_between()
         .radius(height / 2.0)
-        .fill(super::surface::control(dark))
         .child(dec)
         .child(
             text(value)
@@ -197,48 +191,26 @@ fn stepper(
 
 /// A row of mutually exclusive choices; the active one is filled.
 fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>) -> El {
-    let size = k.target_size(24.0);
     let group = if k.narrow { row().flex_wrap() } else { row() };
     options.into_iter().fold(
-        group
-            .key(key.clone())
-            .role("radiogroup")
-            .label(label)
-            .center_y()
-            .gap(2.0)
-            // Four 44 pt touch targets and three 2 pt gaps leave 2 pt in a phone slot.
-            .px(if k.narrow { 1.0 } else { 2.0 })
-            .py(2.0)
-            .radius(size / 2.0 + 2.0)
-            .fill(super::surface::control(k.dark)),
+        k.segment_track(group.key(key.clone()).role("radiogroup").label(label)),
         |r, seg| {
-            let mut item = el()
+            let ink = if seg.active {
+                k.c.text_base
+            } else if seg.disabled {
+                k.c.text_faint
+            } else {
+                k.c.text_muted
+            };
+            let caption = text(&seg.label).font(k.ty.text_xsmall).color(ink).nowrap().a11y_hidden();
+            let mut item = k
+                .segment(seg.active, if k.narrow { 6.0 } else { 8.0 }, caption)
                 .key(format!("{key}-{}", seg.label.to_ascii_lowercase().replace(' ', "-")))
                 .role("radio")
                 .label(seg.label.clone())
                 .checked(seg.active)
                 .disabled(seg.disabled)
-                .focusable(!seg.disabled)
-                .h(size)
-                .min_w(size)
-                .px(if k.narrow { 6.0 } else { 8.0 })
-                .center()
-                .radius(size / 2.0)
-                .fill(if seg.active { super::surface::control_active(k.dark) } else { Color::TRANSPARENT })
-                .hover(if seg.active { Color::TRANSPARENT } else { k.c.hover })
-                .child(
-                    text(seg.label.clone())
-                        .font(k.ty.text_xsmall)
-                        .color(if seg.active {
-                            k.c.text_base
-                        } else if seg.disabled {
-                            k.c.text_faint
-                        } else {
-                            k.c.text_muted
-                        })
-                        .nowrap()
-                        .a11y_hidden(),
-                );
+                .focusable(!seg.disabled);
             if !seg.disabled && !seg.active {
                 item = item.on_press(seg.on_press);
             }
@@ -918,15 +890,15 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
         "•".repeat(entered)
     };
     let key_cell = |label: &str, msg: DeviceMsg, a11y: String| {
-        el().key(format!("keypad-{}-{path}", label.to_ascii_lowercase()))
+        surface::style_control_outset(el(), surface::control(dark), dark)
+            .key(format!("keypad-{}-{path}", label.to_ascii_lowercase()))
             .role("button")
             .label(a11y)
             .focusable(false)
             .w(56.0)
-            .h(k.target_size(34.0))
-            .radius(10.0)
+            .h(k.target_size(surface::H_MD))
+            .radius(surface::R_INNER)
             .center()
-            .fill(if dark { k.c.layer_02 } else { k.c.white })
             .hover(k.c.hover)
             .press(k.c.pressed)
             .on_press(device_msg(msg))
@@ -944,7 +916,7 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
     grid = grid.child(
         row()
             .gap(6.0)
-            .child(el().w(56.0).h(k.target_size(34.0)).a11y_hidden())
+            .child(el().w(56.0).h(k.target_size(surface::H_MD)).a11y_hidden())
             .child(key_cell("0", DeviceMsg::KeypadDigit('0'), "0".to_owned()))
             .child(key_cell("⌫", DeviceMsg::KeypadBackspace, "Delete last digit".to_owned())),
     );
@@ -1029,16 +1001,9 @@ pub(super) fn failure_line(k: &Kit, dark: bool, path: &str, message: &str) -> El
                 .wrap(),
         )
         .child(
-            el().key(format!("device-failure-dismiss-{path}"))
-                .role("button")
-                .label("Dismiss message")
-                .focusable(true)
-                .size(k.target_size(22.0), k.target_size(22.0))
-                .radius(k.target_size(22.0) / 2.0)
-                .center()
-                .hover(k.c.hover)
-                .on_press(device_msg(DeviceMsg::DismissFailure(path.to_owned())))
-                .child(icon(&icons::CLOSE_SMALL, 12.0).color(k.c.icon_base).a11y_hidden()),
+            k.icon_action(&icons::CLOSE_SMALL, "Dismiss message")
+                .key(format!("device-failure-dismiss-{path}"))
+                .on_press(device_msg(DeviceMsg::DismissFailure(path.to_owned()))),
         )
 }
 
@@ -1107,7 +1072,7 @@ fn color_wheel_control(
             y: 2.0,
             blur: 5.0,
             spread: 0.0,
-            color: super::surface::srgba(0, 0, 0, if dark { 0.45 } else { 0.14 }),
+            color: super::surface::srgba(0, 0, 0, if dark { 0.25 } else { 0.11 }),
             inset: true,
         })
         .box_shadow(rune::Shadow {
@@ -1145,7 +1110,7 @@ fn color_wheel_control(
                     y: 2.0,
                     blur: 5.0,
                     spread: 0.0,
-                    color: super::surface::srgba(0, 0, 0, 0.42),
+                    color: super::surface::srgba(0, 0, 0, 0.25),
                     inset: false,
                 })
                 .a11y_hidden(),

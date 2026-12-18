@@ -3,7 +3,7 @@
 
 use super::routines::{choice_chip, stepper};
 use rune::{Align, Color, El, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::routine_edit::RoutineMsg;
@@ -74,9 +74,12 @@ pub(super) fn integration_scenes(s: &State, k: &Kit, dark: bool, room: Option<&s
     if scenes.is_empty() {
         return None;
     }
-    scenes.sort_by_cached_key(|(label, name, _)| (label.as_deref().unwrap_or("").to_lowercase(), name.to_lowercase()));
-    let mut card = col().key("integration-scenes-card").w_full()
-        .fill(super::surface::card(k.dark)).radius(20.0);
+    scenes.sort_by_cached_key(|(label, name, _)| {
+        (label.as_deref().unwrap_or("").to_lowercase(), name.to_lowercase())
+    });
+    let mut card = super::surface::style_card(col(), dark, super::surface::R_PAGE)
+        .key("integration-scenes-card")
+        .w_full();
     for (label, name, path) in scenes {
         let pending = s.devices.pending_label(path);
         let active = s.latest_value(path, "scene@1").is_some_and(|v| v["active"] == true);
@@ -138,14 +141,14 @@ fn scenes_header(s: &State, k: &Kit, dark: bool) -> El {
 }
 
 fn scene_name_input(s: &State, k: &Kit) -> El {
-    TextInput::new(&s.scene_name)
-        .label("Scene name")
-        .placeholder("Name this scene")
-        .width(None)
-        .on_edit(|s: &mut State| &mut s.scene_name)
-        .build(k)
-        .min_h(k.min_target())
-        .key("scene-name-input")
+    k.input(
+        TextInput::new(&s.scene_name)
+            .label("Scene name")
+            .placeholder("Name this scene")
+            .width(None)
+            .on_edit(|s: &mut State| &mut s.scene_name),
+    )
+    .key("scene-name-input")
 }
 
 fn power_choices(k: &Kit, dark: bool, path: &str, label: &str, on: bool) -> El {
@@ -170,17 +173,28 @@ fn brightness(k: &Kit, path: &str, level: f64) -> El {
 }
 
 fn scene_picker(s: &State, k: &Kit, dark: bool) -> El {
-    let mut card = col().key("scene-picker").w_full().gap(12.0).padding(16.0)
-        .fill(super::surface::card(k.dark)).radius(20.0)
+    let mut card = super::surface::style_card(col(), dark, super::surface::R_PAGE)
+        .key("scene-picker")
+        .w_full()
+        .gap(12.0)
+        .padding(16.0)
         .child(scene_name_input(s, k))
         .child(text("Lights and switches").font(ty_section_title()).color(k.c.text_base));
-    let mut choices = s.things.iter()
+    let mut choices = s
+        .things
+        .iter()
         .filter(|thing| s.scene_setting_allowed(thing, "switch@1"))
-        .map(|thing| (s.device_label(&thing.primary_path), thing)).collect::<Vec<_>>();
+        .map(|thing| (s.device_label(&thing.primary_path), thing))
+        .collect::<Vec<_>>();
     choices.sort_by_cached_key(|(label, _)| label.to_lowercase());
     if choices.is_empty() {
-        card = card.child(text("No lights or switches available.").font(k.ty.text_xsmall)
-            .color(k.c.text_muted).w_full().wrap());
+        card = card.child(
+            text("No lights or switches available.")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        );
     }
     for (label, thing) in choices {
         let path = &thing.primary_path;
@@ -218,12 +232,8 @@ fn scene_picker(s: &State, k: &Kit, dark: bool) -> El {
 fn scenes_card(s: &State, k: &Kit, dark: bool) -> El {
     let open_id = s.scene_inspector.saved_id();
 
-    let mut card = col()
-        .key("scenes-card")
-        .w_full()
-        .fill(k.c.layer_01)
-        .radius(14.0)
-        .clip_rounded(14.0);
+    let mut card =
+        super::surface::style_card(col(), k.dark, super::surface::R_PAGE).key("scenes-card").w_full();
 
     if s.scenes.is_empty() {
         if s.routines_not_allowed() {
@@ -382,15 +392,13 @@ fn scene_inspector_card(s: &State, k: &Kit, dark: bool, inspector: &SceneDraft) 
         .map(|scene| scene.name.clone())
         .unwrap_or_default();
 
-    let mut card = col()
+    let mut card = super::surface::style_card(col(), k.dark, super::surface::R_PAGE)
         .key("scene-inspector")
         .role("complementary")
         .label("Scene")
         .w_full()
         .gap(14.0)
         .padding(18.0)
-        .fill(k.c.layer_01)
-        .radius(14.0)
         .child(inspector_header(k, &name, left_out, total, updating))
         .child(
             text(if updating {
@@ -459,13 +467,8 @@ fn inspector_header(k: &Kit, name: &str, left_out: usize, total: usize, updating
                 ),
         )
         .child(
-            IconButton::new(&icons::CLOSE)
-                .label("Close scene")
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+            k.icon_action(&icons::CLOSE, "Close scene")
                 .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::CloseSceneInspector, tx))
-                .build(k)
-                .min_h(k.min_target())
                 .key("scene-inspector-close"),
         )
 }
@@ -596,23 +599,13 @@ fn scene_entry_row(
 /// Checkbox-like include/exclude control for one entry.
 fn include_toggle(k: &Kit, key: String, label: &str, included: bool, msg: Msg) -> El {
     let size = k.target_size(20.0);
-    let check = el().size(20.0, 20.0)
-        .center()
-        .radius(5.0)
-        .fill(if included {
-            k.c.layer_03
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if included {
-                k.c.border_strong
-            } else {
-                k.c.border_base
-            },
-        )
-        .children(included.then(|| icon(&icons::CHECK, 12.0).color(k.c.icon_base).a11y_hidden()));
+    let face = el().size(20.0, 20.0).center().radius(6.0);
+    let check = if included {
+        super::surface::style_control_outset(face, k.c.bg_inverse, k.dark)
+            .child(icon(&icons::CHECK, 12.0).color(k.c.text_inverse).a11y_hidden())
+    } else {
+        super::surface::style_segment_track(face, k.dark)
+    };
     el().key(key)
         .role("checkbox")
         .label(format!("Include {label} in this scene"))
@@ -653,15 +646,15 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
                     .justify_end()
                     .gap(8.0)
                     .child(
-                        Button::new("Keep it")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|s: &mut State, tx: &mut Tx| {
-                                dispatch(s, Msg::CancelSceneDelete, tx)
-                            })
-                            .build(k)
-                            .min_h(k.min_target())
-                            .key("scene-delete-cancel-btn"),
+                        k.secondary(
+                            Button::new("Keep it")
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Regular)
+                                .on_press(|s: &mut State, tx: &mut Tx| {
+                                    dispatch(s, Msg::CancelSceneDelete, tx)
+                                }),
+                        )
+                        .key("scene-delete-cancel-btn"),
                     )
                     .child(
                         Button::new("Delete scene")
@@ -686,14 +679,14 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
         .gap(12.0)
         .flex_wrap()
         .child(
-            Button::new("Delete")
-                .icon(&icons::TRASH)
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ArmSceneDelete, tx))
-                .build(k)
-                .min_h(k.min_target())
-                .key("scene-delete-btn"),
+            k.secondary(
+                Button::new("Delete")
+                    .icon(&icons::TRASH)
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ArmSceneDelete, tx)),
+            )
+            .key("scene-delete-btn"),
         )
         .child(
             row()
@@ -701,15 +694,15 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
                 .center_y()
                 .gap(8.0)
                 .child(
-                    Button::new("Edit settings")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            dispatch(s, Msg::Routine(RoutineMsg::ArmRecapture), tx);
-                        })
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key("scene-update-btn"),
+                    k.secondary(
+                        Button::new("Edit settings")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|s: &mut State, tx: &mut Tx| {
+                                dispatch(s, Msg::Routine(RoutineMsg::ArmRecapture), tx);
+                            }),
+                    )
+                    .key("scene-update-btn"),
                 )
                 .child(pill_action_button_compact(
                     k,
@@ -741,25 +734,17 @@ fn rename_block(s: &State, k: &Kit, name: &str) -> El {
         .w_full()
         .items_end()
         .gap(8.0)
+        .child(col().key("scene-rename-field").grow(1.0).min_w(0.0).child(scene_name_input(s, k)))
         .child(
-            col().key("scene-rename-field").grow(1.0).min_w(0.0).child(
-                scene_name_input(s, k),
-            ),
-        )
-        .child(
-            Button::new("Rename")
-                .variant(if changed {
-                    ButtonVariant::Neutral
-                } else {
-                    ButtonVariant::GhostMuted
-                })
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    dispatch(s, Msg::Routine(RoutineMsg::RenameScene), tx);
-                })
-                .build(k)
-                .min_h(k.min_target())
-                .key("scene-rename-btn"),
+            k.secondary(
+                Button::new("Rename")
+                    .variant(if changed { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted })
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        dispatch(s, Msg::Routine(RoutineMsg::RenameScene), tx);
+                    }),
+            )
+            .key("scene-rename-btn"),
         )
 }
 
@@ -795,16 +780,20 @@ fn update_block(s: &State, k: &Kit, dark: bool) -> El {
                 .justify_end()
                 .gap(8.0)
                 .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Regular)
-                        .on_press(move |s: &mut State, tx: &mut Tx| {
-                            let msg = if creating { Msg::CloseSceneInspector } else { Msg::Routine(RoutineMsg::CancelRecapture) };
-                            dispatch(s, msg, tx);
-                        })
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key("scene-update-cancel"),
+                    k.secondary(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                let msg = if creating {
+                                    Msg::CloseSceneInspector
+                                } else {
+                                    Msg::Routine(RoutineMsg::CancelRecapture)
+                                };
+                                dispatch(s, msg, tx);
+                            }),
+                    )
+                    .key("scene-update-cancel"),
                 )
                 .child(pill_action_button_compact(
                     k,

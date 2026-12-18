@@ -21,12 +21,10 @@ mod system;
 mod timeline;
 
 use rune::{Color, ColorScheme, Cx, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, TextInput,
-};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, TextInput};
 use rune_theme_opencode::icons;
 
-use crate::state::{SessionState, Msg, Section, State, dispatch};
+use crate::state::{Msg, Section, SessionState, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 
 pub(super) const RAIL_WIDTH: f32 = 224.0;
@@ -75,6 +73,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
     let k = &Kit {
         theme: rune_theme_opencode::kit(dark),
         narrow: window_w < home::NARROW_WIDTH,
+        compact_phone: window_w < 390.0,
         dark,
         demo: s.connection.is_demo(),
         room_picker: room_filter_applies(s.section),
@@ -82,7 +81,6 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
     };
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
     let keyboard_inset = cx.keyboard_inset();
-    let bg = surface::canvas(dark);
 
     #[cfg(target_os = "ios")]
     {
@@ -173,12 +171,11 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         .pr(safe_right)
         .pb(safe_bottom)
         .pl(safe_left)
-        .fill(bg)
         .child(left_rail(s, k, dark))
         .child(el().key("rail-sep").w(1.0).h_full().fill(k.c.border_muted).a11y_hidden())
         .child(main_pane);
 
-    rune_kit::root(shell, overlays)
+    rune_kit::root(surface::style_canvas(shell, dark), overlays)
 }
 
 fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
@@ -206,17 +203,12 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                 .children(s.connection.is_demo().then(|| demo_tag(k))),
         )
         .child(
-            IconButton::new(&icons::APPEARANCE)
-                .label(if dark {
-                    "Switch to light theme"
-                } else {
-                    "Switch to dark theme"
-                })
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleColorScheme, tx))
-                .build(k)
-                .key("theme-toggle"),
+            k.icon_action(
+                &icons::APPEARANCE,
+                if dark { "Switch to light theme" } else { "Switch to dark theme" },
+            )
+            .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleColorScheme, tx))
+            .key("theme-toggle"),
         );
 
     let mut nav = col().key("rail-nav").w_full().px(10.0).pt(12.0).pb(12.0).gap(3.0);
@@ -374,6 +366,7 @@ fn room_filter_applies(section: Section) -> bool {
 pub(super) struct Kit {
     theme: &'static rune_kit::Kit,
     narrow: bool,
+    compact_phone: bool,
     dark: bool,
     demo: bool,
     room_picker: bool,
@@ -389,13 +382,89 @@ impl std::ops::Deref for Kit {
 }
 
 impl Kit {
+    /// Keep the full control height interactive around the smaller cap.
+    fn segment_track(&self, node: El) -> El {
+        let height = self.target_size(surface::H_MD);
+        surface::style_segment_track(node.center_y().gap(2.0).px(3.0).radius(height / 2.0), self.dark)
+    }
+
+    fn segment(&self, active: bool, padding: f32, label: El) -> El {
+        let height = self.target_size(surface::H_MD);
+        let face = if self.narrow { surface::H_MD } else { surface::H_SM };
+        let thumb = el().h(face).min_w(self.min_target()).px(padding).center().radius(face / 2.0);
+        el().h(height)
+            .radius(height / 2.0)
+            .center()
+            .hover(if active { Color::TRANSPARENT } else { self.c.hover })
+            .child(surface::style_segment_thumb(thumb, active, self.dark).child(label))
+    }
+
+    fn segment_label(&self, active: bool, padding: f32, label: &str) -> El {
+        let ink = if active { self.c.text_base } else { self.c.text_muted };
+        let label = text(label).font(self.ty.text_xsmall_medium).color(ink).nowrap().a11y_hidden();
+        self.segment(active, padding, label)
+    }
+
+    /// Preserve the kit's keyboard, focus and disabled states on secondary actions.
+    fn secondary(&self, button: Button) -> El {
+        let height = self.target_size(surface::H_SM);
+        let node = button
+            .skin_with(|skin| skin.shadows(Vec::new()).ring(None).sheen(None))
+            .build(self)
+            .h(height)
+            .min_w(self.min_target())
+            .radius(height / 2.0);
+        surface::style_control_outset(node, surface::control(self.dark), self.dark)
+    }
+
+    fn choice(&self, selected: bool, label: &str) -> El {
+        let height = if self.narrow { surface::H_MD } else { surface::H_SM };
+        let fill = if selected { self.c.bg_inverse } else { surface::control(self.dark) };
+        let ink = if selected { self.c.text_inverse } else { self.c.text_muted };
+        let face = el().h(height).min_w(self.min_target()).px(12.0).center().radius(height / 2.0);
+        el().role("radio")
+            .label(label)
+            .checked(selected)
+            .focusable(true)
+            .h(self.target_size(height))
+            .center()
+            .press_scale(0.97)
+            .child(
+                surface::style_control_outset(face, fill, self.dark)
+                    .hover(self.c.hover)
+                    .child(text(label).font(self.ty.text_xsmall_medium).color(ink).nowrap().a11y_hidden()),
+            )
+    }
+
+    fn icon_action(&self, glyph: &'static Icon, label: &str) -> El {
+        let target = self.target_size(surface::H_SM);
+        el().role("button")
+            .label(label)
+            .help(label)
+            .focusable(true)
+            .size(target, target)
+            .center()
+            .press_scale(0.96)
+            .child(
+                surface::icon_face(surface::H_SM, self.dark)
+                    .hover(self.c.hover)
+                    .child(icon(glyph, 14.0).color(self.c.icon_base).a11y_hidden()),
+            )
+    }
+
+    fn input(&self, input: TextInput) -> El {
+        let height = self.target_size(surface::H_MD);
+        let field = input.plain().height(height).build(self).px(6.0).radius(surface::R_INNER);
+        surface::style_segment_track(field.continuous_corners(), self.dark)
+    }
+
     fn page_gutter(&self) -> f32 {
         if self.narrow { NARROW_GUTTER } else { GUTTER }
     }
 
     /// Minimum hit height for controls whose default size comes from the theme.
     fn min_target(&self) -> f32 {
-        if self.narrow { 44.0 } else { 0.0 }
+        if self.narrow { surface::H_LG } else { 0.0 }
     }
 
     /// Extra bottom padding for scrollable panes so the last item clears the floating iOS tab bar.
@@ -424,7 +493,7 @@ fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
         .pb(safe_bottom)
         .px(6.0)
         .center_y()
-        .fill(k.c.bg_deep);
+        .fill(surface::chrome(dark));
     for section in Section::RAIL {
         let selected = s.section == section
             || (section == Section::Home && s.section == Section::Requests);
@@ -442,7 +511,7 @@ fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
             None => section.title().to_owned(),
         };
         bar = bar.child(
-            col()
+            surface::style_segment_thumb(col().radius(surface::R_INNER), selected, dark)
                 .key(format!("bottom-{}", section.key()))
                 .role("tab")
                 .label(label)
@@ -453,8 +522,6 @@ fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
                 .h(48.0)
                 .center()
                 .gap(3.0)
-                .radius(k.radius.lg)
-                .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
                 .hover(k.c.hover)
                 .press(k.c.pressed)
                 .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SelectSection(section), tx))
@@ -670,61 +737,49 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                     col()
                         .w_full()
                         .gap(4.0)
+                        .child(text("Home name").font(k.ty.text_xsmall).color(k.c.text_muted))
                         .child(
-                            text("Home name")
-                                .font(k.ty.text_xsmall)
-                                .color(k.c.text_muted),
-                        )
-                        .child(
-                            TextInput::new(&s.add_home_name)
-                                .label("Home name")
-                                .placeholder("e.g. Lake House")
-                                .width(None)
-                                .on_edit(|s: &mut State| &mut s.add_home_name)
-                                .build(k)
-                                .min_h(k.min_target())
-                                .key("add-home-name-input"),
+                            k.input(
+                                TextInput::new(&s.add_home_name)
+                                    .label("Home name")
+                                    .placeholder("e.g. Lake House")
+                                    .width(None)
+                                    .on_edit(|s: &mut State| &mut s.add_home_name),
+                            )
+                            .key("add-home-name-input"),
                         ),
                 )
                 .child(
                     col()
                         .w_full()
                         .gap(4.0)
+                        .child(text("Hub address").font(k.ty.text_xsmall).color(k.c.text_muted))
                         .child(
-                            text("Hub address")
-                                .font(k.ty.text_xsmall)
-                                .color(k.c.text_muted),
-                        )
-                        .child(
-                            TextInput::new(&s.add_home_url)
-                                .label("Hub address")
-                                .placeholder(crate::connection::DEFAULT_HUB_URL)
-                                .width(None)
-                                .on_edit(|s: &mut State| &mut s.add_home_url)
-                                .build(k)
-                                .min_h(k.min_target())
-                                .key("add-home-url-input"),
+                            k.input(
+                                TextInput::new(&s.add_home_url)
+                                    .label("Hub address")
+                                    .placeholder(crate::connection::DEFAULT_HUB_URL)
+                                    .width(None)
+                                    .on_edit(|s: &mut State| &mut s.add_home_url),
+                            )
+                            .key("add-home-url-input"),
                         ),
                 )
                 .child(
                     col()
                         .w_full()
                         .gap(4.0)
+                        .child(text("Access token").font(k.ty.text_xsmall).color(k.c.text_muted))
                         .child(
-                            text("Access token")
-                                .font(k.ty.text_xsmall)
-                                .color(k.c.text_muted),
-                        )
-                        .child(
-                            TextInput::new(&s.add_home_token)
-                                .label("Access token")
-                                .placeholder("Paste the access token")
-                                .secure()
-                                .width(None)
-                                .on_edit(|s: &mut State| &mut s.add_home_token)
-                                .build(k)
-                                .min_h(k.min_target())
-                                .key("add-home-token-input"),
+                            k.input(
+                                TextInput::new(&s.add_home_token)
+                                    .label("Access token")
+                                    .placeholder("Paste the access token")
+                                    .secure()
+                                    .width(None)
+                                    .on_edit(|s: &mut State| &mut s.add_home_token),
+                            )
+                            .key("add-home-token-input"),
                         ),
                 )
                 .child(
@@ -735,15 +790,15 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                         .justify_end()
                         .gap(8.0)
                         .child(
-                            Button::new("Cancel")
-                                .variant(ButtonVariant::GhostMuted)
-                                .control_size(ControlSize::Regular)
-                                .on_press(|s: &mut State, tx: &mut Tx| {
-                                    dispatch(s, Msg::ToggleAddHomeForm, tx);
-                                })
-                                .build(k)
-                                .min_h(k.min_target())
-                                .key("add-home-cancel"),
+                            k.secondary(
+                                Button::new("Cancel")
+                                    .variant(ButtonVariant::GhostMuted)
+                                    .control_size(ControlSize::Regular)
+                                    .on_press(|s: &mut State, tx: &mut Tx| {
+                                        dispatch(s, Msg::ToggleAddHomeForm, tx);
+                                    }),
+                            )
+                            .key("add-home-cancel"),
                         )
                         .child(pill_action_button_compact(
                             k,
@@ -775,26 +830,26 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                     |s: &mut State, tx| dispatch(s, Msg::ToggleAddHomeForm, tx),
                 ))
                 .children(s.connection.is_demo().then(|| {
-                    Button::new("Connect to your hub")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::OpenConnect, tx))
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key("home-switcher-connect")
+                    k.secondary(
+                        Button::new("Connect to your hub")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::OpenConnect, tx)),
+                    )
+                    .key("home-switcher-connect")
                 }))
                 .children(s.showing_stale_state().then(|| {
-                    Button::new("Reconnect")
-                        .icon(&icons::REFRESH)
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            let _ = crate::state::update(s, Msg::CloseHomeSwitcher);
-                            dispatch(s, Msg::RetryConnect, tx);
-                        })
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key("home-switcher-retry")
+                    k.secondary(
+                        Button::new("Reconnect")
+                            .icon(&icons::REFRESH)
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|s: &mut State, tx: &mut Tx| {
+                                let _ = crate::state::update(s, Msg::CloseHomeSwitcher);
+                                dispatch(s, Msg::RetryConnect, tx);
+                            }),
+                    )
+                    .key("home-switcher-retry")
                 })),
         );
     }
@@ -856,23 +911,18 @@ fn nav_row(
             })
     });
 
-    row()
+    surface::style_segment_thumb(row(), selected, k.dark)
         .key(section.key())
         .role("tab")
         .label(section.title())
         .checked(selected)
         .focusable(true)
         .w_full()
-        .h(32.0)
+        .h(surface::H_MD)
         .px(10.0)
         .center_y()
         .gap(9.0)
         .radius(k.radius.lg)
-        .fill(if selected {
-            k.c.layer_02
-        } else {
-            Color::TRANSPARENT
-        })
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SelectSection(section), tx))
@@ -903,24 +953,19 @@ fn room_row(
         k.c.text_muted
     };
 
-    row()
+    surface::style_segment_thumb(row(), selected, k.dark)
         .key(key)
         .role("button")
         .label(label)
         .checked(selected)
         .focusable(true)
         .w_full()
-        .h(k.target_size(30.0))
+        .h(k.target_size(surface::H_MD))
         .px(10.0)
         .center_y()
         .justify_between()
         .gap(8.0)
         .radius(k.radius.lg)
-        .fill(if selected {
-            k.c.layer_02
-        } else {
-            Color::TRANSPARENT
-        })
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -947,7 +992,7 @@ fn room_row(
 /// meet on one continuous line.
 fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
     if k.narrow {
-        return compact_header(k, title, trailing);
+        return compact_header(k, title, Some(trailing));
     }
     let left = row()
         .key("hdr-left")
@@ -980,9 +1025,8 @@ fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
         .child(el().w_full().h(1.0).fill(surface::hairline(k.dark)).a11y_hidden())
 }
 
-/// Single-row, airy header for narrow/phone windows: bold page title (plus optional room picker
-/// and Demo tag) on the left, compact borderless circular icon actions on the right.
-fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
+/// Narrow header with an optional second row for filters and actions.
+fn compact_header(k: &Kit, title: &str, trailing: Option<El>) -> El {
     let title_el = if k.room_picker {
         row()
             .key("room-picker-btn")
@@ -1031,6 +1075,7 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
         .child(
             row()
                 .key("brand")
+                .h(surface::H_LG)
                 .center_y()
                 .gap(8.0)
                 .min_w(0.0)
@@ -1039,21 +1084,17 @@ fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
                 .children(k.demo.then(|| demo_tag(k))),
         );
 
-    col()
-        .key("workspace-header")
-        .w_full()
-        .child(app_bar)
-        .child(
-            row()
-                .key("compact-controls-row")
-                .w_full()
-                .px(NARROW_GUTTER)
-                .pb(6.0)
-                .center_y()
-                .flex_wrap()
-                .gap(8.0)
-                .child(trailing),
-        )
+    col().key("workspace-header").w_full().child(app_bar).children(trailing.map(|trailing| {
+        row()
+            .key("compact-controls-row")
+            .w_full()
+            .px(NARROW_GUTTER)
+            .pb(6.0)
+            .center_y()
+            .flex_wrap()
+            .gap(8.0)
+            .child(trailing)
+    }))
 }
 
 /// Banners under the header: the hub connection when it is down, then the last error.
@@ -1119,16 +1160,16 @@ fn offline_banner(s: &State, k: &Kit) -> Option<El> {
                             ),
                     )
                     .child(
-                        Button::new(if connecting { "Connecting…" } else { "Retry" })
-                            .icon(&icons::REFRESH)
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Small)
-                            .disabled(connecting)
-                            .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::RetryConnect, tx))
-                            .build(k)
-                            .min_h(k.min_target())
-                            .key("offline-retry")
-                            .min_w(92.0),
+                        k.secondary(
+                            Button::new(if connecting { "Connecting…" } else { "Retry" })
+                                .icon(&icons::REFRESH)
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .disabled(connecting)
+                                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::RetryConnect, tx)),
+                        )
+                        .key("offline-retry")
+                        .min_w(92.0),
                     ),
             )
             .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden()),
@@ -1150,25 +1191,18 @@ fn error_strip(k: &Kit, msg: &str) -> El {
                 .center_y()
                 .justify_between()
                 .gap(12.0)
+                .child(text(msg).font(k.ty.text_xsmall).color(k.c.danger.fg).grow(1.0).min_w(0.0).wrap())
                 .child(
-                    text(msg)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.danger.fg)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                )
-                .child(
-                    Button::new("Dismiss")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::DismissError, tx))
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key("error-dismiss")
-                        // The message wraps; the action never shrinks. Without an explicit
-                        // minimum the label was squeezed to "Dismi" beside a long message.
-                        .min_w(80.0),
+                    k.secondary(
+                        Button::new("Dismiss")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::DismissError, tx)),
+                    )
+                    .key("error-dismiss")
+                    // The message wraps; the action never shrinks. Without an explicit
+                    // minimum the label was squeezed to "Dismi" beside a long message.
+                    .min_w(80.0),
                 ),
         )
         .child(el().w_full().h(1.0).fill(k.c.danger.border).a11y_hidden())
