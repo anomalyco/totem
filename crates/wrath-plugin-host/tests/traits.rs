@@ -20,8 +20,8 @@ fn refused(profile: &DeviceProfile) -> String {
 }
 
 #[test]
-fn there_are_twenty_five_standard_traits() {
-    assert_eq!(STANDARD_TRAITS.len(), 25);
+fn there_are_twenty_seven_standard_traits() {
+    assert_eq!(STANDARD_TRAITS.len(), 27);
     let mut seen = std::collections::BTreeSet::new();
     for spec in STANDARD_TRAITS {
         assert!(seen.insert(spec.name), "{} twice", spec.name);
