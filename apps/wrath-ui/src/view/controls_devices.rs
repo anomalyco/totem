@@ -1047,7 +1047,7 @@ fn color_wheel_control(
     } else {
         "White".to_owned()
     };
-    let wheel_stops = std::array::from_fn::<_, 13, _>(|i| {
+    let wheel_stops: [(f32, rune::Color); 13] = std::array::from_fn(|i| {
         (i as f32 / 12.0, surface::hsv_to_color(i as f64 * 30.0, 0.88))
     });
     let mut disc = el()
