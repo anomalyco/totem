@@ -37,6 +37,9 @@ const MAX_ACCESS_TOKEN_TTL_SECS: u64 = 3_155_760_000;
 /// Refresh lead time before `expires_at` when an access token is proactively refreshed.
 const DEFAULT_REFRESH_SKEW_SECS: i64 = 30;
 
+/// User-Agent sent on OAuth token requests so upstream WAFs do not reject bare requests (HTTP 406).
+const OAUTH_USER_AGENT: &str = concat!("wrath/", env!("CARGO_PKG_VERSION"));
+
 /// How a confidential OAuth client authenticates to its token endpoint (RFC 6749).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -359,7 +362,14 @@ impl HttpOAuthRefresher {
     /// startup misconfiguration rather than a per-request failure.
     #[must_use]
     pub fn new() -> Self {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
         let client = reqwest::Client::builder()
+            .user_agent(OAUTH_USER_AGENT)
+            .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(15))
             .build()
@@ -972,6 +982,8 @@ mod tests {
         let mut cred = serve(Router::new().route(
             "/token",
             post(|headers: HeaderMap, Form(form): Fields| async move {
+                assert_eq!(headers["user-agent"], OAUTH_USER_AGENT);
+                assert_eq!(headers["accept"], "application/json");
                 assert_eq!(form["grant_type"], "refresh_token");
                 assert_eq!(form["refresh_token"], "initial");
                 if headers.contains_key("authorization") {
@@ -1004,6 +1016,22 @@ mod tests {
             .unwrap();
         basic(&mut cred);
         refresher.refresh(&cred).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clientless_json_refresh_sends_user_agent_and_accept_json() {
+        let mut cred = serve(Router::new().route(
+            "/token",
+            post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(headers["user-agent"], OAUTH_USER_AGENT);
+                assert_eq!(headers["accept"], "application/json");
+                assert_eq!(body["refresh_token"], "initial");
+                Json(json!({"access_token": "fresh"}))
+            }),
+        ))
+        .await;
+        cred.client_id.clear();
+        HttpOAuthRefresher::new().refresh(&cred).await.unwrap();
     }
 
     fn bootstrap(cred: &mut OAuthCredential) {
