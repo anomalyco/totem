@@ -27,7 +27,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
             .child(input)
     };
 
-    let address = surface::style_segment_track(row().radius(surface::R_INNER).continuous_corners(), dark)
+    let address = surface::style_segment_track(row(), dark)
         .w_full()
         .h(surface::H_LG)
         .px(14.0)
@@ -44,7 +44,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 .min_w(0.0),
         );
 
-    let token = surface::style_segment_track(row().radius(surface::R_INNER).continuous_corners(), dark)
+    let token = surface::style_segment_track(row(), dark)
         .w_full()
         .h(surface::H_LG)
         .px(14.0)
@@ -102,7 +102,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                         .wrap(),
                 )
                 .child(
-                    surface::style_segment_track(row().radius(surface::R_INNER).continuous_corners(), dark)
+                    surface::style_segment_track(row(), dark)
                         .key("connect-command")
                         .w_full()
                         .h(k.target_size(surface::H_MD))
@@ -238,7 +238,7 @@ fn local_hub_offer(k: &Kit, dark: bool, url: &str, submitting: bool) -> El {
                 "connect-local-submit".to_owned(),
                 if submitting { "Connecting…" } else { LOCAL_HUB_LABEL },
                 None,
-                true,
+                false,
                 submitting,
                 |s: &mut State, tx| dispatch(s, Msg::ConnectLocalHub, tx),
             )

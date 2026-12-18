@@ -1,8 +1,4 @@
-//! Tactile full-pill controls crafted for consumer home control.
-//!
-//! - Unified light dimmer pill (`0%` = Off, `1%–100%` = On & dimmed; no redundant switch)
-//! - Matching cover position fill-bar slider (`0%–100%`, same geometry as dimmer)
-//! - Clean 34 pt full-pill action buttons (`Unlock` / `Lock`, `Dismiss` / `Allow`)
+//! Shared device faders, switches and actions.
 
 use rune::tok::motion;
 use std::time::Duration;
@@ -12,15 +8,43 @@ use rune::{Color, Drag, El, Haptic, Icon, ImpactStrength, Key, KeyEvent, Phase, 
 use crate::view::{Kit, surface};
 use crate::state::{Msg, State, dispatch};
 
-pub const PILL_HEIGHT: f32 = surface::H_MD;
+pub const PILL_HEIGHT: f32 = 32.0;
 
-/// Unified full-pill light dimmer (`0%` = Off, `1%–100%` = On & dimmed).
+pub(super) fn toggle_switch(
+    k: &Kit,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    on: bool,
+    disabled: bool,
+    toggle: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let target = el()
+        .key(key.into())
+        .role("switch")
+        .checked(on)
+        .label(label.into())
+        .disabled(disabled)
+        .focusable(!disabled)
+        .size(k.target_size(38.0), k.target_size(22.0))
+        .center()
+        .child(surface::switch_face(on, k.dark));
+    if disabled {
+        target.opacity(0.48)
+    } else {
+        target.press_on_return().press_scale(0.97).on_press(move |s: &mut State, tx: &mut Tx| {
+            tx.haptic(Haptic::Selection);
+            toggle(s, tx);
+        })
+    }
+}
+
+/// Zero brightness switches the light off.
 pub fn dimmer_pill(k: &Kit, path: &str, name: &str, level: f32, width: f32) -> El {
     let clamped = level.clamp(0.0, 1.0);
     let pct = (clamped * 100.0).round() as u32;
     let is_on = pct > 0;
 
-    let fill_color = surface::srgba(245, 192, 90, 1.0);
+    let fill_color = surface::brass(k.dark);
     let hit_h = k.target_size(PILL_HEIGHT);
     let readout = if is_on { format!("{pct}%") } else { "Off".to_owned() };
 
@@ -154,38 +178,48 @@ fn slider_face(
     let dark = k.dark;
     let height = k.target_size(PILL_HEIGHT);
     let inner = PILL_HEIGHT - 4.0;
-    let thumb = inner - 4.0;
     let active = (level * 100.0).round() > 0.0;
     let max_fill = (width - 4.0).max(0.0);
-    let fill = if active { (level * max_fill).max(inner.min(max_fill)).min(max_fill) } else { 0.0 };
+    let thumb = (width - 8.0).clamp(0.0, 16.0);
+    let fill = if active { (level * max_fill).max(thumb + 4.0).min(max_fill) } else { 0.0 };
     let x = (fill - thumb).clamp(4.0, (width - thumb - 4.0).max(4.0));
-    let mut groove = surface::style_slider_track(
+    let mut groove = surface::style_segment_track(
         el().absolute(0.0, (height - PILL_HEIGHT) / 2.0).size(width, PILL_HEIGHT).a11y_hidden(),
-        PILL_HEIGHT / 2.0,
         dark,
     );
     if active {
         groove = groove.child(surface::style_slider_fill(
             el().key(format!("{prefix}-fill-{path}")).absolute(2.0, 2.0).size(fill, inner).a11y_hidden(),
             accent,
-            inner / 2.0,
+            6.0,
             dark,
         ));
     }
+    for quarter in [0.25, 0.5, 0.75] {
+        groove = groove.child(
+            el().absolute(width * quarter - 0.5, 13.0)
+                .size(1.0, 6.0)
+                .fill(surface::hairline(dark))
+                .a11y_hidden(),
+        );
+    }
     let handle = if prefix == "cover" && !active { "rest-handle" } else { "handle" };
-    groove = groove.child(surface::style_slider_thumb(
-        el().key(format!("{prefix}-{handle}-{path}")).absolute(x, 4.0).size(thumb, thumb).a11y_hidden(),
-        thumb / 2.0,
-        false,
-        dark,
-    ));
+    groove = groove.child(
+        surface::style_slider_thumb(
+            el().key(format!("{prefix}-{handle}-{path}")).absolute(x, 4.0).size(thumb, 24.0).a11y_hidden(),
+            surface::R_THUMB,
+            dark,
+        )
+        .center()
+        .child(el().size(1.0, 10.0).fill(surface::srgba(0, 0, 0, 0.32))),
+    );
     // Place the label in the longer of the two clear spans either side of the cap.
     let on_fill = x > width - x - thumb;
     let label = row().w_full().h_full().px(14.0).center_y();
     let label = if on_fill { label.justify_start() } else { label.justify_end() };
     el().w_full().h_full().a11y_hidden().child(groove).child(label.child(
         text(readout).font(k.ty.text_xsmall_medium.features("'tnum' 1")).color(if on_fill {
-            surface::srgba(18, 16, 12, 0.95)
+            surface::primary_ink(dark)
         } else {
             k.c.text_base
         }),
@@ -216,19 +250,26 @@ pub enum CoverBadgeTone {
 pub fn cover_status_badge_keyed(k: &Kit, dark: bool, key: String, label: &str, tone: CoverBadgeTone) -> El {
     let (bg, fg) = match tone {
         CoverBadgeTone::Resting | CoverBadgeTone::Motion => (surface::control(dark), k.c.text_muted),
-        CoverBadgeTone::Warning => (surface::warn_tint(dark), super::signal_warn(k, dark)),
-        CoverBadgeTone::Critical => (k.c.danger.bg, super::signal_danger(k)),
+        CoverBadgeTone::Warning => (surface::control(dark), super::signal_warn(k, dark)),
+        CoverBadgeTone::Critical => (
+            if dark { surface::srgba(176, 68, 62, 0.14) } else { surface::srgba(168, 56, 50, 0.10) },
+            surface::crimson(dark),
+        ),
     };
-    el().key(key).role("status").label(label.to_owned()).h(20.0).px(8.0).radius(10.0).fill(bg).child(
-        row()
-            .w_full()
-            .h_full()
-            .center_y()
-            .child(text(label).font(TextStyle::new(11.0, 600.0).lh(14.0)).color(fg).nowrap()),
-    )
+    el().key(key)
+        .role("status")
+        .label(label.to_owned())
+        .h(20.0)
+        .px(8.0)
+        .radius(surface::R_TAG)
+        .continuous_corners()
+        .border(1.0, if tone == CoverBadgeTone::Critical { fg.alpha(0.24) } else { surface::hairline(dark) })
+        .fill(bg)
+        .center()
+        .child(text(label).font(TextStyle::new(11.0, 560.0).lh(14.0)).color(fg).nowrap())
 }
 
-/// Clean full-pill position fill-bar slider for garage doors and covers (`0%–100%`).
+/// Position fader for garage doors and covers (`0%–100%`).
 ///
 /// Shares the exact geometry and visual rhythm of [`dimmer_pill`].
 pub fn cover_position_pill(
@@ -243,8 +284,7 @@ pub fn cover_position_pill(
     let pct = (clamped * 100.0).round() as u32;
     let is_open = pct > 0;
 
-    let fill_color =
-        if dark { surface::srgba(132, 189, 248, 1.0) } else { surface::srgba(104, 172, 240, 1.0) };
+    let fill_color = surface::silver(dark);
     let readout = if pct == 0 {
         "Closed".to_owned()
     } else if pct >= 100 {
@@ -385,7 +425,7 @@ pub fn cover_position_pill(
     track.child(slider_face(k, "cover", path, width, clamped, fill_color, readout))
 }
 
-/// Crisp 34 pt full-pill action button (`Unlock` / `Lock`, `Dismiss` / `Allow`).
+/// Standard action button (`Unlock` / `Lock`, `Dismiss` / `Allow`).
 #[allow(clippy::too_many_arguments)]
 pub fn pill_action_button(
     k: &Kit,
@@ -405,13 +445,13 @@ pub fn pill_action_button(
         glyph,
         primary,
         disabled,
-        PILL_HEIGHT,
+        surface::H_MD,
         16.0,
         on_press,
     )
 }
 
-/// Compact action: 28 pt desktop, 34 pt phone.
+/// Compact face with a full touch target on phones.
 #[allow(clippy::too_many_arguments)]
 pub fn pill_action_button_compact(
     k: &Kit,
@@ -441,13 +481,9 @@ fn pill_action_button_sized(
 ) -> El {
     let hit_h = k.target_size(height);
     let compact_touch = k.narrow && height == surface::H_SM;
-    let vis_h = if compact_touch { surface::H_MD } else { hit_h };
-    let radius = vis_h / 2.0;
-    let (bg, fg) = if primary && !disabled {
-        (k.c.bg_inverse, k.c.text_inverse)
-    } else {
-        (surface::control(dark), k.c.text_base)
-    };
+    let vis_h = if compact_touch { surface::H_SM } else { hit_h };
+    let emphasized = primary && !disabled;
+    let fg = if emphasized { surface::primary_ink(dark) } else { k.c.text_base };
 
     let mut content = row().center_y().gap(6.0);
     if let Some(g) = glyph {
@@ -467,11 +503,15 @@ fn pill_action_button_sized(
 
     let pad_x = if primary { px.max(18.0) } else { px.max(14.0) };
     let make_surface = |n: El| {
-        let styled = surface::style_control_outset(n, bg, dark);
+        let styled = if emphasized {
+            surface::style_control_primary(n, dark)
+        } else {
+            surface::style_control_outset(n, false, dark)
+        };
         if disabled { styled } else { styled.hover(k.c.hover).press(k.c.pressed) }
     };
     let mut btn = if compact_touch {
-        let visual_pill = make_surface(el().h(vis_h).px(pad_x).center().radius(radius)).child(content);
+        let face = make_surface(el().h(vis_h).px(pad_x).center()).child(content);
         el().key(key)
             .role("button")
             .label(label)
@@ -482,7 +522,7 @@ fn pill_action_button_sized(
             .center()
             .press_scale(0.96)
             .press_brightness(if dark { 1.06 } else { 0.96 })
-            .child(visual_pill)
+            .child(face)
     } else {
         make_surface(
             el().key(key)
@@ -492,8 +532,7 @@ fn pill_action_button_sized(
                 .focusable(!disabled)
                 .h(vis_h)
                 .px(pad_x)
-                .center()
-                .radius(radius),
+                .center(),
         )
         .press_scale(0.97)
         .child(content)

@@ -4,8 +4,8 @@
 //! calm inline pending requests at the top, crisp tactile pill controls aligned onto
 //! one strict vertical spine, and zero developer clutter.
 
-use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
-use rune_kit::{Button, ButtonVariant, ControlSize, Switch, TextInput};
+use rune::{El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
+use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
 use rune_theme_opencode::icons;
 use serde_json::Value;
 
@@ -17,7 +17,7 @@ use crate::view::controls::{
     CoverBadgeTone, PILL_HEIGHT, cover_position_pill, cover_status_badge_keyed, dimmer_pill,
     pill_action_button, pill_action_button_compact,
 };
-use crate::devices::model::{CoverOffer, DeviceKind, Presence, ThermoMode, Tone};
+use crate::devices::model::{CoverOffer, Detail, DeviceKind, DeviceView, MediaState, Presence, ThermoMode, Tone};
 use crate::view::controls_devices;
 use crate::view::{
     Kit, error_banner, signal_danger, signal_warn, surface, ty_device_title, ty_metric,
@@ -75,7 +75,6 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         .px(14.0)
         .center_y()
         .gap(8.0)
-        .radius(22.0)
         .child(icon(&surface::ICON_SEARCH, 16.0).color(k.c.text_muted).a11y_hidden())
         .child(
             text_input(&s.thing_search, k.ty.ui)
@@ -91,7 +90,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
     let trailing = if narrow {
         if search_open {
             row().key("home-hdr-controls").w_full().center_y().gap(8.0).child(search_pill).child(
-                surface::style_control_outset(el(), surface::control(dark), dark)
+                surface::style_control_outset(el(), false, dark)
                     .key("home-search-close")
                     .role("button")
                     .label("Close search")
@@ -99,7 +98,6 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
                     .h(44.0)
                     .px(12.0)
                     .center()
-                    .radius(22.0)
                     .on_press(|s: &mut State, tx: &mut Tx| {
                         let opening = !s.home_search_open;
                         dispatch(s, Msg::ToggleHomeSearch, tx);
@@ -171,9 +169,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
 
     // Calm inline pending request banner at the top of Home.
     if let Some(first) = pending.first() {
-        let now = s.clock_ms;
-        let answers = s.may_answer_approvals() && !first.asked_by_me;
-        body = body.child(inline_request_banner(k, dark, first, pending.len(), narrow, answers, now));
+        body = body.child(inline_request_banner(s, k, first, pending.len()));
     }
 
     if !narrow {
@@ -320,7 +316,7 @@ fn integration_notice(s: &State, k: &Kit, dark: bool) -> Option<El> {
         .filter_map(|t| t.owner.as_deref());
     let message = crate::integrations::home_notice(&statuses, owners)?;
     Some(
-        row()
+        surface::style_card(row(), dark, surface::R_INNER)
             .key("home-integration-notice")
             .role("button")
             .label(format!("{message} Open integrations"))
@@ -331,14 +327,12 @@ fn integration_notice(s: &State, k: &Kit, dark: bool) -> Option<El> {
             .py(8.0)
             .center_y()
             .gap(8.0)
-            .radius(14.0)
-            .fill(surface::warn_tint(dark))
             .hover(k.c.hover)
             .press(k.c.pressed)
             .on_press(|s: &mut State, tx: &mut Tx| {
                 dispatch(s, Msg::Manage(crate::manage::ManageMsg::ShowList), tx);
             })
-            .child(icon(&icons::WARNING, 12.0).color(signal_warn(k, dark)).a11y_hidden())
+            .child(surface::warning_dot(dark))
             .child(
                 text(message)
                     .font(k.ty.text_xsmall)
@@ -368,30 +362,39 @@ fn maintenance_strip(s: &State, k: &Kit, dark: bool) -> Option<El> {
         format!("{}: {}", counts.join(", "), summary.names.join(", "))
     };
     let action = if s.maintenance_only { "Show all" } else { "Review" };
-    let warn = signal_warn(k, dark);
-    Some(row().key("home-maintenance").role("button").label(format!("{message}. {action}"))
-        .focusable(true).w_full().min_h(k.target_size(36.0)).px(14.0).py(8.0).gap(8.0).center_y()
-        .radius(14.0).fill(surface::warn_tint(dark)).hover(k.c.hover).press(k.c.pressed)
-        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleMaintenance, tx))
-        .child(icon(&icons::WARNING, 13.0).color(warn).a11y_hidden())
-        .child(text(message).font(k.ty.text_xsmall).color(warn).min_w(0.0).grow(1.0).truncate().a11y_hidden())
-        .child(text(action).font(k.ty.text_xsmall_medium).color(k.c.text_base).nowrap().a11y_hidden()))
+    let review = surface::style_control_outset(el().h(surface::H_SM).px(12.0).center(), false, dark)
+        .child(text(action).font(k.ty.text_xsmall_medium).color(k.c.text_base).nowrap().a11y_hidden());
+    Some(
+        surface::style_card(row(), dark, surface::R_INNER)
+            .key("home-maintenance")
+            .role("button")
+            .label(format!("{message}. {action}"))
+            .focusable(true)
+            .w_full()
+            .min_h(k.target_size(36.0))
+            .pl(14.0).pr(6.0).py(5.0).gap(8.0).center_y()
+            .hover(k.c.hover).press(k.c.pressed)
+            .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleMaintenance, tx))
+            .child(surface::warning_dot(dark))
+            .child(text(message).font(k.ty.text_xsmall).color(k.c.text_muted).min_w(0.0).grow(1.0).truncate().a11y_hidden())
+            .child(review),
+    )
 }
 
-fn inline_request_banner(
-    k: &Kit,
-    dark: bool,
-    item: &PendingApproval,
-    total_pending: usize,
-    narrow: bool,
-    answers: bool,
-    now_ms: u64,
-) -> El {
+fn inline_request_banner(s: &State, k: &Kit, item: &PendingApproval, total_pending: usize) -> El {
+    let dark = k.dark;
+    let narrow = k.narrow;
+    let now_ms = s.clock_ms;
+    let answers = s.may_answer_approvals() && !item.asked_by_me;
+    let primary = s.lock_confirm.is_none()
+        && s.cover_confirm.is_none()
+        && s.devices.confirm.is_none()
+        && s.devices.keypad.is_none();
     let id = item.ask.approval_id.clone();
     let id_deny = id.clone();
     let id_allow = id.clone();
     let is_tainted = item.provenance.is_tainted_llm();
-    let dot_color = if is_tainted { signal_danger(k) } else { signal_warn(k, dark) };
+    let dot_color = if is_tainted { signal_danger(k) } else { k.c.text_muted };
     let missing_payload = item.payload.is_none();
 
     let review_label =
@@ -410,7 +413,6 @@ fn inline_request_banner(
             .px(16.0)
             .py(16.0),
         dark,
-        surface::R_PAGE,
     )
     .child(
             col()
@@ -508,7 +510,7 @@ fn inline_request_banner(
                     format!("home-req-allow-{id}"),
                     "Allow",
                     None,
-                    true,
+                    primary,
                     item.submitting || missing_payload,
                     move |s: &mut State, tx| {
                         dispatch(
@@ -546,7 +548,7 @@ fn room_section(
     for thing in items {
         let view = crate::devices::view_for(s, thing);
         if is_occupancy_sensor(s, thing, &view) {
-            let (active, _) = device_is_active(s, thing, view.kind);
+            let (active, _) = device_is_active(s, thing, &view);
             if active {
                 room_occupied = true;
             }
@@ -569,12 +571,12 @@ fn room_section(
         let mut grid = col()
             .key(format!("room-card-{prefix}"))
             .w_full()
-            .gap(12.0);
+            .gap(10.0);
         let mut pending_tiles: Vec<&ThingRecord> = Vec::new();
         let flush_tiles = |grid: El, tiles: &mut Vec<&ThingRecord>| -> El {
             let mut g = grid;
             for pair in tiles.chunks(2) {
-                let mut r = row().w_full().gap(12.0);
+                let mut r = row().w_full().gap(10.0);
                 for thing in pair {
                     let display = display_name_in_room(s, thing, &room_name, &visible_items);
                     r = r.child(device_tile(s, k, dark, thing, &display));
@@ -596,20 +598,12 @@ fn room_section(
                 || s.cover_confirm.as_ref().is_some_and(|c| c.path.as_str() == path);
             if full_width {
                 grid = flush_tiles(grid, &mut pending_tiles);
-                let (active, climate_mode) = device_is_active(s, thing, view.kind);
+                let (active, _) = device_is_active(s, thing, &view);
                 let row_card =
                     if matches!(view.kind, DeviceKind::GarageDoor | DeviceKind::Lock | DeviceKind::Alarm)
                         && active
                     {
-                        surface::style_device_surface(
-                            col().w_full(),
-                            view.kind,
-                            true,
-                            climate_mode.as_deref(),
-                            0.9,
-                            dark,
-                            surface::R_PAGE,
-                        )
+                        surface::style_device_surface(col().w_full(), view.kind, true, 0.9, dark)
                     } else {
                         surface::style_card(col().w_full(), dark, surface::R_PAGE)
                     };
@@ -664,6 +658,7 @@ fn room_section(
                 .gap(8.0)
                 .child(
                     text(room_name)
+                        .text_case(rune::TextCase::Uppercase)
                         .font(ty_section_title())
                         .color(k.c.text_muted),
                 )
@@ -673,8 +668,8 @@ fn room_section(
                         .px(8.0)
                         .center_y()
                         .gap(5.0)
-                        .radius(10.0)
-                        .fill(surface::warn_tint(dark))
+                        .radius(surface::R_TAG).continuous_corners()
+                        .fill(surface::control(dark))
                         .child(
                             el().size(5.0, 5.0)
                                 .radius(2.5)
@@ -692,10 +687,10 @@ fn room_section(
         .child(content)
 }
 
-/// Whether a device is currently in an active/lit state for warm semantic tinting.
-fn device_is_active(s: &State, thing: &ThingRecord, kind: DeviceKind) -> (bool, Option<String>) {
+/// Active surface treatment and the optional thermostat subtitle mode.
+fn device_is_active(s: &State, thing: &ThingRecord, view: &DeviceView) -> (bool, Option<String>) {
     let path = thing.primary_path.as_str();
-    match kind {
+    match view.kind {
         DeviceKind::Thermostat => {
             let mode = s
                 .latest_value(path, "thermostat@1")
@@ -714,12 +709,16 @@ fn device_is_active(s: &State, thing: &ThingRecord, kind: DeviceKind) -> (bool, 
             (unlocked, None)
         }
         DeviceKind::GarageDoor | DeviceKind::Cover | DeviceKind::Blind => {
-            let open = s
-                .latest_value(path, "cover@1")
-                .and_then(|v| v.get("state"))
-                .and_then(Value::as_str)
-                .is_some_and(|st| st.eq_ignore_ascii_case("open") || st.eq_ignore_ascii_case("opening"));
+            let (state, position) = cover_state_and_position(s, path);
+            let open = state.map_or_else(
+                || view.kind != DeviceKind::GarageDoor && position.is_some_and(|p| p > 0.01),
+                |st| st.eq_ignore_ascii_case("open") || st.eq_ignore_ascii_case("opening"),
+            );
             (open, None)
+        }
+        DeviceKind::MediaPlayer => {
+            let playing = matches!(&view.detail, Detail::Media(m) if m.state == Some(MediaState::Playing));
+            (playing, None)
         }
         DeviceKind::Fan => {
             let on = s
@@ -791,7 +790,7 @@ fn display_name_in_room(
     if collides { full } else { short }
 }
 
-/// Summary capsule inside a 44 pt touch target.
+/// Summary segment inside a 44 pt touch target.
 #[allow(clippy::too_many_arguments)]
 fn summary_chip(
     k: &Kit,
@@ -799,25 +798,24 @@ fn summary_chip(
     key: &str,
     a11y_label: String,
     text_label: String,
-    glyph: &'static rune::Icon,
-    icon_color: Color,
+    glyph: Option<&'static rune::Icon>,
     active: bool,
     on_press: Option<impl Fn(&mut State, &mut Tx) + 'static>,
 ) -> El {
-    let pill_fill = if active { k.c.bg_inverse } else { surface::control(dark) };
-    let fg_text = if active { k.c.text_inverse } else { k.c.text_muted };
-    let fg_icon = if active { k.c.text_inverse } else { icon_color };
-    let visual = surface::style_control_outset(row(), pill_fill, dark)
+    let visual = surface::style_control_outset(row(), active, dark)
         .h(surface::H_SM)
         .px(if k.compact_phone { 6.0 } else { 10.0 })
         .center_y()
-        .gap(4.0)
-        .radius(surface::H_SM / 2.0)
-        .child(icon(glyph, 13.0).color(fg_icon).a11y_hidden())
+        .gap(5.0)
+        .radius(surface::R_SEGMENT)
+        .child(match glyph {
+            Some(glyph) => icon(glyph, 13.0).color(k.c.text_muted).a11y_hidden(),
+            None => surface::warning_dot(dark),
+        })
         .child(
             text(text_label)
                 .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
-                .color(fg_text)
+                .color(if active { k.c.text_base } else { k.c.text_muted })
                 .nowrap()
                 .a11y_hidden(),
         );
@@ -841,7 +839,7 @@ fn summary_chip(
     wrap
 }
 
-/// Compact horizontal summary pills for the top of narrow Home (lights on, temp, issues).
+/// Compact horizontal summary segments for the top of narrow Home (lights on, temp, issues).
 fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
     let mut strip = row().grow(1.0).min_w(0.0).center_y().gap(5.0).flex_wrap();
     let mut lights_on = 0usize;
@@ -890,7 +888,6 @@ fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
     }
     let display_temp = thermo_temp.or_else(|| (sensor_temp_count > 0).then(|| sensor_temp_sum / sensor_temp_count as f64));
     if lights_on > 0 || s.lights_only {
-        let (_, fg) = surface::device_palette(DeviceKind::Light, true, None, dark);
         let label = if s.lights_only { "Lights on".to_owned() } else { format!("{lights_on} on") };
         strip = strip.child(summary_chip(
             k,
@@ -898,8 +895,7 @@ fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
             "home-summary-lights",
             if s.lights_only { "Show all devices".to_owned() } else { format!("Filter to {lights_on} lights on") },
             label,
-            &surface::ICON_BULB,
-            fg,
+            Some(&surface::ICON_BULB),
             s.lights_only,
             Some(|s: &mut State, tx: &mut Tx| {
                 tx.haptic(rune::Haptic::Selection);
@@ -920,15 +916,13 @@ fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
         } else {
             format!("Indoor temperature {label}. Show {climate_count} climate devices")
         };
-        let (_, cool_fg) = surface::device_palette(DeviceKind::Thermostat, true, Some("cool"), dark);
         strip = strip.child(summary_chip(
             k,
             dark,
             "home-summary-climate",
             a11y,
             label,
-            &surface::ICON_THERMOSTAT,
-            cool_fg,
+            Some(&surface::ICON_THERMOSTAT),
             s.climate_only,
             Some(|s: &mut State, tx: &mut Tx| {
                 tx.haptic(rune::Haptic::Selection);
@@ -939,7 +933,6 @@ fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
     let summary = crate::devices::maintenance(s);
     let issue_count = summary.low + summary.unavailable;
     if issue_count > 0 || s.maintenance_only {
-        let warn = signal_warn(k, dark);
         let label = if s.maintenance_only {
             "Show all".to_owned()
         } else if issue_count == 1 {
@@ -953,8 +946,7 @@ fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
             "home-maintenance",
             label.clone(),
             label,
-            &icons::WARNING,
-            warn,
+            None,
             s.maintenance_only,
             Some(|s: &mut State, tx: &mut Tx| {
                 tx.haptic(rune::Haptic::Selection);
@@ -970,15 +962,13 @@ fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
         .filter_map(|t| t.owner.as_deref());
     if let Some(message) = crate::integrations::home_notice(&statuses, owners) {
         let short = message.split(':').next().unwrap_or(&message).trim().to_owned();
-        let warn = signal_warn(k, dark);
         strip = strip.child(summary_chip(
             k,
             dark,
             "home-integration-notice",
             format!("{message} Open integrations"),
             short,
-            &icons::WARNING,
-            warn,
+            None,
             false,
             Some(|s: &mut State, tx: &mut Tx| {
                 dispatch(s, Msg::Manage(crate::manage::ManageMsg::ShowList), tx);
@@ -1042,6 +1032,14 @@ fn compact_tile_value(
                 _ => if active { "Active" } else { "Idle" },
             };
             (temp, mode.to_owned())
+        }
+        DeviceKind::Blind | DeviceKind::Cover => {
+            let (label, position) = raw.split_once(", ").unwrap_or((raw, ""));
+            (position.ends_with('%').then(|| position.to_owned()), label.to_owned())
+        }
+        DeviceKind::MediaPlayer => {
+            let state = raw.split_once(" on ").or_else(|| raw.split_once(" by ")).map_or(raw, |(s, _)| s);
+            (None, state.to_owned())
         }
         DeviceKind::Sensor => {
             if let Some(num) = raw.split(|c: char| c.is_whitespace() || c == ',').find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit())) {
@@ -1111,9 +1109,7 @@ fn device_level(s: &State, thing: &ThingRecord, kind: DeviceKind, active: bool, 
     }
 }
 
-/// Renders a skeuomorphic circular badge for a device: active fans spin proportionally to speed,
-/// and garage doors use the crisp house-with-garage icon (closed or open variant).
-#[allow(clippy::too_many_arguments)]
+/// Active fans rotate in proportion to their speed.
 fn device_badge(
     s: &State,
     path: &str,
@@ -1121,20 +1117,10 @@ fn device_badge(
     kind: DeviceKind,
     active: bool,
     level: Option<f32>,
-    climate_mode: Option<&str>,
-    icon_fg: Color,
-    size: f32,
     dark: bool,
 ) -> El {
-    let intensity = level.unwrap_or(if active { 0.9 } else { 0.0 });
-    let base = surface::style_badge(
-        el().size(size, size).radius(size / 2.0).center(),
-        active,
-        kind,
-        intensity,
-        climate_mode,
-        dark,
-    );
+    let base = surface::badge(kind, active, dark);
+    let icon_fg = surface::device_ink(kind, active, dark);
     let glyph = if kind == DeviceKind::GarageDoor {
         let (state, position) = cover_state_and_position(s, path);
         let is_open = state
@@ -1144,7 +1130,7 @@ fn device_badge(
     } else {
         surface::device_icon(kind, shown)
     };
-    let glyph_size = if kind == DeviceKind::Fan { size * 0.60 } else { size * 0.50 };
+    let glyph_size = if kind == DeviceKind::Fan { 19.0 } else { 17.0 };
     let mut glyph_el = icon(glyph, glyph_size).color(icon_fg).a11y_hidden();
     if kind == DeviceKind::Fan && active {
         let speed = level.unwrap_or(0.66).clamp(0.15, 1.0);
@@ -1161,8 +1147,7 @@ fn device_badge(
 ///
 /// Vertical scrolls starting on the track always pass through cleanly. A quick tap toggles the
 /// device on/off; holding for 200 ms engages the slider (with haptic feedback and in-place
-/// expansion from 9 pt to 16 pt with a raised cap) for relative left/right scrubbing.
-#[allow(clippy::too_many_arguments)]
+/// expansion from 4 pt to 6 pt) for relative left/right scrubbing.
 fn tile_inline_slider(
     path: &str,
     name: &str,
@@ -1170,61 +1155,23 @@ fn tile_inline_slider(
     active: bool,
     engaged: bool,
     level: f32,
-    accent: Color,
     dark: bool,
 ) -> El {
     let clamped = if active { level.clamp(0.0, 1.0) } else { 0.0 };
-    let filled = if active { clamped.max(0.08) } else { 0.0 };
-    let bar_h: f32 = if engaged { 16.0 } else { 9.0 };
-    let bar_r = bar_h / 2.0;
-    let fill_color = if kind == DeviceKind::Light && dark {
-        surface::srgba(244, 194, 92, 1.0)
-    } else {
-        accent
-    };
+    let bar_h = if engaged { 6.0 } else { 4.0 };
     let path_drag = path.to_owned();
     let path_tap = path.to_owned();
     let is_fan = kind == DeviceKind::Fan;
-
-    let mut groove = surface::style_slider_track(
-        row().w_full().h(bar_h).center_y().padding(1.0).a11y_hidden(),
-        bar_r,
-        dark,
-    );
-    if filled > 0.0 {
-        let inner_h = (bar_h - 2.0).max(4.0);
-        let mut bar = surface::style_slider_fill(
-            row()
-                .h(inner_h)
-                .grow(filled)
-                .min_w(if engaged { 18.0 } else { 8.0 })
-                .center_y()
-                .justify_end()
-                .pr(if engaged { 1.0 } else { 0.0 }),
-            fill_color,
-            inner_h / 2.0,
-            dark,
+    let accent = if is_fan { surface::silver(dark) } else { surface::brass(dark) };
+    let mut groove = surface::style_slider_track(row().w_full().h(bar_h).center_y().a11y_hidden(), 2.0, dark);
+    if clamped > 0.0 {
+        groove = groove.child(
+            el().h(bar_h).grow(clamped).radius(2.0).continuous_corners().fill(accent),
         );
-        if engaged {
-            let cap_w: f32 = 12.0;
-            let cap_h: f32 = inner_h + 2.0;
-            let cap = surface::style_slider_thumb(row().w(cap_w).h(cap_h), cap_w / 2.0, true, dark);
-            bar = bar.child(cap);
-        } else {
-            // Subtle flush machined tip bead at resting height so it reads as a tactile fader
-            bar = bar.child(
-                el().w(3.0)
-                    .h(inner_h - 2.0)
-                    .mr(2.0)
-                    .radius(1.5)
-                    .fill(if dark { surface::srgba(255, 255, 255, 0.42) } else { surface::srgba(255, 255, 255, 0.85) }),
-            );
-        }
-        groove = groove.child(bar);
-        if filled < 0.999 {
-            groove = groove.child(el().h(inner_h).grow(1.0 - filled).min_w(0.0));
-        }
     }
+    groove = groove
+        .child(surface::style_slider_thumb(el().size(6.0, 12.0), 2.0, dark))
+        .child(el().grow(1.0 - clamped).min_w(0.0));
 
     el().key(format!("tile-slider-{path}"))
         .role("slider")
@@ -1233,6 +1180,7 @@ fn tile_inline_slider(
         .focusable(true)
         .w_full()
         .h(surface::H_LG)
+        .pb(8.0)
         .center_y()
         .press_brightness(1.06)
         .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1321,10 +1269,12 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str)
     let path = &thing.primary_path;
     let full_name = s.device_name(path);
     let view = crate::devices::view_for(s, thing);
-    let (active, climate_mode) = device_is_active(s, thing, view.kind);
-    let (_, icon_fg) = surface::device_palette(view.kind, active, climate_mode.as_deref(), dark);
-    let raw_status =
-        view.readout.clone().or_else(|| view.subtitle.clone()).unwrap_or_else(|| NO_DATA.to_owned());
+    let (active, climate_mode) = device_is_active(s, thing, &view);
+    let raw_status = match (view.kind, &view.presence) {
+        (DeviceKind::Cover | DeviceKind::Blind, Presence::Live) => human_state_subtitle(s, thing),
+        _ => view.readout.clone().or_else(|| view.subtitle.clone()),
+    }
+    .unwrap_or_else(|| NO_DATA.to_owned());
     let level = device_level(s, thing, view.kind, active, &raw_status);
     let intensity = level.unwrap_or(if active { 0.85 } else { 0.0 });
     let (metric, short_label) =
@@ -1346,18 +1296,7 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str)
     let more_path = path.clone();
     let next_on = !active;
 
-    let badge = device_badge(
-        s,
-        path,
-        &full_name,
-        view.kind,
-        active,
-        level,
-        climate_mode.as_deref(),
-        icon_fg,
-        38.0,
-        dark,
-    );
+    let badge = device_badge(s, path, &full_name, view.kind, active, level, dark);
 
     let mut more_btn = row()
         .key(format!("device-more-{path}"))
@@ -1366,8 +1305,7 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str)
         .focusable(true)
         .min_w(44.0)
         .h(44.0)
-        .mt(-3.0)
-        .mb(-3.0)
+        .my(-6.0)
         .center_y()
         .justify_end()
         .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1394,7 +1332,7 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str)
                 .gap(2.0)
                 .children((0..3).map(|_| el().size(2.5, 2.5).radius(1.25).fill(k.c.text_muted)))
         };
-        more_btn = more_btn.child(surface::icon_face(surface::H_SM, dark).child(glyph.a11y_hidden()));
+        more_btn = more_btn.child(glyph.a11y_hidden());
     }
 
     let top = row()
@@ -1408,17 +1346,12 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str)
     // For dimmable lights and fans, the lit vs grayed-out slider (and top-right %) already
     // communicates On/Off state; omit the redundant "On"/"Off" label to keep tiles minimal.
     let show_subtitle = !has_slider || !matches!(short_label.as_str(), "On" | "Off");
-    let title_style = if k.compact_phone {
-        rune::TextStyle::new(13.5, 560.0).lh(19.0).tracking(-0.05)
-    } else {
-        ty_device_title()
-    };
     let mut labels = col()
         .w_full()
         .gap(1.0)
         .child(
             text(shown)
-                .font(title_style)
+                .font(ty_device_title())
                 .color(if view.operable() { k.c.text_base } else { k.c.text_muted })
                 .truncate()
                 .shrink(),
@@ -1428,7 +1361,7 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str)
             text(&short_label)
                 .key(format!("device-subtitle-{path}"))
                 .font(k.ty.text_xsmall.features("'tnum' 1"))
-                .color(if active { icon_fg } else { k.c.text_muted })
+                .color(surface::climate_ink(climate_mode.as_deref(), dark, k.c.text_muted))
                 .truncate()
                 .shrink(),
         );
@@ -1470,12 +1403,12 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str)
         .child(labels);
 
     let slider_expanded = s.devices.active_slider.as_deref() == Some(path.as_str());
-    // A subtitle occupies 19 pt of the same space as the slider hit area.
     let mut tile_inner = col()
         .w_full()
-        .h(124.0)
+        .h(110.0)
         .px(if k.compact_phone { 12.0 } else { 14.0 })
-        .pt(13.0)
+        .pt(12.0)
+        // Match the title baseline beside the fader by reserving its hit area minus the subtitle.
         .pb(if has_slider { 0.0 } else { surface::H_LG - 19.0 })
         .child(upper);
     if has_slider {
@@ -1486,21 +1419,12 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str)
             active,
             slider_expanded,
             level.unwrap_or(if active { 1.0 } else { 0.0 }),
-            icon_fg,
             dark,
         ));
     }
 
     let tile_body = surface::tactile_press(
-        surface::style_device_surface(
-            tile_inner,
-            view.kind,
-            active,
-            climate_mode.as_deref(),
-            intensity,
-            dark,
-            surface::R_PAGE,
-        ),
+        surface::style_device_surface(tile_inner, view.kind, active, intensity, dark),
         0.972,
         dark,
     )
@@ -1592,7 +1516,7 @@ fn device_row(
     {
         let open = s.devices.expanded.contains(path.as_str());
         let toggle_path = path.clone();
-        let size = k.target_size(surface::H_SM);
+        let size = k.target_size(24.0);
         title = title.child(
             el().key(format!("device-more-{path}"))
                 .role("button")
@@ -1614,7 +1538,7 @@ fn device_row(
                 .size(size, size)
                 .my(if k.narrow { -10.0 } else { 0.0 })
                 .ml(if k.narrow { -6.0 } else { 0.0 })
-                .radius(size / 2.0)
+                .radius(surface::R_CTRL).continuous_corners()
                 .center()
                 .hover(k.c.hover)
                 .press(k.c.pressed)
@@ -1628,18 +1552,16 @@ fn device_row(
                     );
                 })
                 .child(
-                    surface::icon_face(surface::H_SM, dark).child(
-                        icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 14.0)
-                            .color(k.c.text_muted)
-                            .a11y_hidden(),
-                    ),
+                    icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 13.0)
+                        .color(k.c.text_muted)
+                        .a11y_hidden(),
                 ),
         );
     }
 
     let expanded = s.devices.expanded.contains(path.as_str());
-    let garage_needs_stack = view.kind == DeviceKind::GarageDoor && {
-        let live = CoverLive::read(s, path);
+    let garage = (view.kind == DeviceKind::GarageDoor).then(|| CoverLive::read(s, path));
+    let garage_needs_stack = garage.as_ref().is_some_and(|live| {
         let (st, pos) = cover_state_and_position(s, path);
         let pending = s.devices.pending.contains_key(path.as_str());
         let failed = !pending && s.devices.failures.contains_key(path.as_str());
@@ -1650,7 +1572,7 @@ fn device_row(
             live.fault.is_some(),
             failed,
         ) == CoverOffer::Both
-    };
+    });
     let stacked = k.narrow
         && (garage_needs_stack
             || (expanded && !matches!(view.kind, DeviceKind::Lock | DeviceKind::Alarm)));
@@ -1665,22 +1587,17 @@ fn device_row(
             row().max_w(control_slot_w).min_w(0.0),
         )
     };
-    let (row_active, row_climate) = device_is_active(s, thing, view.kind);
-    let (_, row_icon_fg) = surface::device_palette(view.kind, row_active, row_climate.as_deref(), dark);
+    let (row_active, row_climate) = device_is_active(s, thing, &view);
+    let subtitle = if k.narrow && garage_needs_stack && pending.is_none()
+        && garage.is_some_and(|live| live.obstruction)
+    {
+        Some("Check the doorway first".to_owned())
+    } else {
+        subtitle
+    };
     let row_raw = subtitle.as_deref().unwrap_or("");
     let row_level = device_level(s, thing, view.kind, row_active, row_raw);
-    let mut row_badge = device_badge(
-        s,
-        path,
-        &shown,
-        view.kind,
-        row_active,
-        row_level,
-        row_climate.as_deref(),
-        row_icon_fg,
-        40.0,
-        dark,
-    );
+    let mut row_badge = device_badge(s, path, &shown, view.kind, row_active, row_level, dark);
     if k.narrow && view.kind == DeviceKind::GarageDoor && !stale && view.operable() {
         let arm_path = path.clone();
         let target_pos = if row_active { 0.0 } else { 1.0 };
@@ -1708,7 +1625,11 @@ fn device_row(
         text(sub)
             .key(format!("device-subtitle-{path}"))
             .font(k.ty.text_xsmall.features("'tnum' 1"))
-            .color(controls_devices::tone_color(k, dark, subtitle_tone))
+            .color(if subtitle_tone == Tone::Neutral && pending.is_none() {
+                surface::climate_ink(row_climate.as_deref(), dark, k.c.text_muted)
+            } else {
+                controls_devices::tone_color(k, dark, subtitle_tone)
+            })
             .truncate()
             .shrink()
     }));
@@ -1796,7 +1717,7 @@ fn safety_banner(s: &State, k: &Kit, dark: bool) -> Option<El> {
             .px(18.0)
             .py(12.0)
             .gap(4.0)
-            .radius(14.0)
+            .radius(surface::R_INNER).continuous_corners()
             .fill(k.c.danger.bg.alpha(0.14))
             .children(lines.into_iter().enumerate().map(|(i, (what, place))| {
                 row()
@@ -2064,10 +1985,13 @@ fn project_consumer_control(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let path_toggle = path.clone();
-        return Switch::new(on)
-            .label(format!("{name} power"))
-            .hide_label()
-            .on_toggle_tx(move |s: &mut State, tx| {
+        return super::controls::toggle_switch(
+            k,
+            format!("switch-{path}"),
+            format!("{name} power"),
+            on,
+            false,
+            move |s: &mut State, tx| {
                 dispatch(
                     s,
                     Msg::ToggleSwitch {
@@ -2076,11 +2000,8 @@ fn project_consumer_control(
                     },
                     tx,
                 );
-            })
-            .build(k)
-            .min_w(k.min_target())
-            .min_h(k.min_target())
-            .key(format!("switch-{path}"));
+            },
+        );
     }
 
     // 3. Lock: a deliberate two-step. The first press only arms an inline confirm strip; nothing
@@ -2099,7 +2020,7 @@ fn project_consumer_control(
             format!("lock-btn-{path}"),
             label,
             Some(&icons::LOCK),
-            !locked,
+            false,
             s.devices.pending.contains_key(path.as_str()),
             move |s, tx| {
                 dispatch(
@@ -2227,7 +2148,7 @@ fn cover_action_control(s: &State, k: &Kit, dark: bool, path: &str) -> El {
     );
     let button = |key: String, label: &'static str, target: f32| {
         let path_arm = path.to_owned();
-        pill_action_button(k, dark, key, label, None, true, pending, move |s: &mut State, tx| {
+        pill_action_button(k, dark, key, label, None, false, pending, move |s: &mut State, tx| {
             dispatch(s, Msg::ArmCoverConfirm { path: path_arm.clone(), position: target }, tx);
         })
         .min_h(k.target_size(PILL_HEIGHT))
@@ -2294,13 +2215,12 @@ fn lock_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, target_locked
     let confirm_path = path.to_owned();
     let confirm_locked = target_locked;
 
-    col()
+    surface::confirmation(col(), dark)
         .key(format!("lock-confirm-{path}"))
         // Escape sends nothing, as Cancel does.
         .on_escape(|s: &mut State, tx| dispatch(s, Msg::CancelLockConfirm, tx))
         .role("group")
         .label(question.clone())
-        .w_full()
         .px(16.0)
         .pb(12.0)
         .gap(8.0)
@@ -2365,13 +2285,12 @@ fn cover_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, position: f3
     let (question, confirm_label) = cover_confirm_copy(name, position);
     let confirm_path = path.to_owned();
 
-    col()
+    surface::confirmation(col(), dark)
         .key(format!("cover-confirm-{path}"))
         // Escape sends nothing, as Cancel does.
         .on_escape(|s: &mut State, tx| dispatch(s, Msg::CancelCoverConfirm, tx))
         .role("group")
         .label(question.clone())
-        .w_full()
         .px(16.0)
         .pb(12.0)
         .gap(8.0)

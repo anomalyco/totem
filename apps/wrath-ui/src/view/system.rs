@@ -3,7 +3,7 @@
 //! disclosures.
 
 use rune::{Align, Color, El, ImageFilter, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Switch};
+use rune_kit::{Button, ButtonVariant, ControlSize};
 use rune_theme_opencode::icons;
 
 use crate::devices::format::TempUnit;
@@ -109,7 +109,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
 }
 
 pub(super) fn section_heading(k: &Kit, title: &str) -> El {
-    text(title).font(ty_section_title()).color(k.c.text_muted)
+    text(title).text_case(rune::TextCase::Uppercase).font(ty_section_title()).color(k.c.text_muted)
 }
 
 pub(super) fn card(k: &Kit, key: &str) -> El {
@@ -268,8 +268,8 @@ fn pair_device_rows(s: &State, k: &Kit) -> Option<(El, Option<El>)> {
                 .role("img")
                 .label("QR code to sign in to this hub")
                 .size(196.0, 196.0)
-                .radius(12.0)
-                .clip_rounded(12.0)
+                .radius(surface::R_INNER).continuous_corners()
+                .clip_rounded(surface::R_INNER)
                 .pixels(&pixels)
                 .image_filter(ImageFilter::Nearest)
         });
@@ -442,18 +442,16 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                                 ),
                         )
                         .child(
-                            Switch::new(enabled)
-                                .label("Keep local error logs")
-                                .hide_label()
-                                .on_toggle_tx(move |s: &mut State, tx| {
-                                    if !busy {
-                                        dispatch(s, Msg::SetErrorLogsEnabled(!enabled), tx);
-                                    }
-                                })
-                                .build(k)
-                                .min_w(k.min_target())
-                                .min_h(k.min_target())
-                                .key("error-logs-toggle"),
+                            super::controls::toggle_switch(
+                                k,
+                                "error-logs-toggle",
+                                "Keep local error logs",
+                                enabled,
+                                busy,
+                                move |s: &mut State, tx| {
+                                    dispatch(s, Msg::SetErrorLogsEnabled(!enabled), tx);
+                                },
+                            ),
                         ),
                 )
                 .child(hairline(k, "general-error-logs-sep"))
@@ -874,7 +872,7 @@ fn adapter_paths_panel(s: &State, k: &Kit, principal: &str) -> El {
         .px(16.0)
         .py(14.0)
         .gap(10.0)
-        .fill(k.c.layer_02)
+        .fill(surface::control(k.dark))
         .child(
             row()
                 .w_full()
@@ -1059,7 +1057,7 @@ fn grants_table(s: &State, k: &Kit) -> El {
                 el().key(format!("sys-grant-sep-{}", g.id))
                     .w_full()
                     .h(1.0)
-                    .fill(k.c.border_muted)
+                    .fill(surface::hairline(k.dark))
                     .a11y_hidden(),
             );
         }

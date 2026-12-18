@@ -168,7 +168,7 @@ private final class WrathTabBarHost: NSObject, UITabBarDelegate {
             selectedImage: UIImage(systemName: "house.fill", withConfiguration: symbolConfig)
         )
         home.tag = 0
-        home.badgeColor = UIColor(red: 1.0, green: 0.58, blue: 0.14, alpha: 1.0)
+        home.badgeColor = UIColor(red: 0.80, green: 0.34, blue: 0.28, alpha: 1.0)
 
         let activity = UITabBarItem(
             title: "Activity",

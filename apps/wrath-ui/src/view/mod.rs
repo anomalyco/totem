@@ -217,7 +217,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
             || (section == Section::Home && s.section == Section::Requests);
         let (glyph, trailing_count, attention) = match section {
             Section::Home => (
-                &icons::CUBE,
+                &surface::ICON_HOME,
                 if s.approvals.is_empty() {
                     None
                 } else {
@@ -225,8 +225,8 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                 },
                 !s.approvals.is_empty(),
             ),
-            Section::Timeline => (&icons::WAVEFORM, None, false),
-            Section::Routines => (&icons::BRANCH, None, false),
+            Section::Timeline => (&surface::ICON_CLOCK, None, false),
+            Section::Routines => (&surface::ICON_BOLT, None, false),
             Section::System => (&icons::SETTINGS_GEAR, None, false),
             Section::Requests => (&icons::SHIELD, None, false),
         };
@@ -308,7 +308,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                 .center_y()
                 .justify_between()
                 .gap(8.0)
-                .radius(k.radius.lg)
+                .radius(surface::R_CTRL).continuous_corners()
                 .fill(Color::TRANSPARENT)
                 .hover(k.c.hover)
                 .press(k.c.pressed)
@@ -384,16 +384,15 @@ impl std::ops::Deref for Kit {
 impl Kit {
     /// Keep the full control height interactive around the smaller cap.
     fn segment_track(&self, node: El) -> El {
-        let height = self.target_size(surface::H_MD);
-        surface::style_segment_track(node.center_y().gap(2.0).px(3.0).radius(height / 2.0), self.dark)
+        surface::style_segment_track(node.center_y().gap(2.0).px(3.0), self.dark)
     }
 
     fn segment(&self, active: bool, padding: f32, label: El) -> El {
         let height = self.target_size(surface::H_MD);
         let face = if self.narrow { surface::H_MD } else { surface::H_SM };
-        let thumb = el().h(face).min_w(self.min_target()).px(padding).center().radius(face / 2.0);
+        let thumb = el().h(face).min_w(self.min_target()).px(padding).center();
         el().h(height)
-            .radius(height / 2.0)
+            .radius(surface::R_CTRL).continuous_corners()
             .center()
             .hover(if active { Color::TRANSPARENT } else { self.c.hover })
             .child(surface::style_segment_thumb(thumb, active, self.dark).child(label))
@@ -412,16 +411,23 @@ impl Kit {
             .skin_with(|skin| skin.shadows(Vec::new()).ring(None).sheen(None))
             .build(self)
             .h(height)
-            .min_w(self.min_target())
-            .radius(height / 2.0);
-        surface::style_control_outset(node, surface::control(self.dark), self.dark)
+            .min_w(self.min_target());
+        surface::style_control_outset(node, false, self.dark)
+    }
+
+    fn destructive(&self, button: Button) -> El {
+        button
+            .skin_with(|skin| skin.shadows(Vec::new()).ring(None).sheen(None))
+            .build(self)
+            .radius(surface::R_CTRL)
+            .continuous_corners()
+            .min_h(self.min_target())
     }
 
     fn choice(&self, selected: bool, label: &str) -> El {
         let height = if self.narrow { surface::H_MD } else { surface::H_SM };
-        let fill = if selected { self.c.bg_inverse } else { surface::control(self.dark) };
-        let ink = if selected { self.c.text_inverse } else { self.c.text_muted };
-        let face = el().h(height).min_w(self.min_target()).px(12.0).center().radius(height / 2.0);
+        let ink = if selected { self.c.text_base } else { self.c.text_muted };
+        let face = el().h(height).min_w(self.min_target()).px(12.0).center();
         el().role("radio")
             .label(label)
             .checked(selected)
@@ -430,7 +436,7 @@ impl Kit {
             .center()
             .press_scale(0.97)
             .child(
-                surface::style_control_outset(face, fill, self.dark)
+                surface::style_control_outset(face, selected, self.dark)
                     .hover(self.c.hover)
                     .child(text(label).font(self.ty.text_xsmall_medium).color(ink).nowrap().a11y_hidden()),
             )
@@ -454,8 +460,8 @@ impl Kit {
 
     fn input(&self, input: TextInput) -> El {
         let height = self.target_size(surface::H_MD);
-        let field = input.plain().height(height).build(self).px(6.0).radius(surface::R_INNER);
-        surface::style_segment_track(field.continuous_corners(), self.dark)
+        let field = input.plain().height(height).build(self).px(6.0);
+        surface::style_segment_track(field, self.dark)
     }
 
     fn page_gutter(&self) -> f32 {
@@ -511,7 +517,7 @@ fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
             None => section.title().to_owned(),
         };
         bar = bar.child(
-            surface::style_segment_thumb(col().radius(surface::R_INNER), selected, dark)
+            col()
                 .key(format!("bottom-{}", section.key()))
                 .role("tab")
                 .label(label)
@@ -519,9 +525,13 @@ fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
                 .focusable(true)
                 .grow(1.0)
                 .min_w(0.0)
-                .h(48.0)
+                .h(56.0)
                 .center()
                 .gap(3.0)
+                .children(selected.then(|| {
+                    el().absolute(0.0, 0.0).w_full().center().a11y_hidden()
+                        .child(el().size(18.0, 1.5).fill(tint))
+                }))
                 .hover(k.c.hover)
                 .press(k.c.pressed)
                 .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SelectSection(section), tx))
@@ -529,7 +539,7 @@ fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
                     row()
                         .center_y()
                         .gap(4.0)
-                        .child(icon(glyph, 16.0).color(if selected { k.c.icon_base } else { k.c.icon_muted }).a11y_hidden())
+                        .child(icon(glyph, 17.0).color(tint).a11y_hidden())
                         .children(waiting.map(|n| {
                             text(n.to_string())
                                 .font(ty_mono_sm())
@@ -539,7 +549,7 @@ fn bottom_nav(s: &State, k: &Kit, dark: bool, safe_bottom: f32) -> El {
                 )
                 .child(
                     text(section.title())
-                        .font(k.ty.text_xsmall)
+                        .font(TextStyle::new(10.0, 500.0).lh(13.0))
                         .color(tint)
                         .truncate()
                         .shrink()
@@ -605,7 +615,7 @@ fn build_room_picker_dialog(s: &State, k: &Kit, window_w: f32, overlays: &mut Ve
                         .px(12.0)
                         .center_y()
                         .gap(10.0)
-                        .radius(12.0)
+                        .radius(surface::R_CTRL).continuous_corners()
                         .hover(k.c.hover)
                         .press(k.c.pressed)
                         .on_press(|s: &mut State, tx: &mut Tx| {
@@ -624,15 +634,16 @@ fn demo_tag(k: &Kit) -> El {
     el().key("demo-tag")
         .role("status")
         .label("Demo home: sample devices only")
-        .h(22.0)
-        .px(9.0)
+        .h(18.0)
+        .px(6.0)
         .center()
-        .radius(11.0)
-        .fill(surface::control(k.dark))
+        .radius(surface::R_TAG)
+        .continuous_corners()
+        .border(1.0, surface::hairline(k.dark))
         .child(
-            text("Demo")
-                .font(k.ty.text_xsmall_medium)
-                .color(k.c.text_base)
+            text("Demo").text_case(rune::TextCase::Uppercase)
+                .font(TextStyle::new(10.0, 560.0).lh(12.0).tracking(0.6))
+                .color(k.c.text_muted)
                 .a11y_hidden(),
         )
 }
@@ -641,9 +652,9 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
     let mut list = col()
         .key("home-switcher-list")
         .w_full()
-        .fill(if dark { k.c.bg_base } else { k.c.bg_deep })
-        .radius(12.0)
-        .clip_rounded(12.0);
+        .fill(surface::chrome(dark))
+        .radius(surface::R_INNER).continuous_corners()
+        .clip_rounded(surface::R_INNER);
 
     for (idx, home) in s.homes.iter().enumerate() {
         let active = home.id == s.active_home_id;
@@ -731,7 +742,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                 .w_full()
                 .padding(14.0)
                 .gap(10.0)
-                .radius(12.0)
+                .radius(surface::R_CTRL).continuous_corners()
                 .fill(surface::control(dark))
                 .child(
                     col()
@@ -922,7 +933,7 @@ fn nav_row(
         .px(10.0)
         .center_y()
         .gap(9.0)
-        .radius(k.radius.lg)
+        .radius(surface::R_CTRL).continuous_corners()
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SelectSection(section), tx))
@@ -965,7 +976,7 @@ fn room_row(
         .center_y()
         .justify_between()
         .gap(8.0)
-        .radius(k.radius.lg)
+        .radius(surface::R_CTRL).continuous_corners()
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1039,7 +1050,7 @@ fn compact_header(k: &Kit, title: &str, trailing: Option<El>) -> El {
             .shrink()
             .center_y()
             .gap(6.0)
-            .radius(12.0)
+            .radius(surface::R_CTRL).continuous_corners()
             .hover(k.c.hover)
             .press(k.c.pressed)
             .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleRoomPicker, tx))
@@ -1128,7 +1139,7 @@ fn offline_banner(s: &State, k: &Kit) -> Option<El> {
             .key("offline-banner")
             .role("alert")
             .w_full()
-            .fill(k.c.layer_01)
+            .fill(surface::chrome(k.dark))
             .child(
                 row()
                     .w_full()
@@ -1209,39 +1220,35 @@ fn error_strip(k: &Kit, msg: &str) -> El {
 }
 
 pub(super) fn signal_ok(k: &Kit) -> Color {
-    k.c.success.fg
+    surface::silver(k.dark)
 }
 
-pub(super) fn signal_warn(k: &Kit, dark: bool) -> Color {
-    if dark {
-        k.c.warning.fg
-    } else {
-        rune_theme_opencode::scale("amber", false, 11)
-    }
+pub(super) fn signal_warn(_k: &Kit, dark: bool) -> Color {
+    surface::amber(dark)
 }
 
 pub(super) fn signal_danger(k: &Kit) -> Color {
-    k.c.danger.fg
+    surface::crimson(k.dark)
 }
 
 pub(super) const fn ty_large_title() -> TextStyle {
-    TextStyle::new(30.0, 650.0).lh(36.0).tracking(-0.38)
+    TextStyle::new(26.0, 520.0).lh(30.0).tracking(-0.45)
 }
 
 pub(super) const fn ty_metric() -> TextStyle {
-    TextStyle::new(19.0, 600.0).lh(22.0).tracking(-0.3)
+    TextStyle::new(20.0, 420.0).lh(23.0).tracking(-0.35)
 }
 
 pub(super) const fn ty_page_title() -> TextStyle {
-    TextStyle::new(18.0, 620.0).lh(24.0).tracking(-0.2)
+    TextStyle::new(16.5, 540.0).lh(22.0).tracking(-0.18)
 }
 
 pub(super) const fn ty_section_title() -> TextStyle {
-    TextStyle::new(13.0, 600.0).lh(18.0).tracking(0.08)
+    TextStyle::new(10.5, 600.0).lh(14.0).tracking(0.95)
 }
 
 pub(super) const fn ty_device_title() -> TextStyle {
-    TextStyle::new(14.5, 560.0).lh(19.0).tracking(-0.05)
+    TextStyle::new(13.5, 520.0).lh(17.5).tracking(-0.08)
 }
 
 pub(super) const fn ty_overline() -> TextStyle {

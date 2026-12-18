@@ -10,7 +10,7 @@
 
 use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Switch, TextInput,
+    Button, ButtonVariant, ControlSize, TextInput,
 };
 use rune_theme_opencode::icons;
 
@@ -94,7 +94,7 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
             "routine-new-btn".to_owned(),
             if k.narrow { "New" } else { "New routine" },
             Some(&icons::PLUS),
-            true,
+            !s.routine_builder.open,
             false,
             |s: &mut State, tx| dispatch(s, Msg::OpenNewRoutine, tx),
         )
@@ -270,7 +270,7 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
                 off_list.push(flow);
             }
         }
-        let mut stack = col().key("routines-card").w_full().gap(10.0);
+        let mut stack = col().key("routines-card").w_full().gap(8.0);
         if !s.may_manage_routines() {
             stack = stack.child(
                 text(crate::state::OWNER_ONLY_ROUTINES)
@@ -314,12 +314,23 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
     card
 }
 
+fn routine_switch(k: &Kit, flow: &FlowSummary) -> El {
+    let id = flow.id.clone();
+    super::controls::toggle_switch(
+        k,
+        format!("routine-switch-{id}"),
+        format!("{} routine", flow.name),
+        flow.active,
+        false,
+        move |s, tx| dispatch(s, Msg::ToggleFlow { flow_id: id.clone() }, tx),
+    )
+}
+
 /// Individual scannable routine card for phone screens with trigger badge, readable title and
 /// full summary, toggle switch, and compact Run button.
 fn routine_card_narrow(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El {
     let manage = s.may_manage_routines();
     let edit_id = flow.id.clone();
-    let toggle_id = flow.id.clone();
     let run_id = flow.id.clone();
     let unit = s.devices.unit;
     let readable = flow
@@ -364,10 +375,9 @@ fn routine_card_narrow(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El
     } else {
         &super::surface::ICON_BOLT
     };
-    let (badge_bg, badge_fg) =
-        super::surface::device_palette(crate::devices::model::DeviceKind::Light, flow.active, None, dark);
-    let badge = super::surface::style_medallion(el().size(34.0, 34.0).radius(17.0).center(), badge_bg, dark)
-        .child(icon(glyph, 16.0).color(badge_fg).a11y_hidden());
+    let ink = if flow.active { super::surface::silver(dark) } else { k.c.text_faint };
+    let badge = super::surface::badge(crate::devices::model::DeviceKind::Sensor, flow.active, dark)
+        .child(icon(glyph, 16.0).color(ink).a11y_hidden());
     let title_color = if flow.active { k.c.text_base } else { k.c.text_muted };
     let copy = col()
         .grow(1.0)
@@ -396,26 +406,16 @@ fn routine_card_narrow(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El
             });
     }
     super::surface::style_card(
-        row().key(format!("routine-row-{}", flow.id)).w_full().px(16.0).py(8.0).gap(10.0).center_y(),
+        row().key(format!("routine-row-{}", flow.id)).w_full().px(14.0).py(12.0).gap(10.0).items_start(),
         dark,
         super::surface::R_PAGE,
     )
     .child(info)
     .children(manage.then(|| {
         col()
+            .my(-8.0)
             .items_center()
-            .child(
-                Switch::new(flow.active)
-                    .label(format!("{} routine", flow.name))
-                    .hide_label()
-                    .on_toggle_tx(move |s: &mut State, tx| {
-                        dispatch(s, Msg::ToggleFlow { flow_id: toggle_id.clone() }, tx);
-                    })
-                    .build(k)
-                    .min_w(k.min_target())
-                    .min_h(k.min_target())
-                    .key(format!("routine-switch-{}", flow.id)),
-            )
+            .child(routine_switch(k, flow))
             .child(
                 pill_action_button_compact(
                     k,
@@ -439,7 +439,6 @@ fn routine_card_narrow(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El
 fn routine_row(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El {
     let selected = s.routine_builder.editing_id.as_deref() == Some(flow.id.as_str());
     let edit_id = flow.id.clone();
-    let toggle_id = flow.id.clone();
     let run_id = flow.id.clone();
     let unit = s.devices.unit;
     // A routine the editor reads in full is described in the display unit; one made elsewhere
@@ -566,23 +565,7 @@ fn routine_row(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El {
         .gap(8.0)
         .child(text_col)
         .children(inline_run)
-        .child(
-            Switch::new(flow.active)
-                .label(format!("{} routine", flow.name))
-                .hide_label()
-                .on_toggle_tx(move |s: &mut State, tx| {
-                    dispatch(
-                        s,
-                        Msg::ToggleFlow {
-                            flow_id: toggle_id.clone(),
-                        },
-                        tx,
-                    );
-                })
-                .build(k)
-                .min_h(k.min_target())
-                .key(format!("routine-switch-{}", flow.id)),
-        );
+        .child(routine_switch(k, flow));
     container
         .hover(k.c.hover)
         .press(k.c.pressed)
@@ -744,13 +727,11 @@ fn proposal_card(s: &State, k: &Kit, dark: bool, proposal: &RoutineProposal, dra
     let hub_lacks = crate::routine_edit::hub_lacks(s, proposal);
     let understood_nothing = !proposal.understood;
 
-    let mut card = col()
+    let mut card = super::surface::style_card(col(), dark, super::surface::R_INNER)
         .key("routine-proposal")
         .w_full()
         .gap(12.0)
         .padding(14.0)
-        .radius(12.0)
-        .fill(if dark { k.c.bg_base } else { k.c.bg_deep })
         .child(
             text(if understood_nothing {
                 "Not understood"
@@ -880,7 +861,7 @@ fn proposal_card(s: &State, k: &Kit, dark: bool, proposal: &RoutineProposal, dra
             "routine-proposal-apply".to_owned(),
             "Apply",
             None,
-            true,
+            s.routine_ui.delete != crate::state::ConfirmStep::Armed,
             blocker.is_some(),
             |s: &mut State, tx| dispatch(s, Msg::ApplyRoutineProposal, tx),
         ));
@@ -1631,8 +1612,8 @@ fn action_head(s: &State, k: &Kit, index: usize, action: &RoutineAction, removab
                     el().key(format!("routine-action-num-{index}"))
                         .size(20.0, 20.0)
                         .center()
-                        .radius(10.0)
-                        .fill(k.c.layer_03)
+                        .radius(super::surface::R_TAG).continuous_corners()
+                        .fill(super::surface::control(k.dark))
                         .child(
                             text((index + 1).to_string())
                                 .font(ty_mono_sm())
@@ -2048,8 +2029,8 @@ fn option_list(
         .role("radiogroup")
         .label(title)
         .w_full()
-        .radius(10.0)
-        .clip_rounded(10.0);
+        .radius(super::surface::R_INNER).continuous_corners()
+        .clip_rounded(super::surface::R_INNER);
 
     for (index, option) in visible.into_iter().enumerate() {
         if index > 0 {
@@ -2172,7 +2153,7 @@ fn hairline(k: &Kit, key: &str) -> El {
     el().key(key)
         .w_full()
         .h(1.0)
-        .fill(k.c.border_muted)
+        .fill(super::surface::hairline(k.dark))
         .a11y_hidden()
 }
 
@@ -2188,10 +2169,9 @@ fn step_card(k: &Kit, key: &str, eyebrow: &str, dark: bool) -> El {
         .child(text(eyebrow).font(ty_overline()).color(k.c.text_muted))
 }
 
-/// Quiet pill used for every choice: trigger, action kind, target state and brightness.
+/// Control used for every choice: trigger, action kind, target state and brightness.
 ///
-/// The active segment is filled with the inverse surface so the current choice is unmistakable;
-/// the remaining choices share the secondary button finish.
+/// The selected option uses the raised active finish.
 pub(super) fn choice_chip(k: &Kit, _dark: bool, key: String, label: &str, selected: bool, msg: Msg) -> El {
     k.choice(selected, label)
         .key(key)
@@ -2216,7 +2196,6 @@ pub(super) fn stepper(
         .px(if k.narrow { 0.0 } else { 3.0 })
         .center_y()
         .gap(2.0)
-        .radius(height / 2.0)
         .child(step_cap(k, key, "dec", &icons::MINUS, decrement_label, decrement))
         .child(text(value).font(ty_mono_strong()).color(k.c.text_base).px(8.0).align(rune::Align::Center))
         .child(step_cap(k, key, "inc", &icons::PLUS, increment_label, increment))
@@ -2231,12 +2210,12 @@ fn step_cap(k: &Kit, key: &str, side: &str, glyph: &'static rune::Icon, label: &
         .focusable(true)
         .size(size, size)
         .center()
-        .radius(size / 2.0)
+        .radius(super::surface::R_SEGMENT).continuous_corners()
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx))
         .child(
-            super::surface::icon_face(face, k.dark)
+            super::surface::icon_face(face, k.dark).radius(super::surface::R_SEGMENT)
                 .child(icon(glyph, 12.0).color(k.c.icon_base).a11y_hidden()),
         )
 }
@@ -2256,8 +2235,6 @@ fn flow_connector(k: &Kit, suffix: &str) -> El {
             el().key(format!("routine-flow-badge-{suffix}"))
                 .size(22.0, 22.0)
                 .center()
-                .radius(11.0)
-                .fill(k.c.layer_02)
                 .a11y_hidden()
                 .child(
                     icon(&icons::CHEVRON_DOWN, 12.0)
@@ -2286,8 +2263,8 @@ fn preview_strip(k: &Kit, s: &State, spec: &RoutineSpec) -> El {
         .w_full()
         .px(14.0)
         .py(11.0)
-        .radius(10.0)
-        .fill(k.c.layer_02)
+        .radius(super::surface::R_INNER).continuous_corners()
+        .fill(super::surface::control(k.dark))
         .child(
             text(spec_with_live_notify(s, spec).preview_sentence_in(s.devices.unit))
                 .font(k.ty.text_xsmall)
@@ -2425,7 +2402,7 @@ fn builder_footer(s: &State, k: &Kit, dark: bool, editing: bool, blocker: Option
                                 "Add routine"
                             },
                             None,
-                            true,
+                            s.routine_proposal.is_none(),
                             blocker.is_some(),
                             |s: &mut State, tx| dispatch(s, Msg::SaveRoutine, tx),
                         )),

@@ -4,7 +4,7 @@
 //! in words first, then the one action that moves it on.
 
 use rune::{El, ImageFilter, TextStyle, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::integrations::IntegrationStatus;
@@ -149,20 +149,21 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                         .children(help(k, field)),
                 )
                 .child(
-                    Switch::new(on)
-                        .label(&spec.label)
-                        .hide_label()
-                        .on_toggle_tx(move |s: &mut State, tx| {
+                    super::controls::toggle_switch(
+                        k,
+                        format!("field-input-{key}"),
+                        &spec.label,
+                        on,
+                        false,
+                        move |s: &mut State, tx| {
                             dispatch(
                                 s,
-                                Msg::Manage(ManageMsg::SetToggle { target, key: k2.clone(), on: !on }),
+                                Msg::Manage(ManageMsg::SetToggle { target, key: k2.clone(), on: !on
+                        },
+                    ),
                                 tx,
                             );
-                        })
-                        .build(k)
-                        .min_w(k.min_target())
-                        .min_h(k.min_target())
-                        .key(format!("field-input-{key}")),
+                        }),
                 );
         }
         FieldKind::Select if field.options_loading => {
@@ -967,14 +968,14 @@ fn remove_confirm(k: &Kit, name: &str, details: &Details) -> El {
                 .gap(8.0)
                 .child(ghost(k, "remove-cancel", "Cancel", details.op.busy(), ManageMsg::CancelRemove))
                 .child(
-                    Button::new(if details.op.busy() { "Removing…" } else { "Remove" })
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Regular)
-                        .disabled(details.op.busy())
-                        .on_press(send(ManageMsg::ConfirmRemove))
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key("remove-yes"),
+                    k.destructive(
+                        Button::new(if details.op.busy() { "Removing…" } else { "Remove" })
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Regular)
+                            .disabled(details.op.busy())
+                            .on_press(send(ManageMsg::ConfirmRemove)),
+                    )
+                    .key("remove-yes"),
                 ),
         );
     super::surface::style_card(el(), k.dark, super::surface::R_INNER)
@@ -1054,8 +1055,8 @@ fn qr_tile(_k: &Kit, pixels: &rune::Pixels) -> El {
         .role("img")
         .label("QR code for pairing with Apple Home")
         .size(168.0, 168.0)
-        .radius(10.0)
-        .clip_rounded(10.0)
+        .radius(super::surface::R_INNER).continuous_corners()
+        .clip_rounded(super::surface::R_INNER)
         .pixels(pixels)
         .image_filter(ImageFilter::Nearest)
 }

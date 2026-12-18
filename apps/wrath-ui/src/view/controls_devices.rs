@@ -112,7 +112,7 @@ fn icon_button(
         .disabled(disabled)
         .focusable(!disabled)
         .size(size, size)
-        .radius(size / 2.0)
+        .radius(surface::R_CTRL).continuous_corners()
         .center()
         .hover(k.c.hover)
         .press(k.c.pressed)
@@ -149,11 +149,11 @@ fn stepper(
             .disabled(disabled)
             .focusable(!disabled)
             .size(size, size)
-            .radius(size / 2.0)
+            .radius(surface::R_CTRL).continuous_corners()
             .center()
             .hover(k.c.hover)
             .press(k.c.pressed)
-            .child(surface::icon_face(face, dark).child(
+            .child(surface::icon_face(face, dark).radius(surface::R_SEGMENT).child(
                 icon(glyph, 12.0).color(if disabled { k.c.icon_faint } else { k.c.icon_base }).a11y_hidden(),
             ));
         if disabled {
@@ -176,7 +176,6 @@ fn stepper(
         .px(if k.narrow { 0.0 } else { 3.0 })
         .center_y()
         .justify_between()
-        .radius(height / 2.0)
         .child(dec)
         .child(
             text(value)
@@ -356,11 +355,11 @@ fn helper_control(
                 }
                 Some("paused") => {
                     r = r
-                        .child(button(k, dark, format!("timer-resume-{path}"), "Resume", true, busy, send(path, DeviceAction::TimerResume)))
+                        .child(button(k, dark, format!("timer-resume-{path}"), "Resume", false, busy, send(path, DeviceAction::TimerResume)))
                         .child(button(k, dark, format!("timer-cancel-{path}"), "Cancel", false, busy, send(path, DeviceAction::TimerCancel)));
                 }
                 _ => {
-                    r = r.child(button(k, dark, format!("timer-start-{path}"), "Start", true, busy, send(path, DeviceAction::TimerStart)));
+                    r = r.child(button(k, dark, format!("timer-start-{path}"), "Start", false, busy, send(path, DeviceAction::TimerStart)));
                 }
             }
             r
@@ -537,7 +536,7 @@ pub(super) fn slot_control(
                         dark,
                         format!("alarm-disarm-{path}"),
                         "Disarm",
-                        true,
+                        false,
                         busy || confirming,
                         send(path, DeviceAction::AlarmDisarm),
                     ))
@@ -742,8 +741,8 @@ fn history_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
         .map(str::to_ascii_lowercase);
     let heat_sp = thermo_val.and_then(|v| v.get("heat_setpoint_c").or_else(|| v.get("low_c")).or_else(|| v.get("target_celsius")).and_then(serde_json::Value::as_f64));
     let cool_sp = thermo_val.and_then(|v| v.get("cool_setpoint_c").or_else(|| v.get("high_c")).or_else(|| v.get("target_celsius")).and_then(serde_json::Value::as_f64));
-    let cool_col = if dark { super::surface::srgba(96, 178, 255, 0.92) } else { super::surface::srgba(0, 118, 224, 0.88) };
-    let heat_col = if dark { super::surface::srgba(255, 118, 86, 0.92) } else { super::surface::srgba(214, 68, 36, 0.88) };
+    let cool_col = surface::climate_ink(Some("cool"), dark, k.c.text_muted);
+    let heat_col = surface::climate_ink(Some("heat"), dark, k.c.text_muted);
     let mut bars = row().key(format!("history-chart-{path}")).role("img").label(summary.clone())
         .w_full().h(48.0).gap(3.0);
     for value in &chart.values {
@@ -800,7 +799,7 @@ fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
     let body = strip(format!("camera-{path}"), "Camera snapshot");
     let frame = image.filter(|i| i.error().is_none() && i.size().is_some());
     let body = if let Some(image) = frame {
-        body.child(el().key(format!("camera-frame-{path}")).w_full().h(176.0).radius(k.radius.md)
+        body.child(el().key(format!("camera-frame-{path}")).w_full().h(176.0).radius(surface::R_INNER).continuous_corners()
             .role("img").label(format!("{} snapshot", s.device_name(&path)))
             .pixels_fit(image.pixels(), rune::SurfaceFit::Fit))
     } else { body };
@@ -839,7 +838,13 @@ fn alarm_actions(s: &State, k: &Kit, dark: bool, path: &str, name: &str) -> El {
 /// The second step of a critical action, matching the lock and door confirm strips.
 fn confirm_strip(k: &Kit, dark: bool, path: &str, question: &str, confirm_label: &str, action: DeviceAction) -> El {
     let p = path.to_owned();
-    strip(format!("device-confirm-{path}"), question)
+    surface::confirmation(col(), dark)
+        .key(format!("device-confirm-{path}"))
+        .role("group")
+        .label(question)
+        .px(16.0)
+        .pb(12.0)
+        .gap(8.0)
         .on_escape(device_msg(DeviceMsg::CancelConfirm))
         .child(
             text(question)
@@ -890,14 +895,13 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
         "•".repeat(entered)
     };
     let key_cell = |label: &str, msg: DeviceMsg, a11y: String| {
-        surface::style_control_outset(el(), surface::control(dark), dark)
+        surface::style_control_outset(el(), false, dark)
             .key(format!("keypad-{}-{path}", label.to_ascii_lowercase()))
             .role("button")
             .label(a11y)
             .focusable(false)
             .w(56.0)
             .h(k.target_size(surface::H_MD))
-            .radius(surface::R_INNER)
             .center()
             .hover(k.c.hover)
             .press(k.c.pressed)
@@ -1020,9 +1024,9 @@ fn color_wheel_control(
     current: Option<(f64, f64)>,
     busy: bool,
 ) -> El {
-    let diameter: f32 = if k.narrow { 176.0 } else { 148.0 };
+    let diameter: f32 = if k.narrow { 152.0 } else { 136.0 };
     let radius = diameter / 2.0;
-    let thumb: f32 = 22.0;
+    let thumb: f32 = 18.0;
     let (cur_hue, cur_sat) = current
         .filter(|(_, s)| *s >= 0.02)
         .unwrap_or((36.0, 0.0));
@@ -1043,21 +1047,9 @@ fn color_wheel_control(
     } else {
         "White".to_owned()
     };
-    let wheel_stops = [
-        (0.0 / 12.0, super::surface::hsv_to_color(0.0, 1.0)),
-        (1.0 / 12.0, super::surface::hsv_to_color(30.0, 1.0)),
-        (2.0 / 12.0, super::surface::hsv_to_color(60.0, 1.0)),
-        (3.0 / 12.0, super::surface::hsv_to_color(90.0, 1.0)),
-        (4.0 / 12.0, super::surface::hsv_to_color(120.0, 1.0)),
-        (5.0 / 12.0, super::surface::hsv_to_color(150.0, 1.0)),
-        (6.0 / 12.0, super::surface::hsv_to_color(180.0, 1.0)),
-        (7.0 / 12.0, super::surface::hsv_to_color(210.0, 1.0)),
-        (8.0 / 12.0, super::surface::hsv_to_color(240.0, 1.0)),
-        (9.0 / 12.0, super::surface::hsv_to_color(270.0, 1.0)),
-        (10.0 / 12.0, super::surface::hsv_to_color(300.0, 1.0)),
-        (11.0 / 12.0, super::surface::hsv_to_color(330.0, 1.0)),
-        (1.0, super::surface::hsv_to_color(360.0, 1.0)),
-    ];
+    let wheel_stops = std::array::from_fn::<_, 13, _>(|i| {
+        (i as f32 / 12.0, surface::hsv_to_color(i as f64 * 30.0, 0.88))
+    });
     let mut disc = el()
         .key(format!("light-color-wheel-{path}"))
         .role("slider")
@@ -1070,7 +1062,7 @@ fn color_wheel_control(
         .box_shadow(rune::Shadow {
             x: 0.0,
             y: 2.0,
-            blur: 5.0,
+            blur: 1.5,
             spread: 0.0,
             color: super::surface::srgba(0, 0, 0, if dark { 0.25 } else { 0.11 }),
             inset: true,
@@ -1104,11 +1096,11 @@ fn color_wheel_control(
                 .size(thumb, thumb)
                 .radius(thumb / 2.0)
                 .fill(thumb_fill)
-                .border(2.5, super::surface::srgba(255, 255, 255, 0.96))
+                .border(2.0, if cur_sat < 0.28 { surface::srgba(28, 28, 30, 0.90) } else { surface::srgba(250, 249, 246, 0.98) })
                 .box_shadow(rune::Shadow {
                     x: 0.0,
                     y: 2.0,
-                    blur: 5.0,
+                    blur: 1.5,
                     spread: 0.0,
                     color: super::surface::srgba(0, 0, 0, 0.25),
                     inset: false,
@@ -1187,7 +1179,14 @@ fn color_wheel_control(
         .w_full()
         .py(4.0)
         .center()
-        .child(disc)
+        .child(
+            surface::style_segment_track(el(), dark)
+                .size(diameter + 12.0, diameter + 12.0)
+                .radius(radius + 6.0)
+                .border(1.0, surface::hairline(dark))
+                .center()
+                .child(disc.border(1.0, surface::srgba(0, 0, 0, 0.20))),
+        )
         .label(format!("{name} colour"))
 }
 

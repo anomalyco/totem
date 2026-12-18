@@ -85,8 +85,7 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
     // Room: the current room, opening the picker.
     let room_control = if editable {
         let open = picker.is_some();
-        let fill = if open { super::surface::control_active(dark) } else { super::surface::control(dark) };
-        super::surface::style_control_outset(row(), fill, dark)
+        super::surface::style_control_outset(row(), open, dark)
             .key(format!("room-button-{path}"))
             .role("button")
             .label(format!("Move to room, now in {room_label}"))
@@ -97,7 +96,6 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
             .pr(8.0)
             .center_y()
             .gap(6.0)
-            .radius(k.target_size(super::surface::H_SM) / 2.0)
             .hover(k.c.hover)
             .press(k.c.pressed)
             .on_press(send(RoomsMsg::TogglePicker(path.to_owned())))
@@ -154,7 +152,7 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
                     format!("rename-save-{path}"),
                     if r.saving() { "Saving" } else { "Save" },
                     None,
-                    true,
+                    false,
                     r.saving(),
                     send(RoomsMsg::SubmitRenameDevice),
                 ))
@@ -243,7 +241,7 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
     ));
     if picker.step == PickerStep::Choose {
         chips = chips.child(
-            super::surface::style_control_outset(el(), super::surface::control(dark), dark)
+            super::surface::style_control_outset(el(), false, dark)
                 .key(format!("room-new-{path}"))
                 .role("button")
                 .label("New room")
@@ -251,7 +249,6 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
                 .h(k.target_size(super::surface::H_SM))
                 .px(10.0)
                 .center()
-                .radius(k.target_size(super::surface::H_SM) / 2.0)
                 .hover(k.c.hover)
                 .press(k.c.pressed)
                 .on_press(move_focus(send(RoomsMsg::StartNewRoom), format!("room-new-input-{path}")))
@@ -290,7 +287,7 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
                     format!("room-new-add-{path}"),
                     if picker.step == PickerStep::Creating { "Adding" } else { "Add and move" },
                     None,
-                    true,
+                    false,
                     picker.step == PickerStep::Creating || s.rooms.new_room.text.trim().is_empty(),
                     send(RoomsMsg::SubmitNewRoom),
                 ))
@@ -322,7 +319,7 @@ pub(super) fn unplaced_notice(s: &State, k: &Kit) -> Option<El> {
             .ml(-10.0)
             .center_y()
             .gap(8.0)
-            .radius(k.radius.md)
+            .radius(super::surface::R_CTRL).continuous_corners()
             .hover(k.c.hover)
             .press(k.c.pressed)
             .on_press(send(RoomsMsg::ShowSettings))
@@ -489,14 +486,14 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
                             .gap(8.0)
                             .child(text_button(k, format!("room-remove-cancel-{room_id}"), "Cancel", "Cancel removing".to_owned(), send(RoomsMsg::CancelRemove)))
                             .child(
-                                Button::new(if matches!(ui.operation, RoomEdit::Removing { .. }) { "Removing" } else { "Remove" })
-                                    .variant(ButtonVariant::Danger)
-                                    .control_size(ControlSize::Small)
-                                    .disabled(matches!(ui.operation, RoomEdit::Removing { .. }))
-                                    .on_press(send(RoomsMsg::ConfirmRemove))
-                                    .build(k)
-                                    .min_h(k.min_target())
-                                    .key(format!("room-remove-yes-{room_id}")),
+                                k.destructive(
+                                    Button::new(if matches!(ui.operation, RoomEdit::Removing { .. }) { "Removing" } else { "Remove" })
+                                        .variant(ButtonVariant::Danger)
+                                        .control_size(ControlSize::Small)
+                                        .disabled(matches!(ui.operation, RoomEdit::Removing { .. }))
+                                        .on_press(send(RoomsMsg::ConfirmRemove)),
+                                )
+                                .key(format!("room-remove-yes-{room_id}")),
                             ),
                     ),
             );
@@ -562,7 +559,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
         .px(8.0)
         .center_y()
         .gap(4.0)
-        .radius(12.0)
+        .radius(super::surface::R_CTRL).continuous_corners()
         .hover(if count > 0 { k.c.hover } else { Color::TRANSPARENT })
         .child(
             text(device_count(count))

@@ -124,7 +124,7 @@ fn scenes_header(s: &State, k: &Kit, dark: bool) -> El {
             row().key("scenes-header-row").w_full().flex_wrap().gap(8.0)
                 .child(pill_action_button_compact(
                     k, dark, "scene-capture-btn".to_owned(), "Capture current state",
-                    Some(&icons::PLUS), true, false,
+                    Some(&icons::PLUS), s.scene_inspector.draft().is_none() && s.scene_activate_armed.is_none(), false,
                     |s: &mut State, tx| {
                         let name = format!("Scene {}", s.next_scene_seq);
                         dispatch(s, Msg::CaptureScene { id: String::new(), name }, tx);
@@ -257,7 +257,7 @@ fn scenes_card(s: &State, k: &Kit, dark: bool) -> El {
                 el().key(format!("scene-sep-{}", scene.id))
                     .w_full()
                     .h(1.0)
-                    .fill(k.c.border_muted)
+                    .fill(super::surface::hairline(k.dark))
                     .a11y_hidden(),
             );
         }
@@ -320,7 +320,7 @@ fn scene_row(s: &State, k: &Kit, dark: bool, scene: &SceneSummary, open: bool, a
         .px(18.0)
         .py(12.0)
         .fill(if open {
-            k.c.layer_02
+            super::surface::control_active(dark)
         } else {
             Color::TRANSPARENT
         })
@@ -358,7 +358,7 @@ fn scene_row(s: &State, k: &Kit, dark: bool, scene: &SceneSummary, open: bool, a
             // A scene that moves a lock or a door asks for a second press, on the same button.
             if armed { "Press again to activate" } else { "Activate" },
             None,
-            armed,
+            armed && s.scene_inspector.draft().is_none(),
             false,
             move |s: &mut State, tx| {
                 dispatch(
@@ -478,9 +478,9 @@ fn inspector_entries(s: &State, k: &Kit, dark: bool, inspector: &SceneDraft, upd
     let mut list = col()
         .key("scene-inspector-entries")
         .w_full()
-        .fill(if dark { k.c.bg_base } else { k.c.bg_deep })
-        .radius(12.0)
-        .clip_rounded(12.0);
+        .fill(super::surface::control(dark))
+        .radius(super::surface::R_INNER).continuous_corners()
+        .clip_rounded(super::surface::R_INNER);
 
     if inspector.entries.is_empty() {
         return list.child(
@@ -501,7 +501,7 @@ fn inspector_entries(s: &State, k: &Kit, dark: bool, inspector: &SceneDraft, upd
                 el().key(format!("scene-entry-sep-{index}"))
                     .w_full()
                     .h(1.0)
-                    .fill(k.c.border_muted)
+                    .fill(super::surface::hairline(k.dark))
                     .a11y_hidden(),
             );
         }
@@ -599,10 +599,10 @@ fn scene_entry_row(
 /// Checkbox-like include/exclude control for one entry.
 fn include_toggle(k: &Kit, key: String, label: &str, included: bool, msg: Msg) -> El {
     let size = k.target_size(20.0);
-    let face = el().size(20.0, 20.0).center().radius(6.0);
+    let face = el().size(20.0, 20.0).center();
     let check = if included {
-        super::surface::style_control_outset(face, k.c.bg_inverse, k.dark)
-            .child(icon(&icons::CHECK, 12.0).color(k.c.text_inverse).a11y_hidden())
+        super::surface::style_control_outset(face, true, k.dark)
+            .child(icon(&icons::CHECK, 12.0).color(k.c.text_base).a11y_hidden())
     } else {
         super::surface::style_segment_track(face, k.dark)
     };
@@ -613,7 +613,7 @@ fn include_toggle(k: &Kit, key: String, label: &str, included: bool, msg: Msg) -
         .focusable(true)
         .size(size, size)
         .center()
-        .radius(5.0)
+        .radius(super::surface::R_CTRL).continuous_corners()
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx))
@@ -657,16 +657,16 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
                         .key("scene-delete-cancel-btn"),
                     )
                     .child(
-                        Button::new("Delete scene")
-                            .icon(&icons::TRASH)
-                            .variant(ButtonVariant::Danger)
-                            .control_size(ControlSize::Regular)
-                            .on_press(move |s: &mut State, tx: &mut Tx| {
-                                dispatch(s, Msg::DeleteScene(delete_id.clone()), tx);
-                            })
-                            .build(k)
-                            .min_h(k.min_target())
-                            .key("scene-delete-confirm-btn"),
+                        k.destructive(
+                            Button::new("Delete scene")
+                                .icon(&icons::TRASH)
+                                .variant(ButtonVariant::Danger)
+                                .control_size(ControlSize::Regular)
+                                .on_press(move |s: &mut State, tx: &mut Tx| {
+                                    dispatch(s, Msg::DeleteScene(delete_id.clone()), tx);
+                                }),
+                        )
+                        .key("scene-delete-confirm-btn"),
                     ),
             );
     }

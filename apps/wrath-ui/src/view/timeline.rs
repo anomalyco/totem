@@ -75,7 +75,6 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                         .px(14.0)
                         .center_y()
                         .gap(8.0)
-                        .radius(22.0)
                         .child(icon(&super::surface::ICON_SEARCH, 16.0).color(k.c.text_muted).a11y_hidden())
                         .child(
                             text_input(&s.event_search, k.ty.ui)
@@ -89,7 +88,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                         ),
                 )
                 .child(
-                    super::surface::style_control_outset(el(), super::surface::control(dark), dark)
+                    super::surface::style_control_outset(el(), false, dark)
                         .key("timeline-search-close")
                         .role("button")
                         .label("Close search")
@@ -97,7 +96,6 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                         .h(44.0)
                         .px(12.0)
                         .center()
-                        .radius(22.0)
                         .on_press(|s: &mut State, tx: &mut Tx| {
                             let opening = !s.event_search_open;
                             dispatch(s, Msg::ToggleEventSearch, tx);
@@ -220,7 +218,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                         .gap(4.0)
                         .child(
                             text(&clock)
-                                .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
+                                .font(rune::TextStyle::new(10.5, 500.0).lh(14.0).tracking(0.18).features("'tnum' 1"))
                                 .color(k.c.text_muted),
                         )
                         .child(group_card),
@@ -279,7 +277,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 el().key("why-sep")
                     .w(1.0)
                     .h_full()
-                    .fill(k.c.border_muted)
+                    .fill(super::surface::hairline(k.dark))
                     .a11y_hidden(),
             )
             .child(why_inspector(s, k, dark, ev));
@@ -303,6 +301,7 @@ fn day_header(k: &Kit, label: &str, index: usize, pending_new: Option<usize>) ->
         .justify_between()
         .child(
             text(label)
+                .text_case(rune::TextCase::Uppercase)
                 .key(format!("timeline-day-label-{index}"))
                 .font(ty_section_title())
                 .color(k.c.text_muted),
@@ -383,9 +382,9 @@ fn empty_or_no_results(s: &State, k: &Kit) -> El {
 
 fn node_color(k: &Kit, dark: bool, ev: &Event) -> Color {
     if ev.provenance.is_tainted_llm() || matches!(ev.kind, EventKind::Rejection { .. }) {
-        if dark { super::surface::srgba(218, 118, 108, 0.86) } else { super::surface::srgba(196, 78, 68, 0.82) }
+        super::surface::crimson(dark)
     } else if ev.schema == "grant.ask@1" || ev.provenance.tainted_by_external {
-        if dark { super::surface::srgba(220, 174, 96, 0.82) } else { super::surface::srgba(186, 128, 32, 0.80) }
+        super::surface::amber(dark)
     } else if matches!(ev.provenance.origin, crate::protocol::Origin::Human) {
         k.c.text_muted
     } else {
@@ -420,7 +419,7 @@ fn compact_timeline_row(s: &State, k: &Kit, dark: bool, ev: &Event, selected: bo
             dispatch(s, Msg::SelectEvent(Some(id.clone())), tx);
             tx.focus_when_shown("why-close".to_owned(), false);
         })
-        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_col).a11y_hidden())
+        .child(el().size(4.5, 4.5).radius(2.25).fill(dot_col).a11y_hidden())
         .child(
             col()
                 .grow(1.0)
@@ -428,7 +427,7 @@ fn compact_timeline_row(s: &State, k: &Kit, dark: bool, ev: &Event, selected: bo
                 .gap(1.0)
                 .child(
                     text(&subject)
-                        .font(k.ty.ui_medium)
+                        .font(ty_device_title())
                         .color(k.c.text_base)
                         .truncate()
                         .shrink(),
@@ -485,11 +484,11 @@ fn timeline_node_row(
                 super::surface::tactile_press(
                     if selected {
                         col()
-                            .radius(18.0)
+                            .radius(super::surface::R_PAGE)
                             .continuous_corners()
                             .fill(super::surface::control_active(dark))
                     } else {
-                        super::surface::style_card(col(), dark, 18.0)
+                        super::surface::style_card(col(), dark, super::surface::R_PAGE)
                     }
                     .key(format!("tl-row-{}", ev.id))
                     .role("button")
@@ -519,7 +518,7 @@ fn timeline_node_row(
                                     .min_w(0.0)
                                     .center_y()
                                     .gap(8.0)
-                                    .child(el().size(6.0, 6.0).radius(3.0).fill(dot_col).a11y_hidden())
+                                    .child(el().size(4.5, 4.5).radius(2.25).fill(dot_col).a11y_hidden())
                                     .child(
                                         text(&subject)
                                             .font(ty_device_title())
@@ -716,7 +715,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         let fg = if ev.provenance.is_tainted_llm() { signal_danger(k) } else { signal_warn(k, dark) };
         let bg = if ev.provenance.is_tainted_llm() { k.c.danger.bg } else { k.c.warning.bg };
         let border = if ev.provenance.is_tainted_llm() { k.c.danger.border } else { k.c.warning.border };
-        col().w_full().px(12.0).py(10.0).radius(10.0).fill(bg).border(1.0, border).child(
+        col().w_full().px(12.0).py(10.0).radius(super::surface::R_INNER).continuous_corners().fill(bg).border(1.0, border).child(
             text(if ev.provenance.is_tainted_llm() {
                 "Started by an outside message, then asked for by Assistant. It's waiting for your approval."
             } else {
@@ -795,7 +794,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
             .w_full()
             .px(8.0)
             .gap(10.0)
-            .radius(10.0)
+            .radius(super::surface::R_INNER).continuous_corners()
             .fill(if is_current {
                 k.c.layer_02
             } else {
@@ -929,7 +928,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .h(k.target_size(30.0))
         .center_y()
         .gap(6.0)
-        .radius(8.0)
+        .radius(super::surface::R_CTRL).continuous_corners()
         .hover(k.c.hover)
         .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleInspectorRawJson, tx))
         .child(
@@ -986,7 +985,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                 .key("why-copy-trace"),
             ))
             .child(tech_kv(k, "Loop guard", &hops_left))
-            .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+            .child(el().w_full().h(1.0).fill(super::surface::hairline(k.dark)).a11y_hidden())
             .child(
                 row()
                     .w_full()
@@ -1026,9 +1025,9 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .label("Why did this happen")
         .on_escape(close)
         .h_full()
-        .fill(k.c.bg_deep)
+        .fill(super::surface::chrome(dark))
         .child(hdr)
-        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(el().w_full().h(1.0).fill(super::surface::hairline(k.dark)).a11y_hidden())
         .children(if narrow { error_banner(s, k) } else { None })
         .child(body)
 }

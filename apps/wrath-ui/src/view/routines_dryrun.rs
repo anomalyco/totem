@@ -97,8 +97,8 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
                 .py(12.0)
                 .center_y()
                 .gap(8.0)
-                .radius(10.0)
-                .fill(k.c.layer_02)
+                .radius(super::surface::R_INNER).continuous_corners()
+                .fill(super::surface::control(k.dark))
                 .child(
                     text("Replaying…")
                         .key("dryrun-running-text")
@@ -428,7 +428,7 @@ fn hairline(k: &Kit, key: &str) -> El {
     el().key(key)
         .w_full()
         .h(1.0)
-        .fill(k.c.border_muted)
+        .fill(super::surface::hairline(k.dark))
         .a11y_hidden()
 }
 
@@ -438,8 +438,8 @@ fn tag(k: &Kit, key: String, label: &str) -> El {
         .h(18.0)
         .px(7.0)
         .center()
-        .radius(9.0)
-        .fill(k.c.layer_02)
+        .radius(super::surface::R_TAG).continuous_corners()
+        .fill(super::surface::control(k.dark))
         .child(text(label).font(k.ty.small).color(k.c.text_muted))
 }
 
@@ -452,8 +452,8 @@ fn quiet_note(k: &Kit, key: &str, message: &str) -> El {
         .py(12.0)
         .items_start()
         .gap(8.0)
-        .radius(10.0)
-        .fill(k.c.layer_02)
+        .radius(super::surface::R_INNER).continuous_corners()
+        .fill(super::surface::control(k.dark))
         .child(icon(&icons::INFO, 13.0).color(k.c.icon_muted).a11y_hidden())
         .child(
             text(message)

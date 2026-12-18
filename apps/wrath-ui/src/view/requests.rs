@@ -14,7 +14,7 @@ use crate::state::{
 };
 use crate::view::controls::pill_action_button;
 use crate::view::{
-    Kit, error_banner, signal_danger, signal_ok, signal_warn, ty_device_title, ty_mono,
+    Kit, error_banner, signal_danger, signal_ok, ty_device_title, ty_mono,
     ty_mono_sm, ty_overline, workspace_header,
 };
 
@@ -84,8 +84,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 ),
         );
     } else {
-        for item in pending {
-            body = body.child(request_card(s, k, dark, item));
+        for (index, item) in pending.into_iter().enumerate() {
+            body = body.child(request_card(s, k, dark, item, index == 0));
         }
     }
 
@@ -108,7 +108,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .child(body)
 }
 
-fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
+fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval, primary: bool) -> El {
     let id = item.ask.approval_id.clone();
     let id_deny = id.clone();
     let id_allow = id.clone();
@@ -129,7 +129,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
     let dot_color = if is_tainted {
         signal_danger(k)
     } else {
-        signal_warn(k, dark)
+        k.c.text_muted
     };
 
     let top = col()
@@ -218,7 +218,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
             .px(16.0)
             .py(14.0)
             .gap(8.0)
-            .fill(k.c.bg_deep)
+            .fill(super::surface::control(dark))
             .child(tech_line(k, "Asked by", &item.ask.principal))
             .child(tech_line(k, "Device path", &item.ask.path))
             .child(tech_line(k, "Message type", &item.ask.schema))
@@ -287,7 +287,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                 .px(8.0)
                 .center_y()
                 .gap(6.0)
-                .radius(k.radius.md)
+                .radius(super::surface::R_CTRL).continuous_corners()
                 .hover(k.c.hover)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     dispatch(s, Msg::ToggleRequestTrace(id_toggle.clone()), tx);
@@ -347,7 +347,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                     format!("approval-allow-{id}"),
                     "Allow",
                     None,
-                    true,
+                    primary,
                     item.submitting || missing_payload,
                     move |s: &mut State, tx| {
                         dispatch(
@@ -362,7 +362,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                 ))
         });
 
-    let mut card = super::surface::style_approval_card(col(), dark, super::surface::R_PAGE)
+    let mut card = super::surface::style_approval_card(col(), dark)
         .key(format!("request-card-{id}"))
         .w_full()
         .child(top);
@@ -439,7 +439,7 @@ fn resolved_section(k: &Kit, resolved: &[ResolvedApproval]) -> El {
                 el().key(format!("resolved-sep-{}", item.approval_id))
                     .w_full()
                     .h(1.0)
-                    .fill(k.c.border_muted)
+                    .fill(super::surface::hairline(k.dark))
                     .a11y_hidden(),
             );
         }
