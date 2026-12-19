@@ -796,10 +796,7 @@ async fn lan_tuya_negotiates_a_fresh_authenticated_session_before_querying() {
     }
 }
 
-#[tokio::test]
-async fn lan_solar_reads_a_complete_meter_telegram_from_the_receive_only_broker() {
-    use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
-    let body = b"/METER\r\n\r\n1-0:1.7.0(001.230*kW)\r\n1-0:1.8.1(002.345*kWh)\r\n!";
+fn signed_dsmr(body: &[u8]) -> Vec<u8> {
     let mut crc = 0u16;
     for byte in body {
         crc ^= u16::from(*byte);
@@ -811,6 +808,13 @@ async fn lan_solar_reads_a_complete_meter_telegram_from_the_receive_only_broker(
             };
         }
     }
+    [body, format!("{crc:04X}\r\n").as_bytes()].concat()
+}
+
+#[tokio::test]
+async fn lan_solar_reads_a_complete_meter_telegram_from_the_receive_only_broker() {
+    use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
+    let frame = signed_dsmr(b"/METER\r\n\r\n1-0:1.7.0(001.230*kW)\r\n1-0:1.8.1(002.345*kWh)\r\n!");
     let source = script_source("solar").replace(
         "const transport = \"https\";",
         "const transport = \"dsmr\";",
@@ -824,8 +828,9 @@ async fn lan_solar_reads_a_complete_meter_telegram_from_the_receive_only_broker(
         settings,
     )
     .with_clock(hub::clock())
-    .with_tcp_input(move || async move {
-        Some([&body[..], format!("{crc:04X}\r\n").as_bytes()].concat())
+    .with_tcp_input(move || {
+        let frame = frame.clone();
+        async move { Some(frame) }
     });
     let hub = hub::hub();
     hub.mount_adapter(Arc::new(adapter)).await.unwrap();
@@ -837,6 +842,130 @@ async fn lan_solar_reads_a_complete_meter_telegram_from_the_receive_only_broker(
         first_fact(&hub, "/solar/home-grid-import", "energy@1").await["kwh"],
         2.345
     );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_solar_reads_mqtt_telegrams_continuously_without_poll_lag() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
+    let frames = Arc::new(vec![
+        b"/METER\r\n1-0:1.7.0(9.999*kW)\r\n!0000\r\n".to_vec(),
+        signed_dsmr(b"/METER\r\n1-0:1.7.0(001.000*kW)\r\n!"),
+        signed_dsmr(b"/METER\r\n1-0:1.7.0(002.500*kW)\r\n1-0:2.7.0(000.400*kW)\r\n!"),
+        signed_dsmr(b"/METER\r\n1-0:1.7.0(003.200*kW)\r\n!"),
+    ]);
+    let index = Arc::new(AtomicUsize::new(0));
+    let source = script_source("solar").replace(
+        "const transport = \"https\";",
+        "const transport = \"dsmr\";",
+    );
+    let package = ScriptPackage::compile(&source, None).unwrap();
+    let settings = json!({"devices":[{"name":"Home","dialect":"dsmr","transport":"mqtt","topic":"meter/Raw"}]});
+    let adapter = ScriptAdapter::new(
+        package,
+        vault_broker("solar", &[]),
+        Arc::new(MemoryKv::new()),
+        settings,
+    )
+    .with_clock(hub::clock())
+    .with_tcp_input(move || {
+        let frames = frames.clone();
+        let i = index.fetch_add(1, Ordering::Relaxed);
+        async move {
+            match frames.get(i) {
+                Some(frame) => Some(frame.clone()),
+                None => std::future::pending().await,
+            }
+        }
+    });
+    let hub = hub::hub();
+    hub.mount_adapter(Arc::new(adapter)).await.unwrap();
+    let (imports, export) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut imports = Vec::new();
+        let mut export = None;
+        while imports.len() < 3 || export.is_none() {
+            let ev = hub
+                .next_fact_matching("/solar/**", hub::schema("power@1"), WAIT)
+                .await
+                .expect("solar power fact");
+            if ev.path.as_str() == "/solar/home-grid-import" {
+                imports.push(ev.payload["watts"].as_f64().unwrap());
+            } else if ev.path.as_str() == "/solar/home-grid-export" {
+                export = ev.payload["watts"].as_f64();
+            }
+        }
+        (imports, export)
+    })
+    .await
+    .expect("timed out waiting for queued MQTT frames");
+    assert_eq!(imports, vec![1000.0, 2500.0, 3200.0]);
+    assert_eq!(export, Some(400.0));
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_solar_mqtt_marks_down_after_bad_frames_and_recovers_per_channel() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
+    let bad = b"/METER\r\n1-0:1.7.0(9.999*kW)\r\n!0000\r\n".to_vec();
+    let frames = Arc::new(vec![
+        signed_dsmr(b"/METER\r\n1-0:1.7.0(001.000*kW)\r\n1-0:2.7.0(000.200*kW)\r\n!"),
+        bad.clone(),
+        bad.clone(),
+        bad.clone(),
+        bad,
+        signed_dsmr(b"/METER\r\n1-0:1.7.0(001.500*kW)\r\n!"),
+        signed_dsmr(b"/METER\r\n1-0:2.7.0(000.300*kW)\r\n!"),
+    ]);
+    let index = Arc::new(AtomicUsize::new(0));
+    let source = script_source("solar").replace(
+        "const transport = \"https\";",
+        "const transport = \"dsmr\";",
+    );
+    let package = ScriptPackage::compile(&source, None).unwrap();
+    let settings = json!({"devices":[{"name":"Home","dialect":"dsmr","transport":"mqtt","topic":"meter/Raw"}]});
+    let adapter = ScriptAdapter::new(
+        package,
+        vault_broker("solar", &[]),
+        Arc::new(MemoryKv::new()),
+        settings,
+    )
+    .with_clock(hub::clock())
+    .with_tcp_input(move || {
+        let frames = frames.clone();
+        let i = index.fetch_add(1, Ordering::Relaxed);
+        async move {
+            match frames.get(i) {
+                Some(frame) => Some(frame.clone()),
+                None => std::future::pending().await,
+            }
+        }
+    });
+    let hub = hub::hub();
+    hub.mount_adapter(Arc::new(adapter)).await.unwrap();
+    let (import_states, export_states) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut import_states = Vec::new();
+            let mut export_states = Vec::new();
+            while import_states.len() < 3 || export_states.len() < 3 {
+                let ev = hub
+                    .next_fact_matching("/solar/**", hub::schema("availability@1"), WAIT)
+                    .await
+                    .expect("availability fact");
+                let status = ev.payload["status"].as_str().unwrap().to_owned();
+                if ev.path.as_str() == "/solar/home-grid-import" {
+                    import_states.push(status);
+                } else if ev.path.as_str() == "/solar/home-grid-export" {
+                    export_states.push(status);
+                }
+            }
+            (import_states, export_states)
+        })
+        .await
+        .expect("timed out waiting for MQTT availability transitions");
+    assert_eq!(import_states, vec!["up", "down", "up"]);
+    assert_eq!(export_states, vec!["up", "down", "up"]);
     hub.shutdown();
 }
 

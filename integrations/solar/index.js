@@ -173,11 +173,6 @@ async function read(ctx, host) {
       return reply.ok ? reply.json() : null;
     };
     out = envoy(await get("/production.json"), await get("/ivp/meters/readings"));
-  } else if (config.transport === "mqtt") {
-    const text = new TextDecoder().decode(await ctx.tcp.recv());
-    const lines = text.replace(/\r\n$/, "").split("\r\n");
-    if (lines.length > 96 || lines.some(line => line.length > 256)) throw Error("Invalid telegram");
-    out = telegram(lines);
   } else {
     await ctx.tcp.connect({ host });
     try {
@@ -191,15 +186,25 @@ async function read(ctx, host) {
   return out;
 }
 
+function decodeMqtt(bytes) {
+  if (!bytes?.length) throw Error("Invalid telegram");
+  const text = new TextDecoder().decode(bytes);
+  const lines = text.replace(/\r\n$/, "").split("\r\n");
+  if (lines.length > 96 || lines.some(line => line.length > 256)) throw Error("Invalid telegram");
+  const out = telegram(lines);
+  if (!Object.keys(out).length) throw Error("No meter readings");
+  return out;
+}
+
+const channelRecord = (t, channel) => ({
+  host: t.host, id: wrath.deviceId(t.name + "-" + channel),
+  name: t.name + " " + channel.replace("-", " "),
+  profile: channel === "battery" ? "storage" : "meter", data: { channel },
+});
+
 const options = {
   pollEveryMs: 15000, downAfter: 4,
-  discover: async (ctx, t) => {
-    const out = await read(ctx, t.host);
-    return Object.keys(out).map(channel => ({
-      host: t.host, id: wrath.deviceId(t.name + "-" + channel), name: t.name + " " + channel.replace("-", " "),
-      profile: channel === "battery" ? "storage" : "meter", data: { channel },
-    }));
-  },
+  discover: async (ctx, t) => Object.keys(await read(ctx, t.host)).map(c => channelRecord(t, c)),
   poll: (d, ctx) => read(ctx, d.host),
   decode: (d, out) => {
     const facts = out[d.data.channel];
@@ -208,8 +213,69 @@ const options = {
   },
 };
 
+// Read receive-only MQTT frames continuously in arrival order so meters publishing faster
+// than pollEveryMs never build a backlog or stall the broker event loop, and stateful
+// decoders that process every frame in sequence never miss one.
+async function runMqtt(ctx, target) {
+  const mounted = new Map();
+  let failures = 0;
+  async function markDown() {
+    if (++failures < options.downAfter) return;
+    for (const entry of mounted.values()) {
+      if (entry.down) continue;
+      try {
+        await ctx.bus.emit(entry.id, "availability", { status: "down" });
+        entry.down = true;
+      } catch {
+        // Keep entry.down false so a later cycle can retry reporting down.
+      }
+    }
+  }
+  while (true) {
+    let bytes;
+    try {
+      bytes = await ctx.tcp.recv();
+    } catch {
+      await markDown();
+      await ctx.clock.sleep(wrath.backoff(failures - 1, 1000, 5000));
+      continue;
+    }
+    let out;
+    try {
+      out = decodeMqtt(bytes);
+    } catch {
+      await markDown();
+      // Yield without sleeping so valid frames queued behind malformed ones are not stalled.
+      if (failures >= options.downAfter) await ctx.clock.sleep(0);
+      continue;
+    }
+    try {
+      for (const [channel, facts] of Object.entries(out)) {
+        let entry = mounted.get(channel);
+        if (!entry) {
+          const rec = channelRecord(target, channel);
+          await ctx.bus.mount(rec);
+          entry = { id: rec.id, down: true };
+          mounted.set(channel, entry);
+        }
+        for (const name of Object.keys(facts)) await ctx.bus.emit(entry.id, name, facts[name]);
+        if (entry.down) {
+          if (!facts.availability) await ctx.bus.emit(entry.id, "availability", { status: "up" });
+          entry.down = false;
+        }
+      }
+      failures = 0;
+    } catch {
+      await markDown();
+    }
+  }
+}
+
 export async function run(ctx) {
   const first = ctx.settings.devices[0];
-  if (first.transport === "mqtt") options.discoverAll = c => options.discover(c, first);
+  if (first?.transport === "mqtt") {
+    await runMqtt(ctx, first);
+    return;
+  }
   await wrath.definePollingIntegration(options)(ctx);
 }
