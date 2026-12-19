@@ -735,6 +735,7 @@ async fn subscribe(
     mqtt: Option<&crate::config::MqttSection>,
     vault: Option<&Arc<super::VaultStore>>,
 ) -> Result<super::ScriptAdapter, String> {
+    use futures_util::FutureExt;
     use wrath_adapter_mqtt::{MqttTransport, MqttTransportEvent, QoS, RumqttcTransport};
     let mqtt = mqtt
         .filter(|m| m.enabled)
@@ -777,7 +778,29 @@ async fn subscribe(
                     {
                         return Some(msg.payload)
                     }
-                    MqttTransportEvent::Disconnected { .. } => return None,
+                    MqttTransportEvent::Disconnected { .. } => {
+                        // Drain consecutive queued disconnects so reconnect recovery is not
+                        // delayed by stale entries buffered while the reader backed off.
+                        let mut reconnected = false;
+                        while let Some(next) = client.next_event().now_or_never() {
+                            match next? {
+                                MqttTransportEvent::Connected => {
+                                    client.subscribe(&topic, QoS::AtMostOnce).await.ok()?;
+                                    reconnected = true;
+                                }
+                                MqttTransportEvent::Message(msg)
+                                    if msg.topic == topic && msg.payload.len() <= 8192 =>
+                                {
+                                    return Some(msg.payload);
+                                }
+                                MqttTransportEvent::Disconnected { .. } => reconnected = false,
+                                _ => {}
+                            }
+                        }
+                        if !reconnected {
+                            return None;
+                        }
+                    }
                     _ => {}
                 }
             }
