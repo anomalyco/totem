@@ -110,9 +110,13 @@ fn home_thermostat_only_offers_controls_for_reported_setpoints() {
 }
 
 #[test]
-fn a_phone_can_switch_homes_from_the_header() {
+fn a_phone_can_switch_homes_from_settings() {
     let mut rt = render_scene("narrow-home-dark");
-    let (x, y) = rt.find("home-switcher-btn").expect("switch home in the header");
+    let (sx, sy) = rt.find("bottom-nav-settings").expect("settings tab");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+    let (x, y) = rt.find("home-switcher-btn").expect("switch home in Settings");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
@@ -124,12 +128,80 @@ fn a_phone_can_switch_homes_from_the_header() {
 }
 
 #[test]
+fn phone_grid_keeps_the_summary_on_one_line_and_the_thermostat_name_visible() {
+    let mut rt = render_scene("devices-narrow-grid-dark");
+    for width in [360.0, 390.0] {
+        rt.set_viewport((width, 844.0), 2.0);
+        rt.frame(2.0 / 60.0);
+        rt.settle_all();
+        rt.frame(3.0 / 60.0);
+        let summary = rt.presented("home-summary-lights").unwrap().0;
+        let notice = rt.presented("home-integration-notice").unwrap().0;
+        assert_eq!(summary[1], notice[1], "summary wrapped at {width}");
+        let name = rt.state.device_name(paths::UPSTAIRS);
+        let elements = rt.elements();
+        let title = elements.iter().find(|e| e.text.as_deref() == Some(&name)).unwrap();
+        assert!(!title.text_cut, "thermostat title truncated at {width}");
+    }
+}
+
+#[test]
+fn expanded_phone_controls_share_one_column() {
+    for (scene, controls) in [
+        ("devices-narrow-den-light", vec![
+            ("dimmer", paths::FLOOR_LAMP),
+            ("light-white", paths::FLOOR_LAMP),
+            ("media-transport", paths::TV),
+            ("media-volume", paths::TV),
+        ]),
+        ("devices-narrow-bedroom-dark", vec![
+            ("thermo-mode", paths::UPSTAIRS),
+            ("thermo-heat", paths::UPSTAIRS),
+            ("thermo-cool", paths::UPSTAIRS),
+            ("history-range", paths::UPSTAIRS),
+        ]),
+    ] {
+        let mut rt = render_scene(scene);
+        for width in [360.0, 390.0, 430.0] {
+            rt.set_viewport((width, 844.0), 2.0);
+            rt.frame(2.0 / 60.0);
+            rt.settle_all();
+            rt.frame(3.0 / 60.0);
+            for (kind, path) in &controls {
+                let key = format!("{kind}-{path}");
+                let [x, _, w, h] = rt.presented(&key).unwrap_or_else(|| panic!("missing {key}")).0;
+                assert_eq!((x, x + w, h), (108.0, width - 30.0, 44.0), "{key} at {width}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dimmer_knob_tracks_the_level_between_its_end_stops() {
+    let mut rt = render_scene("devices-narrow-den-light");
+    let path = paths::FLOOR_LAMP;
+    for level in [0.0_f32, 0.6, 1.0] {
+        rt.state.values.insert((path.into(), "brightness@1".into()), serde_json::json!({ "level": level }));
+        rt.invalidate();
+        rt.frame(2.0 / 60.0);
+        rt.settle_all();
+        rt.frame(3.0 / 60.0);
+        let [x, _, width, _] = rt.presented(&format!("dimmer-{path}")).unwrap().0;
+        let [left, _, w, h] = rt.presented(&format!("dimmer-handle-{path}")).unwrap().0;
+        assert_eq!((w, h), (18.0, 24.0));
+        let centre = left + w / 2.0 - x;
+        assert!((centre - (width * level).clamp(12.0, width - 12.0)).abs() <= 0.5, "{level}: {centre} of {width}");
+    }
+}
+
+#[test]
 fn phone_controls_have_room_for_a_finger() {
     for (scene, keys) in [
+        ("narrow-connect-light", &["connect-command-copy", "connect-address", "connect-token", "connect-submit", "connect-demo"][..]),
         ("devices-narrow-den-light", &[
             "device-more-/home/den/floor-lamp",
             "light-white-/home/den/floor-lamp-daylight",
-            "light-color-purple-/home/den/floor-lamp",
+            "light-color-wheel-/home/den/floor-lamp",
         ][..]),
         ("devices-narrow-bedroom-dark", &["fan-speed-/home/bedroom/ceiling-fan-off"]),
         ("routine-sunrise-thermostat-dark", &["builder-trigger-Sunrise", "routine-sunset-steps-inc"]),
@@ -145,7 +217,7 @@ fn phone_controls_have_room_for_a_finger() {
         rt.frame(3.0 / 60.0);
         for key in keys {
             let [x, _, w, h] = rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
-            assert!(w >= 36.0 && h >= 44.0 && x >= 14.0 && x + w <= 376.0, "{key}: x={x}, size={w}x{h}");
+            assert!(w >= 44.0 && h >= 44.0 && x >= 14.0 && x + w <= 376.0, "{key}: x={x}, size={w}x{h}");
         }
     }
 }
@@ -177,7 +249,7 @@ fn phone_activity_replaces_the_list_and_close_returns_to_it() {
 #[test]
 fn phone_filters_and_settings_fit_the_minimum_window() {
     use crate::devices::format::TempUnit;
-    use crate::state::{EventFilter, SystemTab};
+    use crate::state::EventFilter;
 
     let check = |scene: &str, keys: Vec<String>| {
         let mut rt = render_scene(scene);
@@ -185,14 +257,14 @@ fn phone_filters_and_settings_fit_the_minimum_window() {
         rt.frame(2.0 / 60.0);
         for key in keys {
             let [x, _, w, h] = rt.presented(&key).unwrap_or_else(|| panic!("missing {key}")).0;
-            assert!(x >= 0.0 && x + w <= 360.0 && h >= 44.0, "{key}: x={x}, size={w}x{h}");
+            assert!(x >= 0.0 && x + w <= 360.0 && w >= 44.0 && h >= 44.0, "{key}: x={x}, size={w}x{h}");
         }
     };
     check("narrow-activity-dark", EventFilter::ALL.into_iter()
         .map(|f| format!("tl-filter-{}", f.label())).collect());
-    check("narrow-settings-dark", SystemTab::ALL.into_iter()
-        .map(|tab| format!("settings-tab-{}", tab.label()))
-        .chain(TempUnit::ALL.into_iter().map(|unit| format!("temp-unit-{}", unit.key()))).collect());
+    check("narrow-settings-dark", TempUnit::ALL.into_iter()
+        .map(|unit| format!("temp-unit-{}", unit.key()))
+        .chain(["theme-toggle-dark".into(), "theme-toggle-light".into(), "home-switcher-btn".into()]).collect());
     check("narrow-integrations-picker-dark", vec!["picker-back".into()]);
 }
 

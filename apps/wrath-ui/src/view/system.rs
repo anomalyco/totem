@@ -3,60 +3,78 @@
 //! disclosures.
 
 use rune::{Align, Color, El, ImageFilter, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Switch};
+use rune_kit::{Button, ButtonVariant, ControlSize};
 use rune_theme_opencode::icons;
 
 use crate::devices::format::TempUnit;
 use crate::state::{AdapterSummary, SessionState, DevPanel, Msg, State, SystemTab, dispatch};
-use crate::view::controls::pill_action_button_compact;
+use crate::view::controls::pill_action_button;
 use crate::view::{
     Kit, error_banner, surface, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
     ty_section_title, workspace_header,
 };
 
 pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El>) -> El {
-    // Five tabs fit a phone-width window only with tighter padding.
-    let tab_px = if k.narrow { 6.0 } else { 12.0 };
-    let tab_size = k.target_size(24.0);
-    let tab_row = if k.narrow { row().w_full().justify_between() } else { row() };
+    if k.narrow {
+        let in_manage_subview = !matches!(s.manage.page, crate::manage::ManagePage::List { .. });
+        let body = if in_manage_subview {
+            super::integrations::section(s, k, dark)
+        } else {
+            col()
+                .key("settings-unified-scroll")
+                .w_full()
+                .gap(22.0)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(section_heading(k, "General"))
+                        .child(general_section(s, k)),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(section_heading(k, "Integrations"))
+                        .child(super::integrations::section(s, k, dark)),
+                )
+                .child(super::rooms::settings_section(s, k, dark))
+                .child(about_section(s, k))
+                .child(developer_section(s, k))
+        };
+        return col()
+            .key("settings-pane")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .child(super::compact_header(k, "Settings", None))
+            .children(error_banner(s, k))
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .px(k.page_gutter())
+                    .pt(6.0)
+                    .clip_fade(0.0, 0.0, 0.0, k.bottom_fade())
+                    .pb(k.bottom_scroll_pad())
+                    .child(body),
+            );
+    }
+
     let tabs = SystemTab::ALL.into_iter().fold(
-        tab_row
-            .key("settings-tabs")
-            .role("tablist")
-            .center_y()
-            .gap(2.0)
-            .padding(2.0)
-            .radius(tab_size / 2.0 + 2.0)
-            .fill(surface::control(k.dark)),
+        k.segment_track(row().key("settings-tabs").role("tablist")),
         |r, tab| {
             let active = s.system_tab == tab;
             r.child(
-                el().key(format!("settings-tab-{}", tab.label()))
+                k.segment_label(active, 12.0, tab.label())
+                    .key(format!("settings-tab-{}", tab.label()))
                     .role("tab")
                     .label(tab.label())
                     .checked(active)
                     .focusable(true)
-                    .h(tab_size)
-                    .px(tab_px)
-                    .center()
-                    .radius(tab_size / 2.0)
-                    .fill(if active {
-                        k.c.layer_03
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover(if active {
-                        Color::TRANSPARENT
-                    } else {
-                        k.c.hover
-                    })
-                    .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SelectSystemTab(tab), tx))
-                    .child(
-                        text(tab.label())
-                            .font(k.ty.text_xsmall)
-                            .color(if active { k.c.text_base } else { k.c.text_muted })
-                            .a11y_hidden(),
-                    ),
+                    .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SelectSystemTab(tab), tx)),
             )
         },
     );
@@ -84,76 +102,122 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
                 .scroll(ScrollSpec::default())
                 .px(k.page_gutter())
                 .pt(12.0)
+                .clip_fade(0.0, 0.0, 0.0, k.bottom_fade())
                 .pb(k.bottom_scroll_pad())
                 .child(content),
         )
 }
 
 pub(super) fn section_heading(k: &Kit, title: &str) -> El {
-    text(title).font(ty_section_title()).color(k.c.text_muted)
+    text(title).text_case(rune::TextCase::Uppercase).font(ty_section_title()).color(k.c.text_muted)
 }
 
 pub(super) fn card(k: &Kit, key: &str) -> El {
-    col()
-        .key(key)
-        .w_full()
-        .fill(surface::card(k.dark))
-        .radius(20.0)
-        .clip_rounded(20.0)
+    surface::style_card(col().key(key).w_full(), k.dark, surface::R_PAGE)
 }
 
 /// Choices about how this app shows things. Saved on this device, not on the hub.
 fn general_section(s: &State, k: &Kit) -> El {
     let current = s.devices.unit;
-    let size = k.target_size(24.0);
     let picker = TempUnit::ALL.into_iter().fold(
-        row()
-            .key("temp-unit")
-            .role("radiogroup")
-            .label("Temperature unit")
-            .center_y()
-            .gap(2.0)
-            .padding(2.0)
-            .radius(size / 2.0 + 2.0)
-            .fill(surface::control(k.dark)),
+        k.segment_track(row().key("temp-unit").role("radiogroup").label("Temperature unit")),
         |r, unit| {
             let active = unit == current;
+            let label = if k.narrow {
+                unit.suffix().to_owned()
+            } else {
+                format!("{} {}", unit.label(), unit.suffix())
+            };
             r.child(
-                el().key(format!("temp-unit-{}", unit.key()))
+                k.segment_label(active, if k.narrow { 18.0 } else { 10.0 }, &label)
+                    .key(format!("temp-unit-{}", unit.key()))
                     .role("radio")
                     .label(unit.label())
                     .checked(active)
                     .focusable(true)
-                    .h(size)
-                    .px(10.0)
-                    .center()
-                    .radius(size / 2.0)
-                    .fill(if active { surface::control_active(k.dark) } else { Color::TRANSPARENT })
-                    .hover(if active { Color::TRANSPARENT } else { k.c.hover })
-                    .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SetTempUnit(unit), tx))
-                    .child(
-                        text(if k.narrow { unit.suffix().to_owned() } else { format!("{} {}", unit.label(), unit.suffix()) })
-                            .font(k.ty.text_xsmall_medium.features("'tnum' 1"))
-                            .color(if active { k.c.text_base } else { k.c.text_muted })
-                            .nowrap()
-                            .a11y_hidden(),
-                    ),
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        tx.haptic(rune::Haptic::Selection);
+                        dispatch(s, Msg::SetTempUnit(unit), tx);
+                    }),
             )
         },
     );
-    let mut main_card = card(k, "general-card").child(
-        row()
-            .key("general-temperature")
-            .w_full()
-            .min_h(56.0)
-            .px(18.0)
-            .py(10.0)
-            .center_y()
-            .justify_between()
-            .gap(12.0)
-            .child(text("Temperature").font(k.ty.ui_medium).color(k.c.text_base))
-            .child(picker),
+    let appearance_picker = [
+        ("Dark", "dark", rune::ColorScheme::Dark, k.dark),
+        ("Light", "light", rune::ColorScheme::Light, !k.dark),
+    ]
+    .into_iter()
+    .fold(
+        k.segment_track(row().key("appearance-picker").role("radiogroup").label("Appearance")),
+        |r, (label, id, scheme, active)| {
+            r.child(
+                k.segment_label(active, 11.0, label)
+                    .key(format!("theme-toggle-{id}"))
+                    .role("radio")
+                    .label(label)
+                    .checked(active)
+                    .focusable(true)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        tx.haptic(rune::Haptic::Selection);
+                        dispatch(s, Msg::SetColorScheme(scheme), tx);
+                    }),
+            )
+        },
     );
+    let mut main_card = card(k, "general-card").py(3.0)
+        .child(
+            row()
+                .key("general-appearance")
+                .w_full()
+                .h(56.0)
+                .px(16.0)
+                .py(8.0)
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(text("Appearance").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(appearance_picker),
+        )
+        .child(hairline(k, "general-temp-sep"))
+        .child(
+            row()
+                .key("general-temperature")
+                .w_full()
+                .h(56.0)
+                .px(16.0)
+                .py(8.0)
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(text("Temperature").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(picker),
+        );
+    if k.narrow {
+        let switch_btn = pill_action_button(
+            k,
+            k.dark,
+            "home-switcher-btn".to_owned(),
+            "Switch",
+            None,
+            false,
+            false,
+            |s: &mut State, tx| dispatch(s, Msg::OpenHomeSwitcher, tx),
+        )
+        .label("Switch home");
+        main_card = main_card.child(hairline(k, "general-home-sep")).child(
+            row()
+                .key("general-home")
+                .w_full()
+                .h(56.0)
+                .px(16.0)
+                .py(8.0)
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(text("Home").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(switch_btn),
+        );
+    }
     if let Some((pair_row, pair_body)) = pair_device_rows(s, k) {
         main_card = main_card
             .child(hairline(k, "general-pair-sep"))
@@ -175,7 +239,7 @@ fn pair_device_rows(s: &State, k: &Kit) -> Option<(El, Option<El>)> {
         return None;
     }
     let token = s.config.token.as_deref().filter(|t| !t.trim().is_empty())?;
-    let toggle = pill_action_button_compact(
+    let toggle = pill_action_button(
         k,
         k.dark,
         "pair-qr-toggle".to_owned(),
@@ -188,9 +252,9 @@ fn pair_device_rows(s: &State, k: &Kit) -> Option<(El, Option<El>)> {
     let header = row()
         .key("general-pair-qr-card")
         .w_full()
-        .min_h(56.0)
-        .px(18.0)
-        .py(10.0)
+        .h(56.0)
+        .px(16.0)
+        .py(8.0)
         .center_y()
         .justify_between()
         .gap(12.0)
@@ -204,32 +268,38 @@ fn pair_device_rows(s: &State, k: &Kit) -> Option<(El, Option<El>)> {
                 .role("img")
                 .label("QR code to sign in to this hub")
                 .size(196.0, 196.0)
-                .radius(12.0)
-                .clip_rounded(12.0)
+                .radius(surface::R_INNER).continuous_corners()
+                .clip_rounded(surface::R_INNER)
                 .pixels(&pixels)
                 .image_filter(ImageFilter::Nearest)
         });
-        let mut inner = col().w_full().px(18.0).pb(18.0).pt(4.0).gap(10.0).items_center();
+        let mut inner = col().w_full().px(16.0).pb(18.0).pt(4.0).gap(10.0).items_center();
         if let Some(img) = qr_el {
             inner = inner.child(img);
         } else {
             inner = inner.child(
-                text("Link too long for a QR code. Use wrathd token.")
+                text("This sign-in link is too long for a QR code. Use wrathd token.")
                     .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted),
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
             );
         }
         if crate::connection::is_loopback(&s.config.base_url) {
             inner = inner.child(
-                text("Open at your LAN address so your phone can reach it.")
+                text("Open Wrath at your local network address so your phone can reach it.")
                     .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted),
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
             );
         }
         inner.child(
-            text("Grants this device's access token.")
+            text("Anyone who scans this gets the same access as this device.")
                 .font(k.ty.text_xsmall)
-                .color(k.c.text_faint),
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
         )
     });
     Some((header, body))
@@ -250,7 +320,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                 .key("general-error-logs-loading")
                 .w_full()
                 .min_h(52.0)
-                .px(18.0)
+                .px(16.0)
                 .py(12.0)
                 .center_y()
                 .child(
@@ -264,27 +334,20 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                 .key("general-error-logs-failed")
                 .w_full()
                 .min_h(52.0)
-                .px(18.0)
+                .px(16.0)
                 .py(12.0)
                 .center_y()
                 .justify_between()
                 .gap(16.0)
+                .child(text(message).font(k.ty.text_xsmall).color(k.c.text_muted).grow(1.0).min_w(0.0).wrap())
                 .child(
-                    text(message)
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                )
-                .child(
-                    Button::new("Retry")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::LoadErrorLogs, tx))
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key("error-logs-retry"),
+                    k.secondary(
+                        Button::new("Retry")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::LoadErrorLogs, tx)),
+                    )
+                    .key("error-logs-retry"),
                 ),
         ),
         ErrorLogsState::Ready { snapshot: snap, .. } => {
@@ -324,29 +387,29 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                 .center_y()
                 .gap(8.0)
                 .child(
-                    Button::new("Copy logs")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .disabled(!can_copy)
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            if let Some(exported) = s.error_logs.export_text_to_copy() {
-                                tx.copy(exported.to_owned());
-                                dispatch(s, Msg::ErrorLogsCopied, tx);
-                            }
-                        })
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key("error-logs-copy"),
+                    k.secondary(
+                        Button::new("Copy logs")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .disabled(!can_copy)
+                            .on_press(|s: &mut State, tx: &mut Tx| {
+                                if let Some(exported) = s.error_logs.export_text_to_copy() {
+                                    tx.copy(exported.to_owned());
+                                    dispatch(s, Msg::ErrorLogsCopied, tx);
+                                }
+                            }),
+                    )
+                    .key("error-logs-copy"),
                 )
                 .child(
-                    Button::new("Clear")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .disabled(!can_clear)
-                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ClearErrorLogs, tx))
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key("error-logs-clear"),
+                    k.secondary(
+                        Button::new("Clear")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .disabled(!can_clear)
+                            .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ClearErrorLogs, tx)),
+                    )
+                    .key("error-logs-clear"),
                 );
 
             card(k, "general-error-logs-card")
@@ -355,7 +418,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                         .key("general-error-logs-toggle-row")
                         .w_full()
                         .min_h(56.0)
-                        .px(18.0)
+                        .px(16.0)
                         .py(12.0)
                         .center_y()
                         .justify_between()
@@ -379,17 +442,16 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                                 ),
                         )
                         .child(
-                            Switch::new(enabled)
-                                .label("Keep local error logs")
-                                .hide_label()
-                                .on_toggle_tx(move |s: &mut State, tx| {
-                                    if !busy {
-                                        dispatch(s, Msg::SetErrorLogsEnabled(!enabled), tx);
-                                    }
-                                })
-                                .build(k)
-                                .min_h(k.min_target())
-                                .key("error-logs-toggle"),
+                            super::controls::toggle_switch(
+                                k,
+                                "error-logs-toggle",
+                                "Keep local error logs",
+                                enabled,
+                                busy,
+                                move |s: &mut State, tx| {
+                                    dispatch(s, Msg::SetErrorLogsEnabled(!enabled), tx);
+                                },
+                            ),
                         ),
                 )
                 .child(hairline(k, "general-error-logs-sep"))
@@ -398,8 +460,8 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
                         .key("general-error-logs-status-row")
                         .w_full()
                         .min_h(52.0)
-                        .px(18.0)
-                        .py(10.0)
+                        .px(16.0)
+                        .py(8.0)
                         .center_y()
                         .justify_between()
                         .gap(16.0)
@@ -469,7 +531,7 @@ fn about_section(s: &State, k: &Kit) -> El {
                 .key(format!("about-{}", label.to_lowercase().replace(' ', "-")))
                 .w_full()
                 .h(44.0)
-                .px(18.0)
+                .px(16.0)
                 .center_y()
                 .justify_between()
                 .gap(16.0)
@@ -504,22 +566,15 @@ fn about_section(s: &State, k: &Kit) -> El {
         .justify_between()
         .gap(16.0)
         .pt(8.0)
+        .child(text(action_note).font(k.ty.text_xsmall).color(k.c.text_muted).grow(1.0).min_w(0.0).wrap())
         .child(
-            text(action_note)
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_muted)
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap(),
-        )
-        .child(
-            Button::new(action_label)
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx))
-                .build(k)
-                .min_h(k.min_target())
-                .key(if s.connection.is_demo() { "about-connect" } else { "about-sign-out" }),
+            k.secondary(
+                Button::new(action_label)
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Regular)
+                    .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx)),
+            )
+            .key(if s.connection.is_demo() { "about-connect" } else { "about-sign-out" }),
         );
 
     col()
@@ -573,7 +628,7 @@ fn dev_toggle(k: &Kit, panel: DevPanel, title: &str, count: usize, open: bool) -
         .focusable(true)
         .w_full()
         .h(44.0)
-        .px(18.0)
+        .px(16.0)
         .center_y()
         .gap(10.0)
         .hover(k.c.hover)
@@ -622,7 +677,7 @@ fn adapters_table(s: &State, k: &Kit) -> El {
         let header = row()
             .w_full()
             .h(34.0)
-            .px(18.0)
+            .px(16.0)
             .center_y()
             .gap(12.0)
             .child(hdr_cell(k, "PART", 160.0))
@@ -676,7 +731,7 @@ fn adapter_row(k: &Kit, ad: &AdapterSummary, expanded: bool) -> El {
         .expanded(expanded)
         .focusable(true)
         .w_full()
-        .px(18.0)
+        .px(16.0)
         .center_y()
         .gap(12.0)
         .fill(if expanded {
@@ -814,10 +869,10 @@ fn adapter_paths_panel(s: &State, k: &Kit, principal: &str) -> El {
     col()
         .key(format!("adapter-paths-{principal}"))
         .w_full()
-        .px(18.0)
+        .px(16.0)
         .py(14.0)
         .gap(10.0)
-        .fill(k.c.layer_02)
+        .fill(surface::control(k.dark))
         .child(
             row()
                 .w_full()
@@ -848,7 +903,7 @@ fn paths_table(s: &State, k: &Kit) -> El {
         let header = row()
             .w_full()
             .h(34.0)
-            .px(18.0)
+            .px(16.0)
             .center_y()
             .gap(12.0)
             .child(hdr_flex(k, "PATH", 1.1))
@@ -871,7 +926,11 @@ fn paths_table(s: &State, k: &Kit) -> El {
         let schemas = schemas.join(", ");
         let owner = thing.owner.as_deref().unwrap_or("Not reported");
         let path = if k.narrow {
-            col().w_full().px(18.0).py(12.0).gap(6.0)
+            col()
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .gap(6.0)
                 .child(developer_field(k, "Path", &thing.primary_path))
                 .child(developer_field(k, "Schemas", &schemas))
                 .child(developer_field(k, "Owner", owner))
@@ -879,7 +938,7 @@ fn paths_table(s: &State, k: &Kit) -> El {
             row()
                 .w_full()
                 .h(42.0)
-                .px(18.0)
+                .px(16.0)
                 .center_y()
                 .gap(12.0)
                 .child(
@@ -924,7 +983,7 @@ fn grants_table(s: &State, k: &Kit) -> El {
         let header = row()
             .w_full()
             .h(34.0)
-            .px(18.0)
+            .px(16.0)
             .center_y()
             .gap(12.0)
             .child(hdr_flex(k, "PRINCIPAL", 1.0))
@@ -937,7 +996,11 @@ fn grants_table(s: &State, k: &Kit) -> El {
 
     for (idx, g) in s.grants.iter().enumerate() {
         let grant = if k.narrow {
-            col().w_full().px(18.0).py(12.0).gap(6.0)
+            col()
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .gap(6.0)
                 .child(developer_field(k, "Principal", &g.principal))
                 .child(developer_field(k, "Action", &g.action))
                 .child(developer_field(k, "Target", &g.target.display()))
@@ -947,7 +1010,7 @@ fn grants_table(s: &State, k: &Kit) -> El {
             row()
                 .w_full()
                 .h(42.0)
-                .px(18.0)
+                .px(16.0)
                 .center_y()
                 .gap(12.0)
                 .child(
@@ -994,7 +1057,7 @@ fn grants_table(s: &State, k: &Kit) -> El {
                 el().key(format!("sys-grant-sep-{}", g.id))
                     .w_full()
                     .h(1.0)
-                    .fill(k.c.border_muted)
+                    .fill(surface::hairline(k.dark))
                     .a11y_hidden(),
             );
         }

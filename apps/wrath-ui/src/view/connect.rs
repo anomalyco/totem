@@ -2,11 +2,11 @@
 //! stopped accepting is replaced. The demo home is an explicit second choice here.
 
 use rune::{El, ScrollSpec, Tx, col, el, row, text, text_input};
-use rune_kit::{ControlSize, IconButton, IconButtonVariant};
+use super::surface;
 use rune_theme_opencode::icons;
 
 use crate::state::{Msg, State, dispatch};
-use crate::view::controls::pill_action_button;
+use crate::view::controls::pill_action_button_sized;
 use crate::view::{Kit, TITLEBAR_INSET, signal_danger, wrath_mark, ty_mono_strong, ty_page_title};
 
 const FORM_WIDTH: f32 = 380.0;
@@ -27,13 +27,12 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
             .child(input)
     };
 
-    let address = row()
-        .w_full()
-        .h(46.0)
-        .px(14.0)
-        .center_y()
-        .radius(14.0)
-        .fill(super::surface::control(dark))
+    let well = || {
+        row().w_full().h(k.target_size(surface::H_FORM)).center_y()
+            .child(surface::style_segment_track(k.face(surface::H_FORM), dark))
+    };
+    let input_pad = (k.target_size(surface::H_FORM) - k.ty.ui.line_px()) / 2.0;
+    let address = well()
         .child(
             text_input(&form.address, k.ty.ui)
                 .key("connect-address")
@@ -41,18 +40,13 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 .color(k.c.text_base)
                 .placeholder(crate::connection::DEFAULT_HUB_URL, k.c.text_muted)
                 .on_edit(|s: &mut State| &mut s.connect.address)
+                .px(14.0).py(input_pad)
                 .on_submit(|s: &mut State, tx| dispatch(s, Msg::SubmitConnect, tx))
                 .grow(1.0)
                 .min_w(0.0),
         );
 
-    let token = row()
-        .w_full()
-        .h(46.0)
-        .px(14.0)
-        .center_y()
-        .radius(14.0)
-        .fill(super::surface::control(dark))
+    let token = well()
         .child(
             text_input(&form.token, k.ty.ui)
                 .key("connect-token")
@@ -61,16 +55,18 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 .color(k.c.text_base)
                 .placeholder("Paste the access token", k.c.text_muted)
                 .on_edit(|s: &mut State| &mut s.connect.token)
+                .px(14.0).py(input_pad)
                 .on_submit(|s: &mut State, tx| dispatch(s, Msg::SubmitConnect, tx))
                 .grow(1.0)
                 .min_w(0.0),
         );
 
-    let mut card = col()
+    let mut card = surface::style_card(col(), dark, surface::R_PAGE)
+        .padding(18.0)
         .key("connect-form")
         .w_full()
         .max_w(FORM_WIDTH)
-        .gap(16.0)
+        .gap(14.0)
         .child(
             row()
                 .center_y()
@@ -105,17 +101,11 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                         .wrap(),
                 )
                 .child(
-                    row()
+                    well()
                         .key("connect-command")
-                        .w_full()
-                        .h(k.target_size(34.0))
-                        .pl(12.0)
-                        .pr(4.0)
-                        .mt(2.0)
-                        .center_y()
+                        .pl(14.0)
+                        .pr(3.0)
                         .justify_between()
-                        .radius(k.radius.lg)
-                        .fill(super::surface::control(dark))
                         .child(
                             text(TOKEN_COMMAND)
                                 .key("connect-command-text")
@@ -124,15 +114,9 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                                 .selectable(true),
                         )
                         .child(
-                            IconButton::new(&icons::COPY)
-                                .label("Copy the command")
-                                .variant(IconButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press(|_: &mut State, tx: &mut Tx| tx.copy(TOKEN_COMMAND.to_owned()))
-                                .build(k)
-                                .min_h(k.min_target())
-                                .min_w(k.min_target())
-                                .key("connect-command-copy"),
+                            k.icon_action(&icons::COPY, "Copy the command").justify_end()
+                                .key("connect-command-copy")
+                                .on_press(|_: &mut State, tx: &mut Tx| tx.copy(TOKEN_COMMAND.to_owned())),
                         ),
                 ),
         )
@@ -155,7 +139,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
     card = card
         .child(
             row().w_full().pt(4.0).child(
-                pill_action_button(
+                pill_action_button_sized(
                     k,
                     dark,
                     "connect-submit".to_owned(),
@@ -167,13 +151,14 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                     None,
                     true,
                     !s.can_submit(),
+                    surface::H_FORM,
                     |s: &mut State, tx| dispatch(s, Msg::SubmitConnect, tx),
                 )
                 .w_full(),
             ),
         )
         .children((cfg!(target_os = "ios") && !form.fixed_address).then(|| {
-            pill_action_button(
+            pill_action_button_sized(
                 k,
                 dark,
                 "connect-scan-qr".to_owned(),
@@ -181,17 +166,12 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 None,
                 false,
                 form.scanning || s.connection.submitting(),
+                surface::H_FORM,
                 |s: &mut State, tx| dispatch(s, Msg::StartQrScan, tx),
             )
             .w_full()
         }))
-        .child(
-            el().w_full()
-                .h(1.0)
-                .mt(8.0)
-                .fill(k.c.border_muted)
-                .a11y_hidden(),
-        )
+        .child(el().w_full().h(1.0).my(4.0).fill(surface::hairline(dark)).a11y_hidden())
         .child(
             row()
                 .w_full()
@@ -204,7 +184,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                         .color(k.c.text_muted),
                 )
                 .child(
-                    pill_action_button(
+                    pill_action_button_sized(
                         k,
                         dark,
                         "connect-demo".to_owned(),
@@ -212,6 +192,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                         None,
                         false,
                         false,
+                        surface::H_FORM,
                         |s: &mut State, tx| dispatch(s, Msg::ExploreDemo, tx),
                     ),
                 ),
@@ -222,13 +203,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
         .role("main")
         .w_full()
         .h_full()
-        .fill(k.c.bg_base)
-        .child(
-            el().key("connect-titlebar")
-                .w_full()
-                .h(TITLEBAR_INSET.max(12.0))
-                .window_drag(),
-        )
+        .child(el().key("connect-titlebar").w_full().h(TITLEBAR_INSET.max(12.0)).window_drag())
         .child(
             col()
                 .key("connect-scroll")
@@ -236,7 +211,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .px(20.0)
+                .px(k.page_gutter())
+                .pt(8.0)
                 // Flexible space collapses before the card overflows, keeping the top reachable.
                 .child(el().grow(1.0))
                 .child(row().w_full().center().child(card))
@@ -254,14 +230,15 @@ fn local_hub_offer(k: &Kit, dark: bool, url: &str, submitting: bool) -> El {
         .gap(8.0)
         .pt(4.0)
         .child(
-            pill_action_button(
+            pill_action_button_sized(
                 k,
                 dark,
                 "connect-local-submit".to_owned(),
                 if submitting { "Connecting…" } else { LOCAL_HUB_LABEL },
                 None,
-                true,
+                false,
                 submitting,
+                surface::H_FORM,
                 |s: &mut State, tx| dispatch(s, Msg::ConnectLocalHub, tx),
             )
             .w_full(),
@@ -281,13 +258,7 @@ fn local_hub_offer(k: &Kit, dark: bool, url: &str, submitting: bool) -> El {
                         .shrink(),
                 ),
         )
-        .child(
-            el().w_full()
-                .h(1.0)
-                .mt(8.0)
-                .fill(k.c.border_muted)
-                .a11y_hidden(),
-        )
+        .child(el().w_full().h(1.0).my(4.0).fill(surface::hairline(dark)).a11y_hidden())
 }
 
 /// The offer's words. The desktop app ships for macOS; on another system it names the

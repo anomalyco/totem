@@ -97,7 +97,13 @@ private final class WrathTabBarHost: NSObject, UITabBarDelegate {
         container.bringSubviewToFront(bar)
 
         applyVisibility()
-        bar.overrideUserInterfaceStyle = dark ? .dark : .light
+        let style: UIUserInterfaceStyle = dark ? .dark : .light
+        bar.overrideUserInterfaceStyle = style
+        container.window?.overrideUserInterfaceStyle = style
+        bar.tintColor = dark ? UIColor.white : UIColor(white: 0.08, alpha: 1.0)
+        bar.unselectedItemTintColor = dark
+            ? UIColor(white: 1.0, alpha: 0.56)
+            : UIColor(white: 0.08, alpha: 0.48)
 
         if let items = bar.items, !items.isEmpty {
             let idx = max(0, min(Int(selected), items.count - 1))
@@ -152,6 +158,8 @@ private final class WrathTabBarHost: NSObject, UITabBarDelegate {
         bar.translatesAutoresizingMaskIntoConstraints = false
         bar.delegate = self
         bar.isTranslucent = true
+        bar.backgroundColor = .clear
+        bar.insetsLayoutMarginsFromSafeArea = true
 
         let symbolConfig = UIImage.SymbolConfiguration(weight: .medium)
         let home = UITabBarItem(
@@ -160,7 +168,7 @@ private final class WrathTabBarHost: NSObject, UITabBarDelegate {
             selectedImage: UIImage(systemName: "house.fill", withConfiguration: symbolConfig)
         )
         home.tag = 0
-        home.badgeColor = UIColor.systemOrange
+        home.badgeColor = UIColor(red: 0.80, green: 0.34, blue: 0.28, alpha: 1.0)
 
         let activity = UITabBarItem(
             title: "Activity",
@@ -203,16 +211,13 @@ private final class WrathTabBarHost: NSObject, UITabBarDelegate {
 
     private func mount(_ bar: UITabBar, in container: UIView) {
         container.addSubview(bar)
-        let safe = container.safeAreaLayoutGuide
-        let fullWidth = bar.widthAnchor.constraint(equalTo: safe.widthAnchor, constant: -24.0)
-        fullWidth.priority = .defaultHigh
+        // Pin directly to the root container edges (not safeAreaLayoutGuide) so UIKit's UITabBar
+        // applies the bottom home-indicator inset once and floats its native translucent pill at the
+        // exact native iOS resting height.
         NSLayoutConstraint.activate([
-            bar.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
-            bar.leadingAnchor.constraint(greaterThanOrEqualTo: safe.leadingAnchor, constant: 12.0),
-            bar.trailingAnchor.constraint(lessThanOrEqualTo: safe.trailingAnchor, constant: -12.0),
-            bar.widthAnchor.constraint(lessThanOrEqualToConstant: 440.0),
-            fullWidth,
-            bar.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -4.0),
+            bar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            bar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
     }
 

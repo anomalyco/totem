@@ -4,7 +4,7 @@ use rune::{Align, El, col, text};
 
 use crate::view::Kit;
 use crate::state::{SessionState, Msg, State, dispatch};
-use crate::view::controls::pill_action_button_compact;
+use crate::view::controls::pill_action_button;
 
 /// Home's body when the hub has reported no devices.
 pub(super) fn no_devices(s: &State, k: &Kit, dark: bool) -> El {
@@ -48,7 +48,7 @@ pub(super) fn no_devices(s: &State, k: &Kit, dark: bool) -> El {
                 .wrap(),
         );
     if action {
-        block = block.child(col().pt(12.0).child(pill_action_button_compact(
+        block = block.child(col().pt(12.0).child(pill_action_button(
             k,
             dark,
             "home-empty-integrations".to_owned(),

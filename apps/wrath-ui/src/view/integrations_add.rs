@@ -3,8 +3,8 @@
 //! Each is a page inside Settings > Integrations rather than a dialog: one column, the state
 //! in words first, then the one action that moves it on.
 
-use rune::{Color, El, ImageFilter, TextStyle, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Switch, TextInput};
+use rune::{El, ImageFilter, TextStyle, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::integrations::IntegrationStatus;
@@ -15,7 +15,7 @@ use crate::manage::{
     READ_ONLY, not_addable_reason, step_titles,
 };
 use crate::state::{Msg, State, dispatch};
-use crate::view::controls::pill_action_button_compact;
+use crate::view::controls::pill_action_button;
 use crate::view::integrations::{back_link, loading_line, quiet_block, send, state_color};
 use crate::view::system::{card, hairline};
 use crate::view::{Kit, signal_danger, ty_mono_strong, ty_overline, ty_section_title};
@@ -77,29 +77,29 @@ fn actions(children: Vec<El>) -> El {
 }
 
 fn ghost(k: &Kit, key: &str, label: &str, disabled: bool, msg: ManageMsg) -> El {
-    Button::new(label)
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Regular)
-        .disabled(disabled)
-        .on_press(send(msg))
-        .build(k)
-        .min_h(k.min_target())
-        .key(key)
+    k.secondary(
+        Button::new(label)
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .disabled(disabled)
+            .on_press(send(msg)),
+    )
+    .key(key)
 }
 
 fn outline(k: &Kit, key: &str, label: &str, disabled: bool, msg: ManageMsg) -> El {
-    Button::new(label)
-        .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Regular)
-        .disabled(disabled)
-        .on_press(send(msg))
-        .build(k)
-        .min_h(k.min_target())
-        .key(key)
+    k.secondary(
+        Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .disabled(disabled)
+            .on_press(send(msg)),
+    )
+    .key(key)
 }
 
 fn primary(k: &Kit, dark: bool, key: &str, label: &str, disabled: bool, msg: ManageMsg) -> El {
-    pill_action_button_compact(k, dark, key.to_owned(), label, None, true, disabled, send(msg))
+    pill_action_button(k, dark, key.to_owned(), label, None, true, disabled, send(msg))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -149,68 +149,66 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                         .children(help(k, field)),
                 )
                 .child(
-                    Switch::new(on)
-                        .label(&spec.label)
-                        .hide_label()
-                        .on_toggle_tx(move |s: &mut State, tx| {
+                    super::controls::toggle_switch(
+                        k,
+                        format!("field-input-{key}"),
+                        &spec.label,
+                        on,
+                        false,
+                        move |s: &mut State, tx| {
                             dispatch(
                                 s,
-                                Msg::Manage(ManageMsg::SetToggle { target, key: k2.clone(), on: !on }),
+                                Msg::Manage(ManageMsg::SetToggle { target, key: k2.clone(), on: !on
+                        },
+                    ),
                                 tx,
                             );
-                        })
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key(format!("field-input-{key}")),
+                        }),
                 );
         }
         FieldKind::Select if field.options_loading => {
             loading_line(k, &format!("field-loading-{key}"), "Asking the hub what is plugged in")
         }
         // The hub lists what it sees (the serial ports plugged into it); nothing yet.
-        FieldKind::Select if field.spec.options.is_empty() => {
-            row()
-                .key(format!("field-input-{key}"))
-                .w_full()
-                .center_y()
-                .gap(10.0)
-                .child(
-                    text("The hub sees no serial port yet.")
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                )
-                .child(
+        FieldKind::Select if field.spec.options.is_empty() => row()
+            .key(format!("field-input-{key}"))
+            .w_full()
+            .center_y()
+            .gap(10.0)
+            .child(
+                text("The hub sees no serial port yet.")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                k.secondary(
                     Button::new("Look again")
                         .icon(&icons::REFRESH)
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
-                        .on_press(send(ManageMsg::ReloadOptions(target)))
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key(format!("field-reload-{key}")),
+                        .on_press(send(ManageMsg::ReloadOptions(target))),
                 )
-        }
+                .key(format!("field-reload-{key}")),
+            ),
         // The serial ports the hub sees: one plugged in later is found by asking again, which
         // the field's help says.
-        FieldKind::Select if spec.key == SERIAL_PORT_KEY => col()
-            .w_full()
-            .gap(8.0)
-            .child(choice_row(k, dark, field, target, path))
-            .child(
+        FieldKind::Select if spec.key == SERIAL_PORT_KEY => {
+            col().w_full().gap(8.0).child(choice_row(k, dark, field, target, path)).child(
                 row().child(
-                    Button::new("Look again")
-                        .icon(&icons::REFRESH)
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .on_press(send(ManageMsg::ReloadOptions(target)))
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key(format!("field-reload-{key}")),
+                    k.secondary(
+                        Button::new("Look again")
+                            .icon(&icons::REFRESH)
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(send(ManageMsg::ReloadOptions(target))),
+                    )
+                    .key(format!("field-reload-{key}")),
                 ),
-            ),
+            )
+        }
         FieldKind::Select => choice_row(k, dark, field, target, path),
         FieldKind::Secret if matches!(field.secret(), SecretView::Saved | SecretView::Forgotten) => {
             saved_secret_row(k, field, target, path)
@@ -254,18 +252,18 @@ fn field_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
             if let Some(h) = &spec.help {
                 input = input.description(h);
             }
-            let input = input.build(k).min_h(k.min_target()).key(format!("field-input-{key}"));
+            let input = k.input(input).key(format!("field-input-{key}"));
             if field.secret() == SecretView::Replacing {
                 // Replacing a saved one: the way back keeps it.
                 col().w_full().gap(6.0).child(input).child(
                     row().child(
-                        Button::new("Keep the saved one")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .on_press(send(ManageMsg::KeepSecret { target, key: key.clone() }))
-                            .build(k)
-                            .min_h(k.min_target())
-                            .key(format!("field-keep-{key}")),
+                        k.secondary(
+                            Button::new("Keep the saved one")
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Small)
+                                .on_press(send(ManageMsg::KeepSecret { target, key: key.clone() })),
+                        )
+                        .key(format!("field-keep-{key}")),
                     ),
                 )
             } else {
@@ -306,12 +304,7 @@ fn saved_secret_row(k: &Kit, field: &FormField, target: FormTarget, path: &str) 
                 .wrap(),
         );
     let button = |label: &str, variant: ButtonVariant, msg: ManageMsg, id: &str| {
-        Button::new(label)
-            .variant(variant)
-            .control_size(ControlSize::Small)
-            .on_press(send(msg))
-            .build(k)
-            .min_h(k.min_target())
+        k.secondary(Button::new(label).variant(variant).control_size(ControlSize::Small).on_press(send(msg)))
             .key(format!("field-{id}-{key}"))
     };
     if forgotten {
@@ -368,12 +361,9 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
     let count = field.items.len();
     for (i, item) in field.items.iter().enumerate() {
         let item_path = format!("{path}.{i}");
-        let title = if spec.key == "exclude" {
-            format!("Exclusion {}", i + 1)
-        } else {
-            item.item_title(i, count)
-        };
-        let mut block = col()
+        let title =
+            if spec.key == "exclude" { format!("Exclusion {}", i + 1) } else { item.item_title(i, count) };
+        let mut block = super::surface::style_card(col(), dark, super::surface::R_INNER)
             .key(format!("group-item-{item_path}"))
             .role("group")
             .label(title.clone())
@@ -381,8 +371,6 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
             .gap(14.0)
             .px(14.0)
             .py(12.0)
-            .radius(k.radius.lg)
-            .fill(k.c.layer_02)
             .child(
                 row()
                     .w_full()
@@ -391,13 +379,17 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
                     .justify_between()
                     .child(text(&title).font(k.ty.text_xsmall_medium).color(k.c.text_muted).a11y_hidden())
                     .children(field.can_remove().then(|| {
-                        Button::new("Remove")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .on_press(send(ManageMsg::RemoveItem { target, key: path.to_owned(), index: i }))
-                            .build(k)
-                            .min_h(k.min_target())
-                            .key(format!("group-remove-{item_path}"))
+                        k.secondary(
+                            Button::new("Remove")
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Small)
+                                .on_press(send(ManageMsg::RemoveItem {
+                                    target,
+                                    key: path.to_owned(),
+                                    index: i,
+                                })),
+                        )
+                        .key(format!("group-remove-{item_path}"))
                     })),
             );
         // Only the fields of the type chosen for this item.
@@ -416,14 +408,14 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
         };
         column = column.child(
             row().child(
-                Button::new(label)
-                    .icon(&icons::PLUS)
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(send(ManageMsg::AddItem { target, key: path.to_owned() }))
-                    .build(k)
-                    .min_h(k.min_target())
-                    .key(format!("group-add-{path}")),
+                k.secondary(
+                    Button::new(label)
+                        .icon(&icons::PLUS)
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(send(ManageMsg::AddItem { target, key: path.to_owned() })),
+                )
+                .key(format!("group-add-{path}")),
             ),
         );
     }
@@ -433,48 +425,23 @@ fn group_view(k: &Kit, dark: bool, field: &FormField, target: FormTarget, path: 
 /// A select field as a row of choices: every option visible, the chosen one filled.
 fn choice_row(k: &Kit, _dark: bool, field: &FormField, target: FormTarget, path: &str) -> El {
     let key = path.to_owned();
-    field.spec.options.iter().fold(
-        row()
-            .key(format!("field-input-{key}"))
-            .role("radiogroup")
-            .label(&field.spec.label)
-            .center_y()
-            .flex_wrap()
-            .gap(2.0)
-            .padding(2.0)
-            .radius(14.0)
-            .fill(k.c.layer_02)
-            .border(1.0, if field.error.is_some() { signal_danger(k) } else { k.c.border_muted }),
-        |r, option| {
-            let active = field.choice.as_deref() == Some(option.value.as_str());
-            let msg = ManageMsg::SetChoice {
-                target,
-                key: key.clone(),
-                value: option.value.clone(),
-            };
-            r.child(
-                el().key(format!("field-choice-{key}-{}", option.value))
-                    .role("radio")
-                    .label(&option.label)
-                    .checked(active)
-                    .focusable(true)
-                    .h(k.target_size(24.0))
-                    .px(10.0)
-                    .center()
-                    .radius(12.0)
-                    .fill(if active { k.c.layer_03 } else { Color::TRANSPARENT })
-                    .hover(if active { Color::TRANSPARENT } else { k.c.hover })
-                    .on_press(send(msg))
-                    .child(
-                        text(&option.label)
-                            .font(k.ty.text_xsmall)
-                            .color(if active { k.c.text_base } else { k.c.text_muted })
-                            .nowrap()
-                            .a11y_hidden(),
-                    ),
-            )
-        },
-    )
+    let track = k.segment_track(
+        row().key(format!("field-input-{key}")).role("radiogroup").label(&field.spec.label).flex_wrap(),
+    );
+    let track = if field.error.is_some() { track.border(1.0, signal_danger(k)) } else { track };
+    field.spec.options.iter().fold(track, |r, option| {
+        let active = field.choice.as_deref() == Some(option.value.as_str());
+        let msg = ManageMsg::SetChoice { target, key: key.clone(), value: option.value.clone() };
+        r.child(
+            k.segment_label(active, 10.0, &option.label)
+                .key(format!("field-choice-{key}-{}", option.value))
+                .role("radio")
+                .label(&option.label)
+                .checked(active)
+                .focusable(true)
+                .on_press(send(msg)),
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1001,22 +968,21 @@ fn remove_confirm(k: &Kit, name: &str, details: &Details) -> El {
                 .gap(8.0)
                 .child(ghost(k, "remove-cancel", "Cancel", details.op.busy(), ManageMsg::CancelRemove))
                 .child(
-                    Button::new(if details.op.busy() { "Removing…" } else { "Remove" })
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Regular)
-                        .disabled(details.op.busy())
-                        .on_press(send(ManageMsg::ConfirmRemove))
-                        .build(k)
-                        .min_h(k.min_target())
-                        .key("remove-yes"),
+                    k.destructive(
+                        Button::new(if details.op.busy() { "Removing…" } else { "Remove" })
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Regular)
+                            .disabled(details.op.busy())
+                            .on_press(send(ManageMsg::ConfirmRemove)),
+                    )
+                    .key("remove-yes"),
                 ),
         );
-    el().key("remove-confirm-card")
+    super::surface::style_card(el(), k.dark, super::surface::R_INNER)
+        .key("remove-confirm-card")
         // Escape takes the first press back, as Cancel does.
         .on_escape(send(ManageMsg::CancelRemove))
         .w_full()
-        .radius(14.0)
-        .fill(k.c.layer_01)
         .child(strip)
 }
 
@@ -1089,8 +1055,8 @@ fn qr_tile(_k: &Kit, pixels: &rune::Pixels) -> El {
         .role("img")
         .label("QR code for pairing with Apple Home")
         .size(168.0, 168.0)
-        .radius(10.0)
-        .clip_rounded(10.0)
+        .radius(super::surface::R_INNER).continuous_corners()
+        .clip_rounded(super::surface::R_INNER)
         .pixels(pixels)
         .image_filter(ImageFilter::Nearest)
 }

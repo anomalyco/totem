@@ -3,7 +3,7 @@
 //! the raw message stay inside its Technical details.
 
 use rune::{Align, Color, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
 use rune_theme_opencode::icons;
 
 /// What the routines engine says when a routine did not run as planned.
@@ -36,18 +36,9 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
 
     let filtered = s.filtered_events();
     let active_room = s.selected_room_label();
-    let filter_size = k.target_size(24.0);
 
     let filter_pills = EventFilter::ALL.into_iter().fold(
-        row()
-            .key("timeline-filters")
-            .role("radiogroup")
-            .label("Activity filter")
-            .center_y()
-            .gap(2.0)
-            .padding(2.0)
-            .radius(filter_size / 2.0 + 2.0)
-            .fill(k.c.layer_01),
+        k.segment_track(row().key("timeline-filters").role("radiogroup").label("Activity filter")),
         |r, f| {
             let active = s.event_filter == f;
             // A phone-width header has room for the short name only.
@@ -57,33 +48,13 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 f.label()
             };
             r.child(
-                el().key(format!("tl-filter-{}", f.label()))
+                k.segment_label(active, if k.narrow { 14.0 } else { 11.0 }, label)
+                    .key(format!("tl-filter-{}", f.label()))
                     .role("radio")
                     .label(f.label())
                     .checked(active)
                     .focusable(true)
-                    .h(filter_size)
-                    .min_w(filter_size)
-                    .px(11.0)
-                    .center()
-                    .radius(filter_size / 2.0)
-                    .fill(if active {
-                        k.c.layer_03
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover(if active {
-                        Color::TRANSPARENT
-                    } else {
-                        k.c.hover
-                    })
-                    .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SetEventFilter(f), tx))
-                    .child(
-                        text(label)
-                            .font(k.ty.text_xsmall)
-                            .color(if active { k.c.text_base } else { k.c.text_muted })
-                            .a11y_hidden(),
-                    ),
+                    .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::SetEventFilter(f), tx)),
             )
         },
     );
@@ -97,18 +68,16 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(
-                    row()
+                    k.input_well(row())
                         .grow(1.0)
                         .min_w(0.0)
-                        .h(44.0)
                         .px(14.0)
                         .center_y()
                         .gap(8.0)
-                        .radius(22.0)
-                        .fill(super::surface::control(dark))
                         .child(icon(&super::surface::ICON_SEARCH, 16.0).color(k.c.text_muted).a11y_hidden())
                         .child(
                             text_input(&s.event_search, k.ty.ui)
+                                .py((k.hit_h() - k.ty.ui.line_px()) / 2.0)
                                 .key("timeline-search")
                                 .label("Search activity")
                                 .color(k.c.text_base)
@@ -119,16 +88,20 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                         ),
                 )
                 .child(
-                    el().key("timeline-search-close")
+                    k.outset(el(), false)
+                        .key("timeline-search-close")
                         .role("button")
                         .label("Close search")
                         .focusable(true)
-                        .h(44.0)
                         .px(12.0)
                         .center()
-                        .radius(22.0)
-                        .fill(super::surface::control(dark))
-                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleEventSearch, tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            let opening = !s.event_search_open;
+                            dispatch(s, Msg::ToggleEventSearch, tx);
+                            if opening {
+                                tx.focus_when_shown("timeline-search".to_owned(), false);
+                            }
+                        })
                         .child(text("Done").font(k.ty.text_xsmall_medium).color(k.c.text_base).a11y_hidden()),
                 )
         } else {
@@ -141,37 +114,35 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 .child(filter_pills)
                 .child(
                     el().key("timeline-search-open")
+                        .press_scale(0.96)
                         .role("button")
                         .label("Search activity")
                         .focusable(true)
                         .size(44.0, 44.0)
-                        .center()
-                        .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleEventSearch, tx))
-                        .child(
-                            el().size(36.0, 36.0)
-                                .radius(18.0)
-                                .center()
-                                .fill(super::surface::control(dark))
-                                .child(icon(&super::surface::ICON_SEARCH, 16.0).color(k.c.text_base).a11y_hidden()),
-                        ),
+                        .center_y().justify_end()
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            let opening = !s.event_search_open;
+                            dispatch(s, Msg::ToggleEventSearch, tx);
+                            if opening {
+                                tx.focus_when_shown("timeline-search".to_owned(), false);
+                            }
+                        })
+                        .child(super::surface::icon_face(k.ctrl_h(), dark).child(
+                            icon(&super::surface::ICON_SEARCH, 16.0).color(k.c.text_base).a11y_hidden(),
+                        )),
                 )
         }
     } else {
-        row()
-            .key("timeline-hdr-controls")
-            .center_y()
-            .gap(10.0)
-            .child(filter_pills)
-            .child(
+        row().key("timeline-hdr-controls").center_y().gap(10.0).child(filter_pills).child(
+            k.input(
                 TextInput::new(&s.event_search)
                     .label("Search activity")
                     .placeholder("Search")
                     .width(Some(190.0))
-                    .on_edit(|s: &mut State| &mut s.event_search)
-                    .build(k)
-                    .min_h(k.min_target())
-                    .key("timeline-search"),
+                    .on_edit(|s: &mut State| &mut s.event_search),
             )
+            .key("timeline-search"),
+        )
     };
 
     let mut rail_list = col()
@@ -180,9 +151,9 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .clip_fade(0.0, 0.0, 0.0, 16.0)
+        .clip_fade(0.0, 0.0, 0.0, k.bottom_fade())
         .px(k.page_gutter())
-        .pt(12.0)
+        .pt(8.0)
         .pb(k.bottom_scroll_pad());
 
     if let Some(note) = &s.timeline_lag_note {
@@ -207,26 +178,74 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         let day_of = |ts: &str| crate::activity::home_day(ts, zone, offset);
         let mut first_header = true;
         let total = filtered.len();
-        for (idx, ev) in filtered.iter().enumerate() {
-            let day = day_of(&ev.timestamp);
-            if let Some(Some(label)) = headers.get(idx) {
-                rail_list = rail_list.child(day_header(k, label, idx, first_header.then_some(pending_new)));
-                first_header = false;
+        if k.narrow {
+            // Group consecutive same-minute events inside one card so rapid
+            // bursts stay dense, calm, and easy to scan under a single clock label.
+            let mut idx = 0usize;
+            while idx < total {
+                let day = day_of(&filtered[idx].timestamp);
+                if let Some(Some(label)) = headers.get(idx) {
+                    rail_list = rail_list.child(day_header(k, label, idx, first_header.then_some(pending_new)));
+                    first_header = false;
+                }
+                let clock = s.clock_at_home(&filtered[idx].timestamp);
+                let mut end = idx + 1;
+                while end < total
+                    && day_of(&filtered[end].timestamp) == day
+                    && s.clock_at_home(&filtered[end].timestamp) == clock
+                {
+                    end += 1;
+                }
+                let mut group_card = super::surface::style_card(col().w_full(), dark, super::surface::R_PAGE);
+                for (g_i, ev) in filtered[idx..end].iter().enumerate() {
+                    let is_selected = s.selected_event_id.as_deref() == Some(ev.id.as_str());
+                    group_card = group_card.child(compact_timeline_row(s, k, dark, ev, is_selected));
+                    if g_i + 1 < end - idx {
+                        group_card = group_card.child(
+                            el().w_full()
+                                .pl(30.0)
+                                .pr(14.0)
+                                .child(el().w_full().h(1.0).fill(super::surface::hairline(dark)))
+                                .a11y_hidden(),
+                        );
+                    }
+                }
+                rail_list = rail_list.child(
+                    col()
+                        .w_full()
+                        .pb(12.0)
+                        .gap(4.0)
+                        .child(
+                            text(&clock)
+                                .font(rune::TextStyle::new(10.5, 500.0).lh(14.0).tracking(0.18).features("'tnum' 1"))
+                                .color(k.c.text_muted),
+                        )
+                        .child(group_card),
+                );
+                idx = end;
             }
-            let is_selected = s.selected_event_id.as_deref() == Some(ev.id.as_str());
-            let next_same_day = filtered
-                .get(idx + 1)
-                .is_some_and(|next| day_of(&next.timestamp) == day);
-            let prev_same_day = idx > 0 && day_of(&filtered[idx - 1].timestamp) == day;
-            rail_list = rail_list.child(timeline_node_row(
-                s,
-                k,
-                dark,
-                ev,
-                is_selected,
-                !prev_same_day,
-                idx + 1 == total || !next_same_day,
-            ));
+        } else {
+            for (idx, ev) in filtered.iter().enumerate() {
+                let day = day_of(&ev.timestamp);
+                if let Some(Some(label)) = headers.get(idx) {
+                    rail_list = rail_list.child(day_header(k, label, idx, first_header.then_some(pending_new)));
+                    first_header = false;
+                }
+                let is_selected = s.selected_event_id.as_deref() == Some(ev.id.as_str());
+                let next_same_day = filtered
+                    .get(idx + 1)
+                    .is_some_and(|next| day_of(&next.timestamp) == day);
+                let prev_same_day = idx > 0 && day_of(&filtered[idx - 1].timestamp) == day;
+                rail_list = rail_list.child(timeline_node_row(
+                    s,
+                    k,
+                    dark,
+                    ev,
+                    is_selected,
+                    !prev_same_day,
+                    idx + 1 == total || !next_same_day,
+                ));
+            }
         }
     }
 
@@ -257,7 +276,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 el().key("why-sep")
                     .w(1.0)
                     .h_full()
-                    .fill(k.c.border_muted)
+                    .fill(super::surface::hairline(k.dark))
                     .a11y_hidden(),
             )
             .child(why_inspector(s, k, dark, ev));
@@ -281,8 +300,9 @@ fn day_header(k: &Kit, label: &str, index: usize, pending_new: Option<usize>) ->
         .justify_between()
         .child(
             text(label)
+                .text_case(rune::TextCase::Uppercase)
                 .key(format!("timeline-day-label-{index}"))
-                .font(k.ty.text_xsmall_medium)
+                .font(ty_section_title())
                 .color(k.c.text_muted),
         )
         .children((pending_new > 0).then(|| {
@@ -291,13 +311,13 @@ fn day_header(k: &Kit, label: &str, index: usize, pending_new: Option<usize>) ->
             } else {
                 format!("{pending_new} new, show latest")
             };
-            Button::new(label)
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ResumeTimeline, tx))
-                .build(k)
-                .min_h(k.min_target())
-                .key("timeline-resume-btn")
+            k.secondary(
+                Button::new(label)
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ResumeTimeline, tx)),
+            )
+            .key("timeline-resume-btn")
         }))
 }
 
@@ -343,17 +363,17 @@ fn empty_or_no_results(s: &State, k: &Kit) -> El {
         );
     if narrowed {
         empty = empty.child(
-            Button::new("Show all activity")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.event_search = rune::TextEdit::new("");
-                    dispatch(s, Msg::SetEventFilter(EventFilter::All), tx);
-                    dispatch(s, Msg::SelectRoom(None), tx);
-                })
-                .build(k)
-                .min_h(k.min_target())
-                .key("timeline-show-all"),
+            k.secondary(
+                Button::new("Show all activity")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.event_search = rune::TextEdit::new("");
+                        dispatch(s, Msg::SetEventFilter(EventFilter::All), tx);
+                        dispatch(s, Msg::SelectRoom(None), tx);
+                    }),
+            )
+            .key("timeline-show-all"),
         );
     }
     empty
@@ -361,14 +381,66 @@ fn empty_or_no_results(s: &State, k: &Kit) -> El {
 
 fn node_color(k: &Kit, dark: bool, ev: &Event) -> Color {
     if ev.provenance.is_tainted_llm() || matches!(ev.kind, EventKind::Rejection { .. }) {
-        signal_danger(k)
+        super::surface::crimson(dark)
     } else if ev.schema == "grant.ask@1" || ev.provenance.tainted_by_external {
-        signal_warn(k, dark)
+        super::surface::amber(dark)
     } else if matches!(ev.provenance.origin, crate::protocol::Origin::Human) {
-        k.c.text_base
+        k.c.text_muted
+    } else if dark {
+        super::surface::srgb(122, 122, 128)
     } else {
-        k.c.border_strong
+        super::surface::srgb(138, 136, 132)
     }
+}
+
+fn compact_timeline_row(s: &State, k: &Kit, dark: bool, ev: &Event, selected: bool) -> El {
+    let id = ev.id.clone();
+    let dot_col = node_color(k, dark, ev);
+    let time_label = s.clock_at_home(&ev.timestamp);
+    let subject = match ev.payload.get("routine_name").and_then(serde_json::Value::as_str) {
+        Some(name) if ev.schema == ROUTINE_RUN_SCHEMA => name.to_owned(),
+        _ => crate::state::scene_run_subject(ev).unwrap_or_else(|| s.device_name(&ev.path)),
+    };
+    let action = crate::state::scene_run_words(s, ev)
+        .unwrap_or_else(|| human_event_headline(s.devices.unit, ev));
+    row()
+        .key(format!("tl-row-{}", ev.id))
+        .role("button")
+        .label(format!("{subject}, {action}, {time_label}"))
+        .checked(selected)
+        .focusable(true)
+        .w_full()
+        .min_h(44.0)
+        .px(14.0)
+        .py(8.0)
+        .center_y()
+        .gap(10.0)
+        .fill(if selected { super::surface::control_active(dark) } else { Color::TRANSPARENT })
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            dispatch(s, Msg::SelectEvent(Some(id.clone())), tx);
+            tx.focus_when_shown("why-close".to_owned(), false);
+        })
+        .child(el().size(4.5, 4.5).radius(2.25).fill(dot_col).a11y_hidden())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(&subject)
+                        .font(ty_device_title())
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(
+                    text(&action)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink(),
+                ),
+        )
 }
 
 fn timeline_node_row(
@@ -410,7 +482,15 @@ fn timeline_node_row(
             .w_full()
             .pb(6.0)
             .child(
-                col()
+                super::surface::tactile_press(
+                    if selected {
+                        col()
+                            .radius(super::surface::R_PAGE)
+                            .continuous_corners()
+                            .fill(super::surface::control_active(dark))
+                    } else {
+                        super::surface::style_card(col(), dark, super::surface::R_PAGE)
+                    }
                     .key(format!("tl-row-{}", ev.id))
                     .role("button")
                     .label(format!("{subject}, {action}, {time_label}"))
@@ -419,9 +499,10 @@ fn timeline_node_row(
                     .w_full()
                     .px(16.0)
                     .py(12.0)
-                    .gap(3.0)
-                    .radius(16.0)
-                    .fill(if selected { super::surface::control_active(dark) } else { super::surface::card(dark) })
+                    .gap(3.0),
+                    0.985,
+                    dark,
+                )
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         dispatch(s, Msg::SelectEvent(Some(id.clone())), tx);
                         tx.focus_when_shown("why-close".to_owned(), false);
@@ -438,7 +519,7 @@ fn timeline_node_row(
                                     .min_w(0.0)
                                     .center_y()
                                     .gap(8.0)
-                                    .child(el().size(6.0, 6.0).radius(3.0).fill(dot_col).a11y_hidden())
+                                    .child(el().size(4.5, 4.5).radius(2.25).fill(dot_col).a11y_hidden())
                                     .child(
                                         text(&subject)
                                             .font(ty_device_title())
@@ -498,7 +579,12 @@ fn timeline_node_row(
                 .a11y_hidden(),
         );
 
-    let card = row()
+    let card = if selected {
+        super::surface::style_segment_thumb(row(), super::surface::R_INNER, dark)
+    } else {
+        super::surface::style_card(row(), dark, super::surface::R_INNER)
+    };
+    let card = card
         .key(format!("tl-row-{}", ev.id))
         .role("button")
         .label(format!("{subject}, {action}, {time_label}"))
@@ -511,20 +597,6 @@ fn timeline_node_row(
         .center_y()
         .justify_between()
         .gap(10.0)
-        .radius(12.0)
-        .fill(if selected {
-            k.c.layer_02
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if selected {
-                k.c.border_base
-            } else {
-                Color::TRANSPARENT
-            },
-        )
         .hover(k.c.hover)
         .on_press(move |s: &mut State, tx: &mut Tx| {
             dispatch(s, Msg::SelectEvent(Some(id.clone())), tx);
@@ -634,69 +706,34 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .w_full()
         .h(HEADER_HEIGHT + TITLEBAR_INSET)
         .pt(TITLEBAR_INSET)
-        .px(18.0)
+        .px(if k.narrow { k.page_gutter() } else { 18.0 })
         .center_y()
         .justify_between()
-        .child(
-            text("Why did this happen?")
-                .font(ty_section_title())
-                .color(k.c.text_base),
-        )
-        .child(
-            IconButton::new(&icons::CLOSE)
-                .label("Close details")
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .on_press(close)
-                .build(k)
-                .min_h(k.min_target())
-                .min_w(k.min_target())
-                .key("why-close"),
-        );
+        .child(text("Why did this happen?").font(ty_section_title()).color(k.c.text_base))
+        .child(k.icon_action(&icons::CLOSE, "Close details").on_press(close).key("why-close"));
 
     let trust_callout = ev.provenance.tainted_by_external.then(|| {
-        let fg = if ev.provenance.is_tainted_llm() {
-            signal_danger(k)
-        } else {
-            signal_warn(k, dark)
-        };
-        let bg = if ev.provenance.is_tainted_llm() {
-            k.c.danger.bg
-        } else {
-            k.c.warning.bg
-        };
-        let border = if ev.provenance.is_tainted_llm() {
-            k.c.danger.border
-        } else {
-            k.c.warning.border
-        };
-        col()
+        let fg = if ev.provenance.is_tainted_llm() { signal_danger(k) } else { signal_warn(k, dark) };
+        let bg = if ev.provenance.is_tainted_llm() { k.c.danger.bg } else { k.c.warning.bg };
+        let border = if ev.provenance.is_tainted_llm() { k.c.danger.border } else { k.c.warning.border };
+        col().w_full().px(12.0).py(10.0).radius(super::surface::R_INNER).continuous_corners().fill(bg).border(1.0, border).child(
+            text(if ev.provenance.is_tainted_llm() {
+                "Started by an outside message, then asked for by Assistant. It's waiting for your approval."
+            } else {
+                "This came from outside your home, from a source the hub doesn't trust."
+            })
+            .font(k.ty.text_xsmall)
+            .color(fg)
             .w_full()
-            .px(12.0)
-            .py(10.0)
-            .radius(10.0)
-            .fill(bg)
-            .border(1.0, border)
-            .child(
-                text(if ev.provenance.is_tainted_llm() {
-                    "Started by an outside message, then asked for by Assistant. It's waiting for your approval."
-                } else {
-                    "This came from outside your home, from a source the hub doesn't trust."
-                })
-                .font(k.ty.text_xsmall)
-                .color(fg)
-                .w_full()
-                .wrap(),
-            )
+            .wrap(),
+        )
     });
 
-    let summary_card = col()
+    let summary_card = super::surface::style_card(col(), k.dark, super::surface::R_PAGE)
         .key("why-summary")
         .w_full()
         .padding(14.0)
         .gap(10.0)
-        .fill(k.c.layer_01)
-        .radius(12.0)
         .child(
             col()
                 .w_full()
@@ -729,12 +766,10 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .children(trust_callout);
 
     // Visual 3-step causal node chain in plain English with unbroken vertical connector.
-    let mut chain_card = col()
+    let mut chain_card = super::surface::style_card(col(), k.dark, super::surface::R_PAGE)
         .key("why-chain-card")
         .w_full()
-        .padding(10.0)
-        .fill(k.c.layer_01)
-        .radius(12.0);
+        .padding(10.0);
 
     let chain_len = chain.len();
     for (idx, hop) in chain.iter().enumerate() {
@@ -760,7 +795,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
             .w_full()
             .px(8.0)
             .gap(10.0)
-            .radius(10.0)
+            .radius(super::surface::R_INNER).continuous_corners()
             .fill(if is_current {
                 k.c.layer_02
             } else {
@@ -894,7 +929,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .h(k.target_size(30.0))
         .center_y()
         .gap(6.0)
-        .radius(8.0)
+        .radius(super::surface::R_CTRL).continuous_corners()
         .hover(k.c.hover)
         .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleInspectorRawJson, tx))
         .child(
@@ -931,30 +966,27 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         };
         let schema_value = format!("{} ({})", ev.schema, human_schema_label(&ev.schema));
 
-        col()
+        super::surface::style_card(col(), k.dark, super::surface::R_PAGE)
             .key("why-tech-body")
             .w_full()
             .padding(12.0)
             .gap(10.0)
-            .fill(k.c.layer_01)
-            .radius(12.0)
-            .clip_rounded(12.0)
             .child(tech_kv(k, "Device path", &ev.path))
             .child(tech_kv_wrap(k, "Message type", &schema_value))
             .child(tech_kv_wrap_action(
                 k,
                 "Trace ID",
                 &trace_id,
-                Button::new("Copy")
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(copy_trace_id.clone()))
-                    .build(k)
-                    .min_h(k.min_target())
-                    .key("why-copy-trace"),
+                k.secondary(
+                    Button::new("Copy")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(copy_trace_id.clone())),
+                )
+                .key("why-copy-trace"),
             ))
             .child(tech_kv(k, "Loop guard", &hops_left))
-            .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+            .child(el().w_full().h(1.0).fill(super::surface::hairline(k.dark)).a11y_hidden())
             .child(
                 row()
                     .w_full()
@@ -962,22 +994,16 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
                     .justify_between()
                     .child(text("Raw message").font(k.ty.text_xsmall_medium).color(k.c.text_muted))
                     .child(
-                        Button::new("Copy")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(copy_payload.clone()))
-                            .build(k)
-                            .min_h(k.min_target())
-                            .key("why-copy-json"),
+                        k.secondary(
+                            Button::new("Copy")
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(copy_payload.clone())),
+                        )
+                        .key("why-copy-json"),
                     ),
             )
-            .child(
-                text(wrapped_payload)
-                    .font(ty_mono_sm())
-                    .color(k.c.text_base)
-                    .w_full()
-                    .wrap(),
-            )
+            .child(text(wrapped_payload).font(ty_mono_sm()).color(k.c.text_base).w_full().wrap())
     });
 
     let body = col()
@@ -1000,9 +1026,9 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
         .label("Why did this happen")
         .on_escape(close)
         .h_full()
-        .fill(k.c.bg_deep)
+        .fill(super::surface::chrome(dark))
         .child(hdr)
-        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(el().w_full().h(1.0).fill(super::surface::hairline(k.dark)).a11y_hidden())
         .children(if narrow { error_banner(s, k) } else { None })
         .child(body)
 }

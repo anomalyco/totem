@@ -81,6 +81,10 @@ pub struct DeviceUi {
     pub unit: TempUnit,
     /// Rows showing their extra controls.
     pub expanded: BTreeSet<String>,
+    /// Expanded rows whose Room/Rename settings drawer is revealed.
+    pub settings_expanded: BTreeSet<String>,
+    /// Device tile whose inline slider is currently expanded for dragging.
+    pub active_slider: Option<String>,
     pub pending: BTreeMap<String, PendingCommand>,
     /// Devices whose recent identify request was confirmed, with ticks remaining.
     pub identified: BTreeMap<String, u32>,
@@ -149,6 +153,8 @@ impl DeviceUi {
 #[derive(Debug, Clone)]
 pub enum DeviceMsg {
     ToggleExpanded(String),
+    ToggleSettings(String),
+    SetActiveSlider(Option<String>),
     /// A press. Critical actions open the confirm; alarm actions that need a code open the keypad.
     Run { path: String, action: DeviceAction },
     /// The second step of a critical action.
@@ -178,6 +184,7 @@ pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
                 if state.rooms.rename.as_ref().is_some_and(|r| r.path == path) {
                     state.rooms.rename = None;
                 }
+                state.devices.settings_expanded.remove(&path);
             } else {
                 state.devices.expanded.insert(path.clone());
                 return super::history::load(state, path, "1h");
@@ -277,6 +284,16 @@ pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
                 return Vec::new();
             };
             update(state, DeviceMsg::Run { path, action })
+        }
+        DeviceMsg::ToggleSettings(path) => {
+            if !state.devices.settings_expanded.remove(&path) {
+                state.devices.settings_expanded.insert(path);
+            }
+            Vec::new()
+        }
+        DeviceMsg::SetActiveSlider(path) => {
+            state.devices.active_slider = path;
+            Vec::new()
         }
         DeviceMsg::DismissFailure(path) => {
             state.devices.failures.remove(&path);
