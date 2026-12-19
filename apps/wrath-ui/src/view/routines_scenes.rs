@@ -8,7 +8,7 @@ use rune_theme_opencode::icons;
 
 use crate::routine_edit::RoutineMsg;
 use crate::state::{Msg, SceneEntryView, SceneDraft, SceneSetting, SceneSummary, State, dispatch};
-use crate::view::controls::pill_action_button_compact;
+use crate::view::controls::pill_action_button;
 use crate::view::{Kit, ty_device_title, ty_mono_strong, ty_overline, ty_section_title};
 
 /// Scenes body: a short explainer with the capture action, the open inspector, and the list.
@@ -97,7 +97,7 @@ pub(super) fn integration_scenes(s: &State, k: &Kit, dark: bool, room: Option<&s
                 .children((active && pending.is_none()).then(|| {
                     text("Active").font(k.ty.text_xsmall).color(k.c.text_muted)
                 }))
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k, dark, format!("integration-activate-{path}"),
                     pending.as_deref().unwrap_or("Activate"), None, false,
                     pending.is_some() || s.showing_stale_state(),
@@ -122,7 +122,7 @@ fn scenes_header(s: &State, k: &Kit, dark: bool) -> El {
     if allowed && !s.scene_inspector.creating() {
         header = header.child(
             row().key("scenes-header-row").w_full().flex_wrap().gap(8.0)
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k, dark, "scene-capture-btn".to_owned(), "Capture current state",
                     Some(&icons::PLUS), s.scene_inspector.draft().is_none() && s.scene_activate_armed.is_none(), false,
                     |s: &mut State, tx| {
@@ -130,7 +130,7 @@ fn scenes_header(s: &State, k: &Kit, dark: bool) -> El {
                         dispatch(s, Msg::CaptureScene { id: String::new(), name }, tx);
                     },
                 ))
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k, dark, "scene-pick-btn".to_owned(), "Pick devices & settings",
                     None, false, false,
                     |s: &mut State, tx| dispatch(s, Msg::PickSceneSettings, tx),
@@ -351,7 +351,7 @@ fn scene_row(s: &State, k: &Kit, dark: bool, scene: &SceneSummary, open: bool, a
                         .color(k.c.text_muted),
                 )),
         )
-        .child(pill_action_button_compact(
+        .child(pill_action_button(
             k,
             dark,
             format!("scene-activate-{}", scene.id),
@@ -704,7 +704,7 @@ fn inspector_actions(k: &Kit, dark: bool, inspector: &SceneDraft, delete_armed: 
                     )
                     .key("scene-update-btn"),
                 )
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     "scene-inspector-activate".to_owned(),
@@ -795,7 +795,7 @@ fn update_block(s: &State, k: &Kit, dark: bool) -> El {
                     )
                     .key("scene-update-cancel"),
                 )
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     "scene-save-btn".to_owned(),

@@ -21,7 +21,7 @@ use crate::state::{
     ProposalClauseKind, ProposalItem, RoutineAction, RoutineCondition, RoutineProposal,
     RoutineSpec, RoutinesTab, SessionState, State, TriggerKind, dispatch, format_time_12h,
 };
-use crate::view::controls::pill_action_button_compact;
+use crate::view::controls::pill_action_button;
 use crate::view::{
     Kit, error_banner, ty_device_title, ty_mono_sm, ty_mono_strong, ty_overline,
     ty_section_title, workspace_header,
@@ -88,7 +88,7 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
 
     let can_new = s.routines_tab == RoutinesTab::Routines && !s.routines_not_allowed() && s.may_manage_routines();
     let new_btn = can_new.then(|| {
-        pill_action_button_compact(
+        pill_action_button(
             k,
             dark,
             "routine-new-btn".to_owned(),
@@ -125,7 +125,7 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
     for tab in RoutinesTab::ALL {
         let active = s.routines_tab == tab;
         tabs = tabs.child(
-            k.segment_label(active, 10.0, tab.label())
+            k.segment_label(active, if k.narrow { 14.0 } else { 10.0 }, tab.label())
                 .key(tab.key())
                 .role("tab")
                 .label(tab.label())
@@ -173,12 +173,14 @@ fn status_strip(s: &State, k: &Kit) -> Option<El> {
                 .wrap()
         }))
         .children(s.routines_status.as_deref().map(|status| {
-            text(status)
-                .key("routines-status-text")
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_base)
-                .w_full()
-                .wrap()
+            super::surface::style_card(row(), k.dark, super::surface::R_INNER)
+                .w_full().px(16.0).py(10.0).center_y().gap(9.0)
+                .child(super::surface::warning_dot(k.dark))
+                .child(text(status)
+                    .key("routines-status-text")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_base)
+                    .grow(1.0).min_w(0.0).wrap())
         })))
 }
 
@@ -406,18 +408,18 @@ fn routine_card_narrow(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El
             });
     }
     super::surface::style_card(
-        row().key(format!("routine-row-{}", flow.id)).w_full().px(14.0).py(12.0).gap(10.0).items_start(),
+        row().key(format!("routine-row-{}", flow.id)).w_full().px(16.0).py(12.0).gap(10.0).items_start(),
         dark,
         super::surface::R_PAGE,
     )
     .child(info)
     .children(manage.then(|| {
         col()
-            .my(-8.0)
-            .items_center()
+            .my(-5.0)
+            .items_end()
             .child(routine_switch(k, flow))
             .child(
-                pill_action_button_compact(
+                pill_action_button(
                     k,
                     dark,
                     format!("routine-run-{}", flow.id),
@@ -518,7 +520,7 @@ fn routine_row(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El {
             .truncate()
             .shrink(),
         );
-    let run_button = pill_action_button_compact(
+    let run_button = pill_action_button(
         k,
         dark,
         format!("routine-run-{}", flow.id),
@@ -698,7 +700,7 @@ fn prompt_bar(s: &State, k: &Kit, dark: bool) -> El {
                         .key("routine-prompt-input"),
                     ),
                 )
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     "routine-prompt-parse".to_owned(),
@@ -855,7 +857,7 @@ fn proposal_card(s: &State, k: &Kit, dark: bool, proposal: &RoutineProposal, dra
     );
     // A sentence that was not understood offers nothing to apply, not a button that does nothing.
     if !understood_nothing {
-        actions = actions.child(pill_action_button_compact(
+        actions = actions.child(pill_action_button(
             k,
             dark,
             "routine-proposal-apply".to_owned(),
@@ -1506,7 +1508,7 @@ fn add_condition_row(s: &State, k: &Kit, dark: bool, full: bool) -> El {
         .next()
         .map(|source| source.states[0].clone());
     let sun = |label: &'static str, key: &'static str, condition: RoutineCondition| {
-        pill_action_button_compact(
+        pill_action_button(
             k,
             dark,
             key.to_owned(),
@@ -1526,7 +1528,7 @@ fn add_condition_row(s: &State, k: &Kit, dark: bool, full: bool) -> El {
         .gap(6.0)
         .flex_wrap();
     buttons = buttons
-        .child(pill_action_button_compact(
+        .child(pill_action_button(
                     k,
                     dark,
                     "routine-condition-add-window".to_owned(),
@@ -1946,7 +1948,7 @@ fn add_action_row(s: &State, k: &Kit, dark: bool, full: bool) -> El {
         .center_y()
         .gap(6.0)
         .flex_wrap()
-        .child(pill_action_button_compact(
+        .child(pill_action_button(
             k,
             dark,
             "routine-action-add-btn".to_owned(),
@@ -1960,7 +1962,7 @@ fn add_action_row(s: &State, k: &Kit, dark: bool, full: bool) -> El {
         ));
     for scene in s.scenes.iter().take(4) {
         let id = scene.id.clone();
-        menu = menu.child(pill_action_button_compact(
+        menu = menu.child(pill_action_button(
             k,
             dark,
             format!("routine-action-add-scene-{}", scene.id),
@@ -2188,13 +2190,9 @@ pub(super) fn stepper(
     decrement_label: &str,
     increment_label: &str,
 ) -> El {
-    let height = k.target_size(super::surface::H_MD);
-    super::surface::style_segment_track(row(), k.dark)
+    k.segment_track(row())
         .key(key)
         .self_start()
-        .h(height)
-        .px(if k.narrow { 0.0 } else { 3.0 })
-        .center_y()
         .gap(2.0)
         .child(step_cap(k, key, "dec", &icons::MINUS, decrement_label, decrement))
         .child(text(value).font(ty_mono_strong()).color(k.c.text_base).px(8.0).align(rune::Align::Center))
@@ -2202,20 +2200,21 @@ pub(super) fn stepper(
 }
 
 fn step_cap(k: &Kit, key: &str, side: &str, glyph: &'static rune::Icon, label: &str, msg: Msg) -> El {
-    let face = if k.narrow { super::surface::H_MD } else { super::surface::H_SM };
+    let face = k.cap_h();
     let size = k.target_size(face);
-    el().key(format!("{key}-{side}"))
+    let hit = if side == "dec" { row().justify_start() } else { row().justify_end() };
+    hit.key(format!("{key}-{side}"))
         .role("button")
         .label(label)
         .focusable(true)
         .size(size, size)
-        .center()
-        .radius(super::surface::R_SEGMENT).continuous_corners()
+        .center_y()
+        .radius(k.cap_radius()).continuous_corners()
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx))
         .child(
-            super::surface::icon_face(face, k.dark).radius(super::surface::R_SEGMENT)
+            super::surface::icon_face(face, k.dark).radius(k.cap_radius())
                 .child(icon(glyph, 12.0).color(k.c.icon_base).a11y_hidden()),
         )
 }
@@ -2328,7 +2327,7 @@ fn builder_footer(s: &State, k: &Kit, dark: bool, editing: bool, blocker: Option
                         )
                         .key("routine-delete-cancel"),
                     )
-                    .child(pill_action_button_compact(
+                    .child(pill_action_button(
                         k,
                         dark,
                         "routine-delete-confirm".to_owned(),
@@ -2392,7 +2391,7 @@ fn builder_footer(s: &State, k: &Kit, dark: bool, editing: bool, blocker: Option
                             )
                             .key("routine-cancel-btn"),
                         )
-                        .child(pill_action_button_compact(
+                        .child(pill_action_button(
                             k,
                             dark,
                             "routine-save-btn".to_owned(),

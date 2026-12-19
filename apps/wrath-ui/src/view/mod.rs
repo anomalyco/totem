@@ -25,7 +25,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::state::{Msg, Section, SessionState, State, dispatch};
-use crate::view::controls::pill_action_button_compact;
+use crate::view::controls::pill_action_button;
 
 pub(super) const RAIL_WIDTH: f32 = 224.0;
 pub(super) const HEADER_HEIGHT: f32 = 52.0;
@@ -183,7 +183,6 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
         .key("rail-header")
         .w_full()
         .h(HEADER_HEIGHT + TITLEBAR_INSET)
-        .pt(TITLEBAR_INSET)
         .px(16.0)
         .center_y()
         .justify_between()
@@ -382,20 +381,51 @@ impl std::ops::Deref for Kit {
 }
 
 impl Kit {
-    /// Keep the full control height interactive around the smaller cap.
+    fn ctrl_h(&self) -> f32 {
+        if self.narrow { surface::H_CTRL_NARROW } else { surface::H_CTRL_WIDE }
+    }
+
+    fn hit_h(&self) -> f32 {
+        self.target_size(self.ctrl_h())
+    }
+
+    fn cap_h(&self) -> f32 {
+        self.ctrl_h() - 2.0 * surface::INSET
+    }
+
+    fn cap_radius(&self) -> f32 {
+        if self.narrow { surface::R_SEGMENT } else { 5.0 }
+    }
+
+    /// The painted layer follows the hit box's final width, even for flexible controls.
+    fn face(&self, height: f32) -> El {
+        let offset = (self.hit_h() - height).max(0.0) / 2.0;
+        el().absolute(0.0, offset).w_full().h(height).a11y_hidden()
+    }
+
     fn segment_track(&self, node: El) -> El {
-        surface::style_segment_track(node.center_y().gap(2.0).px(3.0), self.dark)
+        let inset = (self.hit_h() - self.ctrl_h()) / 2.0;
+        let tray = el().pin(Some(0.0), Some(inset), Some(0.0), Some(inset)).a11y_hidden();
+        node.min_h(self.hit_h())
+            .center_y()
+            .px(surface::INSET)
+            .child(surface::style_segment_track(tray, self.dark))
     }
 
     fn segment(&self, active: bool, padding: f32, label: El) -> El {
-        let height = self.target_size(surface::H_MD);
-        let face = if self.narrow { surface::H_MD } else { surface::H_SM };
-        let thumb = el().h(face).min_w(self.min_target()).px(padding).center();
-        el().h(height)
-            .radius(surface::R_CTRL).continuous_corners()
-            .center()
-            .hover(if active { Color::TRANSPARENT } else { self.c.hover })
-            .child(surface::style_segment_thumb(thumb, active, self.dark).child(label))
+        let hit = row().h(self.hit_h()).min_w(self.min_target()).px(padding).center();
+        let face = self.face(self.cap_h());
+        let face = if active {
+            surface::style_segment_thumb(face, self.cap_radius(), self.dark)
+        } else {
+            face.radius(self.cap_radius()).continuous_corners().hover(self.c.hover)
+        };
+        hit.child(face).child(label)
+    }
+
+    fn outset(&self, node: El, active: bool) -> El {
+        node.h(self.hit_h()).min_w(self.min_target())
+            .child(surface::style_control_outset(self.face(self.ctrl_h()), active, self.dark))
     }
 
     fn segment_label(&self, active: bool, padding: f32, label: &str) -> El {
@@ -406,26 +436,31 @@ impl Kit {
 
     /// Preserve the kit's keyboard, focus and disabled states on secondary actions.
     fn secondary(&self, button: Button) -> El {
-        let height = self.target_size(surface::H_SM);
-        let node = button
-            .skin_with(|skin| skin.shadows(Vec::new()).ring(None).sheen(None))
-            .build(self)
-            .h(height)
-            .min_w(self.min_target());
-        surface::style_control_outset(node, false, self.dark)
+        self.kit_button(button, None)
     }
 
     fn destructive(&self, button: Button) -> El {
-        button
-            .skin_with(|skin| skin.shadows(Vec::new()).ring(None).sheen(None))
+        self.kit_button(button, Some(surface::crimson(self.dark)))
+    }
+
+    fn kit_button(&self, button: Button, ink: Option<Color>) -> El {
+        let mut node = button
+            .skin_with(move |skin| {
+                let skin = skin.fill(Color::TRANSPARENT).shadows(Vec::new()).ring(None).sheen(None);
+                if let Some(ink) = ink { skin.ink(ink) } else { skin }
+            })
             .build(self)
+            .h(self.hit_h())
+            .min_w(self.min_target())
             .radius(surface::R_CTRL)
-            .continuous_corners()
-            .min_h(self.min_target())
+            .continuous_corners();
+        // Put the face behind the kit's existing glyph and label.
+        node.children.insert(0, surface::style_control_outset(self.face(self.ctrl_h()), false, self.dark));
+        node
     }
 
     fn choice(&self, selected: bool, label: &str) -> El {
-        let height = if self.narrow { surface::H_MD } else { surface::H_SM };
+        let height = self.ctrl_h();
         let ink = if selected { self.c.text_base } else { self.c.text_muted };
         let face = el().h(height).min_w(self.min_target()).px(12.0).center();
         el().role("radio")
@@ -443,7 +478,7 @@ impl Kit {
     }
 
     fn icon_action(&self, glyph: &'static Icon, label: &str) -> El {
-        let target = self.target_size(surface::H_SM);
+        let target = self.hit_h();
         el().role("button")
             .label(label)
             .help(label)
@@ -452,16 +487,20 @@ impl Kit {
             .center()
             .press_scale(0.96)
             .child(
-                surface::icon_face(surface::H_SM, self.dark)
+                surface::icon_face(self.ctrl_h(), self.dark)
                     .hover(self.c.hover)
                     .child(icon(glyph, 14.0).color(self.c.icon_base).a11y_hidden()),
             )
     }
 
     fn input(&self, input: TextInput) -> El {
-        let height = self.target_size(surface::H_MD);
-        let field = input.plain().height(height).build(self).px(6.0);
-        surface::style_segment_track(field, self.dark)
+        self.input_well(input.plain().height(self.hit_h()).build(self).px(6.0))
+    }
+
+    fn input_well(&self, field: El) -> El {
+        let mut field = field.h(self.hit_h());
+        field.children.insert(0, surface::style_segment_track(self.face(self.ctrl_h()), self.dark));
+        field
     }
 
     fn page_gutter(&self) -> f32 {
@@ -470,7 +509,7 @@ impl Kit {
 
     /// Minimum hit height for controls whose default size comes from the theme.
     fn min_target(&self) -> f32 {
-        if self.narrow { surface::H_LG } else { 0.0 }
+        if self.narrow { surface::H_TOUCH } else { 0.0 }
     }
 
     /// Extra bottom padding for scrollable panes so the last item clears the floating iOS tab bar.
@@ -480,7 +519,7 @@ impl Kit {
 
     /// Soft bottom fade on scrollable panes so items dissolve gently behind the floating iOS bar.
     pub(super) fn bottom_fade(&self) -> f32 {
-        if cfg!(target_os = "ios") { 48.0 } else { 16.0 }
+        16.0
     }
 
     fn target_size(&self, desktop: f32) -> f32 {
@@ -643,7 +682,7 @@ fn demo_tag(k: &Kit) -> El {
         .child(
             text("Demo").text_case(rune::TextCase::Uppercase)
                 .font(TextStyle::new(10.0, 560.0).lh(12.0).tracking(0.6))
-                .color(k.c.text_muted)
+                .color(if k.dark { surface::srgb(190, 190, 196) } else { k.c.text_muted })
                 .a11y_hidden(),
         )
 }
@@ -811,7 +850,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                             )
                             .key("add-home-cancel"),
                         )
-                        .child(pill_action_button_compact(
+                        .child(pill_action_button(
                             k,
                             dark,
                             "add-home-submit".to_owned(),
@@ -830,7 +869,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                 .center_y()
                 .justify_between()
                 .gap(8.0)
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     "home-switcher-add-btn".to_owned(),
@@ -922,14 +961,14 @@ fn nav_row(
             })
     });
 
-    surface::style_segment_thumb(row(), selected, k.dark)
+    if selected { k.outset(row(), true) } else { row() }
         .key(section.key())
         .role("tab")
         .label(section.title())
         .checked(selected)
         .focusable(true)
         .w_full()
-        .h(surface::H_MD)
+        .h(k.ctrl_h())
         .px(10.0)
         .center_y()
         .gap(9.0)
@@ -964,14 +1003,14 @@ fn room_row(
         k.c.text_muted
     };
 
-    surface::style_segment_thumb(row(), selected, k.dark)
+    if selected { k.outset(row(), true) } else { row() }
         .key(key)
         .role("button")
         .label(label)
         .checked(selected)
         .focusable(true)
         .w_full()
-        .h(k.target_size(surface::H_MD))
+        .h(k.hit_h())
         .px(10.0)
         .center_y()
         .justify_between()
@@ -1024,7 +1063,6 @@ fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
             row()
                 .w_full()
                 .h(HEADER_HEIGHT + TITLEBAR_INSET)
-                .pt(TITLEBAR_INSET)
                 .px(GUTTER)
                 .center_y()
                 .justify_between()
@@ -1086,7 +1124,7 @@ fn compact_header(k: &Kit, title: &str, trailing: Option<El>) -> El {
         .child(
             row()
                 .key("brand")
-                .h(surface::H_LG)
+                .h(surface::H_TOUCH)
                 .center_y()
                 .gap(8.0)
                 .min_w(0.0)

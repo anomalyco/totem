@@ -5,7 +5,7 @@
 //! one strict vertical spine, and zero developer clutter.
 
 use rune::{El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
-use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
+use rune_kit::TextInput;
 use rune_theme_opencode::icons;
 use serde_json::Value;
 
@@ -14,8 +14,7 @@ use crate::state::{
     HomeLayout, Msg, PendingApproval, Section, State, dispatch,
 };
 use crate::view::controls::{
-    CoverBadgeTone, PILL_HEIGHT, cover_position_pill, cover_status_badge_keyed, dimmer_pill,
-    pill_action_button, pill_action_button_compact,
+    CoverBadgeTone, cover_position_pill, cover_status_badge_keyed, dimmer_pill, pill_action_button, slider_span,
 };
 use crate::devices::model::{CoverOffer, Detail, DeviceKind, DeviceView, MediaState, Presence, ThermoMode, Tone};
 use crate::view::controls_devices;
@@ -68,16 +67,16 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
     );
 
     let search_open = s.home_search_open || !s.thing_search.text.is_empty();
-    let search_pill = surface::style_segment_track(row(), dark)
+    let search_pill = k.input_well(row())
         .grow(1.0)
         .min_w(0.0)
-        .h(surface::H_LG)
         .px(14.0)
         .center_y()
         .gap(8.0)
         .child(icon(&surface::ICON_SEARCH, 16.0).color(k.c.text_muted).a11y_hidden())
         .child(
             text_input(&s.thing_search, k.ty.ui)
+                .py((k.hit_h() - k.ty.ui.line_px()) / 2.0)
                 .key("home-search")
                 .label("Search home")
                 .color(k.c.text_base)
@@ -90,12 +89,11 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
     let trailing = if narrow {
         if search_open {
             row().key("home-hdr-controls").w_full().center_y().gap(8.0).child(search_pill).child(
-                surface::style_control_outset(el(), false, dark)
+                k.outset(el(), false)
                     .key("home-search-close")
                     .role("button")
                     .label("Close search")
                     .focusable(true)
-                    .h(44.0)
                     .px(12.0)
                     .center()
                     .on_press(|s: &mut State, tx: &mut Tx| {
@@ -123,7 +121,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
                         .label("Search home")
                         .focusable(true)
                         .size(44.0, 44.0)
-                        .center()
+                        .center_y().justify_end()
                         .on_press(|s: &mut State, tx: &mut Tx| {
                             let opening = !s.home_search_open;
                             dispatch(s, Msg::ToggleHomeSearch, tx);
@@ -132,7 +130,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
                             }
                         })
                         .child(
-                            surface::icon_face(surface::H_MD, dark)
+                            surface::icon_face(k.ctrl_h(), dark)
                                 .child(icon(&surface::ICON_SEARCH, 16.0).color(k.c.text_base).a11y_hidden()),
                         ),
                 )
@@ -323,7 +321,7 @@ fn integration_notice(s: &State, k: &Kit, dark: bool) -> Option<El> {
             .focusable(true)
             .w_full()
             .min_h(k.target_size(36.0))
-            .px(14.0)
+            .px(16.0)
             .py(8.0)
             .center_y()
             .gap(8.0)
@@ -362,7 +360,7 @@ fn maintenance_strip(s: &State, k: &Kit, dark: bool) -> Option<El> {
         format!("{}: {}", counts.join(", "), summary.names.join(", "))
     };
     let action = if s.maintenance_only { "Show all" } else { "Review" };
-    let review = surface::style_control_outset(el().h(surface::H_SM).px(12.0).center(), false, dark)
+    let review = surface::style_control_outset(el().h(k.ctrl_h()).px(12.0).center(), false, dark)
         .child(text(action).font(k.ty.text_xsmall_medium).color(k.c.text_base).nowrap().a11y_hidden());
     Some(
         surface::style_card(row(), dark, surface::R_INNER)
@@ -372,7 +370,7 @@ fn maintenance_strip(s: &State, k: &Kit, dark: bool) -> Option<El> {
             .focusable(true)
             .w_full()
             .min_h(k.target_size(36.0))
-            .pl(14.0).pr(6.0).py(5.0).gap(8.0).center_y()
+            .px(16.0).py(6.0).gap(8.0).center_y()
             .hover(k.c.hover).press(k.c.pressed)
             .on_press(|s: &mut State, tx: &mut Tx| dispatch(s, Msg::ToggleMaintenance, tx))
             .child(surface::warning_dot(dark))
@@ -470,13 +468,10 @@ fn inline_request_banner(s: &State, k: &Kit, item: &PendingApproval, total_pendi
                 .justify_end()
                 .gap(8.0)
                 .child(
-                    k.secondary(Button::new(review_label)
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            dispatch(s, Msg::SelectSection(Section::Requests), tx);
-                        }))
-                        .key("home-req-review-all"),
+                    pill_action_button(
+                        k, dark, "home-req-review-all".into(), &review_label, None, false, false,
+                        |s: &mut State, tx| dispatch(s, Msg::SelectSection(Section::Requests), tx),
+                    ).min_w(80.0),
                 )
                 // Family, a guest or an assistant never answers: they see that it waits.
                 .children((!answers).then(|| {
@@ -503,7 +498,7 @@ fn inline_request_banner(s: &State, k: &Kit, item: &PendingApproval, total_pendi
                             tx,
                         );
                     },
-                )))
+                ).min_w(80.0)))
                 .children(answers.then(|| pill_action_button(
                     k,
                     dark,
@@ -522,7 +517,7 @@ fn inline_request_banner(s: &State, k: &Kit, item: &PendingApproval, total_pendi
                             tx,
                         );
                     },
-                ))),
+                ).min_w(80.0))),
         )
 }
 
@@ -803,11 +798,10 @@ fn summary_chip(
     on_press: Option<impl Fn(&mut State, &mut Tx) + 'static>,
 ) -> El {
     let visual = surface::style_control_outset(row(), active, dark)
-        .h(surface::H_SM)
+        .h(k.ctrl_h())
         .px(if k.compact_phone { 6.0 } else { 10.0 })
         .center_y()
         .gap(5.0)
-        .radius(surface::R_SEGMENT)
         .child(match glyph {
             Some(glyph) => icon(glyph, 13.0).color(k.c.text_muted).a11y_hidden(),
             None => surface::warning_dot(dark),
@@ -819,7 +813,7 @@ fn summary_chip(
                 .nowrap()
                 .a11y_hidden(),
         );
-    let target = k.min_target().max(surface::H_LG);
+    let target = k.hit_h();
     let mut wrap = el()
         .key(key)
         .h(target)
@@ -841,7 +835,7 @@ fn summary_chip(
 
 /// Compact horizontal summary segments for the top of narrow Home (lights on, temp, issues).
 fn home_summary_strip(s: &State, k: &Kit, dark: bool) -> El {
-    let mut strip = row().grow(1.0).min_w(0.0).center_y().gap(5.0).flex_wrap();
+    let mut strip = row().grow(1.0).min_w(0.0).center_y().gap(if k.compact_phone { 4.0 } else { 5.0 }).flex_wrap();
     let mut lights_on = 0usize;
     let mut thermo_temp: Option<f64> = None;
     let mut sensor_temp_sum = 0.0f64;
@@ -1147,7 +1141,7 @@ fn device_badge(
 ///
 /// Vertical scrolls starting on the track always pass through cleanly. A quick tap toggles the
 /// device on/off; holding for 200 ms engages the slider (with haptic feedback and in-place
-/// expansion from 4 pt to 6 pt) for relative left/right scrubbing.
+/// expansion from 10 pt to 12 pt) for relative left/right scrubbing.
 fn tile_inline_slider(
     path: &str,
     name: &str,
@@ -1158,20 +1152,20 @@ fn tile_inline_slider(
     dark: bool,
 ) -> El {
     let clamped = if active { level.clamp(0.0, 1.0) } else { 0.0 };
-    let bar_h = if engaged { 6.0 } else { 4.0 };
+    let bar_h = if engaged { 12.0 } else { 10.0 };
     let path_drag = path.to_owned();
     let path_tap = path.to_owned();
     let is_fan = kind == DeviceKind::Fan;
-    let accent = if is_fan { surface::silver(dark) } else { surface::brass(dark) };
-    let mut groove = surface::style_slider_track(row().w_full().h(bar_h).center_y().a11y_hidden(), 2.0, dark);
+    let accent = surface::slider_ink(!is_fan, dark);
+    let mut span = el();
     if clamped > 0.0 {
-        groove = groove.child(
-            el().h(bar_h).grow(clamped).radius(2.0).continuous_corners().fill(accent),
-        );
+        let fill = el().pin(Some(0.0), Some(0.0), Some(-4.0), Some(0.0));
+        span = span.child(surface::style_slider_fill(fill, accent, bar_h / 2.0, dark));
     }
-    groove = groove
-        .child(surface::style_slider_thumb(el().size(6.0, 12.0), 2.0, dark))
-        .child(el().grow(1.0 - clamped).min_w(0.0));
+    let cap = el().pin(None, Some((bar_h - 14.0) / 2.0), Some(-7.0), None).size(14.0, 14.0);
+    span = span.child(surface::style_slider_thumb(cap, 5.5, dark));
+    let groove = surface::style_slider_track(row().w_full().h(bar_h).a11y_hidden(), bar_h / 2.0, dark)
+        .child(slider_span(clamped, 7.0, span));
 
     el().key(format!("tile-slider-{path}"))
         .role("slider")
@@ -1179,7 +1173,7 @@ fn tile_inline_slider(
         .description(if active { format!("{}%", (clamped * 100.0).round() as u32) } else { "Off".to_owned() })
         .focusable(true)
         .w_full()
-        .h(surface::H_LG)
+        .h(surface::H_TOUCH)
         .pb(8.0)
         .center_y()
         .press_brightness(1.06)
@@ -1409,7 +1403,7 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str)
         .px(if k.compact_phone { 12.0 } else { 14.0 })
         .pt(12.0)
         // Match the title baseline beside the fader by reserving its hit area minus the subtitle.
-        .pb(if has_slider { 0.0 } else { surface::H_LG - 19.0 })
+        .pb(if has_slider { 0.0 } else { surface::H_TOUCH - 19.0 })
         .child(upper);
     if has_slider {
         tile_inner = tile_inner.child(tile_inline_slider(
@@ -1479,9 +1473,9 @@ fn device_row(
                     .effective_cover_position(path)
                     .or_else(|| s.cover_drag.get(path.as_str()).copied())
                     .unwrap_or(raw.unwrap_or(0.0) as f32);
-                return cover_position_pill(k, dark, path, &name, pos, control_slot_w);
+                return cover_position_pill(k, dark, path, &name, pos, CONTROL_SLOT_GRID);
             }
-            project_consumer_control(s, k, dark, thing, &name, control_slot_w)
+            project_consumer_control(s, k, dark, thing, &name)
         });
     // An armed lock change renders as a full-width strip beneath the row rather than inside the
     // control slot: the slot is narrower than the two actions, and clipping a safety
@@ -1602,7 +1596,7 @@ fn device_row(
         let arm_path = path.clone();
         let target_pos = if row_active { 0.0 } else { 1.0 };
         row_badge = surface::tactile_press(
-            el().key(format!("device-badge-btn-{path}")).size(44.0, 44.0).center().child(row_badge),
+            el().key(format!("device-badge-btn-{path}")).size(44.0, 44.0).center_y().justify_start().mr(-12.0).child(row_badge),
             0.96,
             dark,
         )
@@ -1640,7 +1634,8 @@ fn device_row(
                 controls_devices::labeled(k, "Level", control)
             }
             DeviceKind::MediaPlayer => controls_devices::labeled(k, "Playback", control),
-            DeviceKind::Thermostat => controls_devices::labeled(k, "Target", control),
+            DeviceKind::Thermostat => controls_devices::labeled(k, "Target", row().w_full().h(k.hit_h()).center_y().child(control)),
+            DeviceKind::Blind | DeviceKind::Cover => controls_devices::labeled(k, "Position", control),
             DeviceKind::Fan => controls_devices::labeled(k, "Speed", control),
             _ => control,
         }
@@ -1665,9 +1660,10 @@ fn device_row(
         .child(
             main.key(format!("device-row-main-{path}"))
                 .w_full()
-                .min_h(58.0)
+                .min_h(if k.narrow { 58.0 } else { 66.0 })
                 .px(16.0)
-                .py(11.0)
+                .pt(11.0)
+                .pb(if stacked && expanded { 8.0 } else { 11.0 })
                 .child(info)
                 .child(inert(slot)),
         )
@@ -1949,7 +1945,6 @@ fn project_consumer_control(
     dark: bool,
     thing: &ThingRecord,
     name: &str,
-    slot_w: f32,
 ) -> El {
     let path = &thing.primary_path;
     let emits = |sc: &str| thing.schemas_emitted.iter().any(|x| x == sc);
@@ -1972,7 +1967,7 @@ fn project_consumer_control(
         // turning off leaves the last `brightness@1` hold in place, and that remembered level
         // must not light the thumb back up.
         let effective = if on { s.effective_dimmer_level(path).unwrap_or(raw_level) } else { 0.0 };
-        return dimmer_pill(k, path, name, effective, slot_w);
+        return dimmer_pill(k, path, name, effective, CONTROL_SLOT_GRID);
     }
 
     // 2. Non-dimmable switch, outlet, or fan: single crisp spring toggle.
@@ -2049,7 +2044,7 @@ fn project_consumer_control(
             .effective_cover_position(path)
             .or_else(|| s.cover_drag.get(path).copied())
             .unwrap_or(base_pos);
-        return cover_position_pill(k, dark, path, name, pos, slot_w);
+        return cover_position_pill(k, dark, path, name, pos, CONTROL_SLOT_GRID);
     }
 
     // 5. Garage door (`cover@1`): a live status and one or two actions. A press
@@ -2151,7 +2146,7 @@ fn cover_action_control(s: &State, k: &Kit, dark: bool, path: &str) -> El {
         pill_action_button(k, dark, key, label, None, false, pending, move |s: &mut State, tx| {
             dispatch(s, Msg::ArmCoverConfirm { path: path_arm.clone(), position: target }, tx);
         })
-        .min_h(k.target_size(PILL_HEIGHT))
+        .min_h(k.hit_h())
     };
     let mut actions = row()
         .key(format!("cover-action-{path}"))
@@ -2245,7 +2240,7 @@ fn lock_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, target_locked
                 .justify_end()
                 .gap(8.0)
                 .flex_wrap()
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("lock-confirm-cancel-{path}"),
@@ -2255,12 +2250,12 @@ fn lock_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, target_locked
                     false,
                     |s: &mut State, tx| dispatch(s, Msg::CancelLockConfirm, tx),
                 ))
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("lock-confirm-yes-{path}"),
                     confirm_label,
-                    Some(&icons::CHEVRON_RIGHT),
+                    None,
                     true,
                     false,
                     move |s: &mut State, tx| {
@@ -2315,7 +2310,7 @@ fn cover_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, position: f3
                 .justify_end()
                 .gap(8.0)
                 .flex_wrap()
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("cover-confirm-cancel-{path}"),
@@ -2325,7 +2320,7 @@ fn cover_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, position: f3
                     false,
                     |s: &mut State, tx| dispatch(s, Msg::CancelCoverConfirm, tx),
                 ))
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("cover-confirm-yes-{path}"),

@@ -15,7 +15,7 @@ use crate::manage::{
     READ_ONLY, not_addable_reason, step_titles,
 };
 use crate::state::{Msg, State, dispatch};
-use crate::view::controls::pill_action_button_compact;
+use crate::view::controls::pill_action_button;
 use crate::view::integrations::{back_link, loading_line, quiet_block, send, state_color};
 use crate::view::system::{card, hairline};
 use crate::view::{Kit, signal_danger, ty_mono_strong, ty_overline, ty_section_title};
@@ -99,7 +99,7 @@ fn outline(k: &Kit, key: &str, label: &str, disabled: bool, msg: ManageMsg) -> E
 }
 
 fn primary(k: &Kit, dark: bool, key: &str, label: &str, disabled: bool, msg: ManageMsg) -> El {
-    pill_action_button_compact(k, dark, key.to_owned(), label, None, true, disabled, send(msg))
+    pill_action_button(k, dark, key.to_owned(), label, None, true, disabled, send(msg))
 }
 
 // ---------------------------------------------------------------------------------------------

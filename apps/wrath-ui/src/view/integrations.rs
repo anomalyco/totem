@@ -10,7 +10,7 @@ use crate::manage::form::{file_only, picker_list};
 use crate::manage::wire::{CatalogEntry, EntryState, FoundItem};
 use crate::manage::{Load, ManageMsg, ManagePage, not_addable_reason};
 use crate::state::{SessionState, Msg, State, dispatch};
-use crate::view::controls::pill_action_button_compact;
+use crate::view::controls::pill_action_button;
 use crate::view::system::{card, hairline, section_heading};
 use crate::view::{Kit, integrations_add, signal_danger, signal_ok, ty_mono_sm, ty_overline};
 
@@ -149,7 +149,7 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
         .w_full()
         .center_y()
         .gap(12.0)
-        .child(pill_action_button_compact(
+        .child(pill_action_button(
             k,
             dark,
             "integrations-add-btn".to_owned(),
@@ -315,7 +315,7 @@ fn found_row(s: &State, k: &Kit, dark: bool, item: &FoundItem) -> El {
                 )
                 .child(sub),
         )
-        .child(pill_action_button_compact(
+        .child(pill_action_button(
             k,
             dark,
             format!("found-add-{}", item.found_id),

@@ -48,7 +48,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 f.label()
             };
             r.child(
-                k.segment_label(active, 11.0, label)
+                k.segment_label(active, if k.narrow { 14.0 } else { 11.0 }, label)
                     .key(format!("tl-filter-{}", f.label()))
                     .role("radio")
                     .label(f.label())
@@ -68,16 +68,16 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(
-                    super::surface::style_segment_track(row(), dark)
+                    k.input_well(row())
                         .grow(1.0)
                         .min_w(0.0)
-                        .h(44.0)
                         .px(14.0)
                         .center_y()
                         .gap(8.0)
                         .child(icon(&super::surface::ICON_SEARCH, 16.0).color(k.c.text_muted).a11y_hidden())
                         .child(
                             text_input(&s.event_search, k.ty.ui)
+                                .py((k.hit_h() - k.ty.ui.line_px()) / 2.0)
                                 .key("timeline-search")
                                 .label("Search activity")
                                 .color(k.c.text_base)
@@ -88,12 +88,11 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                         ),
                 )
                 .child(
-                    super::surface::style_control_outset(el(), false, dark)
+                    k.outset(el(), false)
                         .key("timeline-search-close")
                         .role("button")
                         .label("Close search")
                         .focusable(true)
-                        .h(44.0)
                         .px(12.0)
                         .center()
                         .on_press(|s: &mut State, tx: &mut Tx| {
@@ -120,7 +119,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                         .label("Search activity")
                         .focusable(true)
                         .size(44.0, 44.0)
-                        .center()
+                        .center_y().justify_end()
                         .on_press(|s: &mut State, tx: &mut Tx| {
                             let opening = !s.event_search_open;
                             dispatch(s, Msg::ToggleEventSearch, tx);
@@ -128,7 +127,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                                 tx.focus_when_shown("timeline-search".to_owned(), false);
                             }
                         })
-                        .child(super::surface::icon_face(super::surface::H_MD, dark).child(
+                        .child(super::surface::icon_face(k.ctrl_h(), dark).child(
                             icon(&super::surface::ICON_SEARCH, 16.0).color(k.c.text_base).a11y_hidden(),
                         )),
                 )
@@ -197,7 +196,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
                 {
                     end += 1;
                 }
-                let mut group_card = super::surface::style_card(col().w_full(), dark, super::surface::R_INNER);
+                let mut group_card = super::surface::style_card(col().w_full(), dark, super::surface::R_PAGE);
                 for (g_i, ev) in filtered[idx..end].iter().enumerate() {
                     let is_selected = s.selected_event_id.as_deref() == Some(ev.id.as_str());
                     group_card = group_card.child(compact_timeline_row(s, k, dark, ev, is_selected));
@@ -387,8 +386,10 @@ fn node_color(k: &Kit, dark: bool, ev: &Event) -> Color {
         super::surface::amber(dark)
     } else if matches!(ev.provenance.origin, crate::protocol::Origin::Human) {
         k.c.text_muted
+    } else if dark {
+        super::surface::srgb(122, 122, 128)
     } else {
-        k.c.border_strong
+        super::surface::srgb(138, 136, 132)
     }
 }
 
@@ -579,7 +580,7 @@ fn timeline_node_row(
         );
 
     let card = if selected {
-        super::surface::style_segment_thumb(row().radius(super::surface::R_INNER), true, dark)
+        super::surface::style_segment_thumb(row(), super::surface::R_INNER, dark)
     } else {
         super::surface::style_card(row(), dark, super::surface::R_INNER)
     };

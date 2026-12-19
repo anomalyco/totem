@@ -4,19 +4,20 @@ use rune::{Color, El, Icon, Shadow, Spring};
 
 use crate::devices::model::DeviceKind;
 
-pub(super) const R_PAGE: f32 = 14.0;
-pub(super) const R_INNER: f32 = 10.0;
-pub(super) const R_CTRL: f32 = 8.0;
-pub(super) const R_TRACK: f32 = 9.0;
-pub(super) const R_SEGMENT: f32 = 7.0;
-pub(super) const R_BADGE: f32 = 8.0;
-pub(super) const R_THUMB: f32 = 4.5;
-pub(super) const R_TAG: f32 = 5.0;
+pub(super) const R_PAGE: f32 = 16.0;
+pub(super) const R_INNER: f32 = 12.0;
+pub(super) const R_CTRL: f32 = 11.0;
+pub(super) const R_TRACK: f32 = R_CTRL;
+pub(super) const INSET: f32 = 3.0;
+pub(super) const R_SEGMENT: f32 = R_TRACK - INSET;
+pub(super) const R_BADGE: f32 = 10.0;
+pub(super) const R_THUMB: f32 = 7.0;
+pub(super) const R_TAG: f32 = 6.0;
 
-/// Strict button and control visual heights (wrapped in 44 pt hit targets on touch).
-pub(super) const H_SM: f32 = 26.0;
-pub(super) const H_MD: f32 = 34.0;
-pub(super) const H_LG: f32 = 44.0;
+pub(super) const H_CTRL_NARROW: f32 = 36.0;
+pub(super) const H_CTRL_WIDE: f32 = 30.0;
+pub(super) const H_TOUCH: f32 = 44.0;
+pub(super) const H_FORM: f32 = 42.0;
 
 /// Converts 8-bit sRGB channels with alpha into Rune's linear sRGB `Color`.
 pub(super) fn srgba(r: u8, g: u8, b: u8, a: f32) -> Color {
@@ -28,7 +29,7 @@ pub(super) fn srgba(r: u8, g: u8, b: u8, a: f32) -> Color {
 }
 
 /// Converts opaque 8-bit sRGB channels into Rune's linear sRGB `Color`.
-fn srgb(r: u8, g: u8, b: u8) -> Color {
+pub(super) fn srgb(r: u8, g: u8, b: u8) -> Color {
     srgba(r, g, b, 1.0)
 }
 
@@ -118,7 +119,7 @@ pub(super) fn style_card(node: El, dark: bool, radius: f32) -> El {
 }
 
 pub(super) fn confirmation(node: El, dark: bool) -> El {
-    style_card(node, dark, R_INNER).mx(8.0).mb(8.0).pt(12.0)
+    style_card(node, dark, R_INNER).mx(16.0).mb(12.0).pt(12.0)
 }
 
 pub(super) fn style_device_surface(
@@ -149,7 +150,7 @@ pub(super) fn style_device_surface(
 pub(super) fn style_approval_card(node: El, dark: bool) -> El {
     style_card(node, dark, R_PAGE).child(
         rune::el()
-            .pin(Some(1.0), Some(12.0), None, Some(12.0))
+            .pin(Some(7.0), Some(12.0), None, Some(12.0))
             .w(2.5)
             .radius(1.25)
             .fill(if dark { srgb(193, 133, 81) } else { srgb(161, 93, 53) })
@@ -215,14 +216,35 @@ pub(super) fn badge(kind: DeviceKind, active: bool, dark: bool) -> El {
 }
 
 pub(super) fn style_segment_track(node: El, dark: bool) -> El {
-    style_slider_track(node, R_TRACK, dark)
+    well(node, R_TRACK, dark)
 }
 
-pub(super) fn style_segment_thumb(node: El, active: bool, dark: bool) -> El {
-    if active { style_control_outset(node, true, dark).radius(R_SEGMENT) } else { node }
+pub(super) fn style_segment_thumb(node: El, radius: f32, dark: bool) -> El {
+    if dark {
+        return style_control_outset(node, true, true).radius(radius);
+    }
+    node.radius(radius)
+        .continuous_corners()
+        .fill(srgb(253, 253, 251))
+        .box_shadow(shadow(0.0, 0.0, 1.0, srgba(0, 0, 0, 0.09), true))
+        .box_shadow(shadow(1.0, 2.0, 0.0, srgba(0, 0, 0, 0.08), false))
 }
 
 pub(super) fn style_slider_track(node: El, radius: f32, dark: bool) -> El {
+    let (top, bottom, edge) = if dark {
+        (srgb(40, 40, 45), srgb(46, 46, 52), srgba(255, 255, 255, 0.08))
+    } else {
+        (srgb(220, 218, 212), srgb(226, 224, 218), srgba(0, 0, 0, 0.08))
+    };
+    node.radius(radius)
+        .continuous_corners()
+        .fill(bottom)
+        .gradient(top, bottom)
+        .box_shadow(shadow(1.0, 0.0, 0.0, shade(dark, 0.36, 0.12), true))
+        .box_shadow(shadow(0.0, 0.0, 0.5, edge, true))
+}
+
+fn well(node: El, radius: f32, dark: bool) -> El {
     let (top, bottom) = if dark {
         (srgb(13, 13, 15), srgb(16, 16, 18))
     } else {
@@ -243,7 +265,7 @@ pub(super) fn switch_face(on: bool, dark: bool) -> El {
         slot.fill(if dark { srgb(218, 214, 206) } else { srgb(30, 30, 33) })
             .box_shadow(shadow(1.0, 0.0, 0.0, shade(dark, 0.22, 0.25), true))
     } else {
-        style_slider_track(slot, 11.0, dark)
+        well(slot, R_TRACK, dark)
     };
     let thumb = rune::el().absolute(if on { 19.0 } else { 3.0 }, 3.0).size(16.0, 16.0).radius(8.0);
     let thumb = if on {
@@ -296,6 +318,15 @@ pub(super) fn amber(dark: bool) -> Color {
 
 pub(super) fn warning_dot(dark: bool) -> El {
     rune::el().size(5.0, 5.0).radius(2.5).fill(amber(dark)).a11y_hidden()
+}
+
+pub(super) fn slider_ink(light: bool, dark: bool) -> Color {
+    match (light, dark) {
+        (true, false) => srgb(176, 132, 58),
+        (true, true) => brass(dark),
+        (false, true) => srgb(198, 198, 204),
+        (false, false) => silver(dark),
+    }
 }
 
 pub(super) fn brass(dark: bool) -> Color {

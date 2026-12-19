@@ -8,7 +8,7 @@ use rune_theme_opencode::icons;
 
 use crate::devices::format::TempUnit;
 use crate::state::{AdapterSummary, SessionState, DevPanel, Msg, State, SystemTab, dispatch};
-use crate::view::controls::pill_action_button_compact;
+use crate::view::controls::pill_action_button;
 use crate::view::{
     Kit, error_banner, surface, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
     ty_section_title, workspace_header,
@@ -164,12 +164,12 @@ fn general_section(s: &State, k: &Kit) -> El {
             )
         },
     );
-    let mut main_card = card(k, "general-card")
+    let mut main_card = card(k, "general-card").py(3.0)
         .child(
             row()
                 .key("general-appearance")
                 .w_full()
-                .min_h(56.0)
+                .h(56.0)
                 .px(16.0)
                 .py(8.0)
                 .center_y()
@@ -183,7 +183,7 @@ fn general_section(s: &State, k: &Kit) -> El {
             row()
                 .key("general-temperature")
                 .w_full()
-                .min_h(56.0)
+                .h(56.0)
                 .px(16.0)
                 .py(8.0)
                 .center_y()
@@ -193,7 +193,7 @@ fn general_section(s: &State, k: &Kit) -> El {
                 .child(picker),
         );
     if k.narrow {
-        let switch_btn = pill_action_button_compact(
+        let switch_btn = pill_action_button(
             k,
             k.dark,
             "home-switcher-btn".to_owned(),
@@ -208,7 +208,7 @@ fn general_section(s: &State, k: &Kit) -> El {
             row()
                 .key("general-home")
                 .w_full()
-                .min_h(56.0)
+                .h(56.0)
                 .px(16.0)
                 .py(8.0)
                 .center_y()
@@ -239,7 +239,7 @@ fn pair_device_rows(s: &State, k: &Kit) -> Option<(El, Option<El>)> {
         return None;
     }
     let token = s.config.token.as_deref().filter(|t| !t.trim().is_empty())?;
-    let toggle = pill_action_button_compact(
+    let toggle = pill_action_button(
         k,
         k.dark,
         "pair-qr-toggle".to_owned(),
@@ -252,7 +252,7 @@ fn pair_device_rows(s: &State, k: &Kit) -> Option<(El, Option<El>)> {
     let header = row()
         .key("general-pair-qr-card")
         .w_full()
-        .min_h(56.0)
+        .h(56.0)
         .px(16.0)
         .py(8.0)
         .center_y()

@@ -8,7 +8,7 @@ use rune_theme_opencode::icons;
 use crate::protocol::ThingRecord;
 use crate::rooms::{NO_ROOM, PickerStep, RoomEdit, RoomsMsg};
 use crate::state::{Msg, State, dispatch};
-use crate::view::controls::pill_action_button_compact;
+use crate::view::controls::pill_action_button;
 use crate::view::controls_devices::{labeled, strip};
 use crate::view::system::{card, hairline, section_heading};
 use crate::view::{Kit, signal_danger};
@@ -68,7 +68,7 @@ fn text_button(
     a11y: String,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    pill_action_button_compact(k, k.dark, key, label, None, false, false, on_press).label(a11y)
+    pill_action_button(k, k.dark, key, label, None, false, false, on_press).label(a11y)
 }
 
 /// The Room and Name lines in a device row's details.
@@ -85,13 +85,12 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
     // Room: the current room, opening the picker.
     let room_control = if editable {
         let open = picker.is_some();
-        super::surface::style_control_outset(row(), open, dark)
+        k.outset(row(), open)
             .key(format!("room-button-{path}"))
             .role("button")
             .label(format!("Move to room, now in {room_label}"))
             .checked(open)
             .focusable(true)
-            .h(k.target_size(super::surface::H_SM))
             .pl(10.0)
             .pr(8.0)
             .center_y()
@@ -146,7 +145,7 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
                 .gap(8.0)
                 .flex_wrap()
                 .child(input)
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("rename-save-{path}"),
@@ -241,12 +240,11 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
     ));
     if picker.step == PickerStep::Choose {
         chips = chips.child(
-            super::surface::style_control_outset(el(), false, dark)
+            k.outset(el(), false)
                 .key(format!("room-new-{path}"))
                 .role("button")
                 .label("New room")
                 .focusable(true)
-                .h(k.target_size(super::surface::H_SM))
                 .px(10.0)
                 .center()
                 .hover(k.c.hover)
@@ -281,7 +279,7 @@ fn picker_view(s: &State, k: &Kit, dark: bool, path: &str, current: Option<&str>
                 .gap(8.0)
                 .flex_wrap()
                 .child(input)
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("room-new-add-{path}"),
@@ -400,10 +398,10 @@ pub(super) fn settings_section(s: &State, k: &Kit, dark: bool) -> El {
                     .on_submit(send(RoomsMsg::SubmitAdd)),
             )
             .key("rooms-add-input")
-            .grow(if k.narrow { 1.0 } else { 0.0 })
+            .grow(1.0)
             .min_w(0.0);
         let mut add = col().key("rooms-add").w_full().gap(6.0).child(
-            row().w_full().center_y().gap(8.0).child(input).child(pill_action_button_compact(
+            row().w_full().center_y().gap(8.0).child(input).child(pill_action_button(
                 k,
                 dark,
                 "rooms-add-btn".to_owned(),
@@ -516,7 +514,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
         text(name)
             .key(format!("room-name-{key}"))
             .font(k.ty.ui_medium)
-            .color(if id.is_some() { k.c.text_base } else { k.c.text_muted })
+            .color(k.c.text_base)
             .truncate()
             .shrink()
     };
@@ -524,7 +522,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
     let mut trailing = row().center_y().gap(4.0);
     if editing {
         trailing = trailing
-            .child(pill_action_button_compact(
+            .child(pill_action_button(
                 k,
                 dark,
                 format!("room-rename-save-{key}"),
@@ -555,8 +553,8 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
         .label(format!("{name}: {}, {}", device_count(count), if open { "hide them" } else { "show them" }))
         .checked(open)
         .focusable(count > 0)
-        .h(k.target_size(super::surface::H_SM))
-        .px(8.0)
+        .h(k.hit_h())
+        .pl(8.0)
         .center_y()
         .gap(4.0)
         .radius(super::surface::R_CTRL).continuous_corners()
@@ -585,12 +583,14 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
             .w_full()
             .min_h(48.0)
             .pl(16.0)
-            .pr(10.0)
+            .pr(16.0)
             .py(8.0)
             .center_y()
             .gap(12.0)
-            .child(row().grow(1.0).min_w(0.0).center_y().gap(8.0).child(title).child(count_toggle))
-            .child(trailing),
+            .child(row().grow(1.0).min_w(0.0).center_y().gap(8.0).child(title)
+                .children((!editing && !editable).then(|| el().grow(1.0)))
+                .child(count_toggle))
+            .children((editing || editable).then_some(trailing)),
     );
     if editing && let Some(error) = ui.operation.edit_error() {
         block = block.child(row().w_full().px(16.0).pb(10.0).child(error_line(

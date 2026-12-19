@@ -8,8 +8,6 @@ use rune::{Color, Drag, El, Haptic, Icon, ImpactStrength, Key, KeyEvent, Phase, 
 use crate::view::{Kit, surface};
 use crate::state::{Msg, State, dispatch};
 
-pub const PILL_HEIGHT: f32 = 32.0;
-
 pub(super) fn toggle_switch(
     k: &Kit,
     key: impl Into<String>,
@@ -26,7 +24,7 @@ pub(super) fn toggle_switch(
         .disabled(disabled)
         .focusable(!disabled)
         .size(k.target_size(38.0), k.target_size(22.0))
-        .center()
+        .center_y().justify_end()
         .child(surface::switch_face(on, k.dark));
     if disabled {
         target.opacity(0.48)
@@ -44,8 +42,8 @@ pub fn dimmer_pill(k: &Kit, path: &str, name: &str, level: f32, width: f32) -> E
     let pct = (clamped * 100.0).round() as u32;
     let is_on = pct > 0;
 
-    let fill_color = surface::brass(k.dark);
-    let hit_h = k.target_size(PILL_HEIGHT);
+    let fill_color = surface::slider_ink(true, k.dark);
+    let hit_h = k.hit_h();
     let readout = if is_on { format!("{pct}%") } else { "Off".to_owned() };
 
     let path_drag = path.to_owned();
@@ -58,11 +56,10 @@ pub fn dimmer_pill(k: &Kit, path: &str, name: &str, level: f32, width: f32) -> E
         .label(format!("{name} brightness"))
         .description(readout.clone())
         .focusable(true)
-        .w(width)
         .h(hit_h)
         .press_brightness(1.05);
     if k.narrow {
-        track = track
+        track = track.w_full()
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 let next = if clamped > 0.0 { 0.0 } else { 0.75 };
                 tx.haptic(Haptic::Impact(ImpactStrength::Light));
@@ -119,7 +116,7 @@ pub fn dimmer_pill(k: &Kit, path: &str, name: &str, level: f32, width: f32) -> E
                 }
             });
     } else {
-        track = track.on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+        track = track.w(width).on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             let w = d.w.max(1.0);
             let frac = (d.x / w).clamp(0.0, 1.0);
             let snapped = if frac < 0.04 { 0.0 } else { frac };
@@ -139,7 +136,7 @@ pub fn dimmer_pill(k: &Kit, path: &str, name: &str, level: f32, width: f32) -> E
             }
         });
     }
-    track.child(slider_face(k, "dimmer", path, width, clamped, fill_color, readout)).on_key(
+    track.child(slider_face(k, "dimmer", path, clamped, fill_color, readout)).on_key(
         move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
             let next = match ev.key {
                 Key::Right | Key::Up => Some((clamped + 0.05).min(1.0)),
@@ -165,64 +162,50 @@ pub fn dimmer_pill(k: &Kit, path: &str, name: &str, level: f32, width: f32) -> E
     )
 }
 
-/// Share the face only. Covers keep their separate arming and cancellation logic.
+/// The end of this span is the knob centre. Reserve half a knob at each edge
+/// so even the end stops fit, without changing the scale between them.
+pub(super) fn slider_span(level: f32, edge: f32, span: El) -> El {
+    row().w_full().h_full()
+        .child(span.w_frac(level).min_w(edge).h_full().shrink())
+        .child(el().w(edge))
+}
+
 fn slider_face(
     k: &Kit,
     prefix: &str,
     path: &str,
-    width: f32,
     level: f32,
     accent: Color,
     readout: String,
 ) -> El {
     let dark = k.dark;
-    let height = k.target_size(PILL_HEIGHT);
-    let inner = PILL_HEIGHT - 4.0;
+    let inset = surface::INSET;
+    let (width, height) = if k.narrow { (18.0, 24.0) } else { (16.0, 20.0) };
+    let half = width / 2.0;
     let active = (level * 100.0).round() > 0.0;
-    let max_fill = (width - 4.0).max(0.0);
-    let thumb = (width - 8.0).clamp(0.0, 16.0);
-    let fill = if active { (level * max_fill).max(thumb + 4.0).min(max_fill) } else { 0.0 };
-    let x = (fill - thumb).clamp(4.0, (width - thumb - 4.0).max(4.0));
-    let mut groove = surface::style_segment_track(
-        el().absolute(0.0, (height - PILL_HEIGHT) / 2.0).size(width, PILL_HEIGHT).a11y_hidden(),
-        dark,
-    );
-    if active {
-        groove = groove.child(surface::style_slider_fill(
-            el().key(format!("{prefix}-fill-{path}")).absolute(2.0, 2.0).size(fill, inner).a11y_hidden(),
-            accent,
-            6.0,
-            dark,
-        ));
-    }
-    for quarter in [0.25, 0.5, 0.75] {
-        groove = groove.child(
-            el().absolute(width * quarter - 0.5, 13.0)
-                .size(1.0, 6.0)
-                .fill(surface::hairline(dark))
-                .a11y_hidden(),
-        );
-    }
     let handle = if prefix == "cover" && !active { "rest-handle" } else { "handle" };
-    groove = groove.child(
-        surface::style_slider_thumb(
-            el().key(format!("{prefix}-{handle}-{path}")).absolute(x, 4.0).size(thumb, 24.0).a11y_hidden(),
-            surface::R_THUMB,
-            dark,
-        )
+    let mut span = el();
+    if active {
+        let fill = el().key(format!("{prefix}-fill-{path}"))
+            .pin(Some(inset), Some(inset), Some(-half), Some(inset));
+        span = span.child(surface::style_slider_fill(fill, accent, surface::R_SEGMENT, dark));
+    }
+    let cap = el().key(format!("{prefix}-{handle}-{path}"))
+        .pin(None, Some((k.ctrl_h() - height) / 2.0), Some(-half), None)
+        .size(width, height)
         .center()
-        .child(el().size(1.0, 10.0).fill(surface::srgba(0, 0, 0, 0.32))),
-    );
-    // Place the label in the longer of the two clear spans either side of the cap.
-    let on_fill = x > width - x - thumb;
+        .child(el().size(1.0, 10.0).fill(surface::srgba(0, 0, 0, 0.32)));
+    span = span.child(surface::style_slider_thumb(cap, surface::R_THUMB, dark));
+    let groove = surface::style_slider_track(k.face(k.ctrl_h()), surface::R_TRACK, dark)
+        .child(slider_span(level, half + inset, span));
+
+    // Move the readout onto the fill once there is room beside the knob.
+    let on_fill = level >= 0.36;
+    let ink = if on_fill { surface::primary_ink(dark) } else { k.c.text_base };
     let label = row().w_full().h_full().px(14.0).center_y();
     let label = if on_fill { label.justify_start() } else { label.justify_end() };
     el().w_full().h_full().a11y_hidden().child(groove).child(label.child(
-        text(readout).font(k.ty.text_xsmall_medium.features("'tnum' 1")).color(if on_fill {
-            surface::primary_ink(dark)
-        } else {
-            k.c.text_base
-        }),
+        text(readout).font(k.ty.text_xsmall_medium.features("'tnum' 1")).color(ink),
     ))
 }
 
@@ -284,7 +267,7 @@ pub fn cover_position_pill(
     let pct = (clamped * 100.0).round() as u32;
     let is_open = pct > 0;
 
-    let fill_color = surface::silver(dark);
+    let fill_color = surface::slider_ink(false, dark);
     let readout = if pct == 0 {
         "Closed".to_owned()
     } else if pct >= 100 {
@@ -300,14 +283,13 @@ pub fn cover_position_pill(
     // puts the door back if the gesture is cancelled. Rune keeps it in the pointer's drag state
     // for the whole gesture and hands it back on every later phase, so a re-render mid-drag
     // cannot reset it: only `Phase::Down` writes it, and only from the position drawn right now.
-    let height = k.target_size(PILL_HEIGHT);
+    let height = k.hit_h();
     let track = el()
         .key(format!("cover-slider-{path}"))
         .role("slider")
         .label(format!("{name} position"))
         .description(readout.clone())
         .focusable(true)
-        .w(width)
         .h(height)
         .motion(motion::SNAPPY)
         .touch_drag_axis(true)
@@ -422,7 +404,8 @@ pub fn cover_position_pill(
             }
         });
 
-    track.child(slider_face(k, "cover", path, width, clamped, fill_color, readout))
+    let track = if k.narrow { track.w_full() } else { track.w(width) };
+    track.child(slider_face(k, "cover", path, clamped, fill_color, readout))
 }
 
 /// Standard action button (`Unlock` / `Lock`, `Dismiss` / `Allow`).
@@ -437,37 +420,11 @@ pub fn pill_action_button(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    pill_action_button_sized(
-        k,
-        dark,
-        key,
-        label,
-        glyph,
-        primary,
-        disabled,
-        surface::H_MD,
-        16.0,
-        on_press,
-    )
-}
-
-/// Compact face with a full touch target on phones.
-#[allow(clippy::too_many_arguments)]
-pub fn pill_action_button_compact(
-    k: &Kit,
-    dark: bool,
-    key: String,
-    label: &str,
-    glyph: Option<&'static Icon>,
-    primary: bool,
-    disabled: bool,
-    on_press: impl Fn(&mut State, &mut Tx) + 'static,
-) -> El {
-    pill_action_button_sized(k, dark, key, label, glyph, primary, disabled, surface::H_SM, 13.0, on_press)
+    pill_action_button_sized(k, dark, key, label, glyph, primary, disabled, k.ctrl_h(), on_press)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pill_action_button_sized(
+pub(super) fn pill_action_button_sized(
     k: &Kit,
     dark: bool,
     key: String,
@@ -476,16 +433,13 @@ fn pill_action_button_sized(
     primary: bool,
     disabled: bool,
     height: f32,
-    px: f32,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let hit_h = k.target_size(height);
-    let compact_touch = k.narrow && height == surface::H_SM;
-    let vis_h = if compact_touch { surface::H_SM } else { hit_h };
     let emphasized = primary && !disabled;
     let fg = if emphasized { surface::primary_ink(dark) } else { k.c.text_base };
 
-    let mut content = row().center_y().gap(6.0);
+    let mut content = row().center().gap(6.0);
     if let Some(g) = glyph {
         content = content.child(
             icon(g, 13.0)
@@ -496,48 +450,31 @@ fn pill_action_button_sized(
     content = content.child(
         text(label)
             .font(k.ty.text_xsmall_medium)
-            .color(if disabled { k.c.text_faint } else { fg })
+            .color(if disabled { k.c.text_muted } else { fg })
             .nowrap()
             .a11y_hidden(),
     );
 
-    let pad_x = if primary { px.max(18.0) } else { px.max(14.0) };
-    let make_surface = |n: El| {
-        let styled = if emphasized {
-            surface::style_control_primary(n, dark)
-        } else {
-            surface::style_control_outset(n, false, dark)
-        };
-        if disabled { styled } else { styled.hover(k.c.hover).press(k.c.pressed) }
-    };
-    let mut btn = if compact_touch {
-        let face = make_surface(el().h(vis_h).px(pad_x).center()).child(content);
-        el().key(key)
-            .role("button")
-            .label(label)
-            .disabled(disabled)
-            .focusable(!disabled)
-            .min_w(hit_h)
-            .h(hit_h)
-            .center()
-            .press_scale(0.96)
-            .press_brightness(if dark { 1.06 } else { 0.96 })
-            .child(face)
+    let face = k.face(height);
+    let face = if emphasized {
+        surface::style_control_primary(face, dark)
     } else {
-        make_surface(
-            el().key(key)
-                .role("button")
-                .label(label)
-                .disabled(disabled)
-                .focusable(!disabled)
-                .h(vis_h)
-                .px(pad_x)
-                .center(),
-        )
-        .press_scale(0.97)
-        .child(content)
+        surface::style_control_outset(face, false, dark)
     };
-
+    let face = if disabled { face } else { face.hover(k.c.hover).press(k.c.pressed) };
+    let mut btn = row().key(key)
+        .role("button")
+        .label(label)
+        .disabled(disabled)
+        .focusable(!disabled)
+        .min_w(k.min_target())
+        .h(hit_h)
+        .px(15.0)
+        .center()
+        .press_scale(0.97)
+        .press_brightness(if dark { 1.06 } else { 0.96 })
+        .child(face)
+        .child(content);
     if !disabled {
         btn = btn.on_press(on_press);
     }

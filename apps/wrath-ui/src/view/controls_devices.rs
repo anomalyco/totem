@@ -18,7 +18,7 @@ use crate::devices::ui::{DeviceMsg, Setpoint};
 use crate::protocol::ThingRecord;
 use crate::state::{Msg, State, dispatch};
 use crate::view::controls::{
-    CoverBadgeTone, cover_status_badge_keyed, pill_action_button_compact,
+    CoverBadgeTone, cover_status_badge_keyed, pill_action_button,
 };
 
 /// Numbers people read at a glance: tabular figures so digits never shift as they change.
@@ -29,8 +29,6 @@ pub(super) const fn ty_value() -> TextStyle {
 pub(super) const fn ty_label() -> TextStyle {
     TextStyle::new(11.5, 500.0).lh(15.0)
 }
-
-const STEP_CAP: f32 = surface::H_SM;
 
 pub(super) fn send(path: &str, action: DeviceAction) -> impl Fn(&mut State, &mut Tx) + 'static {
     let path = path.to_owned();
@@ -91,7 +89,7 @@ fn button(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    pill_action_button_compact(k, dark, key, label, None, primary, disabled, on_press)
+    pill_action_button(k, dark, key, label, None, primary, disabled, on_press)
 }
 
 fn icon_button(
@@ -103,7 +101,7 @@ fn icon_button(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let face = if k.narrow { surface::H_MD } else { surface::H_SM };
+    let face = k.ctrl_h();
     let size = k.target_size(face);
     let mut b = el()
         .key(key)
@@ -138,9 +136,8 @@ fn stepper(
     on_dec: impl Fn(&mut State, &mut Tx) + 'static,
     on_inc: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let size = k.target_size(STEP_CAP);
-    let height = k.target_size(surface::H_MD);
-    let face = if k.narrow { surface::H_MD } else { STEP_CAP };
+    let face = k.cap_h();
+    let size = k.target_size(face);
     let cap = |suffix: &str, label: String, glyph: &'static Icon| {
         let mut c = el()
             .key(format!("{key}-{suffix}"))
@@ -153,7 +150,7 @@ fn stepper(
             .center()
             .hover(k.c.hover)
             .press(k.c.pressed)
-            .child(surface::icon_face(face, dark).radius(surface::R_SEGMENT).child(
+            .child(surface::icon_face(face, dark).radius(k.cap_radius()).child(
                 icon(glyph, 12.0).color(if disabled { k.c.icon_faint } else { k.c.icon_base }).a11y_hidden(),
             ));
         if disabled {
@@ -167,16 +164,12 @@ fn stepper(
         dec = dec.on_press(on_dec);
         inc = inc.on_press(on_inc);
     }
-    surface::style_segment_track(row(), dark)
-        .key(key.clone())
+    let tray = if k.narrow { row().w_full() } else { row().w(width) };
+    k.segment_track(tray)
+        .key(key)
         .role("group")
         .label(format!("{noun} {value}"))
-        .w(width + 2.0 * (size - STEP_CAP))
-        .h(height)
-        .px(if k.narrow { 0.0 } else { 3.0 })
-        .center_y()
-        .justify_between()
-        .child(dec)
+        .child(dec.justify_start())
         .child(
             text(value)
                 .grow(1.0)
@@ -185,12 +178,12 @@ fn stepper(
                 .align(Align::Center)
                 .nowrap(),
         )
-        .child(inc)
+        .child(inc.justify_end())
 }
 
 /// A row of mutually exclusive choices; the active one is filled.
 fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>) -> El {
-    let group = if k.narrow { row().flex_wrap() } else { row() };
+    let group = if k.narrow { row().w_full().flex_wrap() } else { row() };
     options.into_iter().fold(
         k.segment_track(group.key(key.clone()).role("radiogroup").label(label)),
         |r, seg| {
@@ -201,15 +194,23 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>) -> El {
             } else {
                 k.c.text_muted
             };
-            let caption = text(&seg.label).font(k.ty.text_xsmall).color(ink).nowrap().a11y_hidden();
+            let font = if k.compact_phone {
+                TextStyle::new(11.0, 500.0).lh(15.0)
+            } else {
+                k.ty.text_xsmall
+            };
+            let caption = text(&seg.label).font(font).color(ink).truncate().shrink().a11y_hidden();
             let mut item = k
-                .segment(seg.active, if k.narrow { 6.0 } else { 8.0 }, caption)
+                .segment(seg.active, if k.narrow { 0.0 } else { 8.0 }, caption)
                 .key(format!("{key}-{}", seg.label.to_ascii_lowercase().replace(' ', "-")))
                 .role("radio")
                 .label(seg.label.clone())
                 .checked(seg.active)
                 .disabled(seg.disabled)
                 .focusable(!seg.disabled);
+            if k.narrow {
+                item = item.flex_basis(0.0).grow(1.0).min_w(k.min_target());
+            }
             if !seg.disabled && !seg.active {
                 item = item.on_press(seg.on_press);
             }
@@ -240,19 +241,9 @@ impl Segment {
 
 /// One labelled line inside a detail strip (`Mode  [Off Heat Cool Auto]`).
 pub(super) fn labeled(k: &Kit, label: &str, control: El) -> El {
-    row()
-        .w_full()
-        .center_y()
-        .gap(10.0)
-        .flex_wrap()
-        .child(
-            text(label)
-                .w(64.0)
-                .font(ty_label())
-                .color(k.c.text_muted)
-                .nowrap(),
-        )
-        .child(control)
+    row().w_full().center_y().gap(10.0)
+        .child(text(label).w(68.0).font(ty_label()).color(k.c.text_muted).truncate())
+        .child(row().grow(1.0).min_w(0.0).center_y().child(control))
 }
 
 pub(super) fn strip(key: String, label: &str) -> El {
@@ -466,22 +457,18 @@ pub(super) fn slot_control(
             }
             let playing = m.state == Some(MediaState::Playing);
             let off = m.state == Some(MediaState::Off);
+            let play = button(
+                k, dark, format!("media-play-{path}"), if playing { "Pause" } else { "Play" },
+                false, busy, send(path, if playing { DeviceAction::MediaPause } else { DeviceAction::MediaPlay }),
+            );
+            let playback = if k.narrow { row().w_full() } else { row().gap(6.0) };
             Some(
-                row()
+                playback
                     .key(format!("media-transport-{path}"))
                     .center_y()
-                    .gap(6.0)
-                    .child(icon_button(k, dark, format!("media-prev-{path}"), "Previous track", &icons::CHEVRON_LEFT, busy || off, send(path, DeviceAction::MediaPrevious)))
-                    .child(button(
-                        k,
-                        dark,
-                        format!("media-play-{path}"),
-                        if playing { "Pause" } else { "Play" },
-                        false,
-                        busy,
-                        send(path, if playing { DeviceAction::MediaPause } else { DeviceAction::MediaPlay }),
-                    ))
-                    .child(icon_button(k, dark, format!("media-next-{path}"), "Next track", &icons::CHEVRON_RIGHT, busy || off, send(path, DeviceAction::MediaNext))),
+                    .child(icon_button(k, dark, format!("media-prev-{path}"), "Previous track", &icons::CHEVRON_LEFT, busy || off, send(path, DeviceAction::MediaPrevious)).justify_start())
+                    .child(if k.narrow { play.grow(1.0) } else { play.min_w(64.0) })
+                    .child(icon_button(k, dark, format!("media-next-{path}"), "Next track", &icons::CHEVRON_RIGHT, busy || off, send(path, DeviceAction::MediaNext)).justify_end()),
             )
         }
         Detail::Vacuum(v) => {
@@ -642,7 +629,7 @@ pub(super) fn strips(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, view: 
                     .pb(10.0)
                     .justify_end()
                     .child(
-                        pill_action_button_compact(
+                        pill_action_button(
                             k,
                             dark,
                             format!("device-settings-toggle-{path}"),
@@ -710,10 +697,11 @@ fn history_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
         Some(metric) => crate::devices::model::humanize_word(metric),
         None => "History".to_owned(),
     };
+    let range = segmented(k, format!("history-range-{path}"), "Time range", options);
     let body = strip(format!("history-{path}"), "Reading history")
-        .child(row().w_full().center_y().gap(8.0)
-            .child(text(label).font(ty_value()).color(k.c.text_base).min_w(0.0).grow(1.0).truncate())
-            .child(segmented(k, format!("history-range-{path}"), "Time range", options)));
+        .gap(3.0)
+        .pb(4.0)
+        .child(labeled(k, &label, range));
     let body = if let Some(h) = history.filter(|h| h.failed) {
         let range = if h.bucket == "1d" { "7 days" } else { "24 hours" };
         let message = format!("Couldn't load the last {range}.");
@@ -832,7 +820,9 @@ fn alarm_actions(s: &State, k: &Kit, dark: bool, path: &str, name: &str) -> El {
             send(path, DeviceAction::AlarmArm(mode)),
         ));
     }
-    strip(format!("alarm-actions-{path}"), &format!("{name} actions")).child(r)
+    strip(format!("alarm-actions-{path}"), &format!("{name} actions"))
+        .child(el().w_full().h(1.0).fill(surface::hairline(dark)).a11y_hidden())
+        .child(r)
 }
 
 /// The second step of a critical action, matching the lock and door confirm strips.
@@ -859,7 +849,7 @@ fn confirm_strip(k: &Kit, dark: bool, path: &str, question: &str, confirm_label:
                 .justify_end()
                 .gap(8.0)
                 .flex_wrap()
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("device-confirm-cancel-{path}"),
@@ -869,7 +859,7 @@ fn confirm_strip(k: &Kit, dark: bool, path: &str, question: &str, confirm_label:
                     false,
                     device_msg(DeviceMsg::CancelConfirm),
                 ))
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("device-confirm-yes-{path}"),
@@ -895,13 +885,12 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
         "•".repeat(entered)
     };
     let key_cell = |label: &str, msg: DeviceMsg, a11y: String| {
-        surface::style_control_outset(el(), false, dark)
+        k.outset(el(), false)
             .key(format!("keypad-{}-{path}", label.to_ascii_lowercase()))
             .role("button")
             .label(a11y)
             .focusable(false)
             .w(56.0)
-            .h(k.target_size(surface::H_MD))
             .center()
             .hover(k.c.hover)
             .press(k.c.pressed)
@@ -920,7 +909,7 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
     grid = grid.child(
         row()
             .gap(6.0)
-            .child(el().w(56.0).h(k.target_size(surface::H_MD)).a11y_hidden())
+            .child(el().w(56.0).h(k.hit_h()).a11y_hidden())
             .child(key_cell("0", DeviceMsg::KeypadDigit('0'), "0".to_owned()))
             .child(key_cell("⌫", DeviceMsg::KeypadBackspace, "Delete last digit".to_owned())),
     );
@@ -963,7 +952,7 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
                 .justify_end()
                 .gap(8.0)
                 .flex_wrap()
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("keypad-cancel-{path}"),
@@ -973,7 +962,7 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
                     false,
                     device_msg(DeviceMsg::KeypadCancel),
                 ))
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("keypad-submit-{path}"),
@@ -1193,7 +1182,7 @@ fn color_wheel_control(
 fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &DeviceView) -> Vec<El> {
     let busy = s.devices.pending.contains_key(path);
     let unit = s.devices.unit;
-    let mut body = strip(format!("device-details-{path}"), &format!("More controls for {name}"));
+    let mut body = strip(format!("device-details-{path}"), &format!("More controls for {name}")).pb(8.0);
     match &view.detail {
         Detail::Light(l) => {
             if l.supports_ct {
